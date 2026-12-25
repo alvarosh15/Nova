@@ -103,19 +103,38 @@ def compute_novapdf_scores(A, I, C, E, P, V):
     corr_reg = corr_data.get("novapdf")
     corr = (corr_reg["cuenta"].get("bien", 0) / P["paginas"]) if corr_reg else None
 
-    # 4. PDFs reales (813)
+    # 4. PDFs reales (pdf.js + internet)
+    import internet as internet_mod  # noqa: E402
+
     real_data = load_jsonl_latest("medir/reales.jsonl", lambda r: r["lector"])
     real_reg = real_data.get("novapdf")
-    real = (
-        real_reg["cuenta"].get("bien", 0) / real_reg["juzgadas"]
-        if real_reg and real_reg.get("juzgadas")
-        else None
-    )
+    net_reg = internet_mod.ultimos().get("novapdf")
+    if real_reg and real_reg.get("juzgadas") and net_reg and net_reg.get("juzgadas"):
+        real = (
+            real_reg["cuenta"].get("bien", 0) + net_reg["cuenta"].get("bien", 0)
+        ) / (real_reg["juzgadas"] + net_reg["juzgadas"])
+    elif real_reg and real_reg.get("juzgadas"):
+        real = real_reg["cuenta"].get("bien", 0) / real_reg["juzgadas"]
+    else:
+        real = None
 
-    # 5. Interactividad
+    # 5. Interactividad (25% pergamino/abismo + 75% internet PDFs)
     inter_data = load_jsonl_latest("medir/interactividad.jsonl", lambda r: r["lector"])
     inter_reg = inter_data.get("novapdf")
-    inter = inter_mod.puntuar(inter_reg)[1] if inter_reg else None
+    if inter_reg and net_reg:
+        net_corpus = internet_mod.corpus()
+        de_net = internet_mod.puntuar(net_reg, net_corpus)
+        inter = inter_mod.puntuar(inter_reg, de_net)[1]
+    elif inter_reg:
+        med = inter_mod.latencias(inter_reg)
+        mal = inter_reg.get("dibujo") or {}
+        notas = {
+            k: 0.0 if k in mal else inter_mod.nota(med[k], inter_mod.SUBPRUEBAS[k][1], inter_mod.SUBPRUEBAS[k][2])
+            for k in inter_mod.SUBPRUEBAS
+        }
+        inter = sum(notas.values()) / len(notas)
+    else:
+        inter = None
 
     # 6 & 7. Rendimiento (16) & Fidelidad (14)
     SESIONES = [(p["id"], s["id"], s["pagina"], bool(s.get("referencia"))) for p in A["pruebas"] for s in p["sesiones"]]
@@ -272,7 +291,7 @@ def cmd_run(args):
         if t == "fast":
             expanded.extend(["conforme", "corrientes", "hostil"])
         elif t == "all":
-            expanded.extend(["conforme", "corrientes", "hostil", "monstruos", "interactividad", "reales"])
+            expanded.extend(["conforme", "corrientes", "hostil", "monstruos", "internet", "interactividad", "reales"])
         else:
             expanded.append(t)
 
@@ -286,6 +305,8 @@ def cmd_run(args):
             run_cmd([ARENA_PY, "medir/estabilidad.py", "medir", "--lectores", "novapdf"], cwd=ARENA_DIR)
         elif suite == "monstruos":
             run_cmd([ARENA_PY, "medir/arena.py", "medir", "--lectores", "novapdf"], cwd=ARENA_DIR)
+        elif suite == "internet":
+            run_cmd([ARENA_PY, "medir/internet.py", "medir", "--lectores", "novapdf"], cwd=ARENA_DIR)
         elif suite == "interactividad":
             run_cmd([ARENA_PY, "medir/interactividad.py", "medir", "--lectores", "novapdf"], cwd=ARENA_DIR)
         elif suite == "reales":
