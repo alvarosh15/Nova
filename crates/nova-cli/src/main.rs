@@ -11,7 +11,7 @@
 use nova_core::{Budget, NovaResult};
 use nova_parse::PdfDoc;
 use nova_render::{CodecStreamDecoder, RenderSession, RenderedPage};
-use std::io::{self, Write};
+use std::io::{self, BufRead, Write};
 use std::path::Path;
 use std::process::ExitCode;
 use std::sync::Arc;
@@ -74,12 +74,11 @@ fn page_error_line(n: usize, message: &str) -> String {
     )
 }
 
-/// Renders page `n`, counting from 1, and returns its line. The time covers the rendering only.
-fn render(
+fn render_to(
     session: &mut RenderSession<'_>,
     n: usize,
     side: u32,
-    prefix: &str,
+    output: &Path,
 ) -> NovaResult<String> {
     let start = Instant::now();
     let (page, warnings) = session.render_page(n - 1, side)?;
@@ -87,15 +86,92 @@ fn render(
     for warning in warnings {
         eprintln!("page {n}: {warning}");
     }
-    let output = format!("{prefix}_p{n}.ppm");
-    page.pixmap.write_ppm(Path::new(&output))?;
+    page.pixmap.write_ppm(output)?;
     Ok(page_line(n, seconds, &page))
+}
+
+/// Renders page `n`, counting from 1, and returns its line. The time covers the rendering only.
+fn render(
+    session: &mut RenderSession<'_>,
+    n: usize,
+    side: u32,
+    prefix: &str,
+) -> NovaResult<String> {
+    let output = format!("{prefix}_p{n}.ppm");
+    render_to(session, n, side, Path::new(&output))
+}
+
+/// Interactive session mode (`novapdf --serve FILE.pdf`): keeps one `RenderSession` alive across
+/// requests read from stdin (`<page>\t<side_px>\t<output.ppm>`), emitting one JSON line per step.
+fn run_serve(file: &str) -> ExitCode {
+    emit(&engine_line());
+    let start = Instant::now();
+    let doc = match PdfDoc::open(file, Arc::new(CodecStreamDecoder), Budget::default()) {
+        Ok(doc) => doc,
+        Err(e) => {
+            emit(&open_error_line(&e.to_string()));
+            return ExitCode::FAILURE;
+        }
+    };
+    let count = doc.page_count();
+    emit(&open_line(start.elapsed().as_secs_f64(), count));
+
+    let res = RenderSession::run(&doc, |session| {
+        let stdin = io::stdin();
+        for line in stdin.lock().lines() {
+            let Ok(line) = line else {
+                break;
+            };
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if trimmed == "quit" {
+                break;
+            }
+            let mut parts = trimmed.splitn(3, '\t');
+            let Some(page_s) = parts.next() else {
+                emit(&page_error_line(0, "invalid request"));
+                continue;
+            };
+            let Some(side_s) = parts.next() else {
+                emit(&page_error_line(0, "invalid request"));
+                continue;
+            };
+            let Some(out_s) = parts.next() else {
+                emit(&page_error_line(0, "invalid request"));
+                continue;
+            };
+            let line_out = match (page_s.parse::<usize>(), side_s.parse::<u32>()) {
+                (Ok(n), Ok(side)) if (1..=count).contains(&n) && side > 0 => {
+                    render_to(session, n, side, Path::new(out_s))
+                        .map_err(|e| page_error_line(n, &e.to_string()))
+                }
+                (Ok(n), Ok(0)) => Err(page_error_line(n, "invalid side in pixels")),
+                (Ok(n), Ok(_)) => Err(page_error_line(n, "page out of range")),
+                _ => Err(page_error_line(0, "invalid page or side")),
+            };
+            emit(&line_out.unwrap_or_else(|error| error));
+        }
+    });
+    match res {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            emit(&page_error_line(0, &e.to_string()));
+            ExitCode::FAILURE
+        }
+    }
 }
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args_os()
         .map(|a| a.to_string_lossy().into_owned())
         .collect();
+    if let [_, flag, file] = args.as_slice()
+        && flag == "--serve"
+    {
+        return run_serve(file);
+    }
     let [_, file, side, prefix, pages @ ..] = args.as_slice() else {
         eprintln!("Usage: novapdf <file.pdf> <side_px> <prefix> <page> [page...]");
         return ExitCode::from(2);
