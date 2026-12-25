@@ -339,3 +339,53 @@ fn rgb_identifiers_without_transform_keep_gray_neutral() {
     j.segment(0xee, b"Adobe\0d\0\0\0\0\x01");
     assert_eq!(j.image().data, converted);
 }
+
+#[test]
+fn trailing_restart_must_match_interval_and_sequence() {
+    for (interval, marker, valid) in [
+        (1, 0xd0, true),
+        (2, 0xd0, false),
+        (1, 0xd1, false),
+        (0, 0xd0, false),
+    ] {
+        let mut j = Jpeg::new(0xc0, 8, 8, &[0x11]);
+        j.tables();
+        j.segment(0xdd, &[0, interval]);
+        j.scan(&[1], [0, 63, 0], "0000 000");
+        j.0.extend([255, marker]);
+        assert_eq!(
+            decode_dct(&j.finish(), &DctParams::default(), 192).is_ok(),
+            valid
+        );
+    }
+}
+
+#[test]
+fn long_huffman_codes_at_a_marker_boundary() {
+    let mut j = Jpeg::new(0xc0, 8, 8, &[0x11]);
+    j.tables();
+    // Two 16-bit DC codes, then one 16-bit EOB. Use the second
+    // DC code so the slow path must recover the correct symbol index.
+    let mut h = vec![0; 17];
+    h[16] = 2;
+    h.extend([1, 0]);
+    let mut ac = [0; 17];
+    ac[0] = 16;
+    ac[16] = 1;
+    h.extend(ac);
+    h.push(0);
+    j.segment(0xc4, &h);
+    j.scan(&[1], [0, 63, 0], "0000000000000001 0000000000000000");
+    assert_eq!(j.image().data, [128; 64]);
+    j.0.pop();
+    assert!(decode_dct(&j.finish(), &DctParams::default(), 192).is_err());
+}
+
+#[test]
+fn parallel_420_partial_mcu_edges() {
+    let mut j = Jpeg::new(0xc0, 321, 313, &[0x22, 0x11, 0x11]);
+    j.tables();
+    let mcu = "0000 000 ".repeat(6);
+    j.scan(&[1, 2, 3], [0, 63, 0], &mcu.repeat(21 * 20));
+    assert_eq!(j.image().data, vec![128; 321 * 313 * 3]);
+}

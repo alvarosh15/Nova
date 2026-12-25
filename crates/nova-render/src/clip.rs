@@ -8,6 +8,7 @@ use crate::pool::{bands, par_jobs, take};
 use crate::raster::{CoverageMask, IRect, threads_for};
 use crate::scan::{BAND_ROWS, Run, Scanner, intersect_runs};
 use crate::shape::Shape;
+use crate::transparency::SoftMaskValues;
 use crate::work::WorkMeter;
 use nova_core::{Budget, NovaResult};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
@@ -15,11 +16,19 @@ use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 /// Result of the clip up to one node: a mask, or nothing if it covers all of its bounds.
 type Covered = Option<Arc<CoverageMask>>;
 
+/// What a node leaves of the previous clip.
+#[derive(Debug)]
+enum Cover {
+    Shape(Shape),
+    /// A soft mask multiplies coverage in the same way (§11.6.4.3).
+    Soft(Arc<SoftMaskValues>),
+}
+
 /// Intersection of a clip with one more path.
 #[derive(Debug)]
 pub(crate) struct ClipNode {
     parent: Option<Arc<ClipNode>>,
-    shape: Shape,
+    cover: Cover,
     /// Pixels that the whole chain may cover.
     bounds: IRect,
     /// Coverage of the whole chain, once it has been needed at once.
@@ -30,9 +39,31 @@ impl ClipNode {
     pub(crate) fn new(parent: Option<Arc<Self>>, shape: Shape, bounds: IRect) -> Self {
         Self {
             parent,
-            shape,
+            cover: Cover::Shape(shape),
             bounds,
             covered: OnceLock::new(),
+        }
+    }
+
+    /// Node for what is painted through a soft mask.
+    pub(crate) fn soft(
+        parent: Option<Arc<Self>>,
+        mask: Arc<SoftMaskValues>,
+        bounds: IRect,
+    ) -> Self {
+        Self {
+            parent,
+            cover: Cover::Soft(mask),
+            bounds,
+            covered: OnceLock::new(),
+        }
+    }
+
+    /// Edges to follow in order to find out its coverage.
+    fn edges(&self) -> usize {
+        match &self.cover {
+            Cover::Shape(shape) => shape.edges.len(),
+            Cover::Soft(_) => 0,
         }
     }
 
@@ -53,7 +84,11 @@ impl ClipNode {
             Some(Some(mask)) => mask.alpha.len() * size_of::<f32>(),
             _ => 0,
         };
-        size_of::<Self>() + self.shape.byte_size() + covered
+        let own = match &self.cover {
+            Cover::Shape(shape) => shape.byte_size(),
+            Cover::Soft(mask) => mask.mask.alpha.len() * size_of::<f32>(),
+        };
+        size_of::<Self>() + own + covered
     }
 
     /// Whether two chains are known to be equal. Long ones are not compared.
@@ -65,7 +100,9 @@ impl ClipNode {
             if Arc::ptr_eq(a, b) {
                 return true;
             }
-            let (p, q) = (&a.shape, &b.shape);
+            let (Cover::Shape(p), Cover::Shape(q)) = (&a.cover, &b.cover) else {
+                return false;
+            };
             if p.edges.len() > EDGES || p.rule != q.rule || p.edges != q.edges {
                 return false;
             }
@@ -113,13 +150,29 @@ impl ClipNode {
                     });
                 }
             }
-            None => self.shape.scan(scanner, area, |y, runs| {
-                out.start(y);
-                match parent {
-                    Some(parent) => intersect_runs(parent.row(y), runs, |r| out.runs.push(r)),
-                    None => out.runs.extend_from_slice(runs),
+            None => match &self.cover {
+                Cover::Shape(shape) => shape.scan(scanner, area, |y, runs| {
+                    out.start(y);
+                    match parent {
+                        Some(parent) => intersect_runs(parent.row(y), runs, |r| out.runs.push(r)),
+                        None => out.runs.extend_from_slice(runs),
+                    }
+                }),
+                Cover::Soft(mask) => {
+                    let all = [Run {
+                        x0: area.x0,
+                        x1: area.x1,
+                        cover: 1.0,
+                    }];
+                    for y in area.y0..area.y1 {
+                        out.start(y);
+                        let above = parent.map_or(&all[..], |parent| parent.row(y));
+                        for run in above {
+                            out.soften(mask, y, *run);
+                        }
+                    }
                 }
-            }),
+            },
         }
         out.end();
         scanner.work += out.runs.len() as u64 + BAND_ROWS as u64;
@@ -137,7 +190,7 @@ impl ClipNode {
         }
         let area = self.bounds;
         let mut mask = CoverageMask::filled(area, 0.0, budget.max_memory_bytes)?;
-        let edges: usize = chain.iter().map(|n| n.shape.edges.len()).sum();
+        let edges: usize = chain.iter().map(|n| n.edges()).sum();
         work.charge((area.area() + edges + chain.len() * area.height()) as u64)?;
         let mut rest = &mut mask.alpha[..];
         let jobs = bands(area).map(|b| (b, take(&mut rest, b.area())));
@@ -206,6 +259,34 @@ impl ClipRows {
         self.starts[rows..].fill(self.runs.len() as u32);
     }
 
+    /// Adds part of row `y` multiplied by a soft mask.
+    fn soften(&mut self, soft: &SoftMaskValues, y: i32, run: Run) {
+        let (x0, x1) = (run.x0.max(self.area.x0), run.x1.min(self.area.x1));
+        let inner = soft.mask.rect.intersect(IRect::new(x0, y, x1, y + 1));
+        let mut outside = |x0: i32, x1: i32| {
+            let cover = run.cover * soft.outside;
+            if x0 < x1 && cover > 0.0 {
+                self.runs.push(Run { x0, x1, cover });
+            }
+        };
+        if inner.is_empty() {
+            return outside(x0, x1);
+        }
+        outside(x0, inner.x0);
+        let from = self.runs.len();
+        self.compress(inner.x0, soft.mask.row(y, inner.x0, inner.x1));
+        if run.cover != 1.0 {
+            self.runs[from..]
+                .iter_mut()
+                .for_each(|r| r.cover *= run.cover);
+        }
+        let x = inner.x1;
+        let cover = run.cover * soft.outside;
+        if x < x1 && cover > 0.0 {
+            self.runs.push(Run { x0: x, x1, cover });
+        }
+    }
+
     /// Adds a row of a mask that starts at `x`.
     fn compress(&mut self, x: i32, row: &[f32]) {
         let mut from = 0;
@@ -221,6 +302,11 @@ impl ClipRows {
             }
             from += same;
         }
+    }
+
+    /// Whether nothing is inside.
+    pub(crate) fn is_empty(&self) -> bool {
+        self.runs.is_empty()
     }
 
     pub(crate) fn row(&self, y: i32) -> &[Run] {

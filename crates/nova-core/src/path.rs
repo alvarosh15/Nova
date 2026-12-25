@@ -103,6 +103,7 @@ impl Path {
         self.current
     }
 
+    #[inline]
     pub fn move_to(&mut self, x: f64, y: f64) {
         let p = Point::new(x, y);
         self.verbs.push(PathVerb::MoveTo(p));
@@ -110,6 +111,7 @@ impl Path {
         self.subpath_start = Some(p);
     }
 
+    #[inline]
     pub fn line_to(&mut self, x: f64, y: f64) {
         let p = Point::new(x, y);
         if self.current.is_none() {
@@ -120,6 +122,7 @@ impl Path {
         self.current = Some(p);
     }
 
+    #[inline]
     pub fn cubic_to(&mut self, x1: f64, y1: f64, x2: f64, y2: f64, x3: f64, y3: f64) {
         if self.current.is_none() {
             self.move_to(x1, y1);
@@ -131,6 +134,7 @@ impl Path {
         self.current = Some(p3);
     }
 
+    #[inline]
     pub fn close(&mut self) {
         if let Some(start) = self.subpath_start {
             self.verbs.push(PathVerb::Close);
@@ -226,6 +230,17 @@ pub fn flatten_cubic(
     tolerance: f64,
     out: &mut Vec<Point>,
 ) {
+    if !p0.x.is_finite()
+        || !p0.y.is_finite()
+        || !p1.x.is_finite()
+        || !p1.y.is_finite()
+        || !p2.x.is_finite()
+        || !p2.y.is_finite()
+        || !p3.x.is_finite()
+        || !p3.y.is_finite()
+    {
+        return;
+    }
     let tol = tolerance.max(1e-6);
     let tol2 = tol * tol * 16.0;
     flatten_cubic_rec(p0, p1, p2, p3, tol2, 0, out);
@@ -240,17 +255,6 @@ fn flatten_cubic_rec(
     depth: u32,
     out: &mut Vec<Point>,
 ) {
-    if !p0.x.is_finite()
-        || !p0.y.is_finite()
-        || !p1.x.is_finite()
-        || !p1.y.is_finite()
-        || !p2.x.is_finite()
-        || !p2.y.is_finite()
-        || !p3.x.is_finite()
-        || !p3.y.is_finite()
-    {
-        return;
-    }
     // Exact upper bound on deviation of cubic Bézier from chord p0->p3:
     // max_t |B(t) - L(t)| <= (3/4) * max(|p1 - (2p0+p3)/3|, |p2 - (p0+2p3)/3|)
     // Using 16 * d^2 <= tol2_16 avoids sqrt.
@@ -283,8 +287,8 @@ fn midpoint(a: Point, b: Point) -> Point {
 
 /// Flattens a `Path` into polylines with the given flatness `tolerance` (in path coordinates).
 pub fn flatten_path(path: &Path, tolerance: f64, budget: &Budget) -> NovaResult<Vec<Polyline>> {
-    let mut subpaths = Vec::new();
-    let mut cur_pts: Vec<Point> = Vec::new();
+    let mut subpaths = Vec::with_capacity(4);
+    let mut cur_pts: Vec<Point> = Vec::with_capacity(16);
     let mut total_pts: usize = 0;
     let max_pts = (budget.max_memory_bytes / 64).max(100_000);
 
@@ -293,7 +297,7 @@ pub fn flatten_path(path: &Path, tolerance: f64, budget: &Budget) -> NovaResult<
             PathVerb::MoveTo(p) => {
                 if !cur_pts.is_empty() {
                     subpaths.push(Polyline {
-                        points: std::mem::take(&mut cur_pts),
+                        points: std::mem::replace(&mut cur_pts, Vec::with_capacity(16)),
                         closed: false,
                     });
                 }
@@ -318,7 +322,7 @@ pub fn flatten_path(path: &Path, tolerance: f64, budget: &Budget) -> NovaResult<
             PathVerb::Close => {
                 if !cur_pts.is_empty() {
                     subpaths.push(Polyline {
-                        points: std::mem::take(&mut cur_pts),
+                        points: std::mem::replace(&mut cur_pts, Vec::with_capacity(16)),
                         closed: true,
                     });
                 }

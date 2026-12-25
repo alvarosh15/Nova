@@ -138,12 +138,12 @@ impl Type1Font {
     ) -> NovaResult<Self> {
         let header_info = parse_ascii_header(ascii_header);
 
-        let cipher = if already_binary {
-            eexec_raw.to_vec()
-        } else if looks_like_hex_eexec(eexec_raw) {
-            decode_hex_bytes(eexec_raw)
+        let decoded_hex;
+        let cipher: &[u8] = if already_binary || !looks_like_hex_eexec(eexec_raw) {
+            eexec_raw
         } else {
-            eexec_raw.to_vec()
+            decoded_hex = decode_hex_bytes(eexec_raw);
+            &decoded_hex
         };
 
         if cipher.len() < 4 {
@@ -152,7 +152,7 @@ impl Type1Font {
             ));
         }
 
-        let decrypted = decrypt_type1(&cipher, EEXEC_KEY);
+        let decrypted = decrypt_type1(cipher, EEXEC_KEY);
         if decrypted.len() <= 4 {
             return Err(NovaError::Font(
                 "empty decrypted Type 1 private section".into(),
@@ -252,8 +252,10 @@ impl Type1Font {
         let mut state = Type1State {
             font: self,
             path: &mut path,
-            stack: Vec::with_capacity(32),
-            ps_stack: Vec::with_capacity(16),
+            stack: [0.0; MAX_T1_STACK],
+            stack_len: 0,
+            ps_stack: [0.0; MAX_T1_STACK],
+            ps_stack_len: 0,
             cur_x: 0.0,
             cur_y: 0.0,
             sbx: 0.0,
@@ -261,12 +263,14 @@ impl Type1Font {
             offset_x: 0.0,
             offset_y: 0.0,
             in_flex: false,
-            flex_points: Vec::new(),
+            flex_points: [Point::new(0.0, 0.0); 16],
+            flex_len: 0,
             ops_used: 0,
             max_ops: budget.max_ps_ops.min(MAX_T1_DEFAULT_OPS),
             subr_depth: 0,
             seac_depth: 0,
-            visited_seac: vec![name.to_string()],
+            root_glyph: name,
+            visited_seac: Vec::new(),
         };
 
         state.exec_charstring(cs)?;
@@ -669,17 +673,25 @@ fn parse_private_section(
                         break;
                     }
                 }
-                // Parse `dup <idx> <len> <RD|-|> <binary bytes>`
-                while let Some(t) = next_private_token(data, &mut pos) {
+                // Parse `dup <idx> <len> <RD|-|> <binary bytes> <NP | | | noaccess put | put>`
+                // Note: Bitstream and other Type 1 fonts terminate each entry with `noaccess put`
+                // and terminate the `/Subrs` array with `noaccess def` (or `ND` / `|-` / `def`),
+                // so `noaccess` MUST NOT break out of the `/Subrs` loop prematurely.
+                loop {
+                    let tok_start = pos;
+                    let Some(t) = next_private_token(data, &mut pos) else {
+                        break;
+                    };
                     if t == "ND"
                         || t == "|-"
                         || t == "def"
-                        || t == "noaccess"
-                        || t == "/CharStrings"
+                        || t == "end"
+                        || t == "{"
+                        || t.starts_with('/')
                     {
-                        if t == "/CharStrings" {
-                            // Rewind slightly so outer loop catches `/CharStrings`
-                            pos = pos.saturating_sub(t.len());
+                        if t.starts_with('/') {
+                            // Rewind so outer loop catches `/CharStrings`, `/lenIV`, `/Subrs`, etc.
+                            pos = tok_start;
                         }
                         break;
                     }
@@ -870,8 +882,10 @@ fn is_t1_delim(b: u8) -> bool {
 struct Type1State<'a> {
     font: &'a Type1Font,
     path: &'a mut Path,
-    stack: Vec<f64>,
-    ps_stack: Vec<f64>,
+    stack: [f64; MAX_T1_STACK],
+    stack_len: usize,
+    ps_stack: [f64; MAX_T1_STACK],
+    ps_stack_len: usize,
     cur_x: f64,
     cur_y: f64,
     sbx: f64,
@@ -879,15 +893,18 @@ struct Type1State<'a> {
     offset_x: f64,
     offset_y: f64,
     in_flex: bool,
-    flex_points: Vec<Point>,
+    flex_points: [Point; 16],
+    flex_len: usize,
     ops_used: usize,
     max_ops: usize,
     subr_depth: usize,
     seac_depth: usize,
+    root_glyph: &'a str,
     visited_seac: Vec<String>,
 }
 
 impl<'a> Type1State<'a> {
+    #[inline]
     fn tick_op(&mut self) -> NovaResult<()> {
         self.ops_used += 1;
         if self.ops_used > self.max_ops {
@@ -903,28 +920,41 @@ impl<'a> Type1State<'a> {
         Ok(())
     }
 
+    #[inline]
     fn push(&mut self, v: f64) -> NovaResult<()> {
-        if self.stack.len() >= MAX_T1_STACK {
+        if self.stack_len >= MAX_T1_STACK {
             return Err(NovaError::LimitExceeded(
                 "Type 1 charstring operand stack overflow".into(),
             ));
         }
-        self.stack.push(v);
+        self.stack[self.stack_len] = v;
+        self.stack_len += 1;
         Ok(())
     }
 
+    #[inline]
     fn pop(&mut self) -> NovaResult<f64> {
-        self.stack
-            .pop()
-            .ok_or_else(|| NovaError::Font("Type 1 charstring operand stack underflow".into()))
+        if self.stack_len == 0 {
+            return Err(NovaError::Font(
+                "Type 1 charstring operand stack underflow".into(),
+            ));
+        }
+        self.stack_len -= 1;
+        Ok(self.stack[self.stack_len])
+    }
+
+    #[inline]
+    fn clear_stack(&mut self) {
+        self.stack_len = 0;
     }
 
     fn move_rel(&mut self, dx: f64, dy: f64) {
         self.cur_x += dx;
         self.cur_y += dy;
         if self.in_flex {
-            if self.flex_points.len() < 16 {
-                self.flex_points.push(Point::new(self.cur_x, self.cur_y));
+            if self.flex_len < 16 {
+                self.flex_points[self.flex_len] = Point::new(self.cur_x, self.cur_y);
+                self.flex_len += 1;
             }
         } else {
             self.path
@@ -1005,46 +1035,49 @@ impl<'a> Type1State<'a> {
 
                 // hstem (1), vstem (3)
                 1 | 3 => {
-                    self.stack.clear();
+                    self.clear_stack();
                 }
 
                 // vmoveto (4)
                 4 => {
-                    if let Some(&dy) = self.stack.first() {
+                    if self.stack_len >= 1 {
+                        let dy = self.stack[0];
                         self.move_rel(0.0, dy);
                     }
-                    self.stack.clear();
+                    self.clear_stack();
                 }
 
                 // rlineto (5)
                 5 => {
-                    if self.stack.len() >= 2 {
+                    if self.stack_len >= 2 {
                         let dx = self.stack[0];
                         let dy = self.stack[1];
                         self.line_rel(dx, dy);
                     }
-                    self.stack.clear();
+                    self.clear_stack();
                 }
 
                 // hlineto (6)
                 6 => {
-                    if let Some(&dx) = self.stack.first() {
+                    if self.stack_len >= 1 {
+                        let dx = self.stack[0];
                         self.line_rel(dx, 0.0);
                     }
-                    self.stack.clear();
+                    self.clear_stack();
                 }
 
                 // vlineto (7)
                 7 => {
-                    if let Some(&dy) = self.stack.first() {
+                    if self.stack_len >= 1 {
+                        let dy = self.stack[0];
                         self.line_rel(0.0, dy);
                     }
-                    self.stack.clear();
+                    self.clear_stack();
                 }
 
                 // rrcurveto (8)
                 8 => {
-                    if self.stack.len() >= 6 {
+                    if self.stack_len >= 6 {
                         let (a, b, c, d, e, f) = (
                             self.stack[0],
                             self.stack[1],
@@ -1055,13 +1088,13 @@ impl<'a> Type1State<'a> {
                         );
                         self.curve_rel(a, b, c, d, e, f);
                     }
-                    self.stack.clear();
+                    self.clear_stack();
                 }
 
                 // closepath (9): closes subpath WITHOUT changing current point (Type 1 spec §6.2!)
                 9 => {
                     self.path.close();
-                    self.stack.clear();
+                    self.clear_stack();
                 }
 
                 // callsubr (10)
@@ -1108,7 +1141,7 @@ impl<'a> Type1State<'a> {
 
                 // hsbw (13): sbx wx
                 13 => {
-                    if self.stack.len() >= 2 {
+                    if self.stack_len >= 2 {
                         let sbx = self.stack[0];
                         let wx = self.stack[1];
                         self.cur_x = sbx;
@@ -1118,55 +1151,56 @@ impl<'a> Type1State<'a> {
                             self.advance_width = wx;
                         }
                     }
-                    self.stack.clear();
+                    self.clear_stack();
                 }
 
                 // endchar (14)
                 14 => {
-                    self.stack.clear();
+                    self.clear_stack();
                     return Ok(true);
                 }
 
                 // rmoveto (21)
                 21 => {
-                    if self.stack.len() >= 2 {
+                    if self.stack_len >= 2 {
                         let dx = self.stack[0];
                         let dy = self.stack[1];
                         self.move_rel(dx, dy);
                     }
-                    self.stack.clear();
+                    self.clear_stack();
                 }
 
                 // hmoveto (22)
                 22 => {
-                    if let Some(&dx) = self.stack.first() {
+                    if self.stack_len >= 1 {
+                        let dx = self.stack[0];
                         self.move_rel(dx, 0.0);
                     }
-                    self.stack.clear();
+                    self.clear_stack();
                 }
 
                 // vhcurveto (30): dy1 dx2 dy2 dx3
                 30 => {
-                    if self.stack.len() >= 4 {
+                    if self.stack_len >= 4 {
                         let (dy1, dx2, dy2, dx3) =
                             (self.stack[0], self.stack[1], self.stack[2], self.stack[3]);
                         self.curve_rel(0.0, dy1, dx2, dy2, dx3, 0.0);
                     }
-                    self.stack.clear();
+                    self.clear_stack();
                 }
 
                 // hvcurveto (31): dx1 dx2 dy2 dy3
                 31 => {
-                    if self.stack.len() >= 4 {
+                    if self.stack_len >= 4 {
                         let (dx1, dx2, dy2, dy3) =
                             (self.stack[0], self.stack[1], self.stack[2], self.stack[3]);
                         self.curve_rel(dx1, 0.0, dx2, dy2, 0.0, dy3);
                     }
-                    self.stack.clear();
+                    self.clear_stack();
                 }
 
                 _ => {
-                    self.stack.clear();
+                    self.clear_stack();
                 }
             }
         }
@@ -1177,11 +1211,11 @@ impl<'a> Type1State<'a> {
         match b1 {
             // dotsection (0), vstem3 (1), hstem3 (2)
             0..=2 => {
-                self.stack.clear();
+                self.clear_stack();
             }
             // seac (6): asb adx ady bchar achar
             6 => {
-                if self.stack.len() < 5 {
+                if self.stack_len < 5 {
                     return Err(NovaError::Font("Type 1 seac expects 5 operands".into()));
                 }
                 let asb = self.stack[0];
@@ -1189,13 +1223,13 @@ impl<'a> Type1State<'a> {
                 let ady = self.stack[2];
                 let bchar = self.stack[3] as u8;
                 let achar = self.stack[4] as u8;
-                self.stack.clear();
+                self.clear_stack();
                 self.exec_seac(asb, adx, ady, bchar, achar)?;
                 return Ok(true);
             }
             // sbw (7): sbx sby wx wy
             7 => {
-                if self.stack.len() >= 4 {
+                if self.stack_len >= 4 {
                     let sbx = self.stack[0];
                     let sby = self.stack[1];
                     let wx = self.stack[2];
@@ -1206,7 +1240,7 @@ impl<'a> Type1State<'a> {
                         self.advance_width = wx;
                     }
                 }
-                self.stack.clear();
+                self.clear_stack();
             }
             // div (12): num1 num2
             12 => {
@@ -1218,19 +1252,20 @@ impl<'a> Type1State<'a> {
             16 => {
                 let othersubr_num = self.pop()? as i32;
                 let n = (self.pop()? as isize).max(0) as usize;
-                let mut args = Vec::with_capacity(n.min(MAX_T1_STACK));
+                let mut args = [0.0f64; MAX_T1_STACK];
+                let mut args_len = 0usize;
                 for _ in 0..n {
                     let v = self.pop()?;
-                    args.push(v);
+                    if args_len < MAX_T1_STACK {
+                        args[args_len] = v;
+                        args_len += 1;
+                    }
                 }
-                // `args` is now [argN, ..., arg1] so pushing onto ps_stack makes pop() return arg1 first
-                // Wait: Type 1 spec: callothersubr pops n args from charstring stack onto PS stack
-                // in reverse order, so popping from PS stack yields arg1, arg2, ...
                 match othersubr_num {
                     // Flex start
                     1 => {
                         self.in_flex = true;
-                        self.flex_points.clear();
+                        self.flex_len = 0;
                     }
                     // Flex point collection (point recorded on next rmoveto)
                     2 => {}
@@ -1238,7 +1273,7 @@ impl<'a> Type1State<'a> {
                     0 => {
                         self.in_flex = false;
                         // flex_points[0] = reference point, [1..=6] = two cubic curves!
-                        if self.flex_points.len() >= 7 {
+                        if self.flex_len >= 7 {
                             let p = &self.flex_points;
                             self.path.cubic_to(
                                 p[1].x + self.offset_x,
@@ -1259,26 +1294,20 @@ impl<'a> Type1State<'a> {
                             self.cur_x = p[6].x;
                             self.cur_y = p[6].y;
                         }
-                        self.flex_points.clear();
-                        // Standard OtherSubr 0 leaves final (x, y) on PS stack for 2 pops + setcurrentpoint.
-                        // args was popped as [y_final, x_final, flex_height] (or [fd, x, y] reversed).
-                        if args.len() >= 2 {
-                            // Push y then x? Type 1 flex ends with: pop pop setcurrentpoint (expects x, y).
-                            // In charstring: `fd x y 3 0 callothersubr pop pop setcurrentpoint`
-                            // `args` popped from top: [y, x, fd].
-                            // First `pop` -> pushes x, second `pop` -> pushes y -> stack is [x, y].
+                        self.flex_len = 0;
+                        if args_len >= 2 {
                             self.push_ps(args[0])?; // y (popped second)
                             self.push_ps(args[1])?; // x (popped first)
                         }
                     }
                     // Hint replacement (3): leaves arg on PS stack for pop -> callsubr
                     3 => {
-                        for &a in &args {
+                        for &a in &args[..args_len] {
                             self.push_ps(a)?;
                         }
                     }
                     _ => {
-                        for &a in &args {
+                        for &a in &args[..args_len] {
                             self.push_ps(a)?;
                         }
                     }
@@ -1286,31 +1315,37 @@ impl<'a> Type1State<'a> {
             }
             // pop (17)
             17 => {
-                let v = self.ps_stack.pop().unwrap_or(0.0);
+                let v = if self.ps_stack_len > 0 {
+                    self.ps_stack_len -= 1;
+                    self.ps_stack[self.ps_stack_len]
+                } else {
+                    0.0
+                };
                 self.push(v)?;
             }
             // setcurrentpoint (33): x y
             33 => {
-                if self.stack.len() >= 2 {
+                if self.stack_len >= 2 {
                     self.cur_x = self.stack[0];
                     self.cur_y = self.stack[1];
                 }
-                self.stack.clear();
+                self.clear_stack();
             }
             _ => {
-                self.stack.clear();
+                self.clear_stack();
             }
         }
         Ok(false)
     }
 
     fn push_ps(&mut self, v: f64) -> NovaResult<()> {
-        if self.ps_stack.len() >= MAX_T1_STACK {
+        if self.ps_stack_len >= MAX_T1_STACK {
             return Err(NovaError::LimitExceeded(
                 "Type 1 PostScript stack overflow".into(),
             ));
         }
-        self.ps_stack.push(v);
+        self.ps_stack[self.ps_stack_len] = v;
+        self.ps_stack_len += 1;
         Ok(())
     }
 
@@ -1328,7 +1363,9 @@ impl<'a> Type1State<'a> {
             .ok_or_else(|| NovaError::Font(format!("Type 1 seac invalid achar {achar}")))?;
 
         // Cycle detection (hostile seac loop guard!)
-        if self.visited_seac.iter().any(|n| n == base_name)
+        if self.root_glyph == base_name
+            || self.root_glyph == accent_name
+            || self.visited_seac.iter().any(|n| n == base_name)
             || self.visited_seac.iter().any(|n| n == accent_name)
         {
             return Err(NovaError::Font(format!(
@@ -1757,5 +1794,73 @@ currentfile eexec\n";
         let outline = font.glyph_outline_by_name("A", &Budget::default()).unwrap();
         assert!(!outline.path.is_empty());
         assert!(outline.path.verbs.len() >= 4);
+    }
+
+    #[test]
+    fn type1_subrs_with_noaccess_put_and_paren_bytes_parses_all_subrs_and_charstrings() {
+        // Reproduces Bitstream Type 1 fonts (e.g. 0760413.pdf) where each Subr ends with
+        // `noaccess put` and the `/Subrs` array ends with `noaccess def`. Subr 1's encrypted
+        // binary bytes deliberately include an unmatched `(` byte: if `/Subrs` broke early on
+        // `noaccess`, the outer tokenizer would swallow `/CharStrings` inside the `(` literal.
+        let subr0 = vec![11u8]; // return
+        let mut subr1 = Vec::new();
+        subr1.extend_from_slice(&t1_int(300));
+        subr1.push(6); // hlineto
+        subr1.extend_from_slice(&t1_int(500));
+        subr1.push(7); // vlineto
+        subr1.extend_from_slice(&t1_int(-300));
+        subr1.push(6); // hlineto
+        subr1.push(9); // closepath
+        subr1.push(11); // return
+
+        // Choose a lenIV prefix for subr1 whose encrypted byte 0 is `b'('` (0x28), guaranteeing
+        // an unmatched `(` in the raw binary payload.
+        let first_plain = b'(' ^ ((CHARSTRING_KEY >> 8) as u8);
+        let mut subr1_plain = vec![first_plain, 0x01, 0x02, 0x03];
+        subr1_plain.extend_from_slice(&subr1);
+        let enc_subr1 = encrypt_type1(&subr1_plain, CHARSTRING_KEY);
+        assert_eq!(enc_subr1[0], b'(');
+
+        let enc_subr0 = enc_cs(&subr0);
+
+        let mut cs_a = Vec::new();
+        cs_a.extend_from_slice(&t1_int(20));
+        cs_a.extend_from_slice(&t1_int(550));
+        cs_a.push(13); // hsbw
+        cs_a.extend_from_slice(&t1_int(0));
+        cs_a.extend_from_slice(&t1_int(0));
+        cs_a.push(21); // rmoveto
+        cs_a.extend_from_slice(&t1_int(1));
+        cs_a.push(10); // callsubr 1
+        cs_a.push(14); // endchar
+        let enc_a = enc_cs(&cs_a);
+
+        let header =
+            b"%!PS-AdobeFont-1.0: BitstreamNoaccess\n/Encoding StandardEncoding def\ncurrentfile eexec\n";
+        let mut priv_plain = vec![0x11, 0x22, 0x33, 0x44];
+        priv_plain
+            .extend_from_slice(b"dup /Private 10 dict dup begin\n/lenIV 4 def\n/Subrs 2 array\n");
+        priv_plain.extend_from_slice(format!("dup 0 {} RD ", enc_subr0.len()).as_bytes());
+        priv_plain.extend_from_slice(&enc_subr0);
+        priv_plain.extend_from_slice(b" noaccess put\n");
+        priv_plain.extend_from_slice(format!("dup 1 {} RD ", enc_subr1.len()).as_bytes());
+        priv_plain.extend_from_slice(&enc_subr1);
+        priv_plain.extend_from_slice(b" noaccess put\nnoaccess def\nend noaccess put\n");
+        priv_plain.extend_from_slice(b"dup /CharStrings 1 dict dup begin\n");
+        priv_plain.extend_from_slice(format!("/A {} RD ", enc_a.len()).as_bytes());
+        priv_plain.extend_from_slice(&enc_a);
+        priv_plain.extend_from_slice(b" ND\nend\n");
+
+        let mut pfa = header.to_vec();
+        pfa.extend_from_slice(&encrypt_type1(&priv_plain, EEXEC_KEY));
+
+        let font = Type1Font::parse(&pfa).unwrap();
+        assert_eq!(font.num_glyphs(), 1);
+        let outline = font.glyph_outline_by_name("A", &Budget::default()).unwrap();
+        assert!((outline.advance_width - 550.0).abs() < 1e-6);
+        let b = outline.path.bounds().unwrap();
+        assert!((b.x0 - 20.0).abs() < 1e-6);
+        assert!((b.x1 - 320.0).abs() < 1e-6);
+        assert!((b.y1 - 500.0).abs() < 1e-6);
     }
 }

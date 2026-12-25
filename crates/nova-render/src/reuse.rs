@@ -9,7 +9,7 @@ use crate::pattern::{corners, extent, polygon};
 use crate::raster::{IRect, Winding, rasterize_mask};
 use crate::state::{Clip, GraphicsState};
 use crate::texture::{Placement, Resolution, Texture, draw, is_flat, size_on_device, to_unit};
-use crate::transparency::{AlphaMeaning, GroupKind, Source};
+use crate::transparency::GroupKind;
 use nova_core::path::FillRule;
 use nova_core::{Matrix, NovaResult, Point, Rect};
 use nova_parse::ObjRef;
@@ -61,10 +61,12 @@ struct Copy {
 }
 
 impl Renderer<'_> {
-    /// Work of the page so far, as if everything copied had been painted again.
+    /// Work of the page so far, as if everything copied had been painted again and the groups that
+    /// wait had been painted.
     fn work_without_copies(&mut self) -> NovaResult<u64> {
         self.layer.settle()?;
-        Ok(self.work.used().saturating_add(self.work_avoided))
+        let used = self.work.used().saturating_add(self.work_avoided);
+        Ok(used.saturating_add(self.work_waiting))
     }
 
     /// Paints a form that is a group, running it or copying it.
@@ -196,7 +198,6 @@ impl Renderer<'_> {
             resolution: copy.resolution,
         };
         let canvas = draw(texture, &place, area, None, max, &self.work)?;
-        let source = Source::Raster(&canvas, AlphaMeaning::Shape);
-        self.composite(gs, source, None, gs.fill_alpha)
+        self.paint_canvas(gs, canvas, None, gs.fill_alpha)
     }
 }

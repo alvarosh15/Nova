@@ -271,6 +271,28 @@ impl Mapping {
 
     pub(super) fn write(&self, grid: &Grid, tile: &Tile<'_>, planes: &[Vec<f64>], out: &mut [u8]) {
         let image = grid.image;
+        // With full-resolution 8-bit components, one source sample maps
+        // to exactly one pixel. Preserve signed rounding before the bias.
+        if !self.indexed
+            && self.channels.len() == 3
+            && self.channels.iter().all(|ch| {
+                let src = tile.components[ch.source].source;
+                ch.column.is_none() && src.precision.bits == 8 && src.dx == 1 && src.dy == 1
+            })
+        {
+            let [r, g, b] = [0, 1, 2].map(|i| &planes[self.channels[i].source]);
+            let w = tile.bounds.width();
+            let start = (tile.bounds.y0 - image.y0) as usize * image.width()
+                + (tile.bounds.x0 - image.x0) as usize;
+            for y in 0..tile.bounds.height() {
+                let at = (start + y * image.width()) * 3;
+                for (x, pixel) in out[at..at + w * 3].chunks_exact_mut(3).enumerate() {
+                    let i = y * w + x;
+                    pixel.copy_from_slice(&[r[i], g[i], b[i]].map(|v| (v.round() + 128.) as u8));
+                }
+            }
+            return;
+        }
         for (k, ch) in self.channels.iter().enumerate() {
             let c = &tile.components[ch.source];
             let samples = &planes[ch.source];

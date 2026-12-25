@@ -16,13 +16,21 @@ pub(crate) enum Operand<'c> {
     String(&'c [u8]),
     /// Anything else, or what had to be decoded.
     Object(PdfObj),
+    Shared(&'c PdfObj),
 }
 
 impl Operand<'_> {
     pub(crate) fn number(&self) -> Option<f64> {
         match self {
             Self::Number(v) => Some(*v),
-            Self::Object(o) => o.as_f64(),
+            other => other.object()?.as_f64(),
+        }
+    }
+
+    pub(crate) fn object(&self) -> Option<&PdfObj> {
+        match self {
+            Self::Object(o) => Some(o),
+            Self::Shared(o) => Some(o),
             _ => None,
         }
     }
@@ -30,24 +38,19 @@ impl Operand<'_> {
     pub(crate) fn name(&self) -> Option<&[u8]> {
         match self {
             Self::Name(n) => Some(n),
-            Self::Object(o) => o.as_name(),
-            _ => None,
+            other => other.object()?.as_name(),
         }
     }
 
     pub(crate) fn string(&self) -> Option<&[u8]> {
         match self {
             Self::String(s) => Some(s),
-            Self::Object(o) => o.as_str_bytes(),
-            _ => None,
+            other => other.object()?.as_str_bytes(),
         }
     }
 
     pub(crate) fn array(&self) -> Option<&[PdfObj]> {
-        match self {
-            Self::Object(o) => o.as_array(),
-            _ => None,
-        }
+        self.object()?.as_array()
     }
 
     /// Copy that does not depend on the content.
@@ -57,6 +60,7 @@ impl Operand<'_> {
             Self::Name(n) => Operand::Object(PdfObj::Name(n.to_vec())),
             Self::String(s) => Operand::Object(PdfObj::String(s.to_vec())),
             Self::Object(o) => Operand::Object(o),
+            Self::Shared(o) => Operand::Object(o.clone()),
         }
     }
 }

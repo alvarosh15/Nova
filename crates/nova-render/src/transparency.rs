@@ -37,7 +37,55 @@ pub struct SoftMaskValues {
     pub outside: f32,
 }
 
+impl SoftMaskKind {
+    /// Value of the mask, before the transfer function, where the group has some pixel.
+    #[inline(always)]
+    pub(crate) fn value(self, px: &[f32]) -> f32 {
+        match self {
+            Self::Alpha => px[3],
+            Self::Luminosity { backdrop } => {
+                let below = 1.0 - px[3];
+                let over = |i: usize| px[i] * px[3] + backdrop[i] as f32 * below;
+                0.3 * over(0) + 0.59 * over(1) + 0.11 * over(2)
+            }
+        }
+    }
+
+    /// The same where the group paints nothing.
+    pub(crate) fn outside(self) -> f32 {
+        self.value(&[0.0; 4])
+    }
+}
+
 impl SoftMaskValues {
+    /// Derives the mask from the objects of its group, which is isolated and covers `rect`.
+    pub(crate) fn from_waiting(
+        mut group: Batch,
+        rect: IRect,
+        kind: SoftMaskKind,
+        transfer: Option<&PdfFunction>,
+        budget: &Budget,
+        work: &WorkMeter,
+    ) -> NovaResult<Self> {
+        let mut mask = CoverageMask::filled(rect, 0.0, budget.max_memory_bytes)?;
+        let values = &mut mask.alpha;
+        group.paint(rect, Target::Values { values, kind }, budget, work)?;
+        let mut outside = kind.outside();
+        if let Some(f) = transfer {
+            // Neighbouring pixels often have equal values and the function may be expensive.
+            let mut last = None;
+            for value in mask.alpha.iter_mut().chain([&mut outside]) {
+                let (input, output) = match last {
+                    Some((input, output)) if input == *value => (input, output),
+                    _ => (*value, apply_transfer(f, f64::from(*value), budget)? as f32),
+                };
+                last = Some((input, output));
+                *value = output;
+            }
+        }
+        Ok(Self { mask, outside })
+    }
+
     /// Derives the mask from the result of its group, rendered as an isolated group (§11.5.2,
     /// §11.5.3).
     pub fn from_group(
@@ -139,6 +187,8 @@ pub struct Layer {
     changes: u64,
     /// Initial backdrop of a non-isolated group.
     backdrop: Option<Canvas>,
+    /// Whether it has a backdrop that has not been copied yet. Until then it has no pixels.
+    lacks_backdrop: bool,
     /// Alpha accumulated by the elements of a non-isolated group, without its backdrop.
     group_alpha: Vec<f32>,
     /// Accumulated shape, kept only when an enclosing knockout group needs it.
@@ -162,6 +212,7 @@ impl Layer {
             batch: Batch::default(),
             changes: 0,
             backdrop: None,
+            lacks_backdrop: false,
             group_alpha: Vec::new(),
             shape: None,
             knockout: false,
@@ -180,6 +231,7 @@ impl Layer {
         if self.batch.is_empty() {
             return Ok(());
         }
+        debug_assert!(!self.lacks_backdrop);
         self.changes += 1;
         self.canvas.create();
         let mut surface = self.lend();
@@ -239,6 +291,19 @@ impl Layer {
         self.changes
     }
 
+    /// The objects of the group, if all of them are still waiting and they are enough to paint it.
+    pub(crate) fn into_waiting(mut self) -> Result<Batch, Box<Self>> {
+        let is_waiting = self.canvas.data.is_empty()
+            && self.background.is_none()
+            && self.backdrop.is_none()
+            && !self.needs_shape()
+            && self.batch.can_be_group();
+        match is_waiting {
+            true => Ok(std::mem::take(&mut self.batch)),
+            false => Err(Box::new(self)),
+        }
+    }
+
     /// Result of the page over white paper.
     pub(crate) fn print(mut self, budget: &Budget, work: &WorkMeter) -> NovaResult<Pixmap> {
         self.settle()?;
@@ -251,6 +316,47 @@ impl Layer {
         let target = Target::Paper(&mut pixmap.rgb);
         self.batch.paint(rect, target, budget, work)?;
         Ok(pixmap)
+    }
+
+    /// Non-isolated group nested in `self`, whose objects can wait without knowing what is below.
+    /// If it turns out to need its pixels, `copy_backdrop` goes first.
+    pub(crate) fn nested_above(&self, rect: IRect, budget: &Budget) -> NovaResult<Self> {
+        debug_assert!(!self.needs_shape());
+        let is_blank = self.batch.is_empty()
+            && self.background.is_none()
+            && self.canvas.data.is_empty()
+            && !self.lacks_backdrop;
+        let mut layer = Self::isolated(rect.intersect(self.canvas.rect), budget)?;
+        // Over nothing, a non-isolated group is the same as an isolated one.
+        layer.lacks_backdrop = !is_blank && !layer.canvas.rect.is_empty();
+        Ok(layer)
+    }
+
+    pub(crate) fn lacks_backdrop(&self) -> bool {
+        self.lacks_backdrop
+    }
+
+    /// Takes the initial backdrop from the group that encloses this one, where nothing may be
+    /// waiting.
+    pub(crate) fn copy_backdrop(&mut self, below: &Self, budget: &Budget) -> NovaResult<()> {
+        debug_assert!(below.batch.is_empty() && below.background.is_none());
+        self.lacks_backdrop = false;
+        match below.canvas.data.is_empty() {
+            true => Ok(()),
+            false => self.start_from(&below.canvas, budget),
+        }
+    }
+
+    fn start_from(&mut self, below: &Canvas, budget: &Budget) -> NovaResult<()> {
+        let rect = self.canvas.rect;
+        self.canvas.create();
+        let rows = self.canvas.data.chunks_exact_mut(rect.width() * 4);
+        for (y, row) in (rect.y0..rect.y1).zip(rows) {
+            row.copy_from_slice(below.row(y, rect.x0, rect.x1));
+        }
+        self.backdrop = Some(self.canvas.clone());
+        self.group_alpha = CoverageMask::filled(rect, 0.0, budget.max_memory_bytes)?.alpha;
+        Ok(())
     }
 
     /// Group nested in `self`, limited to `rect`. Nothing may be waiting in `self` unless the group
@@ -270,13 +376,7 @@ impl Layer {
             let below = below.filter(|below| !below.data.is_empty());
             // Over nothing, a non-isolated group is the same as an isolated one.
             if let Some(below) = below {
-                layer.canvas.create();
-                let rows = layer.canvas.data.chunks_exact_mut(rect.width() * 4);
-                for (y, row) in (rect.y0..rect.y1).zip(rows) {
-                    row.copy_from_slice(below.row(y, rect.x0, rect.x1));
-                }
-                layer.backdrop = Some(layer.canvas.clone());
-                layer.group_alpha = CoverageMask::filled(rect, 0.0, max)?.alpha;
+                layer.start_from(below, budget)?;
             }
         }
         if self.knockout || self.shape.is_some() {
@@ -290,10 +390,11 @@ impl Layer {
     }
 
     pub fn byte_size(&self) -> usize {
-        let masks = self.group_alpha.len() + self.shape.as_ref().map_or(0, |s| s.alpha.len());
-        self.canvas.rect.area() * 4 * size_of::<f32>()
-            + self.backdrop.as_ref().map_or(0, Canvas::byte_size)
-            + masks * size_of::<f32>()
+        let shape = self.shape.as_ref().map_or(0, |s| s.alpha.len());
+        // The colour, alpha and shape of its pixels, and its backdrop with the alpha apart.
+        let has_backdrop = self.backdrop.is_some() || self.lacks_backdrop;
+        let floats = if has_backdrop { 4 + 4 + 1 } else { 4 };
+        (self.canvas.rect.area() * floats + shape) * size_of::<f32>()
     }
 
     pub fn is_knockout(&self) -> bool {

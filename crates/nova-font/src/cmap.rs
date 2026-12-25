@@ -6,6 +6,7 @@
 //! - Hex tokens, token counts, and nesting are strictly bounded.
 
 use nova_core::{Budget, NovaError, NovaResult};
+use std::borrow::Cow;
 use std::collections::HashMap;
 
 const MAX_HEX_DIGITS: usize = 256;
@@ -308,7 +309,7 @@ impl CMap {
 
         while let Some(tok) = lex.next_token()? {
             match tok {
-                Token::Word(ref w) => match w.as_str() {
+                Token::Word(w) => match w {
                     "begincodespacerange" => {
                         parse_codespace_range(&mut lex, &mut cmap, &mut total_entries)?;
                         prev_tokens.clear();
@@ -339,8 +340,8 @@ impl CMap {
                     }
                     "usecmap" => {
                         if let Some(Token::Name(base_name)) = prev_tokens.last() {
-                            cmap.base_cmap_name = Some(base_name.clone());
-                            if let Some(predef) = Self::from_predefined(base_name) {
+                            cmap.base_cmap_name = Some(base_name.as_ref().to_string());
+                            if let Some(predef) = Self::from_predefined(base_name.as_ref()) {
                                 cmap.base_cmap = Some(Box::new(predef));
                             }
                         }
@@ -354,7 +355,7 @@ impl CMap {
                                     cmap.wmode = if *v == 1 { 1 } else { 0 };
                                 }
                                 (Token::Name(k), Token::Name(v)) if k == "CMapName" => {
-                                    cmap.name = Some(v.clone());
+                                    cmap.name = Some(v.as_ref().to_string());
                                 }
                                 _ => {}
                             }
@@ -602,7 +603,7 @@ fn parse_codespace_range(
 ) -> NovaResult<()> {
     while let Some(tok) = lex.next_token()? {
         match tok {
-            Token::Word(w) if w == "endcodespacerange" => return Ok(()),
+            Token::Word("endcodespacerange") => return Ok(()),
             Token::Hex(lo) => {
                 let Some(Token::Hex(hi)) = lex.next_token()? else {
                     break;
@@ -613,13 +614,15 @@ fn parse_codespace_range(
                         "CMap codespacerange entries exceeded budget".into(),
                     ));
                 }
+                let lo = lo.as_slice();
+                let hi = hi.as_slice();
                 if lo.is_empty() || lo.len() > 4 || lo.len() != hi.len() {
                     continue;
                 }
                 let mut low_bytes = [0u8; 4];
                 let mut high_bytes = [0u8; 4];
-                low_bytes[..lo.len()].copy_from_slice(&lo);
-                high_bytes[..hi.len()].copy_from_slice(&hi);
+                low_bytes[..lo.len()].copy_from_slice(lo);
+                high_bytes[..hi.len()].copy_from_slice(hi);
                 cmap.codespace_ranges.push(CodeSpaceRange {
                     low_bytes,
                     high_bytes,
@@ -639,7 +642,7 @@ fn parse_bfchar(
 ) -> NovaResult<()> {
     while let Some(tok) = lex.next_token()? {
         match tok {
-            Token::Word(w) if w == "endbfchar" => return Ok(()),
+            Token::Word("endbfchar") => return Ok(()),
             Token::Hex(src) => {
                 let Some(dst_tok) = lex.next_token()? else {
                     break;
@@ -650,19 +653,20 @@ fn parse_bfchar(
                         "CMap bfchar entries exceeded budget".into(),
                     ));
                 }
+                let src = src.as_slice();
                 if src.is_empty() || src.len() > 4 {
                     continue;
                 }
-                let code = bytes_to_u32(&src);
+                let code = bytes_to_u32(src);
                 let byte_len = src.len() as u8;
                 match dst_tok {
                     Token::Hex(dst) => {
-                        if let Some(s) = decode_utf16be_bytes(&dst) {
+                        if let Some(s) = decode_utf16be_bytes(dst.as_slice()) {
                             cmap.bf_chars.insert((byte_len, code), s);
                         }
                     }
                     Token::Name(name) => {
-                        if let Some(s) = crate::encoding::glyph_name_to_unicode(&name) {
+                        if let Some(s) = crate::encoding::glyph_name_to_unicode(name.as_ref()) {
                             cmap.bf_chars.insert((byte_len, code), s);
                         }
                     }
@@ -682,7 +686,7 @@ fn parse_bfrange(
 ) -> NovaResult<()> {
     while let Some(tok) = lex.next_token()? {
         match tok {
-            Token::Word(w) if w == "endbfrange" => return Ok(()),
+            Token::Word("endbfrange") => return Ok(()),
             Token::Hex(lo) => {
                 let Some(Token::Hex(hi)) = lex.next_token()? else {
                     break;
@@ -699,7 +703,7 @@ fn parse_bfrange(
 
                 // Consume array tokens even if source code is invalid so parser stays in sync.
                 let parsed_target = match dst_tok {
-                    Token::Hex(dst) => Some(BfRangeTarget::Incrementing(dst)),
+                    Token::Hex(dst) => Some(BfRangeTarget::Incrementing(dst.into_vec())),
                     Token::ArrayStart => {
                         let mut arr = Vec::new();
                         while let Some(elem) = lex.next_token()? {
@@ -712,7 +716,9 @@ fn parse_bfrange(
                                             "CMap bfrange array exceeded budget".into(),
                                         ));
                                     }
-                                    arr.push(decode_utf16be_bytes(&b).unwrap_or_default());
+                                    arr.push(
+                                        decode_utf16be_bytes(b.as_slice()).unwrap_or_default(),
+                                    );
                                 }
                                 Token::Name(n) => {
                                     *total_entries += 1;
@@ -722,7 +728,7 @@ fn parse_bfrange(
                                         ));
                                     }
                                     arr.push(
-                                        crate::encoding::glyph_name_to_unicode(&n)
+                                        crate::encoding::glyph_name_to_unicode(n.as_ref())
                                             .unwrap_or_default(),
                                     );
                                 }
@@ -734,11 +740,13 @@ fn parse_bfrange(
                     _ => None,
                 };
 
+                let lo = lo.as_slice();
+                let hi = hi.as_slice();
                 if lo.is_empty() || lo.len() > 4 || lo.len() != hi.len() {
                     continue;
                 }
-                let start = bytes_to_u32(&lo);
-                let end = bytes_to_u32(&hi);
+                let start = bytes_to_u32(lo);
+                let end = bytes_to_u32(hi);
                 if start > end {
                     continue;
                 }
@@ -764,7 +772,7 @@ fn parse_cidchar(
 ) -> NovaResult<()> {
     while let Some(tok) = lex.next_token()? {
         match tok {
-            Token::Word(w) if w == "endcidchar" => return Ok(()),
+            Token::Word("endcidchar") => return Ok(()),
             Token::Hex(src) => {
                 let Some(Token::Number(cid)) = lex.next_token()? else {
                     break;
@@ -775,10 +783,11 @@ fn parse_cidchar(
                         "CMap cidchar entries exceeded budget".into(),
                     ));
                 }
+                let src = src.as_slice();
                 if src.is_empty() || src.len() > 4 || cid < 0 {
                     continue;
                 }
-                let code = bytes_to_u32(&src);
+                let code = bytes_to_u32(src);
                 if let Ok(cid_u32) = u32::try_from(cid) {
                     cmap.cid_chars.insert((src.len() as u8, code), cid_u32);
                 }
@@ -796,7 +805,7 @@ fn parse_cidrange(
 ) -> NovaResult<()> {
     while let Some(tok) = lex.next_token()? {
         match tok {
-            Token::Word(w) if w == "endcidrange" => return Ok(()),
+            Token::Word("endcidrange") => return Ok(()),
             Token::Hex(lo) => {
                 let Some(Token::Hex(hi)) = lex.next_token()? else {
                     break;
@@ -810,11 +819,13 @@ fn parse_cidrange(
                         "CMap cidrange entries exceeded budget".into(),
                     ));
                 }
+                let lo = lo.as_slice();
+                let hi = hi.as_slice();
                 if lo.is_empty() || lo.len() > 4 || lo.len() != hi.len() || start_cid < 0 {
                     continue;
                 }
-                let start = bytes_to_u32(&lo);
-                let end = bytes_to_u32(&hi);
+                let start = bytes_to_u32(lo);
+                let end = bytes_to_u32(hi);
                 if start > end {
                     continue;
                 }
@@ -892,7 +903,11 @@ fn decode_utf16be_bytes(bytes: &[u8]) -> Option<String> {
     if bytes.len() == 1 {
         return char::from_u32(u32::from(bytes[0])).map(|c| c.to_string());
     }
-    let mut units = Vec::with_capacity(bytes.len() / 2);
+    if bytes.len() == 2 {
+        let u = u16::from_be_bytes([bytes[0], bytes[1]]);
+        return char::from_u32(u32::from(u)).map(|c| c.to_string());
+    }
+    let mut units = Vec::with_capacity(bytes.len().div_ceil(2));
     let mut i = 0;
     while i + 1 < bytes.len() {
         units.push(u16::from_be_bytes([bytes[i], bytes[i + 1]]));
@@ -944,12 +959,38 @@ fn increment_utf16be(base: &[u8], offset: u32) -> Option<String> {
     if s.is_empty() { None } else { Some(s) }
 }
 
+/// Stack-allocated short hex byte buffer (zero heap allocation for <= 8 bytes, which covers
+/// 99.9%+ of CMap hex tokens).
 #[derive(Debug, Clone)]
-enum Token {
-    Hex(Vec<u8>),
-    Name(String),
+enum SmallHex {
+    Inline { buf: [u8; 8], len: u8 },
+    Heap(Vec<u8>),
+}
+
+impl SmallHex {
+    #[inline]
+    fn as_slice(&self) -> &[u8] {
+        match self {
+            Self::Inline { buf, len } => &buf[..usize::from(*len)],
+            Self::Heap(v) => v.as_slice(),
+        }
+    }
+
+    #[inline]
+    fn into_vec(self) -> Vec<u8> {
+        match self {
+            Self::Inline { buf, len } => buf[..usize::from(len)].to_vec(),
+            Self::Heap(v) => v,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+enum Token<'a> {
+    Hex(SmallHex),
+    Name(Cow<'a, str>),
     Number(i64),
-    Word(String),
+    Word(&'a str),
     ArrayStart,
     ArrayEnd,
 }
@@ -989,85 +1030,90 @@ impl<'a> CMapLexer<'a> {
         }
     }
 
-    fn next_token(&mut self) -> NovaResult<Option<Token>> {
-        self.skip_ws_and_comments();
-        if self.pos >= self.data.len() {
-            return Ok(None);
-        }
-        self.tokens_emitted += 1;
-        if self.tokens_emitted > self.max_tokens {
-            return Err(NovaError::LimitExceeded(
-                "CMap token count exceeded budget".into(),
-            ));
-        }
+    fn next_token(&mut self) -> NovaResult<Option<Token<'a>>> {
+        loop {
+            self.skip_ws_and_comments();
+            if self.pos >= self.data.len() {
+                return Ok(None);
+            }
+            self.tokens_emitted += 1;
+            if self.tokens_emitted > self.max_tokens {
+                return Err(NovaError::LimitExceeded(
+                    "CMap token count exceeded budget".into(),
+                ));
+            }
 
-        let b = self.data[self.pos];
-        match b {
-            b'<' => {
-                if self.pos + 1 < self.data.len() && self.data[self.pos + 1] == b'<' {
-                    self.pos += 2;
-                    return Ok(Some(Token::Word("<<".to_string())));
+            let b = self.data[self.pos];
+            match b {
+                b'<' => {
+                    if self.pos + 1 < self.data.len() && self.data[self.pos + 1] == b'<' {
+                        self.pos += 2;
+                        return Ok(Some(Token::Word("<<")));
+                    }
+                    return self.read_hex_string().map(Some);
                 }
-                self.read_hex_string().map(Some)
-            }
-            b'>' => {
-                if self.pos + 1 < self.data.len() && self.data[self.pos + 1] == b'>' {
-                    self.pos += 2;
-                    return Ok(Some(Token::Word(">>".to_string())));
-                }
-                self.pos += 1;
-                self.next_token()
-            }
-            b'[' => {
-                self.pos += 1;
-                Ok(Some(Token::ArrayStart))
-            }
-            b']' => {
-                self.pos += 1;
-                Ok(Some(Token::ArrayEnd))
-            }
-            b'(' => {
-                self.skip_literal_string();
-                self.next_token()
-            }
-            b'/' => {
-                self.pos += 1;
-                let start = self.pos;
-                while self.pos < self.data.len()
-                    && !is_ps_delim(self.data[self.pos])
-                    && self.pos - start < 256
-                {
+                b'>' => {
+                    if self.pos + 1 < self.data.len() && self.data[self.pos + 1] == b'>' {
+                        self.pos += 2;
+                        return Ok(Some(Token::Word(">>")));
+                    }
                     self.pos += 1;
                 }
-                let name = String::from_utf8_lossy(&self.data[start..self.pos]).into_owned();
-                Ok(Some(Token::Name(name)))
-            }
-            _ => {
-                let start = self.pos;
-                while self.pos < self.data.len()
-                    && !is_ps_delim(self.data[self.pos])
-                    && self.pos - start < 256
-                {
+                b'[' => {
                     self.pos += 1;
+                    return Ok(Some(Token::ArrayStart));
                 }
-                // If token was overly long, advance past the rest of it safely.
-                while self.pos < self.data.len() && !is_ps_delim(self.data[self.pos]) {
+                b']' => {
                     self.pos += 1;
+                    return Ok(Some(Token::ArrayEnd));
                 }
-                let raw = &self.data[start..self.pos.min(start + 256)];
-                let s = std::str::from_utf8(raw).unwrap_or("");
-                if let Ok(n) = s.parse::<i64>() {
-                    Ok(Some(Token::Number(n)))
-                } else {
-                    Ok(Some(Token::Word(s.to_string())))
+                b'(' => {
+                    self.skip_literal_string();
+                }
+                b'/' => {
+                    self.pos += 1;
+                    let start = self.pos;
+                    while self.pos < self.data.len()
+                        && !is_ps_delim(self.data[self.pos])
+                        && self.pos - start < 256
+                    {
+                        self.pos += 1;
+                    }
+                    let name = String::from_utf8_lossy(&self.data[start..self.pos]);
+                    return Ok(Some(Token::Name(name)));
+                }
+                _ => {
+                    let start = self.pos;
+                    while self.pos < self.data.len()
+                        && !is_ps_delim(self.data[self.pos])
+                        && self.pos - start < 256
+                    {
+                        self.pos += 1;
+                    }
+                    // If token was overly long, advance past the rest of it safely.
+                    while self.pos < self.data.len() && !is_ps_delim(self.data[self.pos]) {
+                        self.pos += 1;
+                    }
+                    let raw = &self.data[start..self.pos.min(start + 256)];
+                    let s = std::str::from_utf8(raw).unwrap_or("");
+                    if !raw.is_empty()
+                        && (raw[0].is_ascii_digit() || raw[0] == b'-' || raw[0] == b'+')
+                        && let Ok(n) = s.parse::<i64>()
+                    {
+                        return Ok(Some(Token::Number(n)));
+                    }
+                    return Ok(Some(Token::Word(s)));
                 }
             }
         }
     }
 
-    fn read_hex_string(&mut self) -> NovaResult<Token> {
+    fn read_hex_string(&mut self) -> NovaResult<Token<'a>> {
         self.pos += 1; // consume '<'
-        let mut nibbles: Vec<u8> = Vec::with_capacity(8);
+        let mut bytes = [0u8; MAX_HEX_DIGITS / 2];
+        let mut byte_len = 0usize;
+        let mut nibble_count = 0usize;
+        let mut hi: Option<u8> = None;
         let mut overflow = false;
         while self.pos < self.data.len() {
             let b = self.data[self.pos];
@@ -1079,8 +1125,14 @@ impl<'a> CMapLexer<'a> {
                 continue;
             }
             if let Some(nib) = hex_val(b) {
-                if nibbles.len() < MAX_HEX_DIGITS {
-                    nibbles.push(nib);
+                if nibble_count < MAX_HEX_DIGITS {
+                    nibble_count += 1;
+                    if let Some(h) = hi.take() {
+                        bytes[byte_len] = (h << 4) | nib;
+                        byte_len += 1;
+                    } else {
+                        hi = Some(nib);
+                    }
                 } else {
                     overflow = true;
                 }
@@ -1091,14 +1143,21 @@ impl<'a> CMapLexer<'a> {
                 "CMap hex token exceeded maximum length".into(),
             ));
         }
-        if nibbles.len() % 2 == 1 {
-            nibbles.push(0);
+        if let Some(h) = hi {
+            bytes[byte_len] = h << 4;
+            byte_len += 1;
         }
-        let mut out = Vec::with_capacity(nibbles.len() / 2);
-        for pair in nibbles.chunks_exact(2) {
-            out.push((pair[0] << 4) | pair[1]);
-        }
-        Ok(Token::Hex(out))
+        let hex = if byte_len <= 8 {
+            let mut inline = [0u8; 8];
+            inline[..byte_len].copy_from_slice(&bytes[..byte_len]);
+            SmallHex::Inline {
+                buf: inline,
+                len: byte_len as u8,
+            }
+        } else {
+            SmallHex::Heap(bytes[..byte_len].to_vec())
+        };
+        Ok(Token::Hex(hex))
     }
 
     fn skip_literal_string(&mut self) {

@@ -8,23 +8,30 @@
 //! Three things make crowded pages cheap:
 //!
 //! - Coverage and clips are sparse runs, so an item costs in proportion to its outline.
-//! - Opaque interiors are kept as spans of colour and written when something else needs their
-//!   pixels. What is hidden by a later opaque item is never written.
+//! - Opaque interiors are kept as spans of colour that lie below the pixels of their row, and are
+//!   added to them at the end. What is hidden by a later opaque item is never written.
 //! - Sealed chunks are immutable and can be painted again, in another page if necessary, without
 //!   computing their outlines twice.
 
 use crate::apart::{Row, Step, Sums, hull};
 use crate::background::Outliner;
 use crate::clip::{ClipNode, ClipRows};
+use crate::dots::Placed;
+use crate::gradient::{Gradient, Shade};
+use crate::ink::Ink;
+use crate::mix;
+use crate::picture::{self, Picture};
 use crate::pool::{bands, par_phases, take};
 use crate::raster::{CoverageMask, IRect, threads_for};
 use crate::scan::{BAND_ROWS, BandIndex, Edge, Run, Scanner, band_of, intersect_runs};
 use crate::shape::{EdgeSink, covers};
+use crate::stamp::{Cells, Stamp};
 use crate::state::Clip;
 use crate::stroke::{Scratch, stroke};
 use crate::tally::{Specks, stroke_apart};
+use crate::transparency::SoftMaskKind;
 use crate::work::WorkMeter;
-use nova_color::{BlendMode, composite_src_over};
+use nova_color::{BlendMode, remove_group_backdrop};
 use nova_core::path::{FillRule, PathVerb, StrokeStyle};
 use nova_core::{Budget, Matrix, NovaError, NovaResult, Point};
 use std::borrow::Cow;
@@ -47,9 +54,10 @@ const CHUNKS_AHEAD: usize = 32;
 const MIN_TRACE: usize = 1024;
 const TRACE_PER_EDGE: usize = 4;
 /// Size from which a batch is painted without waiting for more items.
-const MAX_VERBS: usize = 1 << 20;
-const MAX_ITEMS: usize = 1 << 18;
+const MAX_VERBS: usize = 1 << 18;
+const MAX_ITEMS: usize = 1 << 16;
 const MAX_MASK_BYTES: usize = 64 << 20;
+const MAX_PICTURE_BYTES: usize = 512 << 20;
 /// Pixels of the shortest span that is worth keeping instead of writing it, and spans kept in a
 /// row.
 const MIN_SPAN: i32 = 24;
@@ -61,6 +69,9 @@ const DEEP_CLIP: u32 = 32;
 const MAX_CLIP_BYTES: usize = 32 << 20;
 /// Work units added up before they are reported.
 const WORK_STEP: u64 = 1 << 14;
+
+/// Groups inside each other that can wait together.
+const MAX_GROUP_DEPTH: usize = 8;
 
 const NONE: u32 = u32::MAX;
 
@@ -84,9 +95,14 @@ enum Outline {
         matrix: Matrix,
         style: usize,
     },
+    /// Glyph and its position.
+    Stamp(Arc<Stamp>, Point),
     /// Coverage of each pixel of the window, which has four at most.
     Pixels([f32; 4]),
     Mask(Arc<CoverageMask>),
+    Picture(Arc<Picture>),
+    /// The whole window.
+    Window,
 }
 
 struct Item {
@@ -94,6 +110,8 @@ struct Item {
     /// Pixels where it may be visible.
     window: IRect,
     clip: u32,
+    /// Where its colours come from, or `NONE` for the one in `paint`.
+    ink: u32,
     paint: Paint,
 }
 
@@ -120,10 +138,17 @@ enum Area {
         index: Option<BandIndex>,
         rule: FillRule,
     },
+    /// Glyph whose outline does not overlap itself, and its position.
+    Stamp(Arc<Stamp>, Point),
     /// All the pixels of its rectangle.
     Full,
     Pixels([f32; 4]),
     Mask(Arc<CoverageMask>),
+    /// With the edges of its outline, unless it is its rectangle.
+    Picture {
+        picture: Arc<Picture>,
+        outline: Option<(Range<usize>, Option<BandIndex>)>,
+    },
 }
 
 struct Part {
@@ -132,6 +157,7 @@ struct Part {
     area: Area,
     rect: IRect,
     clip: u32,
+    ink: u32,
     paint: Paint,
 }
 
@@ -202,8 +228,40 @@ impl Ready {
                         Err(FillRule::NonZero)
                     }
                 }
+                Outline::Stamp(stamp, at) => {
+                    let flat = stamp.flat(budget);
+                    let own = flat.map(|flat| flat.rect(*at));
+                    // The sides of the window do not cut it.
+                    let window = item.window;
+                    match own.filter(|r| r.x0 >= window.x0 && r.x1 <= window.x1) {
+                        Some(own) => {
+                            rect = own.intersect(window);
+                            Ok(Area::Stamp(Arc::clone(stamp), *at))
+                        }
+                        None => {
+                            let verbs = &stamp.path().verbs;
+                            outline(&mut |sink| sink.path(verbs, stamp.matrix(*at)))?;
+                            Err(FillRule::NonZero)
+                        }
+                    }
+                }
+                Outline::Window => Ok(Area::Full),
                 Outline::Pixels(alpha) => Ok(Area::Pixels(*alpha)),
                 Outline::Mask(mask) => Ok(Area::Mask(Arc::clone(mask))),
+                Outline::Picture(picture) => {
+                    if let Some(path) = &picture.outline {
+                        outline(&mut |sink| sink.path(&path.verbs, Matrix::IDENTITY))?;
+                    }
+                    let edges = &edges[from..];
+                    let outline = picture
+                        .outline
+                        .as_ref()
+                        .map(|_| (from..from + edges.len(), BandIndex::new(edges, rect)));
+                    Ok(Area::Picture {
+                        picture: Arc::clone(picture),
+                        outline,
+                    })
+                }
             };
             let area = match area {
                 Ok(area) => area,
@@ -224,6 +282,7 @@ impl Ready {
                     area,
                     rect,
                     clip: item.clip,
+                    ink: item.ink,
                     paint,
                 });
             }
@@ -281,6 +340,7 @@ impl Ready {
                 index: Some(index), ..
             } => index.byte_size(),
             Area::Mask(mask) => mask.alpha.len() * size_of::<f32>(),
+            Area::Picture { picture, .. } => picture.byte_size(),
             _ => 0,
         };
         self.edges.capacity() * size_of::<Edge>()
@@ -360,8 +420,11 @@ pub(crate) struct Chunk {
     /// Coverage of its items, only if it is.
     traced: OnceLock<Vec<Option<Traced>>>,
     clips: Vec<UsedClip>,
+    inks: Vec<Arc<Ink>>,
     rowed: Rowed,
     count: u32,
+    /// The same with the ones of the groups that wait in it.
+    total: usize,
     /// Estimation of the work it takes, in pixels.
     cost: usize,
 }
@@ -429,8 +492,53 @@ impl Chunk {
         };
         let clips: usize = self.clips.iter().map(|c| c.node.byte_size()).sum();
         let rowed = self.rowed.ranges.len() * size_of::<Range<u32>>();
-        size_of::<Self>() + contents + traced + clips + rowed
+        let inks: usize = self.inks.iter().map(|ink| ink.byte_size()).sum();
+        size_of::<Self>() + contents + traced + clips + inks + rowed
     }
+}
+
+/// Transparency group whose items are painted, apart, when it is composited.
+pub(crate) struct Group {
+    pub(crate) rect: IRect,
+    chunks: Vec<Arc<Chunk>>,
+    size: Size,
+    cost: usize,
+    /// Groups inside each other, this one included.
+    depth: usize,
+    /// Whether its items are composited with what is below the group, which is not isolated
+    /// (§11.4.4).
+    sees_below: bool,
+}
+
+impl Group {
+    pub(crate) fn cost(&self) -> usize {
+        self.cost
+    }
+
+    pub(crate) fn byte_size(&self) -> usize {
+        self.chunks.iter().map(|c| c.byte_size()).sum()
+    }
+}
+
+/// Adds the chunks of a batch to `all`, with those of its groups before them.
+fn every_chunk<'a>(chunks: &'a [Arc<Chunk>], all: &mut Vec<&'a Arc<Chunk>>) {
+    for chunk in chunks {
+        for ink in &chunk.inks {
+            if let Ink::Group(group) = &**ink {
+                every_chunk(&group.chunks, all);
+            }
+        }
+        all.push(chunk);
+    }
+}
+
+/// What takes memory or time in a batch, groups included.
+#[derive(Clone, Copy, Default)]
+struct Size {
+    verbs: usize,
+    items: usize,
+    mask_bytes: usize,
+    picture_bytes: usize,
 }
 
 /// Queue of items.
@@ -438,6 +546,13 @@ impl Chunk {
 pub(crate) struct Batch {
     chunks: Vec<Arc<Chunk>>,
     draft: Draft,
+    /// Where the colours of the items being added come from.
+    ink: Option<Arc<Ink>>,
+    /// Inks used by the draft, and items of its groups.
+    inks: Vec<Arc<Ink>>,
+    inner: usize,
+    /// Most groups inside each other.
+    depth: usize,
     /// Segments in the draft, or as many as its curves are worth.
     segments: usize,
     clips: Vec<UsedClip>,
@@ -445,12 +560,12 @@ pub(crate) struct Batch {
     /// The last strokes, while they do not overlap.
     row: Row,
     cost: usize,
-    /// Totals of the whole batch.
-    verbs: usize,
-    items: usize,
-    mask_bytes: usize,
+    /// Of the whole batch.
+    size: Size,
     /// Computes the outlines of the first chunks before they are needed.
     outliner: Option<Outliner>,
+    /// The same for the groups.
+    others: Vec<Outliner>,
     /// Chunks that it knows about.
     sent: usize,
 }
@@ -464,6 +579,11 @@ pub(crate) enum Target<'a> {
     },
     /// Empty surface that ends up on white paper: 8 bits per component.
     Paper(&'a mut [u8]),
+    /// Empty surface of which only the values of a soft mask are wanted.
+    Values {
+        values: &'a mut [f32],
+        kind: SoftMaskKind,
+    },
 }
 
 impl Batch {
@@ -473,7 +593,35 @@ impl Batch {
 
     /// Whether it is time to paint it.
     pub(crate) fn is_full(&self) -> bool {
-        self.verbs >= MAX_VERBS || self.items >= MAX_ITEMS || self.mask_bytes >= MAX_MASK_BYTES
+        let size = &self.size;
+        size.verbs >= MAX_VERBS
+            || size.items >= MAX_ITEMS
+            || size.mask_bytes >= MAX_MASK_BYTES
+            || size.picture_bytes >= MAX_PICTURE_BYTES
+    }
+
+    /// Whether it can be painted as part of another one, without a surface of its own.
+    pub(crate) fn can_be_group(&self) -> bool {
+        self.depth < MAX_GROUP_DEPTH && !self.is_full()
+    }
+
+    /// Turns what is waiting into a group that covers `rect`, to be painted in `other`. With
+    /// `sees_below` it is not isolated.
+    pub(crate) fn into_group(mut self, rect: IRect, sees_below: bool, other: &mut Self) -> Group {
+        self.seal();
+        if let Some(mut outliner) = self.outliner.take() {
+            outliner.close();
+            other.others.push(outliner);
+        }
+        other.others.append(&mut self.others);
+        Group {
+            rect,
+            cost: self.chunks.iter().map(|c| c.cost).sum::<usize>() + rect.area(),
+            chunks: std::mem::take(&mut self.chunks),
+            size: self.size,
+            depth: self.depth + 1,
+            sees_below,
+        }
     }
 
     /// Starts to compute the outlines of the chunks that are complete, if they are among the first
@@ -512,13 +660,23 @@ impl Batch {
                 self.clips.len() as u32 - 1
             }
         };
+        let ink = match &self.ink {
+            None => NONE,
+            Some(ink) => {
+                if !self.inks.last().is_some_and(|last| Arc::ptr_eq(last, ink)) {
+                    self.inks.push(Arc::clone(ink));
+                }
+                self.inks.len() as u32 - 1
+            }
+        };
         self.draft.items.push(Item {
             outline,
             window,
             clip,
+            ink,
             paint,
         });
-        self.items += 1;
+        self.size.items += 1;
         self.cost += cost + 256;
         if self.draft.items.len() >= CHUNK_ITEMS || self.segments >= CHUNK_VERBS {
             self.seal();
@@ -527,7 +685,7 @@ impl Batch {
 
     fn copy(&mut self, verbs: Cow<'_, [PathVerb]>) -> Range<usize> {
         let is_curve = |v: &&PathVerb| matches!(v, PathVerb::CubicTo(..));
-        self.verbs += verbs.len();
+        self.size.verbs += verbs.len();
         self.segments += verbs.len() + verbs.iter().filter(is_curve).count() * (CURVE - 1);
         if let Cow::Owned(verbs) = verbs {
             // It gets a chunk for itself.
@@ -545,6 +703,36 @@ impl Batch {
         let from = draft.verbs.len();
         draft.verbs.extend_from_slice(&verbs);
         from..draft.verbs.len()
+    }
+
+    /// Runs `add`, which adds one item with the colours of `ink`. The colour of its paint does not
+    /// matter.
+    pub(crate) fn with_ink(&mut self, ink: Ink, add: impl FnOnce(&mut Self)) {
+        self.cost += ink.cost();
+        let size = &mut self.size;
+        match &ink {
+            Ink::Group(group) => {
+                size.verbs += group.size.verbs;
+                size.items += group.size.items;
+                size.mask_bytes += group.size.mask_bytes;
+                size.picture_bytes = size.picture_bytes.saturating_add(group.size.picture_bytes);
+                self.inner += group.size.items;
+                self.depth = self.depth.max(group.depth);
+            }
+            _ => size.picture_bytes = size.picture_bytes.saturating_add(ink.byte_size()),
+        }
+        self.row.close();
+        self.ink = Some(Arc::new(ink));
+        add(self);
+        self.ink = None;
+    }
+
+    /// Paints the whole window, except where the clip or the ink in use have nothing.
+    pub(crate) fn window(&mut self, clip: &Clip, window: IRect, paint: Paint) {
+        if !window.is_empty() {
+            self.row.close();
+            self.push(Outline::Window, clip, window, paint, 0);
+        }
     }
 
     /// Fills a path transformed by `matrix`.
@@ -565,6 +753,37 @@ impl Batch {
         };
         self.row.close();
         self.push(outline, clip, window, paint, cost);
+    }
+
+    /// Paints a glyph with some size and orientation, given by `matrix`, at a position.
+    pub(crate) fn glyph(
+        &mut self,
+        glyph: &Placed,
+        matrix: Matrix,
+        at: Point,
+        clip: &Clip,
+        window: IRect,
+        paint: Paint,
+    ) {
+        let Some(stamp) = &glyph.stamp else {
+            let verbs = Cow::Borrowed(&glyph.outline.path.verbs[..]);
+            let matrix = Matrix {
+                e: at.x,
+                f: at.y,
+                ..matrix
+            };
+            return self.fill(verbs, matrix, FillRule::NonZero, clip, window, paint);
+        };
+        self.segments += 2;
+        self.row.close();
+        let cost = stamp.path().verbs.len() * 32;
+        self.push(
+            Outline::Stamp(Arc::clone(stamp), at),
+            clip,
+            window,
+            paint,
+            cost,
+        );
     }
 
     /// Strokes a path given in the user space of `matrix`.
@@ -622,23 +841,31 @@ impl Batch {
             alpha[..mask.alpha.len()].copy_from_slice(&mask.alpha);
             Outline::Pixels(alpha)
         } else {
-            self.mask_bytes += mask.alpha.len() * size_of::<f32>();
+            self.size.mask_bytes += mask.alpha.len() * size_of::<f32>();
             Outline::Mask(Arc::new(mask))
         };
         self.push(outline, clip, rect, paint, cost);
     }
 
-    /// Paints a single pixel, which lies inside the clip bounds.
-    pub(crate) fn pixel(&mut self, x: i32, y: i32, cover: f32, clip: &Clip, paint: Paint) {
-        let rect = IRect::new(x, y, x + 1, y + 1);
+    /// Paints an image. The colour of `paint` only matters in stencils.
+    pub(crate) fn picture(&mut self, picture: Picture, clip: &Clip, window: IRect, paint: Paint) {
+        let rect = picture.rect.intersect(window);
+        if rect.is_empty() {
+            return;
+        }
         self.row.close();
-        self.push(
-            Outline::Pixels([cover, 0.0, 0.0, 0.0]),
-            clip,
-            rect,
-            paint,
-            1,
-        );
+        // Images are usually shared with a cache, but they may not last there.
+        let bytes = &mut self.size.picture_bytes;
+        *bytes = bytes.saturating_add(picture.byte_size());
+        let cost = picture.cost;
+        self.push(Outline::Picture(Arc::new(picture)), clip, rect, paint, cost);
+    }
+
+    /// Paints four pixels at most, which lie inside the clip bounds.
+    pub(crate) fn pixels(&mut self, rect: IRect, cover: [f32; 4], clip: &Clip, paint: Paint) {
+        debug_assert!(rect.area() <= cover.len());
+        self.row.close();
+        self.push(Outline::Pixels(cover), clip, rect, paint, rect.area());
     }
 
     /// Closes the current chunk.
@@ -652,12 +879,14 @@ impl Batch {
             + draft.items.capacity() * size_of::<Item>();
         self.chunks.push(Arc::new(Chunk {
             count: draft.items.len() as u32,
+            total: draft.items.len() + std::mem::take(&mut self.inner),
             draft: Mutex::new(draft),
             draft_bytes,
             ready: OnceLock::new(),
             is_repeated: AtomicBool::new(false),
             traced: OnceLock::new(),
             clips: std::mem::take(&mut self.clips),
+            inks: std::mem::take(&mut self.inks),
             rowed: std::mem::take(&mut self.rowed),
             cost: std::mem::take(&mut self.cost),
         }));
@@ -685,8 +914,13 @@ impl Batch {
     /// Adds again items that were added before.
     pub(crate) fn repeat(&mut self, chunks: &[Arc<Chunk>]) {
         self.close();
-        self.items += chunks.iter().map(|c| c.count as usize).sum::<usize>();
+        self.size.items += chunks.iter().map(|c| c.total).sum::<usize>();
         for chunk in chunks {
+            for ink in &chunk.inks {
+                if let Ink::Group(group) = &**ink {
+                    self.depth = self.depth.max(group.depth);
+                }
+            }
             // Its coverage is worth keeping.
             chunk.is_repeated.store(true, Ordering::Relaxed);
         }
@@ -703,17 +937,17 @@ impl Batch {
     ) -> NovaResult<()> {
         self.seal();
         let mut batch = std::mem::take(self);
-        if let Some(outliner) = &mut batch.outliner {
+        for outliner in batch.outliner.iter_mut().chain(&mut batch.others) {
             outliner.close();
         }
         let clips = Clips::new(&batch.chunks);
         let mut cost: usize = batch.chunks.iter().map(|c| c.cost).sum();
-        if matches!(target, Target::Paper(_)) {
-            cost += rect.area() / 4;
-        }
-        // Nothing follows on paper, so the clip in effect is not needed any more.
+        // Nothing follows on an empty surface, so the clip in effect is not needed any more.
         let deep = match target {
-            Target::Paper(_) => None,
+            Target::Paper(_) | Target::Values { .. } => {
+                cost += rect.area() / 4;
+                None
+            }
             Target::Canvas { .. } => clips.deepest_in_use(),
         };
         let mut summary = match deep {
@@ -725,7 +959,9 @@ impl Batch {
         };
 
         let threads = threads_for(cost);
-        let new = batch.chunks.iter().filter(|c| !c.is_prepared());
+        let mut every = Vec::with_capacity(batch.chunks.len());
+        every_chunk(&batch.chunks, &mut every);
+        let new = every.iter().copied().filter(|c| !c.is_prepared());
         let failure: Mutex<Option<NovaError>> = Mutex::new(None);
         let fail = |e: NovaError| {
             let mut failure = failure.lock().unwrap_or_else(PoisonError::into_inner);
@@ -733,7 +969,7 @@ impl Batch {
         };
         let areas = || {
             // Which limit is reported does not depend on the order in which threads run.
-            for chunk in &batch.chunks {
+            for chunk in &every {
                 if let Some(Err(message)) = chunk.ready.get() {
                     fail(NovaError::LimitExceeded(message.clone()));
                     return Vec::new();
@@ -753,6 +989,10 @@ impl Batch {
                         group_alpha: take(group_alpha, area.area()),
                     },
                     Target::Paper(rgb) => Target::Paper(take(rgb, area.area() * 3)),
+                    Target::Values { values, kind } => Target::Values {
+                        values: take(values, area.area()),
+                        kind: *kind,
+                    },
                 };
                 let rows = deep.map_or(0, |node| area.intersect(node.bounds).area());
                 jobs.push((area, part, take(&mut summary_rows, rows)));
@@ -814,12 +1054,19 @@ fn plan(chunks: &[Arc<Chunk>], rect: IRect, threads: usize) -> Vec<(IRect, usize
                 continue;
             }
             for band in band_of(area.y0)..=band_of(area.y1 - 1) {
-                let edges = match &part.area {
-                    Area::Edges { index: Some(i), .. } => i.count(band),
-                    Area::Edges { range, .. } => range.len(),
+                let cost = match &part.area {
+                    Area::Edges { index: Some(i), .. } => i.count(band) * EDGE,
+                    Area::Edges { range, .. } => range.len() * EDGE,
+                    Area::Stamp(stamp, _) => stamp.path().verbs.len() * EDGE / 4,
+                    Area::Picture { picture, .. } => {
+                        picture.cost / picture.rect.height().max(1) * BAND_ROWS as usize
+                    }
                     _ => 0,
                 };
-                plan[(band - first) as usize].1 += edges * EDGE + area.width() * 4;
+                let ink = chunk.inks.get(part.ink as usize).map_or(0, |ink| {
+                    ink.cost() / ink.rect().height().max(1) * BAND_ROWS as usize
+                });
+                plan[(band - first) as usize].1 += cost + ink + area.width() * 4;
             }
         }
     }
@@ -850,6 +1097,8 @@ struct Clips<'a> {
     first_item: Vec<u32>,
     /// Number of the first row of each chunk.
     first_row: Vec<u32>,
+    /// Clips of the groups that wait in each chunk, by the position of their ink.
+    groups: Vec<Vec<Option<Clips<'a>>>>,
 }
 
 struct Used<'a> {
@@ -876,6 +1125,7 @@ impl<'a> Clips<'a> {
             by_chunk: Vec::with_capacity(chunks.len()),
             first_item: Vec::with_capacity(chunks.len()),
             first_row: Vec::with_capacity(chunks.len()),
+            groups: Vec::with_capacity(chunks.len()),
         };
         let mut position = 0u32;
         let mut row = 0u32;
@@ -916,6 +1166,11 @@ impl<'a> Clips<'a> {
                 ids.push(parent);
             }
             clips.by_chunk.push(ids);
+            let group = |ink: &'a Arc<Ink>| match &**ink {
+                Ink::Group(group) => Some(Clips::new(&group.chunks)),
+                _ => None,
+            };
+            clips.groups.push(chunk.inks.iter().map(group).collect());
             clips.first_item.push(position);
             position += chunk.count;
             row -= u32::from(chunk.rowed.continues && row > 0);
@@ -936,7 +1191,7 @@ impl<'a> Clips<'a> {
     }
 }
 
-/// Opaque pixels of a row that have not been written.
+/// Opaque colour below some pixels of a row.
 #[derive(Clone, Copy)]
 struct Span {
     x0: i32,
@@ -944,18 +1199,135 @@ struct Span {
     rgb: [f32; 3],
 }
 
+/// Set of the blocks of pixels of a row where something happens.
+#[derive(Clone, Default)]
+struct Blocks(Vec<u64>);
+
+impl Blocks {
+    /// Pixels of a block.
+    const SIZE: usize = 16;
+
+    /// Empties it, for a row of `width` pixels.
+    fn clear(&mut self, width: usize) {
+        self.0.clear();
+        self.0.resize(width.div_ceil(Self::SIZE).div_ceil(64), 0);
+    }
+
+    fn fill(&mut self, width: usize) {
+        self.clear(width);
+        self.0.fill(u64::MAX);
+    }
+
+    /// Bits of a word that belong to the blocks `from..to`.
+    #[inline(always)]
+    fn mask(word: usize, from: usize, to: usize) -> u64 {
+        let (from, to) = (
+            from.max(word * 64) - word * 64,
+            to.min(word * 64 + 64) - word * 64,
+        );
+        (u64::MAX << from) & (u64::MAX >> (64 - to))
+    }
+
+    /// Adds the blocks of the pixels `x0..x1`.
+    #[inline]
+    fn add(&mut self, x0: usize, x1: usize) {
+        if x0 >= x1 {
+            return;
+        }
+        let (from, to) = (x0 / Self::SIZE, (x1 - 1) / Self::SIZE + 1);
+        for word in from / 64..=(to - 1) / 64 {
+            self.0[word] |= Self::mask(word, from, to);
+        }
+    }
+
+    /// Takes out the blocks with all their pixels in `x0..x1`, in a row of `width`.
+    fn remove_inside(&mut self, x0: usize, x1: usize, width: usize) {
+        let from = x0.div_ceil(Self::SIZE);
+        let to = if x1 >= width {
+            width.div_ceil(Self::SIZE)
+        } else {
+            x1 / Self::SIZE
+        };
+        if from < to {
+            for word in from / 64..=(to - 1) / 64 {
+                self.0[word] &= !Self::mask(word, from, to);
+            }
+        }
+    }
+
+    /// Splits `x0..x1` into parts inside and outside of its blocks.
+    fn for_each(&self, x0: usize, x1: usize, mut f: impl FnMut(usize, usize, bool)) {
+        let mut x = x0;
+        while x < x1 {
+            let block = x / Self::SIZE;
+            let word = self.0[block / 64] >> (block % 64);
+            let is_in = word & 1 == 1;
+            // Blocks like this one in the rest of the word.
+            let same = if is_in {
+                word.trailing_ones()
+            } else {
+                word.trailing_zeros()
+            };
+            let same = (same as usize).min(64 - block % 64);
+            let mut end = block + same;
+            while end.is_multiple_of(64)
+                && end * Self::SIZE < x1
+                && let next = self.0[end / 64]
+                && next & 1 == u64::from(is_in)
+            {
+                end += if is_in {
+                    next.trailing_ones()
+                } else {
+                    next.trailing_zeros()
+                } as usize;
+            }
+            let to = (end * Self::SIZE).min(x1);
+            f(x, to, is_in);
+            x = to;
+        }
+    }
+}
+
+/// Where the pixels of an ink come from.
+#[derive(Clone, Copy)]
+enum Colors<'a> {
+    Pixels {
+        /// RGBA with straight alpha.
+        pixels: &'a [f32],
+        area: IRect,
+        /// Blocks of each row whose pixels may not be transparent, or all of them.
+        written: Option<&'a [Blocks]>,
+        /// Whether all of them are opaque.
+        is_opaque: bool,
+    },
+    Gradient(&'a Gradient),
+}
+
+/// How the coverage of an item is painted.
+#[derive(Clone, Copy)]
+struct Brush<'a> {
+    paint: &'a Paint,
+    colors: Option<Colors<'a>>,
+    /// Whether it does not overlap the previous objects of its row.
+    is_rowed: bool,
+}
+
 /// Rows of a band being painted.
 struct Rows<'t> {
     area: IRect,
+    /// What has been painted above the spans.
     colors: &'t mut [f32],
     group_alpha: &'t mut [f32],
     /// Sorted and disjoint.
     spans: &'t mut [Vec<Span>],
-    /// Range of the pixels written in each row.
-    written: &'t mut [(i32, i32)],
+    /// Blocks of each row whose pixels may not be transparent in `colors`.
+    written: &'t mut [Blocks],
     kept: &'t mut Vec<Span>,
     /// What the current row of strokes has painted.
     sums: &'t mut Sums,
+    /// Pixels of the gradient in use, and short runs that are being put together.
+    shade: Shade,
+    covers: Vec<f32>,
     work: u64,
 }
 
@@ -980,12 +1352,41 @@ impl Rows<'_> {
     }
 
     fn mark(&mut self, row: usize, x0: i32, x1: i32) {
-        let written = &mut self.written[row];
-        *written = (written.0.min(x0), written.1.max(x1));
+        let column = |x: i32| (x - self.area.x0) as usize;
+        self.written[row].add(column(x0), column(x1));
     }
 
-    /// Takes `x0..x1` out of the spans of a row, whose pixels are written if `write`.
-    fn settle(&mut self, row: usize, x0: i32, x1: i32, write: bool) {
+    /// Puts an opaque colour below some pixels.
+    fn put_below(&mut self, row: usize, x0: i32, x1: i32, rgb: [f32; 3]) {
+        if x0 >= x1 {
+            return;
+        }
+        let start = row * self.area.width();
+        let (from, to) = ((x0 - self.area.x0) as usize, (x1 - self.area.x0) as usize);
+        let colors = &mut self.colors[start * 4..(start + self.area.width()) * 4];
+        self.written[row].for_each(from, to, |from, to, is_written| {
+            let pixels = colors[from * 4..to * 4].chunks_exact_mut(4);
+            if !is_written {
+                let px = [rgb[0], rgb[1], rgb[2], 1.0];
+                return pixels.for_each(|c| c.copy_from_slice(&px));
+            }
+            for px in pixels {
+                let a = px[3];
+                for (c, below) in px.iter_mut().zip(rgb) {
+                    *c = *c * a + below * (1.0 - a);
+                }
+                px[3] = 1.0;
+            }
+        });
+        if !self.group_alpha.is_empty() {
+            self.group_alpha[start + from..start + to].fill(1.0);
+        }
+        self.mark(row, x0, x1);
+        self.work += (x1 - x0) as u64;
+    }
+
+    /// Takes `x0..x1` out of the spans of a row. They are put below its pixels if `keep`.
+    fn cut(&mut self, row: usize, x0: i32, x1: i32, keep: bool) {
         if self.spans[row].iter().all(|s| s.x1 <= x0 || s.x0 >= x1) {
             return;
         }
@@ -997,14 +1398,14 @@ impl Rows<'_> {
                 kept.push(s);
                 continue;
             }
-            if write {
-                self.write(row, s.x0.max(x0), s.x1.min(x1), s.rgb);
+            if keep {
+                self.put_below(row, s.x0.max(x0), s.x1.min(x1), s.rgb);
             }
             for part in [Span { x1: x0, ..s }, Span { x0: x1, ..s }] {
                 if part.x1 - part.x0 >= MIN_SPAN && kept.len() < MAX_SPANS {
                     kept.push(part);
                 } else {
-                    self.write(row, part.x0, part.x1, part.rgb);
+                    self.put_below(row, part.x0, part.x1, part.rgb);
                 }
             }
         }
@@ -1012,31 +1413,29 @@ impl Rows<'_> {
         *self.kept = spans;
     }
 
-    /// Paints some pixels of row `y` with the same coverage. `settled` tells that no span is there.
-    fn blend(&mut self, y: i32, run: Run, paint: &Paint, settled: bool) {
+    /// Paints some pixels of row `y` with the same coverage.
+    fn blend(&mut self, y: i32, run: Run, paint: &Paint) {
         let row = (y - self.area.y0) as usize;
         let Run { x0, x1, cover } = run;
         let a = cover * paint.alpha;
         self.work += 1;
         if paint.mode == BlendMode::Normal && a >= 1.0 {
-            if settled {
+            if x1 - x0 < MIN_SPAN || self.spans[row].len() >= MAX_SPANS {
                 return self.write(row, x0, x1, paint.rgb);
             }
-            self.settle(row, x0, x1, false);
+            self.cut(row, x0, x1, false);
+            self.clear(row, x0, x1);
             let spans = &mut self.spans[row];
-            if x1 - x0 < MIN_SPAN || spans.len() >= MAX_SPANS {
-                return self.write(row, x0, x1, paint.rgb);
-            }
             let at = spans.partition_point(|s| s.x0 < x0);
             let rgb = paint.rgb;
             spans.insert(at, Span { x0, x1, rgb });
             return;
         }
-        if a <= 0.0 {
+        if a <= 0.0 || x0 >= x1 {
             return;
         }
-        if !settled {
-            self.settle(row, x0, x1, true);
+        if paint.mode != BlendMode::Normal {
+            self.cut(row, x0, x1, true);
         }
         self.mark(row, x0, x1);
         self.work += (x1 - x0) as u64;
@@ -1045,25 +1444,11 @@ impl Rows<'_> {
         let to = start + (x1 - self.area.x0) as usize;
         let colors = &mut self.colors[from * 4..to * 4];
         if paint.mode == BlendMode::Normal {
-            for px in colors.chunks_exact_mut(4) {
-                let kept = px[3] * (1.0 - a);
-                let alpha = a + kept;
-                for (out, c) in px[..3].iter_mut().zip(paint.rgb) {
-                    *out = (*out * kept + c * a) / alpha;
-                }
-                px[3] = alpha;
-            }
+            colors
+                .chunks_exact_mut(4)
+                .for_each(|px| blend_pixel(px, paint.rgb, a));
         } else {
-            let color = paint.rgb.map(f64::from);
-            for px in colors.chunks_exact_mut(4) {
-                let below = [f64::from(px[0]), f64::from(px[1]), f64::from(px[2])];
-                let (rgb, alpha) =
-                    composite_src_over(below, f64::from(px[3]), color, f64::from(a), paint.mode);
-                for (out, c) in px.iter_mut().zip(rgb) {
-                    *out = c as f32;
-                }
-                px[3] = alpha as f32;
-            }
+            mix::composite(colors, paint.mode, |_| (paint.rgb, a));
         }
         if !self.group_alpha.is_empty() {
             for g in &mut self.group_alpha[from..to] {
@@ -1072,32 +1457,256 @@ impl Rows<'_> {
         }
     }
 
+    /// Paints pixels of row `y` from `x0` on, each one with its coverage.
+    fn blend_row(&mut self, y: i32, x0: i32, covers: &[f32], paint: &Paint) {
+        if paint.mode == BlendMode::Normal {
+            return self.blend_plain_row(y, x0, covers, paint);
+        }
+        self.blend_with(y, x0, covers.len(), paint.mode, |i| {
+            (paint.rgb, covers[i] * paint.alpha)
+        });
+    }
+
+    /// Paints `count` pixels of row `y` from `x0` on with the colour and alpha that `source` gives
+    /// for each one.
+    fn blend_with(
+        &mut self,
+        y: i32,
+        x0: i32,
+        count: usize,
+        mode: BlendMode,
+        source: impl Fn(usize) -> ([f32; 3], f32),
+    ) {
+        let row = (y - self.area.y0) as usize;
+        let x1 = x0 + count as i32;
+        if mode != BlendMode::Normal {
+            self.cut(row, x0, x1, true);
+        }
+        self.mark(row, x0, x1);
+        self.work += count as u64;
+        let from = row * self.area.width() + (x0 - self.area.x0) as usize;
+        let to = from + count;
+        if !self.group_alpha.is_empty() {
+            for (i, g) in self.group_alpha[from..to].iter_mut().enumerate() {
+                let a = source(i).1;
+                *g += a - *g * a;
+            }
+        }
+        mix::composite(&mut self.colors[from * 4..to * 4], mode, source);
+    }
+
+    /// The same as `blend_row` in normal mode.
+    fn blend_plain_row(&mut self, y: i32, x0: i32, covers: &[f32], paint: &Paint) {
+        let row = (y - self.area.y0) as usize;
+        self.mark(row, x0, x0 + covers.len() as i32);
+        self.work += covers.len() as u64;
+        let from = row * self.area.width() + (x0 - self.area.x0) as usize;
+        let to = from + covers.len();
+        let mut colors = self.colors[from * 4..to * 4].chunks_exact_mut(16);
+        let mut parts = covers.chunks_exact(4);
+        let [r, g, b] = paint.rgb;
+        let solid = [r, g, b, 1.0, r, g, b, 1.0, r, g, b, 1.0, r, g, b, 1.0];
+        let is_opaque = paint.alpha >= 1.0;
+        for (px, covers) in (&mut colors).zip(&mut parts) {
+            // Most of the pixels are either outside or inside, and so are the ones around them.
+            if covers == [0.0; 4] {
+                continue;
+            }
+            if is_opaque && covers == [1.0; 4] {
+                px.copy_from_slice(&solid);
+                continue;
+            }
+            for (px, cover) in px.chunks_exact_mut(4).zip(covers) {
+                if *cover > 0.0 {
+                    blend_pixel(px, paint.rgb, cover * paint.alpha);
+                }
+            }
+        }
+        let rest = colors.into_remainder().chunks_exact_mut(4);
+        for (px, cover) in rest.zip(parts.remainder()) {
+            if *cover > 0.0 {
+                blend_pixel(px, paint.rgb, cover * paint.alpha);
+            }
+        }
+        if !self.group_alpha.is_empty() {
+            for (g, cover) in self.group_alpha[from..to].iter_mut().zip(covers) {
+                let a = cover * paint.alpha;
+                *g += a - *g * a;
+            }
+        }
+    }
+
+    /// Forgets some pixels, which something opaque has covered.
+    fn clear(&mut self, row: usize, x0: i32, x1: i32) {
+        let start = row * self.area.width();
+        let (from, to) = ((x0 - self.area.x0) as usize, (x1 - self.area.x0) as usize);
+        let colors = &mut self.colors[start * 4..(start + self.area.width()) * 4];
+        let written = &mut self.written[row];
+        written.for_each(from, to, |from, to, is_written| {
+            if is_written {
+                colors[from * 4..to * 4].fill(0.0);
+            }
+        });
+        // Their work was counted when they were written.
+        written.remove_inside(from, to, self.area.width());
+    }
+
+    /// Paints some pixels of row `y`, each one with its colour: RGBA with straight alpha. `is_opaque`
+    /// tells that all of them are.
+    fn blend_colors(&mut self, y: i32, run: Run, source: &[f32], is_opaque: bool, paint: &Paint) {
+        let row = (y - self.area.y0) as usize;
+        let Run { x0, x1, cover } = run;
+        let a = cover * paint.alpha;
+        self.work += 1;
+        if a <= 0.0 || x0 >= x1 {
+            return;
+        }
+        if !(is_opaque && a >= 1.0 && paint.mode == BlendMode::Normal) {
+            return self.blend_with(y, x0, (x1 - x0) as usize, paint.mode, |i| {
+                let px = &source[i * 4..i * 4 + 4];
+                ([px[0], px[1], px[2]], px[3] * a)
+            });
+        }
+        self.mark(row, x0, x1);
+        self.work += (x1 - x0) as u64;
+        let start = row * self.area.width();
+        let from = start + (x0 - self.area.x0) as usize;
+        let to = start + (x1 - self.area.x0) as usize;
+        self.colors[from * 4..to * 4].copy_from_slice(source);
+        if !self.group_alpha.is_empty() {
+            self.group_alpha[from..to].fill(1.0);
+        }
+    }
+
     /// Paints some pixels with an object that does not overlap the previous ones of its row.
     fn blend_apart(&mut self, y: i32, run: Run, paint: &Paint) {
         if run.cover >= 1.0 {
             // There is no room for others.
-            return self.blend(y, run, paint, false);
+            return self.blend(y, run, paint);
         }
         let start = (y - self.area.y0) as usize * self.area.width();
         for x in run.x0..run.x1 {
             let pixel = start + (x - self.area.x0) as usize;
             let cover = self.sums.add(pixel, run.cover, paint.alpha);
             let x1 = x + 1;
-            self.blend(y, Run { x0: x, x1, cover }, paint, false);
+            self.blend(y, Run { x0: x, x1, cover }, paint);
         }
     }
 
-    /// Paints a row of coverage through a clip. `is_rowed` tells that it does not overlap the
-    /// previous objects of its row.
-    fn blend_runs(
+    /// Paints some pixels, all of them with the coverage of `run` or each one with its own, from an
+    /// ink.
+    fn blend_ink(
         &mut self,
         y: i32,
-        runs: &[Run],
-        clip: Option<&ClipRows>,
+        run: Run,
+        covers: Option<&[f32]>,
+        colors: &Colors<'_>,
         paint: &Paint,
-        is_rowed: bool,
     ) {
-        if is_rowed {
+        let blend = |rows: &mut Self, x0: i32, pixels: &[f32], is_opaque: bool| {
+            let x1 = x0 + (pixels.len() / 4) as i32;
+            let Some(covers) = covers else {
+                return rows.blend_colors(y, Run { x0, x1, ..run }, pixels, is_opaque, paint);
+            };
+            let covers = &covers[(x0 - run.x0) as usize..(x1 - run.x0) as usize];
+            rows.blend_with(y, x0, covers.len(), paint.mode, |i| {
+                let px = &pixels[i * 4..i * 4 + 4];
+                ([px[0], px[1], px[2]], px[3] * covers[i] * paint.alpha)
+            });
+        };
+        match colors {
+            Colors::Gradient(gradient) => {
+                let mut shade = std::mem::take(&mut self.shade);
+                let pixels = shade.row(gradient, y, run.x0, run.x1);
+                blend(self, run.x0, pixels, gradient.is_opaque);
+                self.shade = shade;
+            }
+            Colors::Pixels {
+                pixels,
+                area,
+                written,
+                is_opaque,
+            } => {
+                let (from, to) = ((run.x0 - area.x0) as usize, (run.x1 - area.x0) as usize);
+                let row = (y - area.y0) as usize;
+                let pixels = &pixels[row * area.width() * 4..][..area.width() * 4];
+                let Some(written) = written else {
+                    return blend(self, run.x0, &pixels[from * 4..to * 4], *is_opaque);
+                };
+                written[row].for_each(from, to, |from, to, is_written| {
+                    if is_written {
+                        let x0 = area.x0 + from as i32;
+                        blend(self, x0, &pixels[from * 4..to * 4], false);
+                    }
+                });
+            }
+        }
+    }
+
+    /// Paints runs that are often short, putting together the ones that touch each other.
+    fn blend_pieces(&mut self, y: i32, runs: &[Run], clip: Option<&ClipRows>, brush: &Brush<'_>) {
+        const SHORT: i32 = 16;
+        let mut covers = std::mem::take(&mut self.covers);
+        covers.clear();
+        let mut start = 0;
+        let one = |rows: &mut Self, run: Run, covers: Option<&[f32]>| match &brush.colors {
+            Some(colors) => rows.blend_ink(y, run, covers, colors, brush.paint),
+            None => match covers {
+                Some(covers) => rows.blend_row(y, run.x0, covers, brush.paint),
+                None => rows.blend(y, run, brush.paint),
+            },
+        };
+        let pieces = |rows: &mut Self, start: i32, covers: &mut Vec<f32>| {
+            let whole = Run {
+                x0: start,
+                x1: start + covers.len() as i32,
+                cover: 1.0,
+            };
+            match covers.len() {
+                0 => {}
+                1 => one(
+                    rows,
+                    Run {
+                        cover: covers[0],
+                        ..whole
+                    },
+                    None,
+                ),
+                _ => one(rows, whole, Some(covers)),
+            }
+            covers.clear();
+        };
+        let mut add = |run: Run| {
+            let is_long = run.x1 - run.x0 >= SHORT;
+            if is_long || run.x0 != start + covers.len() as i32 {
+                pieces(self, start, &mut covers);
+                start = run.x0;
+            }
+            if is_long {
+                one(self, run, None);
+                start = run.x1;
+            } else {
+                covers.resize(covers.len() + (run.x1 - run.x0) as usize, run.cover);
+            }
+        };
+        match clip {
+            Some(clip) => intersect_runs(runs, clip.row(y), &mut add),
+            None => runs.iter().for_each(|run| add(*run)),
+        }
+        pieces(self, start, &mut covers);
+        self.covers = covers;
+    }
+
+    /// Paints a row of coverage through a clip.
+    fn blend_runs(&mut self, y: i32, runs: &[Run], clip: Option<&ClipRows>, brush: &Brush<'_>) {
+        /// Runs of a clip that is probably a soft mask.
+        const MANY: usize = 32;
+        let paint = brush.paint;
+        let is_fine = clip.is_some_and(|clip| clip.row(y).len() >= MANY);
+        if brush.colors.is_some() || is_fine && !brush.is_rowed {
+            return self.blend_pieces(y, runs, clip, brush);
+        }
+        if brush.is_rowed {
             return match clip {
                 Some(clip) => {
                     intersect_runs(runs, clip.row(y), |run| self.blend_apart(y, run, paint));
@@ -1105,29 +1714,24 @@ impl Rows<'_> {
                 None => runs.iter().for_each(|r| self.blend_apart(y, *r, paint)),
             };
         }
-        if let Some(clip) = clip {
-            return intersect_runs(runs, clip.row(y), |run| self.blend(y, run, paint, false));
+        match clip {
+            Some(clip) => intersect_runs(runs, clip.row(y), |run| self.blend(y, run, paint)),
+            None => runs.iter().for_each(|run| self.blend(y, *run, paint)),
         }
-        let mut i = 0;
-        while i < runs.len() {
-            // Short runs close to each other only disturb the spans once.
-            let is_short = |run: &Run| run.x1 - run.x0 < MIN_SPAN;
-            let mut j = i + 1;
-            while is_short(&runs[j - 1])
-                && let Some(next) = runs.get(j).filter(|r| is_short(r))
-                && next.x0 - runs[j - 1].x1 < MIN_SPAN
-            {
-                j += 1;
-            }
-            let settled = j - i > 1;
-            if settled {
-                let row = (y - self.area.y0) as usize;
-                self.settle(row, runs[i].x0, runs[j - 1].x1, true);
-            }
-            for run in &runs[i..j] {
-                self.blend(y, *run, paint, settled);
-            }
-            i = j;
+    }
+}
+
+/// Adds a pixel at the end of a row of coverage.
+#[inline]
+fn add_pixel(row: &mut Vec<Run>, x: i32, cover: f32) {
+    if cover > 0.0 {
+        match row.last_mut() {
+            Some(r) if r.x1 == x && r.cover == cover => r.x1 = x + 1,
+            _ => row.push(Run {
+                x0: x,
+                x1: x + 1,
+                cover,
+            }),
         }
     }
 }
@@ -1151,13 +1755,77 @@ struct Painter<'c> {
     path: Vec<u32>,
     clip_bytes: usize,
     spans: Vec<Vec<Span>>,
-    written: Vec<(i32, i32)>,
+    written: Vec<Blocks>,
     kept: Vec<Span>,
     sums: Sums,
-    /// Pixels of a band when the target does not have them.
+    /// Transparent pixels to paint a band apart, and room for the alpha of a group.
     colors: Vec<f32>,
+    alphas: Vec<f32>,
+    /// Pixels of a picture, and what computing them needs.
+    pixels: Vec<f32>,
+    scratch: picture::Scratch,
     row: Vec<Run>,
+    cells: Cells,
+    tints: Tints<'c>,
+    shade: Shade,
+    covers: Vec<f32>,
     work: u64,
+}
+
+/// What computing the pixels of inks needs.
+#[derive(Default)]
+struct Tints<'c> {
+    /// Painter of the groups that wait.
+    painter: Option<Box<Painter<'c>>>,
+}
+
+impl<'c> Tints<'c> {
+    /// Pixels of `ink` in `area`, which lies inside. `clips` are those of a group, and `below` is
+    /// what it is painted on.
+    fn colors<'a>(
+        &'a mut self,
+        ink: &'a Ink,
+        clips: Option<&'c Clips<'c>>,
+        area: IRect,
+        below: &mut Rows<'_>,
+        budget: &Budget,
+        work: &WorkMeter,
+    ) -> NovaResult<Colors<'a>> {
+        Ok(match (ink, clips) {
+            (Ink::Gradient(gradient), _) => Colors::Gradient(gradient),
+            (Ink::Canvas(canvas), _) => Colors::Pixels {
+                pixels: &canvas.data,
+                area: canvas.rect,
+                written: None,
+                is_opaque: false,
+            },
+            (Ink::Group(group), clips) => {
+                let clips = clips.ok_or_else(|| NovaError::Render("group without clips".into()))?;
+                let new = || Box::new(Painter::new(clips, group.rect, NONE));
+                let painter = self.painter.get_or_insert_with(new);
+                (painter.clips, painter.rect) = (clips, group.rect);
+                match group.sees_below {
+                    true => painter.above(&group.chunks, area, below, budget, work)?,
+                    false => painter.apart(&group.chunks, area, None, budget, work)?,
+                }
+                Colors::Pixels {
+                    pixels: &painter.colors,
+                    area,
+                    written: Some(&painter.written),
+                    is_opaque: false,
+                }
+            }
+        })
+    }
+
+    /// Forgets the pixels of a group, and returns the work that they took.
+    fn clear(&mut self, area: IRect) -> u64 {
+        let Some(painter) = &mut self.painter else {
+            return 0;
+        };
+        painter.wipe(area);
+        std::mem::take(&mut painter.work) + std::mem::take(&mut painter.scanner.work)
+    }
 }
 
 impl<'c> Painter<'c> {
@@ -1176,11 +1844,18 @@ impl<'c> Painter<'c> {
             path: Vec::new(),
             clip_bytes: 0,
             spans: vec![Vec::new(); rows],
-            written: vec![(i32::MAX, i32::MIN); rows],
+            written: vec![Blocks::default(); rows],
             kept: Vec::new(),
             sums: Sums::default(),
             colors: Vec::new(),
+            alphas: Vec::new(),
+            pixels: Vec::new(),
+            scratch: picture::Scratch::default(),
             row: Vec::new(),
+            cells: Cells::default(),
+            tints: Tints::default(),
+            shade: Shade::default(),
+            covers: Vec::new(),
             work: 0,
         }
     }
@@ -1199,30 +1874,152 @@ impl<'c> Painter<'c> {
         budget: &Budget,
         work: &WorkMeter,
     ) -> NovaResult<()> {
-        self.reset_clips();
-        let mut own = std::mem::take(&mut self.colors);
-        let mut spans = std::mem::take(&mut self.spans);
-        let mut written = std::mem::take(&mut self.written);
-        let mut kept = std::mem::take(&mut self.kept);
-        let mut sums = std::mem::take(&mut self.sums);
-        let (colors, group_alpha, paper) = match target {
+        match target {
             Target::Canvas {
                 colors,
                 group_alpha,
-            } => (colors, group_alpha, None),
-            Target::Paper(rgb) => {
-                own.resize(area.width() * BAND_ROWS as usize * 4, 0.0);
-                (&mut own[..], &mut [][..], Some(rgb))
+            } => {
+                let mut written = std::mem::take(&mut self.written);
+                written.iter_mut().for_each(|w| w.fill(area.width()));
+                let pixels = (colors, group_alpha, &mut written[..]);
+                let result = self.paint(chunks, area, pixels, None, budget, work);
+                self.written = written;
+                result
             }
-        };
+            Target::Paper(rgb) => self.apart(chunks, area, Some(rgb), budget, work),
+            Target::Values { values, kind } => {
+                self.apart(chunks, area, None, budget, work)?;
+                let width = area.width();
+                let rows = self.colors.chunks_exact(width * 4).zip(&self.written);
+                for (out, (row, written)) in values.chunks_exact_mut(width).zip(rows) {
+                    written.for_each(0, width, |from, to, is_written| {
+                        let out = &mut out[from..to];
+                        if !is_written {
+                            return out.fill(kind.outside());
+                        }
+                        for (out, px) in out.iter_mut().zip(row[from * 4..to * 4].chunks_exact(4)) {
+                            *out = kind.value(px);
+                        }
+                    });
+                }
+                self.wipe(area);
+                Ok(())
+            }
+        }
+    }
+
+    /// Paints one band on the pixels of this painter, which are transparent, and then on paper. If
+    /// there is none they stay there, in the blocks that have been written, until `wipe`.
+    fn apart(
+        &mut self,
+        chunks: &[Arc<Chunk>],
+        area: IRect,
+        paper: Option<&mut [u8]>,
+        budget: &Budget,
+        work: &WorkMeter,
+    ) -> NovaResult<()> {
+        let mut colors = std::mem::take(&mut self.colors);
+        let mut written = std::mem::take(&mut self.written);
+        colors.resize(area.width() * BAND_ROWS as usize * 4, 0.0);
+        written.iter_mut().for_each(|w| w.clear(area.width()));
+        let pixels = (&mut colors[..], &mut [][..], &mut written[..]);
+        let result = self.paint(chunks, area, pixels, paper, budget, work);
+        self.colors = colors;
+        self.written = written;
+        result
+    }
+
+    /// The same as `apart` for a group that is not isolated, painted on `below`. Its result does
+    /// not include what was there.
+    fn above(
+        &mut self,
+        chunks: &[Arc<Chunk>],
+        area: IRect,
+        below: &mut Rows<'_>,
+        budget: &Budget,
+        work: &WorkMeter,
+    ) -> NovaResult<()> {
+        let width = area.width();
+        let mut colors = std::mem::take(&mut self.colors);
+        let mut written = std::mem::take(&mut self.written);
+        let mut alphas = std::mem::take(&mut self.alphas);
+        colors.resize(width * BAND_ROWS as usize * 4, 0.0);
+        alphas.clear();
+        alphas.resize(width * BAND_ROWS as usize, 0.0);
+        written.iter_mut().for_each(|w| w.clear(width));
+        let left = (area.x0 - below.area.x0) as usize;
+        for (y, row) in (area.y0..area.y1).zip(colors.chunks_exact_mut(width * 4)) {
+            let at = (y - below.area.y0) as usize;
+            below.cut(at, area.x0, area.x1, true);
+            let from = &below.colors[(at * below.area.width() + left) * 4..][..width * 4];
+            let written = &mut written[(y - area.y0) as usize];
+            below.written[at].for_each(left, left + width, |x0, x1, is_written| {
+                if is_written {
+                    let (x0, x1) = (x0 - left, x1 - left);
+                    row[x0 * 4..x1 * 4].copy_from_slice(&from[x0 * 4..x1 * 4]);
+                    written.add(x0, x1);
+                }
+            });
+        }
+        let pixels = (&mut colors[..], &mut alphas[..], &mut written[..]);
+        let result = self.paint(chunks, area, pixels, None, budget, work);
+        for (y, row) in (area.y0..area.y1).zip(colors.chunks_exact_mut(width * 4)) {
+            let at = (y - below.area.y0) as usize;
+            let from = &below.colors[(at * below.area.width() + left) * 4..][..width * 4];
+            let row_alphas = &alphas[(y - area.y0) as usize * width..][..width];
+            written[(y - area.y0) as usize].for_each(0, width, |x0, x1, is_written| {
+                if is_written {
+                    let pixels = row[x0 * 4..x1 * 4].chunks_exact_mut(4);
+                    let from = from[x0 * 4..x1 * 4].chunks_exact(4);
+                    for ((px, from), alpha) in pixels.zip(from).zip(&row_alphas[x0..x1]) {
+                        take_out_backdrop(px, *alpha, from);
+                    }
+                }
+            });
+        }
+        self.colors = colors;
+        self.written = written;
+        self.alphas = alphas;
+        result
+    }
+
+    /// Leaves its pixels transparent after `apart` or `above`.
+    fn wipe(&mut self, area: IRect) {
+        let width = area.width();
+        let rows = self.colors.chunks_exact_mut(width * 4);
+        for (row, written) in rows.zip(&self.written).take(area.height()) {
+            written.for_each(0, width, |from, to, is_written| {
+                if is_written {
+                    row[from * 4..to * 4].fill(0.0);
+                }
+            });
+        }
+    }
+
+    /// Paints one band on some pixels: colours, alpha of the group and blocks written.
+    fn paint(
+        &mut self,
+        chunks: &[Arc<Chunk>],
+        area: IRect,
+        (colors, group_alpha, written): (&mut [f32], &mut [f32], &mut [Blocks]),
+        paper: Option<&mut [u8]>,
+        budget: &Budget,
+        work: &WorkMeter,
+    ) -> NovaResult<()> {
+        self.reset_clips();
+        let mut spans = std::mem::take(&mut self.spans);
+        let mut kept = std::mem::take(&mut self.kept);
+        let mut sums = std::mem::take(&mut self.sums);
         let mut rows = Rows {
             area,
             colors,
             group_alpha,
             spans: &mut spans,
-            written: &mut written,
+            written,
             kept: &mut kept,
             sums: &mut sums,
+            shade: std::mem::take(&mut self.shade),
+            covers: std::mem::take(&mut self.covers),
             work: 0,
         };
         let result = self.items(chunks, &mut rows, budget, work);
@@ -1230,9 +2027,9 @@ impl<'c> Painter<'c> {
             Some(rgb) => rows.print(rgb),
             None => rows.finish(),
         }
-        self.colors = own;
+        self.shade = std::mem::take(&mut rows.shade);
+        self.covers = std::mem::take(&mut rows.covers);
         self.spans = spans;
-        self.written = written;
         self.kept = kept;
         self.sums = sums;
         result
@@ -1290,7 +2087,25 @@ impl<'c> Painter<'c> {
                     id => Some(self.clip(id, position, rows.area)?),
                 };
                 let traced = chunk.traced.get().and_then(|t| t[i as usize].as_ref());
-                self.part(ready, part, traced, area, clip, is_rowed, rows);
+                if clip.is_none_or(|at| !self.live[at].is_empty()) {
+                    let mut tints = std::mem::take(&mut self.tints);
+                    let ink = chunk.inks.get(part.ink as usize);
+                    let colors = ink.map(|ink| {
+                        let clips = clips.groups[c][part.ink as usize].as_ref();
+                        tints.colors(ink, clips, area, rows, budget, work)
+                    });
+                    rows.shade.clear();
+                    let brush = Brush {
+                        paint: &part.paint,
+                        colors: colors.transpose()?,
+                        is_rowed,
+                    };
+                    self.part(ready, part, traced, area, clip, &brush, rows, budget);
+                    if let Some(Ink::Group(_)) = ink.map(|ink| &**ink) {
+                        self.work += tints.clear(area);
+                    }
+                    self.tints = tints;
+                }
                 if id != NONE {
                     self.release(id, position);
                 }
@@ -1311,8 +2126,9 @@ impl<'c> Painter<'c> {
         traced: Option<&Traced>,
         area: IRect,
         clip: Option<usize>,
-        is_rowed: bool,
+        brush: &Brush<'_>,
         rows: &mut Rows<'_>,
+        budget: &Budget,
     ) {
         let clip = clip.map(|at| &self.live[at]);
         let paint = &part.paint;
@@ -1324,7 +2140,7 @@ impl<'c> Painter<'c> {
             for y in area.y0..area.y1 {
                 let runs = traced.row(y);
                 if !runs.is_empty() {
-                    rows.blend_runs(y, runs, clip, paint, is_rowed);
+                    rows.blend_runs(y, runs, clip, brush);
                 }
             }
             if area.y0 == traced.rect.y0 {
@@ -1337,8 +2153,31 @@ impl<'c> Painter<'c> {
                 let edges = &ready.edges[range.clone()];
                 self.scanner
                     .scan(edges, index.as_ref(), *rule, area, |y, runs| {
-                        rows.blend_runs(y, runs, clip, paint, is_rowed);
+                        rows.blend_runs(y, runs, clip, brush);
                     });
+            }
+            Area::Stamp(stamp, at) => {
+                let Some(flat) = stamp.flat(budget) else {
+                    return; // it would not be here
+                };
+                if area.y0 == part.rect.y0 {
+                    self.work += flat.len() as u64;
+                }
+                let is_plain = paint.mode == BlendMode::Normal && brush.colors.is_none();
+                flat.scan(*at, area, &mut self.cells, |y, row| {
+                    let is_inside = |clip: &ClipRows| {
+                        let mut runs = clip.row(y).iter();
+                        runs.any(|r| r.cover >= 1.0 && r.x0 <= area.x0 && r.x1 >= area.x1)
+                    };
+                    if is_plain && clip.is_none_or(is_inside) {
+                        return rows.blend_row(y, area.x0, row, paint);
+                    }
+                    self.row.clear();
+                    for (x, cover) in (area.x0..).zip(row) {
+                        add_pixel(&mut self.row, x, *cover);
+                    }
+                    rows.blend_runs(y, &self.row, clip, brush);
+                });
             }
             Area::Full => {
                 let all = [Run {
@@ -1347,7 +2186,7 @@ impl<'c> Painter<'c> {
                     cover: 1.0,
                 }];
                 for y in area.y0..area.y1 {
-                    rows.blend_runs(y, &all, clip, paint, is_rowed);
+                    rows.blend_runs(y, &all, clip, brush);
                 }
             }
             Area::Pixels(_) | Area::Mask(_) => {
@@ -1361,20 +2200,59 @@ impl<'c> Painter<'c> {
                     let row = &alpha[start..start + rect.width()];
                     self.row.clear();
                     for x in area.x0..area.x1 {
-                        let cover = row[(x - rect.x0) as usize];
-                        if cover > 0.0 {
-                            match self.row.last_mut() {
-                                Some(r) if r.x1 == x && r.cover == cover => r.x1 = x + 1,
-                                _ => self.row.push(Run {
-                                    x0: x,
-                                    x1: x + 1,
-                                    cover,
-                                }),
-                            }
+                        add_pixel(&mut self.row, x, row[(x - rect.x0) as usize]);
+                    }
+                    rows.blend_runs(y, &self.row, clip, brush);
+                }
+            }
+            Area::Picture { picture, outline } => {
+                let mut pixels = std::mem::take(&mut self.pixels);
+                pixels.resize(area.area() * 4, 0.0);
+                picture.render(area, &mut self.scratch, &mut pixels);
+                let stencil = &mut self.row;
+                let own = Brush {
+                    paint,
+                    colors: Some(Colors::Pixels {
+                        pixels: &pixels,
+                        area,
+                        written: None,
+                        is_opaque: picture.is_opaque,
+                    }),
+                    is_rowed: false,
+                };
+                let mut blend = |y: i32, runs: &[Run]| {
+                    if !picture.is_stencil {
+                        return rows.blend_runs(y, runs, clip, &own);
+                    }
+                    let start = (y - area.y0) as usize * area.width() * 4;
+                    let row = &pixels[start..start + area.width() * 4];
+                    let from = |x: i32| (x - area.x0) as usize * 4;
+                    stencil.clear();
+                    for run in runs {
+                        let colors = row[from(run.x0)..from(run.x1)].chunks_exact(4);
+                        for (x, px) in (run.x0..).zip(colors) {
+                            add_pixel(stencil, x, px[3] * run.cover);
                         }
                     }
-                    rows.blend_runs(y, &self.row, clip, paint, is_rowed);
+                    rows.blend_runs(y, stencil, clip, brush);
+                };
+                match outline {
+                    None => {
+                        let all = [Run {
+                            x0: area.x0,
+                            x1: area.x1,
+                            cover: 1.0,
+                        }];
+                        (area.y0..area.y1).for_each(|y| blend(y, &all));
+                    }
+                    Some((range, index)) => {
+                        let edges = &ready.edges[range.clone()];
+                        let rule = FillRule::NonZero;
+                        self.scanner
+                            .scan(edges, index.as_ref(), rule, area, |y, runs| blend(y, runs));
+                    }
                 }
+                self.pixels = pixels;
             }
         }
     }
@@ -1459,59 +2337,108 @@ impl<'c> Painter<'c> {
 }
 
 impl Rows<'_> {
-    /// Writes the pending pixels.
+    /// Puts the spans below the pixels.
     fn finish(&mut self) {
         for row in 0..self.spans.len() {
             let mut spans = std::mem::take(&mut self.spans[row]);
             for s in spans.drain(..) {
-                self.write(row, s.x0, s.x1, s.rgb);
+                self.put_below(row, s.x0, s.x1, s.rgb);
             }
             self.spans[row] = spans;
-            self.written[row] = (i32::MAX, i32::MIN);
         }
     }
 
     /// Writes the band over white paper with 8 bits per component, and empties it.
     fn print(&mut self, rgb: &mut [u8]) {
         let width = self.area.width();
-        let level = |v: f32| (v * 255.0 + 0.5) as u8;
+        let column = |x: i32| (x - self.area.x0) as usize;
         for (row, out) in rgb.chunks_exact_mut(width * 3).enumerate() {
-            let (from, to) = self.written[row];
-            let (from, to) = (from.max(self.area.x0), to.min(self.area.x1));
-            let column = |x: i32| (x - self.area.x0) as usize;
-            let mut x = self.area.x0;
+            let written = &mut self.written[row];
             let colors = &mut self.colors[row * width * 4..(row + 1) * width * 4];
-            let mut gap = |x0: i32, x1: i32| {
-                // Pixels outside the written range are white.
-                let (a, b) = (x0.max(from).min(x1), x1.min(to).max(x0));
-                let (a, b) = if a < b { (a, b) } else { (x1, x1) };
-                out[column(x0) * 3..column(a) * 3].fill(255);
-                out[column(b) * 3..column(x1) * 3].fill(255);
-                let px = colors[column(a) * 4..column(b) * 4].chunks_exact(4);
-                let out = out[column(a) * 3..column(b) * 3].chunks_exact_mut(3);
-                for (out, px) in out.zip(px) {
-                    let a = px[3].clamp(0.0, 1.0);
-                    for (o, c) in out.iter_mut().zip(px) {
-                        *o = level(c.clamp(0.0, 1.0) * a + (1.0 - a));
+            let mut part = |x0: i32, x1: i32, below: [f32; 3]| {
+                written.for_each(column(x0), column(x1), |from, to, is_written| {
+                    let out = &mut out[from * 3..to * 3];
+                    match is_written {
+                        true => print_over(out, &colors[from * 4..to * 4], below),
+                        false => fill_paper(out, below),
                     }
-                }
+                });
             };
+            let mut x = self.area.x0;
             for s in &self.spans[row] {
-                gap(x, s.x0);
+                part(x, s.x0, [1.0; 3]);
+                part(s.x0, s.x1, s.rgb);
                 x = s.x1;
             }
-            gap(x, self.area.x1);
-            for s in &self.spans[row] {
-                let px = s.rgb.map(|c| level(c.clamp(0.0, 1.0)));
-                let out = &mut out[column(s.x0) * 3..column(s.x1) * 3];
-                out.chunks_exact_mut(3).for_each(|o| o.copy_from_slice(&px));
-            }
-            if from < to {
-                colors[column(from) * 4..column(to) * 4].fill(0.0);
-            }
+            part(x, self.area.x1, [1.0; 3]);
+            written.for_each(0, width, |from, to, is_written| {
+                if is_written {
+                    colors[from * 4..to * 4].fill(0.0);
+                }
+            });
             self.spans[row].clear();
-            self.written[row] = (i32::MAX, i32::MIN);
         }
+    }
+}
+
+/// Composites a colour in normal mode over a pixel with straight alpha.
+#[inline(always)]
+fn blend_pixel(px: &mut [f32], rgb: [f32; 3], a: f32) {
+    let [r, g, b] = rgb;
+    let below = px[3];
+    if below <= 0.0 || a >= 1.0 {
+        px.copy_from_slice(&[r, g, b, a.min(1.0)]);
+        return;
+    }
+    let alpha = a + below * (1.0 - a);
+    let share = a / alpha;
+    for (out, c) in px.iter_mut().zip(rgb) {
+        *out += (c - *out) * share;
+    }
+    px[3] = alpha;
+}
+
+/// Turns a pixel accumulated by a non-isolated group into the result of the group: `alpha` and the
+/// colour without the backdrop `from` (§11.4.3).
+fn take_out_backdrop(px: &mut [f32], alpha: f32, from: &[f32]) {
+    if alpha <= 0.0 {
+        return px.fill(0.0);
+    }
+    if alpha < 1.0 && from[3] > 0.0 {
+        let rgb = |px: &[f32]| [f64::from(px[0]), f64::from(px[1]), f64::from(px[2])];
+        let color = remove_group_backdrop(rgb(px), f64::from(alpha), rgb(from), f64::from(from[3]));
+        for (out, c) in px.iter_mut().zip(color) {
+            *out = c as f32;
+        }
+    }
+    px[3] = alpha;
+}
+
+/// Component with 8 bits.
+#[inline(always)]
+fn level(v: f32) -> u8 {
+    (v * 255.0 + 0.5) as u8
+}
+
+/// Fills some pixels of a row of paper.
+fn fill_paper(out: &mut [u8], rgb: [f32; 3]) {
+    let [r, g, b] = rgb.map(level);
+    if r == g && g == b {
+        return out.fill(r);
+    }
+    out.chunks_exact_mut(3)
+        .for_each(|o| o.copy_from_slice(&[r, g, b]));
+}
+
+/// Writes in a row of paper some pixels painted over an opaque colour.
+fn print_over(out: &mut [u8], colors: &[f32], below: [f32; 3]) {
+    let [r, g, b] = below;
+    // Without branches, so that several pixels can be computed at a time.
+    for (out, px) in out.chunks_exact_mut(3).zip(colors.chunks_exact(4)) {
+        let a = px[3];
+        out[0] = level(r + (px[0] - r) * a);
+        out[1] = level(g + (px[1] - g) * a);
+        out[2] = level(b + (px[2] - b) * a);
     }
 }
 
@@ -1933,5 +2860,32 @@ mod tests {
         });
         let most = alphas(&twice).into_iter().fold(0.0, f32::max);
         assert!((most - (1.0 - 0.3 * 0.3)).abs() < 1e-3, "{most}");
+    }
+
+    #[test]
+    fn covering_what_is_painted_costs_nothing() {
+        let budget = Budget::default();
+        let count = 300;
+        let work = WorkMeter::default();
+        let mut layer = Layer::isolated(RECT, &budget).unwrap();
+        let mut path = Path::new();
+        path.push_rect(-50.0, -50.0, 300.0, 300.0);
+        for i in 0..count {
+            // Something that stays, so that not everything below is left out.
+            let paint = Paint {
+                rgb: [i as f32 / count as f32; 3],
+                alpha: 1.0,
+                mode: BlendMode::Normal,
+            };
+            let half = IRect::new(RECT.x0, RECT.y0, RECT.x1 - i % 50, RECT.y1);
+            let (rule, clip) = (FillRule::NonZero, Clip::rect(half));
+            let verbs = Cow::Borrowed(&path.verbs[..]);
+            let batch = layer.batch().unwrap();
+            batch.fill(verbs, Matrix::IDENTITY, rule, &clip, half, paint);
+            layer.flush(&budget, &work).unwrap();
+        }
+        // Per row, and not per pixel.
+        let per_row = work.used() / (count as u64 * RECT.height() as u64);
+        assert!(per_row < 20, "{per_row}");
     }
 }

@@ -612,7 +612,21 @@ pub(super) fn decode(
         if eol && p.end_of_block {
             let mut probe = bits;
             let count = if p.k < 0 { 2 } else { 6 };
-            if (1..count).all(|_| (p.k <= 0 || probe.bit().ok() == Some(true)) && probe.eol()) {
+            // Some T.4 writers flush a shortened RTC at EOF. Consecutive
+            // EOLs cannot encode a scanline. Require at least two, followed
+            // only by byte padding, so a damaged interior row still fails.
+            let mut seen = 1;
+            while seen < count && (p.k <= 0 || probe.bit().ok() == Some(true)) && probe.eol() {
+                seen += 1;
+            }
+            if seen == count
+                || (p.k == 0
+                    && seen >= 2
+                    && rows != 0
+                    && rows >= p.rows as usize
+                    && len - probe.pos < 8
+                    && (probe.pos == len || input[probe.pos / 8] << (probe.pos % 8) == 0))
+            {
                 break;
             }
         }

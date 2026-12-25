@@ -290,3 +290,83 @@ fn a_page_that_fails_does_not_affect_the_rest() {
     assert!(pages[0].1.is_empty() && pages[0] == pages[1]);
     assert!(pages[0] == plain(render_page_with_warnings(&doc, 0, 100)));
 }
+
+#[test]
+fn shared_images_and_fonts_follow_each_page() {
+    let image = |entries: &str, data: &[u8]| {
+        let entries = format!("/Subtype /Image /Width 2 /Height 2 {entries}");
+        stream(&entries, data)
+    };
+    let gray = "/ColorSpace /DeviceGray /BitsPerComponent 8";
+    let objects = [
+        (
+            100,
+            image("/ImageMask true /BitsPerComponent 1", &[0x40, 0x80]),
+        ),
+        (
+            101,
+            image(&format!("{gray} /SMask 102 0 R"), &[0, 60, 120, 180]),
+        ),
+        (102, image(gray, &[255, 128, 64, 0])),
+        // Its colours are the ones that the resources of each page say.
+        (
+            103,
+            image("/ColorSpace /Space /BitsPerComponent 8", &[0, 1, 1, 0]),
+        ),
+        (
+            110,
+            b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".to_vec(),
+        ),
+    ];
+    let states = [
+        ("", "/DeviceGray"),
+        ("1 0 0 rg", "[/Indexed /DeviceRGB 1 <00FF00FF0000>]"),
+        ("0 0 1 rg /Half gs", "[/Indexed /DeviceGray 1 <4080>]"),
+        ("/Dark gs", "[/Indexed /DeviceRGB 1 <0000FF00FFFF>]"),
+        ("0 1 0 rg 0.5 0 0 2 3 -20 cm", "/DeviceGray"),
+        ("0.9 0.4 -0.4 0.9 20 0 cm", "/DeviceGray"),
+        ("10 10 m 90 20 l 40 90 l h W n", "/DeviceGray"),
+        ("/Pattern cs /Tiles scn", "/DeviceGray"),
+    ];
+    let pages = states.iter().enumerate().map(|(i, (state, space))| {
+        // The same font under another name and with another size.
+        let content = format!(
+            "0.9 1 0.8 rg 0 0 100 70 re f 0 g {state} q 30 0 0 30 5 5 cm /Mask Do Q \
+             q 30 0 0 30 40 5 cm /Soft Do Q q 20 0 0 20 75 5 cm /Named Do Q \
+             BT /Font{i} {} Tf 5 60 Td (abc) Tj ET",
+            10 + 3 * (i % 3)
+        );
+        let resources = format!(
+            "/XObject << /Mask 100 0 R /Soft 101 0 R /Named 103 0 R >> \
+             /Font << /Font{i} 110 0 R >> /ColorSpace << /Space {space} >> \
+             /ExtGState << /Half << /ca 0.5 >> /Dark << /BM /Multiply >> >> \
+             /Pattern << /Tiles << /PatternType 2 /Shading << /ShadingType 2 /ColorSpace \
+             /DeviceGray /Coords [0 0 100 0] /Function << /FunctionType 2 /Domain [0 1] /N 1 >> \
+             >> >> >>"
+        );
+        (content, resources)
+    });
+    let pages: Vec<_> = pages.collect();
+    let doc = document(&pages, &objects);
+    let count = pages.len();
+    let alone = |side: u32| -> Vec<Page> {
+        (0..count)
+            .map(|n| plain(render_page_with_warnings(&doc, n, side)))
+            .collect()
+    };
+    let expected = [100, 170].map(|side| (side, alone(side)));
+    for (_, pages) in &expected {
+        for (n, page) in pages.iter().enumerate() {
+            assert!(page.1.is_empty(), "{:?}", page.1);
+            assert!(pages[..n].iter().all(|other| other.0 != page.0), "page {n}");
+        }
+    }
+    // Forwards, backwards and jumping, with changes of size.
+    let mut requests: Vec<(usize, usize)> = (0..count).map(|n| (n, 0)).collect();
+    requests.extend((0..count).rev().map(|n| (n, 1)));
+    requests.extend((0..4 * count).map(|i| (i * 3 % count, i % 2)));
+    let asked: Vec<_> = requests.iter().map(|(n, s)| (*n, expected[*s].0)).collect();
+    for (page, (n, side)) in in_session(&doc, &asked).iter().zip(&requests) {
+        assert!(*page == expected[*side].1[*n], "page {n}");
+    }
+}

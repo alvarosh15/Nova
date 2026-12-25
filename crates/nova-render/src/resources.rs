@@ -1,6 +1,7 @@
 //! Interpretation of resource dictionaries: functions (ISO 32000-1 §7.10), colour spaces (§8.6),
 //! shadings (§8.7.4.5) and graphics state parameter dictionaries (§8.4.5).
 
+use crate::icc::{Additive, Profile};
 use crate::pattern::Pattern;
 use crate::shading::{Shading, ShadingKind};
 use crate::text::Font;
@@ -57,6 +58,7 @@ pub struct Resources {
     patterns: ByName<Rc<Pattern>>,
     fonts: ByName<Rc<Font>>,
     may_blend: OnceCell<bool>,
+    may_show_through: OnceCell<bool>,
     has_tiles: OnceCell<bool>,
 }
 
@@ -125,6 +127,8 @@ pub struct ResourceLoader<'a> {
     functions: RefCell<HashMap<ObjRef, Arc<PdfFunction>>>,
     fonts: RefCell<HashMap<ObjRef, Rc<Font>>>,
     tilings: RefCell<HashMap<ObjRef, Rc<Pattern>>>,
+    /// ICC profiles; `None` for those that are not interpreted.
+    profiles: RefCell<HashMap<ObjRef, Option<Profile>>>,
     /// Entries of each resource category from which no blend mode can be reached.
     unblended: RefCell<HashSet<(&'static str, ObjRef)>>,
     /// Bytes of the streams decoded so far.
@@ -141,6 +145,7 @@ impl<'a> ResourceLoader<'a> {
             functions: RefCell::default(),
             fonts: RefCell::default(),
             tilings: RefCell::default(),
+            profiles: RefCell::default(),
             unblended: RefCell::default(),
             decoded: Cell::new(0),
             names_used: Cell::new(false),
@@ -386,7 +391,9 @@ impl<'a> ResourceLoader<'a> {
             }
             PdfObj::Array(items) => items,
             // Seen in real files: the profile stream itself instead of its array.
-            PdfObj::Stream(stream) => return self.icc_space(stream, resources, depth),
+            PdfObj::Stream(stream) => {
+                return self.icc_space(obj.as_ref(), stream, resources, depth);
+            }
             _ => return Err(invalid("neither a name nor an array")),
         };
         let family = items.first().map(|f| self.doc.resolve(f)).transpose()?;
@@ -493,7 +500,9 @@ impl<'a> ResourceLoader<'a> {
                 })
             }
             b"ICCBased" => match self.doc.resolve(item(1)?)? {
-                PdfObj::Stream(stream) => self.icc_space(&stream, resources, depth),
+                PdfObj::Stream(stream) => {
+                    self.icc_space(item(1)?.as_ref(), &stream, resources, depth)
+                }
                 _ => Err(invalid("missing ICC profile")),
             },
             b"Pattern" => Ok(ColorSpace::Pattern {
@@ -518,15 +527,22 @@ impl<'a> ResourceLoader<'a> {
         }
     }
 
-    /// The profile itself is not interpreted: `/Alternate`, or the device space with the same
-    /// number of components, stands for it (Table 66).
+    /// Space of an ICC profile (§8.6.5.5). If it cannot be interpreted, `/Alternate` stands for it,
+    /// or else the device space with the same number of components (Table 66).
     fn icc_space(
         &self,
+        key: Option<ObjRef>,
         stream: &PdfStream,
         resources: Option<&Resources>,
         depth: usize,
     ) -> NovaResult<ColorSpace> {
         let n = self.integer(&stream.dict, "N").unwrap_or(0);
+        if let (Ok(components @ (1 | 3)), Some(space)) = (
+            u8::try_from(n),
+            self.profile(key, stream, n as usize).map(|p| p.space),
+        ) {
+            return ColorSpace::icc_based(components, Some(space));
+        }
         let alternate = stream
             .dict
             .get("Alternate")
@@ -538,6 +554,39 @@ impl<'a> ResourceLoader<'a> {
             None => n,
         };
         ColorSpace::icc_based(u8::try_from(n).unwrap_or(0), alternate)
+    }
+
+    fn profile(
+        &self,
+        key: Option<ObjRef>,
+        stream: &PdfStream,
+        components: usize,
+    ) -> Option<Profile> {
+        if !matches!(components, 1 | 3) {
+            return None; // profiles of inks are large and are not interpreted
+        }
+        if let Some(known) = key.and_then(|k| self.profiles.borrow().get(&k).cloned()) {
+            return known;
+        }
+        let data = self.doc.stream_decoded_bytes(stream).ok();
+        let profile = data.and_then(|data| Profile::parse(&data, components));
+        if let Some(key) = key {
+            self.profiles.borrow_mut().insert(key, profile.clone());
+        }
+        profile
+    }
+
+    /// Definition of `space` as light that adds up, if it is one of those spaces.
+    pub(crate) fn additive(&self, space: &ColorSpace) -> Option<Arc<Additive>> {
+        let ColorSpace::DeviceN { tint_transform, .. } = space else {
+            return Additive::calibrated(space).map(Arc::new);
+        };
+        let profiles = self.profiles.borrow();
+        let mut known = profiles.values().flatten();
+        let found = known.find(|p| {
+            matches!(&p.space, ColorSpace::DeviceN { tint_transform: t, .. } if Arc::ptr_eq(t, tint_transform))
+        });
+        found.and_then(|p| p.additive.clone())
     }
 
     // ---- Shadings -----------------------------------------------------------------------------
@@ -669,6 +718,7 @@ impl<'a> ResourceLoader<'a> {
             bbox: self.rect(dict, "BBox"),
             color_space: (*color_space).clone(),
             kind,
+            ramps: Default::default(),
         })
     }
 
@@ -722,20 +772,9 @@ impl<'a> ResourceLoader<'a> {
             let mut seen = HashSet::new();
             let known = self.unblended.borrow();
             let found = self.reaches(&resources.dict, &known, &mut seen, |category, entry| {
-                let dict = entry.as_dict();
-                let params = match category {
-                    "ExtGState" => dict.cloned(),
-                    "Pattern" => dict.and_then(|d| {
-                        let params = self.doc.dict_get(d, "ExtGState").ok()?;
-                        params.as_dict().cloned()
-                    }),
-                    _ => None,
-                };
-                params.is_some_and(|params| {
+                self.parameters(category, entry).is_some_and(|params| {
                     // Its font may be of type 3, with resources of its own.
-                    let mode = self.doc.dict_get(&params, "BM");
-                    let mode = mode.map_or(Some(BlendMode::Multiply), |m| self.blend_mode(&m));
-                    params.contains_key("Font") || mode.is_some_and(|m| m != BlendMode::Normal)
+                    params.contains_key("Font") || self.sets_blend_mode(&params)
                 })
             });
             drop(known);
@@ -744,6 +783,54 @@ impl<'a> ResourceLoader<'a> {
             }
             found
         })
+    }
+
+    /// Whether content using `resources` can paint something that lets see what is below, apart
+    /// from the edges of the objects. Conservative.
+    pub(crate) fn may_show_through(&self, resources: &Resources) -> bool {
+        *resources.may_show_through.get_or_init(|| {
+            let (known, mut seen) = (HashSet::new(), HashSet::new());
+            self.reaches(&resources.dict, &known, &mut seen, |category, entry| {
+                let is_translucent = self.parameters(category, entry).is_some_and(|params| {
+                    let is_opaque = |key| match params.get(key) {
+                        None => true,
+                        Some(_) => self.number(&params, key).is_some_and(|a| a >= 1.0),
+                    };
+                    let mask = self.doc.dict_get(&params, "SMask");
+                    let is_masked = !matches!(mask, Ok(PdfObj::Null | PdfObj::Name(_)));
+                    params.contains_key("Font")
+                        || is_masked
+                        || !is_opaque("ca")
+                        || !is_opaque("CA")
+                        || self.sets_blend_mode(&params)
+                });
+                let has_mask = category == "XObject"
+                    && entry.as_dict().is_some_and(|image| {
+                        image.contains_key("SMask") || image.contains_key("SMaskInData")
+                    });
+                is_translucent || has_mask
+            })
+        })
+    }
+
+    /// Graphics state parameters that an entry of a resource category can set.
+    fn parameters(&self, category: &str, entry: &PdfObj) -> Option<PdfDict> {
+        let dict = entry.as_dict()?;
+        match category {
+            "ExtGState" => Some(dict.clone()),
+            "Pattern" => {
+                let params = self.doc.dict_get(dict, "ExtGState").ok()?;
+                params.as_dict().cloned()
+            }
+            _ => None,
+        }
+    }
+
+    /// Whether some parameters may set a blend mode other than the normal one.
+    fn sets_blend_mode(&self, params: &PdfDict) -> bool {
+        let mode = self.doc.dict_get(params, "BM");
+        let mode = mode.map_or(Some(BlendMode::Multiply), |m| self.blend_mode(&m));
+        mode.is_some_and(|m| m != BlendMode::Normal)
     }
 
     /// Whether content using `resources` can paint with tiling patterns, directly or through the

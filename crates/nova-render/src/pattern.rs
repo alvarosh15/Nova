@@ -11,10 +11,10 @@
 use crate::interpreter::{Ctx, Renderer};
 use crate::raster::{Canvas, CoverageMask, FLATNESS, IRect, Winding, rasterize_mask};
 use crate::resources::{ExtGState, ResourceLoader, Resources};
-use crate::shading::{Shading, render_shading};
+use crate::shading::Shading;
 use crate::state::{Clip, Color, GraphicsState, PatternPaint};
 use crate::texture::{Placement, Resolution, Texture, draw, is_flat, size_on_device, to_unit};
-use crate::transparency::{AlphaMeaning, GroupKind, Layer, Source};
+use crate::transparency::{GroupKind, Layer};
 use nova_core::path::{FillRule, Path, flatten_path};
 use nova_core::{Budget, Matrix, NovaError, NovaResult, Point, Rect};
 use nova_parse::{ObjRef, PdfObj, PdfStream};
@@ -204,9 +204,9 @@ pub(crate) struct TilingPattern {
 
 /// Pattern of type 2 (Table 76).
 pub(crate) struct ShadingPattern {
-    shading: Shading,
+    pub(crate) shading: Shading,
     matrix: Matrix,
-    ext_gstate: Option<ExtGState>,
+    pub(crate) ext_gstate: Option<ExtGState>,
 }
 
 impl Pattern {
@@ -368,19 +368,16 @@ impl Renderer<'_> {
         let pattern = match &*paint.pattern {
             Pattern::Tiling(pattern) => pattern,
             Pattern::Shading(p) => {
-                let (budget, work) = (&self.budget, &self.work);
-                let clip = gs.clip.mask(budget, work)?;
-                let through: Vec<_> = clip.as_deref().into_iter().chain([&mask]).collect();
-                let canvas =
-                    render_shading(&p.shading, matrix, area, &through, true, budget, work)?;
-                let source = Source::Raster(&canvas, AlphaMeaning::Shape);
-                let Some(params) = &p.ext_gstate else {
-                    return self.composite(gs, source, Some(&mask), alpha);
-                };
-                let mut state = gs.clone();
-                self.set_transparency(&mut state, params, &ctx.tiles);
-                let alpha = params.fill_alpha.unwrap_or(alpha);
-                return self.composite(&state, source, Some(&mask), alpha);
+                let (state, alpha) = self.shading_state(gs, p, alpha, &ctx.tiles);
+                return self.paint_shading(
+                    &state,
+                    &p.shading,
+                    matrix,
+                    area,
+                    true,
+                    Some(mask),
+                    alpha,
+                );
             }
         };
         let tiling = Tiling {
@@ -409,12 +406,9 @@ impl Renderer<'_> {
                     knockout: false,
                 };
                 let layer = self.nested_layer(area, kind)?;
-                let (canvas, shape) =
-                    self.in_layer(layer, |r| r.run_cells(&tiling, area, passes))?;
-                let meaning = shape
-                    .as_ref()
-                    .map_or(AlphaMeaning::Shape, AlphaMeaning::Both);
-                self.composite(gs, Source::Raster(&canvas, meaning), Some(&mask), alpha)
+                self.paint_group(gs, layer, Some(mask), alpha, |r| {
+                    r.run_cells(&tiling, area, passes)
+                })
             }
             Tiled::Copied(copies) if copies.flat => {
                 let texture = self.cell_texture(&tiling, copies.resolution)?;
@@ -429,8 +423,7 @@ impl Renderer<'_> {
                 };
                 let (max, work) = (self.budget.max_memory_bytes, &self.work);
                 let canvas = draw(&texture, &place, area, Some(&mask), max, work)?;
-                let source = Source::Raster(&canvas, AlphaMeaning::Shape);
-                self.composite(gs, source, Some(&mask), alpha)
+                self.paint_canvas(gs, canvas, Some(mask), alpha)
             }
         }
     }

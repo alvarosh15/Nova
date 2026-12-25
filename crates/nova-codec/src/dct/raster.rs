@@ -1,5 +1,6 @@
-use super::{Block, DctParams, DecodedJpeg, Frame, Quant};
+use super::{Block, DctParams, DecodedJpeg, Frame, Plane, Quant};
 use crate::{NovaResult, invalid, limit};
+use nova_core::pool;
 use std::f64::consts::{PI, SQRT_2};
 
 // T.81 A.3.3 zig-zag index -> row-major frequency index.
@@ -27,66 +28,181 @@ fn dot(a: &[f64; 8], b: &[f64; 8]) -> f64 {
     a.iter().zip(b).map(|(x, y)| x * y).sum()
 }
 
-// Separable inverse transform, T.81 A.3.3. Reuse the coefficient block for
-// spatial samples. For 12-bit input reduce to the public 8-bit sample format.
+// Even/odd butterfly for T.81 A.3.3. Constants are round(2^18 *
+// sqrt(2) * cos(k*pi/16)). Keep all 36 fractional bits through both
+// passes, widening only the second pass. No intermediate rounding.
+macro_rules! butterfly {
+    ($row:expr) => {{
+        let [a, b, c, d, e, f, g, h] = $row;
+        let s = (a + e) * 262144;
+        let t = (a - e) * 262144;
+        let u = c * 342508 + g * 141871;
+        let v = c * 141871 - g * 342508;
+        let p = b * 363604 + d * 308249 + f * 205965 + h * 72325;
+        let q = b * 308249 - d * 72325 - f * 363604 - h * 205965;
+        let r = b * 205965 - d * 363604 + f * 72325 + h * 308249;
+        let z = b * 72325 - d * 205965 + f * 308249 - h * 363604;
+        [
+            s + u + p,
+            t + v + q,
+            t - v + r,
+            s - u + z,
+            s - u - z,
+            t - v - r,
+            t + v - q,
+            s + u - p,
+        ]
+    }};
+}
+
+// For extreme dequantized coefficients, or a sample within the Q18
+// error bound of a half-integer, preserve the original rounding order.
+#[cold]
+fn exact(freq: &[[i32; 8]; 8], basis: &Matrix, x: usize, y: usize, shift: u8) -> i16 {
+    let col = std::array::from_fn(|i| dot(&freq[i].map(f64::from), &basis[x]));
+    (dot(&col, &basis[y]) / f64::from(1u32 << shift) + 128.)
+        .round()
+        .clamp(0., 255.) as i16
+}
+
 fn transform(block: &mut Block, q: &Quant, basis: &Matrix, precision: u8) {
-    let scale = 1u16 << (precision - 8);
-    let sample = |value: f64| {
-        ((value / (8.0 * f64::from(scale)) + 128.0)
-            .round()
-            .clamp(0.0, 255.0)) as i16
-    };
+    let shift = precision - 5;
     if block[1..].iter().all(|&x| x == 0) {
-        let dc = sample(f64::from(block[0]) * f64::from(q[0]));
-        block.fill(dc);
+        let dc = i32::from(block[0]) * i32::from(q[0]);
+        block.fill((128 + ((dc + (1 << (shift - 1))) >> shift)).clamp(0, 255) as i16);
         return;
     }
-    let mut freq = [[0.0; 8]; 8];
+    let mut freq = [[0i32; 8]; 8];
+    let mut norm = 0u64;
     for (i, &natural) in ORDER.iter().enumerate() {
-        freq[natural / 8][natural % 8] = f64::from(block[i]) * f64::from(q[i]);
+        let v = i32::from(block[i]) * i32::from(q[i]);
+        norm += u64::from(v.unsigned_abs());
+        freq[natural / 8][natural % 8] = v;
     }
-    let mut tmp = [[0.0; 8]; 8];
-    for (v, row) in freq.iter().enumerate() {
+    if norm > i32::MAX as u64 / 363604 {
+        // Reuse horizontal sums when the entire block needs the wide
+        // path (notably 12-bit samples and 16-bit quantizers).
         for (x, b) in basis.iter().enumerate() {
-            tmp[x][v] = dot(row, b);
+            let col = std::array::from_fn(|i| dot(&freq[i].map(f64::from), b));
+            for (y, by) in basis.iter().enumerate() {
+                block[y * 8 + x] = (dot(&col, by) / f64::from(1u32 << shift) + 128.)
+                    .round()
+                    .clamp(0., 255.) as i16;
+            }
+        }
+        return;
+    }
+    let mut tmp = [[0i32; 8]; 8];
+    for (v, &row) in freq.iter().enumerate() {
+        let values = if row[1..] == [0; 7] {
+            [row[0] << 18; 8]
+        } else {
+            butterfly!(row)
+        };
+        for x in 0..8 {
+            tmp[x][v] = values[x];
         }
     }
-    for (y, b) in basis.iter().enumerate() {
-        for (x, col) in tmp.iter().enumerate() {
-            block[y * 8 + x] = sample(dot(col, b));
+    let bits = shift + 36;
+    // Each product of two basis factors differs by < 2/2^18.
+    let error = (norm << 19) as i64;
+    for (x, col) in tmp.into_iter().enumerate() {
+        let values = if col[1..] == [0; 7] {
+            [i64::from(col[0]) << 18; 8]
+        } else {
+            butterfly!(col.map(i64::from))
+        };
+        for (y, value) in values.into_iter().enumerate() {
+            let rounded = value + (1i64 << (bits - 1));
+            let rem = (rounded + error) & ((1i64 << bits) - 1);
+            block[y * 8 + x] = if rem <= 2 * error {
+                exact(&freq, basis, x, y, shift)
+            } else {
+                (128 + (rounded >> bits)).clamp(0, 255) as i16
+            };
         }
     }
 }
 
-fn convert(p: &mut [u8]) {
-    let y = f64::from(p[0]);
-    let cb = f64::from(p[1]) - 128.0;
-    let cr = f64::from(p[2]) - 128.0;
-    let rgb = [
-        y + 1.402 * cr,
-        y - 0.344136 * cb - 0.714136 * cr,
-        y + 1.772 * cb,
-    ];
-    for (i, value) in rgb.into_iter().enumerate() {
-        let sample = value.round().clamp(0.0, 255.0) as u8;
-        p[i] = if p.len() == 4 { 255 - sample } else { sample };
-    }
+#[inline]
+fn rgb(y: i16, cb: i16, cr: i16) -> [u8; 3] {
+    let y = (i32::from(y) << 16) + 32768;
+    let cb = i32::from(cb) - 128;
+    let cr = i32::from(cr) - 128;
+    [y + 91881 * cr, y - 22554 * cb - 46802 * cr, y + 116130 * cb]
+        .map(|v| (v >> 16).clamp(0, 255) as u8)
+}
+
+#[inline]
+fn samples(p: &Plane, x: usize, y: usize) -> &[i16] {
+    let block = &p.blocks[y / 8 * p.stride + x / 8];
+    &block[y % 8 * 8 + x % 8..]
 }
 
 impl Frame {
+    // Reconstruct one MCU at a time into stack-local blocks and write
+    // directly to the worker's output rows. No intermediate pixel planes.
+    fn color_band<const H: usize>(
+        &self,
+        my: usize,
+        out: &mut [u8],
+        basis: &Matrix,
+        tables: [&Quant; 3],
+    ) {
+        let row_bytes = self.width * 3;
+        let decode = |plane: usize, x: usize, y: usize| {
+            let p = &self.planes[plane];
+            let mut block = p.blocks[y * p.stride + x];
+            transform(&mut block, tables[plane], basis, self.precision);
+            block
+        };
+        for mx in 0..self.mcus_x {
+            let cb = decode(1, mx, my);
+            let cr = decode(2, mx, my);
+            for (dy, rows) in out.chunks_mut(8 * row_bytes).enumerate() {
+                for dx in 0..H {
+                    let x = (mx * H + dx) * 8;
+                    if x >= self.width {
+                        break;
+                    }
+                    let luma = decode(0, mx * H + dx, my * self.max_v + dy);
+                    let width = (self.width - x).min(8);
+                    for (j, row) in rows.chunks_exact_mut(row_bytes).enumerate() {
+                        let cy = (dy * 8 + j) / self.max_v;
+                        let start = cy * 8 + dx * 8 / H;
+                        for (i, pixel) in
+                            row[3 * x..3 * (x + width)].chunks_exact_mut(3).enumerate()
+                        {
+                            let c = start + i / H;
+                            pixel.copy_from_slice(&rgb(luma[j * 8 + i], cb[c], cr[c]));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     pub(super) fn render(
         mut self,
         params: &DctParams,
         adobe: Option<u8>,
     ) -> NovaResult<DecodedJpeg> {
         let basis = basis();
-        for p in &mut self.planes {
-            let q = p
-                .quant
-                .as_ref()
-                .ok_or_else(|| invalid("missing JPEG component scan"))?;
-            for block in &mut p.blocks {
-                transform(block, q, &basis, self.precision);
+        let threads = if self.width * self.height >= 100_000 {
+            pool::default_threads().min(8)
+        } else {
+            1
+        };
+        let mut quant = Vec::with_capacity(self.planes.len());
+        for p in &self.planes {
+            quant.push(
+                p.quant
+                    .ok_or_else(|| invalid("missing JPEG component scan"))?,
+            );
+            let rows = (self.height * p.v).div_ceil(8 * self.max_v);
+            let cols = (self.width * p.h).div_ceil(8 * self.max_h);
+            if p.blocks.len() < (rows - 1) * p.stride + cols {
+                return Err(invalid("missing JPEG block"));
             }
         }
         let count = self.planes.len();
@@ -105,25 +221,59 @@ impl Frame {
         let mut data = Vec::new();
         data.try_reserve_exact(self.output_len)
             .map_err(|_| limit())?;
-        for y in 0..self.height {
-            for x in 0..self.width {
-                let mut pixel = [0; 4];
-                for (i, p) in self.planes.iter().enumerate() {
-                    let sx = x * p.h / self.max_h;
-                    let sy = y * p.v / self.max_v;
-                    let index = sy / 8 * p.stride + sx / 8;
-                    let block = p
-                        .blocks
-                        .get(index)
-                        .ok_or_else(|| invalid("missing JPEG block"))?;
-                    pixel[i] = block[sy % 8 * 8 + sx % 8] as u8;
-                }
-                let pixel = &mut pixel[..count];
-                if convert_color {
-                    convert(pixel);
-                }
-                data.extend_from_slice(pixel);
+        data.resize(self.output_len, 0);
+        let common = convert_color
+            && count == 3
+            && self.max_h <= 2
+            && self.max_v <= 2
+            && self.planes[0].h == self.max_h
+            && self.planes[0].v == self.max_v
+            && self.planes[1..].iter().all(|p| p.h == 1 && p.v == 1);
+        if common {
+            let tables = [&quant[0], &quant[1], &quant[2]];
+            pool::par_chunks_mut(
+                &mut data,
+                self.width * 24 * self.max_v,
+                threads,
+                |my, rows| {
+                    if self.max_h == 1 {
+                        self.color_band::<1>(my, rows, &basis, tables);
+                    } else {
+                        self.color_band::<2>(my, rows, &basis, tables);
+                    }
+                },
+            );
+        } else {
+            for (p, q) in self.planes.iter_mut().zip(&quant) {
+                pool::par_chunks_mut(&mut p.blocks, 512, threads, |_, blocks| {
+                    for block in blocks {
+                        transform(block, q, &basis, self.precision);
+                    }
+                });
             }
+            pool::par_chunks_mut(&mut data, self.width * count, threads, |y, row| {
+                if count == 1 {
+                    for (i, chunk) in row.chunks_mut(8).enumerate() {
+                        for (dst, &v) in chunk.iter_mut().zip(samples(&self.planes[0], i * 8, y)) {
+                            *dst = v as u8;
+                        }
+                    }
+                } else {
+                    for (x, pixel) in row.chunks_exact_mut(count).enumerate() {
+                        for (dst, p) in pixel.iter_mut().zip(&self.planes) {
+                            *dst = samples(p, x * p.h / self.max_h, y * p.v / self.max_v)[0] as u8;
+                        }
+                        if convert_color {
+                            let color = rgb(pixel[0].into(), pixel[1].into(), pixel[2].into());
+                            pixel[..3].copy_from_slice(&if count == 4 {
+                                color.map(|v| 255 - v)
+                            } else {
+                                color
+                            });
+                        }
+                    }
+                }
+            });
         }
         Ok(DecodedJpeg {
             width: self.width as u32,
@@ -131,5 +281,40 @@ impl Frame {
             components: count as u8,
             data,
         })
+    }
+}
+
+#[test]
+fn integer_idct_matches_direct_cosine_synthesis() {
+    let basis = basis();
+    let mut state = 17u32;
+    for precision in [8, 12] {
+        for size in [1, 2, 8, 16, 32, 64] {
+            for _ in 0..8 {
+                let mut next = || {
+                    state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+                    (state >> 16) as u16
+                };
+                let q = std::array::from_fn(|_| 1 + next() % 10);
+                let mut block = std::array::from_fn(|i| {
+                    if i < size {
+                        (next() % 51) as i16 - 25
+                    } else {
+                        0
+                    }
+                });
+                let mut freq = [[0; 8]; 8];
+                for (i, &natural) in ORDER.iter().enumerate() {
+                    freq[natural / 8][natural % 8] = i32::from(q[i]) * i32::from(block[i]);
+                }
+                transform(&mut block, &q, &basis, precision);
+                for (i, &value) in block.iter().enumerate() {
+                    assert_eq!(value, exact(&freq, &basis, i % 8, i / 8, precision - 5));
+                }
+            }
+        }
+        let mut extreme = [i16::MIN; 64];
+        transform(&mut extreme, &[u16::MAX; 64], &basis, precision);
+        assert!(extreme.iter().all(|v| (0..=255).contains(v)));
     }
 }

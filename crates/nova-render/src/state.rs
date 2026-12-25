@@ -11,7 +11,7 @@ use crate::work::WorkMeter;
 use nova_color::{BlendMode, ColorSpace};
 use nova_core::path::StrokeStyle;
 use nova_core::{Budget, Matrix, NovaError, NovaResult};
-use std::cell::OnceCell;
+use std::cell::{OnceCell, RefCell};
 use std::rc::Rc;
 use std::sync::Arc;
 
@@ -46,6 +46,32 @@ impl Clip {
             Some(Arc::new(node))
         };
         Self { bounds, node }
+    }
+
+    /// Clip that also multiplies coverage by a soft mask.
+    pub(crate) fn soften(&self, mask: &Arc<SoftMaskValues>) -> Self {
+        let bounds = match mask.outside > 0.0 {
+            true => self.bounds,
+            false => self.bounds.intersect(mask.mask.rect),
+        };
+        if bounds.is_empty() {
+            return Self::rect(IRect::EMPTY);
+        }
+        let node = ClipNode::soft(self.node.clone(), Arc::clone(mask), bounds);
+        Self {
+            bounds,
+            node: Some(Arc::new(node)),
+        }
+    }
+
+    /// Whether they are the same one.
+    pub(crate) fn is(&self, other: &Self) -> bool {
+        self.bounds == other.bounds
+            && match (&self.node, &other.node) {
+                (None, None) => true,
+                (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+                _ => false,
+            }
     }
 
     /// Whether two clips are known to be equal.
@@ -95,7 +121,13 @@ pub struct Color {
 impl Color {
     /// Initial colour of `space` (§8.6.8, Table 74, operator `CS`).
     pub fn initial(space: Arc<ColorSpace>, budget: &Budget) -> NovaResult<Self> {
-        let components = space.default_color();
+        let mut components = space.default_color();
+        if matches!(*space, ColorSpace::IccBased { n: 1 | 3, .. }) {
+            // Whatever stands for the profile.
+            let ranges = space.component_ranges();
+            let nearest = |(lo, hi): (f64, f64)| 0.0f64.max(lo.min(hi)).min(hi.max(lo));
+            components = ranges.into_iter().map(nearest).collect();
+        }
         if matches!(*space, ColorSpace::Pattern { .. }) {
             // The initial value is a pattern that paints nothing.
             return Ok(Self {
@@ -176,7 +208,9 @@ pub struct SoftMask {
     pub ctm: Matrix,
     pub(crate) tiles: Tiles,
     /// `None` when it could not be rendered.
-    pub(crate) values: OnceCell<Option<Rc<SoftMaskValues>>>,
+    pub(crate) values: OnceCell<Option<Arc<SoftMaskValues>>>,
+    /// The last clip that something was painted through, and the same one with the mask added.
+    pub(crate) clip: RefCell<Option<(Clip, Clip)>>,
 }
 
 /// Text state (§9.3), with the text and text line matrices.

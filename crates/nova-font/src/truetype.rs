@@ -15,7 +15,11 @@ use crate::GlyphOutline;
 use crate::cff::CffFont;
 use nova_core::path::Path;
 use nova_core::{Budget, Matrix, NovaError, NovaResult, Point};
+use std::borrow::Cow;
 use std::collections::HashMap;
+use std::fs::File;
+use std::io::{Read, Seek, SeekFrom};
+use std::sync::OnceLock;
 
 const MAX_COMPOSITE_DEPTH: usize = 32;
 const MAX_GLYPH_CONTOURS: usize = 10_000;
@@ -186,10 +190,24 @@ pub struct FontNames {
     pub postscript_name: Option<String>,
 }
 
+/// Lazily parsed `cmap` subtables.
+#[derive(Debug, Clone, Default)]
+struct ParsedCmaps {
+    unicode: Option<CmapSubtable>,
+    symbol: Option<CmapSubtable>,
+    mac_roman: Option<CmapSubtable>,
+}
+
+/// Lazily parsed `post` glyph names and reverse lookup map.
+#[derive(Debug, Clone, Default)]
+struct ParsedPost {
+    post_names: Vec<Cow<'static, str>>,
+    name_to_gid: HashMap<Cow<'static, str>, u16>,
+}
+
 /// Parsed TrueType / OpenType SFNT font.
 #[derive(Debug, Clone)]
 pub struct TrueTypeFont {
-    data: Vec<u8>,
     pub units_per_em: u16,
     pub num_glyphs: u16,
     pub index_to_loc_format: i16,
@@ -199,23 +217,21 @@ pub struct TrueTypeFont {
     pub line_gap: i16,
     pub os2: Option<Os2Metrics>,
     names: FontNames,
-    advance_widths: Vec<u16>,
-    loca_range: Option<TableRange>,
-    glyf_range: Option<TableRange>,
+    hmtx_data: Vec<u8>,
+    valid_hmetrics: usize,
+    has_hmtx: bool,
+    loca_data: Vec<u8>,
+    glyf_data: Vec<u8>,
+    has_glyf: bool,
     /// Populated only when `loca` offsets are non-monotonic (e.g. FOP subsetted TrueType):
     /// sorted unique valid offsets in `0..=glyf.len()` used to resolve each glyph's end offset.
     sorted_loca_offsets: Vec<usize>,
     /// Embedded CFF table for OpenType CFF (`OTTO`) fonts.
     cff: Option<Box<CffFont>>,
-    /// Preferred Unicode cmap subtable (3/10, 3/1, or 0/*).
-    unicode_cmap: Option<CmapSubtable>,
-    /// Windows Symbol cmap subtable (3/0), if present.
-    symbol_cmap: Option<CmapSubtable>,
-    /// Macintosh Roman cmap subtable (1/0), if present.
-    mac_roman_cmap: Option<CmapSubtable>,
-    /// Parsed `post` glyph names (GID -> name) & reverse map (name -> GID).
-    post_names: Vec<String>,
-    name_to_gid: HashMap<String, u16>,
+    raw_cmap: Option<Vec<u8>>,
+    parsed_cmap: OnceLock<ParsedCmaps>,
+    raw_post: Option<Vec<u8>>,
+    parsed_post: OnceLock<ParsedPost>,
 }
 
 impl TrueTypeFont {
@@ -364,6 +380,244 @@ impl TrueTypeFont {
         // 1. `head` (required, >= 54 bytes)
         let head = slice_of(b"head")
             .ok_or_else(|| NovaError::Font("TrueType font missing `head` table".into()))?;
+        let maxp = slice_of(b"maxp")
+            .ok_or_else(|| NovaError::Font("TrueType font missing `maxp` table".into()))?;
+        let hhea = slice_of(b"hhea");
+        let hmtx = slice_of(b"hmtx").map(|s| s.to_vec());
+        let os2 = slice_of(b"OS/2");
+        let name = slice_of(b"name");
+        let cmap = slice_of(b"cmap").map(|s| s.to_vec());
+        let post = slice_of(b"post").map(|s| s.to_vec());
+        let cff_bytes = slice_of(b"CFF ");
+        let glyf_slice = slice_of(b"glyf");
+        let loca_slice = slice_of(b"loca");
+
+        // Copy `loca`+`glyf` ONLY when outlines come from `glyf` (not pure OpenType CFF).
+        let (loca, glyf) = if let Some(g) = glyf_slice {
+            (loca_slice.map(|l| l.to_vec()), Some(g.to_vec()))
+        } else {
+            (None, None)
+        };
+        let cff = match cff_bytes {
+            Some(cb) => Some(Box::new(CffFont::parse(cb)?)),
+            None => None,
+        };
+
+        Self::from_parsed_tables(
+            head, maxp, hhea, hmtx, os2, name, cmap, post, loca, glyf, cff,
+        )
+    }
+
+    /// Reads ONLY the TTC header, SFNT table directories, and `name` tables directly from `file`
+    /// without reading `glyf`/`CFF ` or other large tables into memory.
+    pub(crate) fn read_ttc_face_names_from_file(file: &mut File, file_len: u64) -> Vec<FontNames> {
+        if file_len < 12 {
+            return Vec::new();
+        }
+        if file.seek(SeekFrom::Start(0)).is_err() {
+            return Vec::new();
+        }
+        let mut hdr = [0u8; 12];
+        if file.read_exact(&mut hdr).is_err() {
+            return Vec::new();
+        }
+        let offsets: Vec<u64> = if &hdr[0..4] == b"ttcf" {
+            let count = u32::from_be_bytes([hdr[8], hdr[9], hdr[10], hdr[11]]) as usize;
+            let max_possible = ((file_len.saturating_sub(12)) / 4) as usize;
+            let n = count.min(max_possible).min(1024);
+            if n == 0 {
+                return Vec::new();
+            }
+            let mut buf = vec![0u8; n * 4];
+            if file.read_exact(&mut buf).is_err() {
+                return Vec::new();
+            }
+            buf.chunks_exact(4)
+                .map(|c| u64::from(u32::from_be_bytes([c[0], c[1], c[2], c[3]])))
+                .collect()
+        } else {
+            let magic = &hdr[0..4];
+            let valid = magic == [0x00, 0x01, 0x00, 0x00]
+                || magic == b"true"
+                || magic == b"typ1"
+                || magic == b"OTTO";
+            if !valid {
+                return Vec::new();
+            }
+            vec![0]
+        };
+
+        let mut out = Vec::with_capacity(offsets.len());
+        let mut dir_buf = Vec::new();
+        let mut name_buf = Vec::new();
+        for sfnt_off in offsets {
+            let names =
+                read_file_sfnt_name_table_at(file, file_len, sfnt_off, &mut dir_buf, &mut name_buf)
+                    .unwrap_or_default();
+            out.push(names);
+        }
+        out
+    }
+
+    /// Parses a single face from a `.ttc`, `.ttf`, or `.otf` `File` by reading ONLY the needed
+    /// SFNT tables for `face_index`, avoiding reading unused faces and unused OpenType tables.
+    pub(crate) fn parse_ttc_face_from_file(
+        file: &mut File,
+        file_len: u64,
+        face_index: usize,
+    ) -> NovaResult<Self> {
+        if file_len < 12 {
+            return Err(NovaError::Font("SFNT file too short".into()));
+        }
+        file.seek(SeekFrom::Start(0))?;
+        let mut hdr = [0u8; 12];
+        file.read_exact(&mut hdr)?;
+
+        let sfnt_offset: u64 = if &hdr[0..4] == b"ttcf" {
+            let num_fonts = u32::from_be_bytes([hdr[8], hdr[9], hdr[10], hdr[11]]) as usize;
+            if face_index >= num_fonts {
+                return Err(NovaError::Font(format!(
+                    "TTC font index {face_index} out of bounds (count {num_fonts})"
+                )));
+            }
+            let off_pos = 12u64
+                .checked_add((face_index as u64) * 4)
+                .ok_or_else(|| NovaError::Font("TTC offset overflow".into()))?;
+            if off_pos + 4 > file_len {
+                return Err(NovaError::Font("truncated TTC offset table".into()));
+            }
+            file.seek(SeekFrom::Start(off_pos))?;
+            let mut b = [0u8; 4];
+            file.read_exact(&mut b)?;
+            u64::from(u32::from_be_bytes(b))
+        } else {
+            0
+        };
+
+        if sfnt_offset.saturating_add(12) > file_len {
+            return Err(NovaError::Font("SFNT offset header out of bounds".into()));
+        }
+        file.seek(SeekFrom::Start(sfnt_offset))?;
+        let mut sfnt_hdr = [0u8; 12];
+        file.read_exact(&mut sfnt_hdr)?;
+        let sfnt_version = &sfnt_hdr[0..4];
+        let valid_magic = sfnt_version == [0x00, 0x01, 0x00, 0x00]
+            || sfnt_version == b"true"
+            || sfnt_version == b"typ1"
+            || sfnt_version == b"OTTO";
+        if !valid_magic {
+            return Err(NovaError::Font(format!(
+                "unrecognized SFNT sfntVersion: {:02X?}",
+                sfnt_version
+            )));
+        }
+
+        let num_tables = usize::from(u16::from_be_bytes([sfnt_hdr[4], sfnt_hdr[5]]));
+        let dir_bytes = num_tables
+            .checked_mul(16)
+            .ok_or_else(|| NovaError::Font("SFNT table directory overflow".into()))?;
+        if sfnt_offset
+            .saturating_add(12)
+            .saturating_add(dir_bytes as u64)
+            > file_len
+        {
+            return Err(NovaError::Font("truncated SFNT table directory".into()));
+        }
+        let mut dir_buf = vec![0u8; dir_bytes];
+        file.read_exact(&mut dir_buf)?;
+
+        let mut tables: HashMap<[u8; 4], TableRange> = HashMap::with_capacity(num_tables);
+        for i in 0..num_tables {
+            let rec = i * 16;
+            let tag = [
+                dir_buf[rec],
+                dir_buf[rec + 1],
+                dir_buf[rec + 2],
+                dir_buf[rec + 3],
+            ];
+            let offset = u32::from_be_bytes([
+                dir_buf[rec + 8],
+                dir_buf[rec + 9],
+                dir_buf[rec + 10],
+                dir_buf[rec + 11],
+            ]) as usize;
+            let length = u32::from_be_bytes([
+                dir_buf[rec + 12],
+                dir_buf[rec + 13],
+                dir_buf[rec + 14],
+                dir_buf[rec + 15],
+            ]) as usize;
+            let Some(end) = (offset as u64).checked_add(length as u64) else {
+                continue;
+            };
+            if end > file_len {
+                continue;
+            }
+            tables.insert(tag, TableRange { offset, length });
+        }
+
+        let mut read_table = |tag: &[u8; 4]| -> NovaResult<Option<Vec<u8>>> {
+            let Some(r) = tables.get(tag) else {
+                return Ok(None);
+            };
+            file.seek(SeekFrom::Start(r.offset as u64))?;
+            let mut buf = vec![0u8; r.length];
+            file.read_exact(&mut buf)?;
+            Ok(Some(buf))
+        };
+
+        let head = read_table(b"head")?
+            .ok_or_else(|| NovaError::Font("TrueType font missing `head` table".into()))?;
+        let maxp = read_table(b"maxp")?
+            .ok_or_else(|| NovaError::Font("TrueType font missing `maxp` table".into()))?;
+        let hhea = read_table(b"hhea")?;
+        let hmtx = read_table(b"hmtx")?;
+        let os2 = read_table(b"OS/2")?;
+        let name = read_table(b"name")?;
+        let cmap = read_table(b"cmap")?;
+        let post = read_table(b"post")?;
+
+        let has_glyf_entry = tables.contains_key(b"glyf");
+        let (loca, glyf) = if has_glyf_entry {
+            (read_table(b"loca")?, read_table(b"glyf")?)
+        } else {
+            (None, None)
+        };
+        let cff = match read_table(b"CFF ")? {
+            Some(cb) => Some(Box::new(CffFont::parse_owned(cb)?)),
+            None => None,
+        };
+
+        Self::from_parsed_tables(
+            &head,
+            &maxp,
+            hhea.as_deref(),
+            hmtx,
+            os2.as_deref(),
+            name.as_deref(),
+            cmap,
+            post,
+            loca,
+            glyf,
+            cff,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn from_parsed_tables(
+        head: &[u8],
+        maxp: &[u8],
+        hhea: Option<&[u8]>,
+        hmtx: Option<Vec<u8>>,
+        os2_bytes: Option<&[u8]>,
+        name_bytes: Option<&[u8]>,
+        cmap: Option<Vec<u8>>,
+        post: Option<Vec<u8>>,
+        loca: Option<Vec<u8>>,
+        glyf: Option<Vec<u8>>,
+        cff: Option<Box<CffFont>>,
+    ) -> NovaResult<Self> {
+        // 1. `head` (required, >= 54 bytes)
         if head.len() < 54 {
             return Err(NovaError::Font("truncated `head` table".into()));
         }
@@ -382,8 +636,6 @@ impl TrueTypeFont {
         let mut index_to_loc_format = read_i16(head, 50)?;
 
         // 2. `maxp` (required, >= 6 bytes)
-        let maxp = slice_of(b"maxp")
-            .ok_or_else(|| NovaError::Font("TrueType font missing `maxp` table".into()))?;
         if maxp.len() < 6 {
             return Err(NovaError::Font("truncated `maxp` table".into()));
         }
@@ -392,8 +644,8 @@ impl TrueTypeFont {
             return Err(NovaError::Font("`maxp` numGlyphs is zero".into()));
         }
 
-        // 3. `hhea` + `hmtx` (optional fallback if absent in malformed subset, parsed if present)
-        let (ascender, descender, line_gap, num_hmetrics) = if let Some(hhea) = slice_of(b"hhea") {
+        // 3. `hhea` + `hmtx` (optional fallback if absent in malformed subset)
+        let (ascender, descender, line_gap, num_hmetrics) = if let Some(hhea) = hhea {
             if hhea.len() >= 36 {
                 (
                     read_i16(hhea, 4)?,
@@ -408,121 +660,128 @@ impl TrueTypeFont {
             (0, 0, 0, 0)
         };
 
-        let mut advance_widths = Vec::with_capacity(usize::from(num_glyphs));
-        if let Some(hmtx) = slice_of(b"hmtx")
+        let (hmtx_data, valid_hmetrics, has_hmtx) = if let Some(hmtx_vec) = hmtx
             && num_hmetrics > 0
         {
-            let count = num_hmetrics.min(usize::from(num_glyphs));
-            let mut last_aw = 0u16;
-            for i in 0..count {
-                if i * 4 + 2 <= hmtx.len() {
-                    last_aw = read_u16(hmtx, i * 4)?;
-                }
-                advance_widths.push(last_aw);
-            }
-            while advance_widths.len() < usize::from(num_glyphs) {
-                advance_widths.push(last_aw);
-            }
+            let avail = if hmtx_vec.len() >= 2 {
+                (hmtx_vec.len() + 2) / 4
+            } else {
+                0
+            };
+            let valid = avail.min(num_hmetrics).min(usize::from(num_glyphs));
+            (hmtx_vec, valid, true)
         } else {
-            advance_widths.resize(usize::from(num_glyphs), units_per_em / 2);
-        }
+            (Vec::new(), 0, false)
+        };
 
         // 4. Optional `OS/2` and `name`
-        let os2 = if let Some(os2_bytes) = slice_of(b"OS/2")
-            && os2_bytes.len() >= 78
+        let os2 = if let Some(os2_b) = os2_bytes
+            && os2_b.len() >= 78
         {
             Some(Os2Metrics {
-                typo_ascender: read_i16(os2_bytes, 68)?,
-                typo_descender: read_i16(os2_bytes, 70)?,
-                win_ascent: read_u16(os2_bytes, 74)?,
-                win_descent: read_u16(os2_bytes, 76)?,
+                typo_ascender: read_i16(os2_b, 68)?,
+                typo_descender: read_i16(os2_b, 70)?,
+                win_ascent: read_u16(os2_b, 74)?,
+                win_descent: read_u16(os2_b, 76)?,
             })
         } else {
             None
         };
-        let names = slice_of(b"name").map(parse_name_table).unwrap_or_default();
+        let names = name_bytes.map(parse_name_table).unwrap_or_default();
 
-        // 5. `cmap`
-        let (unicode_cmap, symbol_cmap, mac_roman_cmap) =
-            if let Some(cmap_bytes) = slice_of(b"cmap") {
-                parse_cmap_table(cmap_bytes)?
-            } else {
-                (None, None, None)
-            };
-
-        // 6. `post`
-        let (post_names, name_to_gid) = if let Some(post_bytes) = slice_of(b"post") {
-            parse_post_table(post_bytes, num_glyphs)
-        } else {
-            (Vec::new(), HashMap::new())
-        };
-
-        // 7. Either `glyf`+`loca` OR embedded `CFF ` table (OpenType CFF)
-        let loca_range = tables.get(b"loca").copied();
-        let glyf_range = tables.get(b"glyf").copied();
-        let cff = if let Some(cff_bytes) = slice_of(b"CFF ") {
-            Some(Box::new(CffFont::parse(cff_bytes)?))
-        } else {
-            None
-        };
-
-        if glyf_range.is_none() && cff.is_none() {
+        // 5. Validate `glyf`+`loca` OR embedded `CFF ` table (OpenType CFF)
+        if glyf.is_none() && cff.is_none() {
             return Err(NovaError::Font(
                 "SFNT font contains neither `glyf` nor `CFF ` table".into(),
             ));
         }
-        if glyf_range.is_some() && loca_range.is_none() {
+        if glyf.is_some() && loca.is_none() {
             return Err(NovaError::Font(
                 "TrueType font has `glyf` table without `loca` table".into(),
             ));
         }
 
+        let has_glyf = glyf.is_some();
+        let loca_data = loca.unwrap_or_default();
+        let glyf_data = glyf.unwrap_or_default();
+
         // Real-world PDFs occasionally have endian-corrupted `head.indexToLocFormat` (e.g. 256).
         // Infer short (0) vs long (1) directly from `loca` byte length vs `(num_glyphs + 1) * 2/4`.
-        if index_to_loc_format != 0
-            && index_to_loc_format != 1
-            && let Some(loca_r) = loca_range
-        {
+        if index_to_loc_format != 0 && index_to_loc_format != 1 && has_glyf {
             let long_need = (usize::from(num_glyphs) + 1) * 4;
-            index_to_loc_format = if loca_r.length >= long_need { 1 } else { 0 };
+            index_to_loc_format = if loca_data.len() >= long_need { 1 } else { 0 };
         }
 
         // Some PDF subsetters (e.g. Apache FOP) emit valid `loca` offsets out of order in `glyf`.
-        // Detect non-monotonic in-bounds `loca` tables once at parse time and build a sorted
-        // offset index so each glyph's `[start..next_offset]` slice can be recovered in O(log N).
-        let sorted_loca_offsets = if let (Some(loca_r), Some(glyf_r)) = (loca_range, glyf_range) {
-            let loca = &data[loca_r.offset..loca_r.offset + loca_r.length];
+        // Detect non-monotonic in-bounds `loca` tables with a zero-allocation pass first, and only
+        // build the sorted offset index if actually non-monotonic.
+        let sorted_loca_offsets = if has_glyf {
             let entries = usize::from(num_glyphs) + 1;
-            let mut prev: Option<usize> = None;
+            let glyf_len = glyf_data.len();
+            let mut prev = 0usize;
+            let mut has_prev = false;
             let mut non_monotonic = false;
             let mut all_in_bounds = true;
-            let mut offsets = Vec::new();
-            for i in 0..entries {
-                let off = if index_to_loc_format == 0 {
-                    if i * 2 + 2 > loca.len() {
+            if index_to_loc_format == 0 {
+                let count = entries.min(loca_data.len() / 2);
+                for i in 0..count {
+                    let off =
+                        usize::from(u16::from_be_bytes([loca_data[i * 2], loca_data[i * 2 + 1]]))
+                            * 2;
+                    if off > glyf_len {
+                        all_in_bounds = false;
                         break;
                     }
-                    usize::from(read_u16(loca, i * 2)?) * 2
-                } else {
-                    if i * 4 + 4 > loca.len() {
+                    if has_prev && off < prev {
+                        non_monotonic = true;
+                    }
+                    prev = off;
+                    has_prev = true;
+                }
+            } else {
+                let count = entries.min(loca_data.len() / 4);
+                for i in 0..count {
+                    let off = u32::from_be_bytes([
+                        loca_data[i * 4],
+                        loca_data[i * 4 + 1],
+                        loca_data[i * 4 + 2],
+                        loca_data[i * 4 + 3],
+                    ]) as usize;
+                    if off > glyf_len {
+                        all_in_bounds = false;
                         break;
                     }
-                    read_u32(loca, i * 4)? as usize
-                };
-                if off > glyf_r.length {
-                    all_in_bounds = false;
-                    break;
+                    if has_prev && off < prev {
+                        non_monotonic = true;
+                    }
+                    prev = off;
+                    has_prev = true;
                 }
-                if let Some(p) = prev
-                    && off < p
-                {
-                    non_monotonic = true;
-                }
-                prev = Some(off);
-                offsets.push(off);
             }
             if non_monotonic && all_in_bounds {
-                offsets.push(glyf_r.length);
+                let mut offsets = Vec::with_capacity(entries + 1);
+                if index_to_loc_format == 0 {
+                    let count = entries.min(loca_data.len() / 2);
+                    for i in 0..count {
+                        offsets.push(
+                            usize::from(u16::from_be_bytes([
+                                loca_data[i * 2],
+                                loca_data[i * 2 + 1],
+                            ])) * 2,
+                        );
+                    }
+                } else {
+                    let count = entries.min(loca_data.len() / 4);
+                    for i in 0..count {
+                        offsets.push(u32::from_be_bytes([
+                            loca_data[i * 4],
+                            loca_data[i * 4 + 1],
+                            loca_data[i * 4 + 2],
+                            loca_data[i * 4 + 3],
+                        ]) as usize);
+                    }
+                }
+                offsets.push(glyf_len);
                 offsets.sort_unstable();
                 offsets.dedup();
                 offsets
@@ -534,7 +793,6 @@ impl TrueTypeFont {
         };
 
         Ok(Self {
-            data: data.to_vec(),
             units_per_em,
             num_glyphs,
             index_to_loc_format,
@@ -544,16 +802,38 @@ impl TrueTypeFont {
             line_gap,
             os2,
             names,
-            advance_widths,
-            loca_range,
-            glyf_range,
+            hmtx_data,
+            valid_hmetrics,
+            has_hmtx,
+            loca_data,
+            glyf_data,
+            has_glyf,
             sorted_loca_offsets,
             cff,
-            unicode_cmap,
-            symbol_cmap,
-            mac_roman_cmap,
-            post_names,
-            name_to_gid,
+            raw_cmap: cmap,
+            parsed_cmap: OnceLock::new(),
+            raw_post: post,
+            parsed_post: OnceLock::new(),
+        })
+    }
+
+    fn cmaps(&self) -> &ParsedCmaps {
+        self.parsed_cmap.get_or_init(|| {
+            if let Some(ref cmap_bytes) = self.raw_cmap {
+                parse_cmap_table(cmap_bytes).unwrap_or_default()
+            } else {
+                ParsedCmaps::default()
+            }
+        })
+    }
+
+    fn post(&self) -> &ParsedPost {
+        self.parsed_post.get_or_init(|| {
+            if let Some(ref post_bytes) = self.raw_post {
+                parse_post_table(post_bytes, self.num_glyphs)
+            } else {
+                ParsedPost::default()
+            }
         })
     }
 
@@ -584,29 +864,37 @@ impl TrueTypeFont {
 
     /// Returns `true` if outlines are stored in an embedded OpenType `CFF ` table.
     pub fn has_cff_outlines(&self) -> bool {
-        self.cff.is_some() && self.glyf_range.is_none()
+        self.cff.is_some() && !self.has_glyf
     }
 
     /// Returns advance width for `gid` in font units (`units_per_em`).
+    #[inline]
     pub fn advance_width(&self, gid: u16) -> f64 {
-        self.advance_widths
-            .get(usize::from(gid))
-            .copied()
-            .or_else(|| self.advance_widths.last().copied())
-            .map(f64::from)
-            .unwrap_or(0.0)
+        if !self.has_hmtx {
+            return f64::from(self.units_per_em / 2);
+        }
+        if self.valid_hmetrics == 0 {
+            return 0.0;
+        }
+        let idx = usize::from(gid).min(self.valid_hmetrics - 1);
+        let p = idx * 4;
+        f64::from(u16::from_be_bytes([
+            self.hmtx_data[p],
+            self.hmtx_data[p + 1],
+        ]))
     }
 
     /// Looks up GID for a Unicode scalar value using the best Unicode `cmap` subtable.
     pub fn glyph_id_for_unicode(&self, ch: char) -> Option<u16> {
         let code = ch as u32;
-        if let Some(ref sub) = self.unicode_cmap
+        let cmaps = self.cmaps();
+        if let Some(ref sub) = cmaps.unicode
             && let Some(gid) = sub.lookup(code)
             && gid != 0
         {
             return Some(gid);
         }
-        if let Some(ref sym) = self.symbol_cmap {
+        if let Some(ref sym) = cmaps.symbol {
             if let Some(gid) = sym.lookup(code)
                 && gid != 0
             {
@@ -624,7 +912,8 @@ impl TrueTypeFont {
 
     /// Looks up GID for a single-byte Macintosh Roman code (platform 1, encoding 0).
     pub fn glyph_id_for_mac_roman(&self, code: u8) -> Option<u16> {
-        self.mac_roman_cmap
+        self.cmaps()
+            .mac_roman
             .as_ref()
             .and_then(|sub| sub.lookup(u32::from(code)))
             .filter(|&g| g != 0)
@@ -632,7 +921,7 @@ impl TrueTypeFont {
 
     /// Looks up GID for a Windows Symbol 8-bit code (platform 3, encoding 0, checking `0xF000|code` & `code`).
     pub fn glyph_id_for_symbol_code(&self, code: u8) -> Option<u16> {
-        let sym = self.symbol_cmap.as_ref()?;
+        let sym = self.cmaps().symbol.as_ref()?;
         let sym_code = 0xF000 | u32::from(code);
         let raw_code = u32::from(code);
         if let Some(gid) = sym.lookup(sym_code).filter(|&g| g != 0) {
@@ -651,7 +940,7 @@ impl TrueTypeFont {
 
     /// Looks up GID by glyph name from the `post` table (or embedded `CFF ` charset).
     pub fn glyph_id_for_name(&self, name: &str) -> Option<u16> {
-        if let Some(&gid) = self.name_to_gid.get(name) {
+        if let Some(&gid) = self.post().name_to_gid.get(name) {
             return Some(gid);
         }
         if let Some(ref cff) = self.cff {
@@ -662,9 +951,10 @@ impl TrueTypeFont {
 
     /// Returns the `post` glyph name for `gid`, if available.
     pub fn glyph_name(&self, gid: u16) -> Option<&str> {
-        self.post_names
+        self.post()
+            .post_names
             .get(usize::from(gid))
-            .map(String::as_str)
+            .map(Cow::as_ref)
             .filter(|s| !s.is_empty())
     }
 
@@ -678,7 +968,7 @@ impl TrueTypeFont {
         }
 
         if let Some(ref cff) = self.cff
-            && self.glyf_range.is_none()
+            && !self.has_glyf
         {
             let mut outline = cff.glyph_outline(gid, budget)?;
             outline.advance_width = self.advance_width(gid);
@@ -692,7 +982,7 @@ impl TrueTypeFont {
             contours: 0,
             components: 0,
             points: 0,
-            visiting: Vec::with_capacity(16),
+            visiting: Vec::new(),
         };
         self.extract_glyf_recursive(gid, Matrix::IDENTITY, 0, &mut tracker, &mut path)?;
 
@@ -705,14 +995,11 @@ impl TrueTypeFont {
     }
 
     fn glyf_slice(&self, gid: u16) -> NovaResult<&[u8]> {
-        let loca_r = self
-            .loca_range
-            .ok_or_else(|| NovaError::Font("missing `loca` table".into()))?;
-        let glyf_r = self
-            .glyf_range
-            .ok_or_else(|| NovaError::Font("missing `glyf` table".into()))?;
-        let loca = &self.data[loca_r.offset..loca_r.offset + loca_r.length];
-        let glyf = &self.data[glyf_r.offset..glyf_r.offset + glyf_r.length];
+        if !self.has_glyf {
+            return Err(NovaError::Font("missing `glyf` table".into()));
+        }
+        let loca = self.loca_data.as_slice();
+        let glyf = self.glyf_data.as_slice();
 
         let g = usize::from(gid);
         let (start, end) = match self.index_to_loc_format {
@@ -968,21 +1255,30 @@ impl TrueTypeFont {
         }
 
         // Emit each contour with exact quadratic -> cubic degree elevation.
+        let is_identity = transform == Matrix::IDENTITY;
+        out.verbs.reserve(num_points + num_contours * 2);
+        let mut pts: Vec<(Point, bool)> = Vec::with_capacity(num_points.min(128));
         let mut contour_start = 0usize;
         for ep in end_pts {
             if ep >= num_points || ep < contour_start {
                 return Err(NovaError::Font("invalid TrueType contour bounds".into()));
             }
-            let count = ep - contour_start + 1;
-            let pts: Vec<(Point, bool)> = (contour_start..=ep)
-                .map(|i| {
+            pts.clear();
+            if is_identity {
+                for i in contour_start..=ep {
+                    pts.push((
+                        Point::new(f64::from(xs[i]), f64::from(ys[i])),
+                        (flags[i] & 0x01) != 0,
+                    ));
+                }
+            } else {
+                for i in contour_start..=ep {
                     let p =
                         transform.transform_point(Point::new(f64::from(xs[i]), f64::from(ys[i])));
-                    let on_curve = (flags[i] & 0x01) != 0;
-                    (p, on_curve)
-                })
-                .collect();
-            emit_tt_contour(&pts[..count], out);
+                    pts.push((p, (flags[i] & 0x01) != 0));
+                }
+            }
+            emit_tt_contour(&pts, out);
             contour_start = ep + 1;
         }
 
@@ -1199,24 +1495,19 @@ fn f2dot14(raw: i16) -> f64 {
 // `cmap` Table Parser (Formats 0, 4, 6, 12)
 // ============================================================================
 
-fn parse_cmap_table(
-    cmap: &[u8],
-) -> NovaResult<(
-    Option<CmapSubtable>,
-    Option<CmapSubtable>,
-    Option<CmapSubtable>,
-)> {
+fn parse_cmap_table(cmap: &[u8]) -> NovaResult<ParsedCmaps> {
     if cmap.len() < 4 {
-        return Ok((None, None, None));
+        return Ok(ParsedCmaps::default());
     }
     let num_tables = usize::from(read_u16(cmap, 2)?);
     if 4 + num_tables * 8 > cmap.len() {
-        return Ok((None, None, None));
+        return Ok(ParsedCmaps::default());
     }
 
-    let mut best_unicode: Option<(u8, CmapSubtable)> = None;
-    let mut symbol_sub: Option<CmapSubtable> = None;
-    let mut mac_roman_sub: Option<CmapSubtable> = None;
+    // Select winning subtable offsets first so we never parse discarded subtables.
+    let mut best_unicode: Option<(u8, usize)> = None;
+    let mut symbol_off: Option<usize> = None;
+    let mut mac_roman_off: Option<usize> = None;
 
     for i in 0..num_tables {
         let rec = 4 + i * 8;
@@ -1226,9 +1517,10 @@ fn parse_cmap_table(
         if offset + 2 > cmap.len() {
             continue;
         }
-        let Some(parsed) = parse_cmap_subtable(cmap, offset)? else {
+        let format = read_u16(cmap, offset)?;
+        if !matches!(format, 0 | 4 | 6 | 12) {
             continue;
-        };
+        }
 
         // Priority ranking for Unicode subtable:
         // 3/10 (Win UCS-4) > 0/4 (Unicode full) > 3/1 (Win BMP) > 0/3 (Unicode BMP) > other 0/*
@@ -1240,21 +1532,40 @@ fn parse_cmap_table(
             (0, _) => Some(1u8),
             _ => None,
         };
-        if let Some(rank) = unicode_rank {
-            let replace = best_unicode.as_ref().is_none_or(|(r, _)| rank > *r);
-            if replace {
-                best_unicode = Some((rank, parsed.clone()));
-            }
+        if let Some(rank) = unicode_rank
+            && best_unicode.is_none_or(|(r, _)| rank > r)
+        {
+            best_unicode = Some((rank, offset));
         }
-        if platform_id == 3 && encoding_id == 0 && symbol_sub.is_none() {
-            symbol_sub = Some(parsed.clone());
+        if platform_id == 3 && encoding_id == 0 && symbol_off.is_none() {
+            symbol_off = Some(offset);
         }
-        if platform_id == 1 && encoding_id == 0 && mac_roman_sub.is_none() {
-            mac_roman_sub = Some(parsed);
+        if platform_id == 1 && encoding_id == 0 && mac_roman_off.is_none() {
+            mac_roman_off = Some(offset);
         }
     }
 
-    Ok((best_unicode.map(|(_, s)| s), symbol_sub, mac_roman_sub))
+    let unicode = match best_unicode {
+        Some((_, off)) => parse_cmap_subtable(cmap, off)?,
+        None => None,
+    };
+    let symbol = match symbol_off {
+        Some(off) if best_unicode.is_some_and(|(_, uoff)| uoff == off) => unicode.clone(),
+        Some(off) => parse_cmap_subtable(cmap, off)?,
+        None => None,
+    };
+    let mac_roman = match mac_roman_off {
+        Some(off) if best_unicode.is_some_and(|(_, uoff)| uoff == off) => unicode.clone(),
+        Some(off) if symbol_off == Some(off) => symbol.clone(),
+        Some(off) => parse_cmap_subtable(cmap, off)?,
+        None => None,
+    };
+
+    Ok(ParsedCmaps {
+        unicode,
+        symbol,
+        mac_roman,
+    })
 }
 
 fn parse_cmap_subtable(cmap: &[u8], offset: usize) -> NovaResult<Option<CmapSubtable>> {
@@ -1376,34 +1687,35 @@ fn parse_cmap_subtable(cmap: &[u8], offset: usize) -> NovaResult<Option<CmapSubt
 // `post` Table Parser (Format 1.0, 2.0, 2.5, 3.0)
 // ============================================================================
 
-fn parse_post_table(post: &[u8], maxp_num_glyphs: u16) -> (Vec<String>, HashMap<String, u16>) {
+fn parse_post_table(post: &[u8], maxp_num_glyphs: u16) -> ParsedPost {
     if post.len() < 32 {
-        return (Vec::new(), HashMap::new());
+        return ParsedPost::default();
     }
     let version = u32::from_be_bytes([post[0], post[1], post[2], post[3]]);
-    let mut names = Vec::new();
-    let mut map = HashMap::new();
+    let mut post_names: Vec<Cow<'static, str>> = Vec::new();
+    let mut name_to_gid: HashMap<Cow<'static, str>, u16> = HashMap::new();
 
     match version {
         0x0001_0000 => {
             let count = usize::from(maxp_num_glyphs).min(MAC_STANDARD_NAMES.len());
-            names.reserve(count);
+            post_names.reserve(count);
+            name_to_gid.reserve(count);
             for (gid, &name) in MAC_STANDARD_NAMES.iter().take(count).enumerate() {
-                names.push(name.to_string());
-                map.entry(name.to_string()).or_insert(gid as u16);
+                post_names.push(Cow::Borrowed(name));
+                name_to_gid.entry(Cow::Borrowed(name)).or_insert(gid as u16);
             }
         }
         0x0002_0000 => {
             if post.len() < 34 {
-                return (names, map);
+                return ParsedPost::default();
             }
             let num_glyphs = usize::from(u16::from_be_bytes([post[32], post[33]]));
             let indices_end = 34 + num_glyphs * 2;
             if indices_end > post.len() {
-                return (names, map);
+                return ParsedPost::default();
             }
-            // Collect Pascal strings after glyphNameIndex array.
-            let mut extra_names: Vec<String> = Vec::new();
+            // Collect borrowed Pascal string slices after glyphNameIndex array (zero-copy).
+            let mut extra_slices: Vec<&[u8]> = Vec::new();
             let mut pos = indices_end;
             while pos < post.len() {
                 let len = usize::from(post[pos]);
@@ -1411,59 +1723,121 @@ fn parse_post_table(post: &[u8], maxp_num_glyphs: u16) -> (Vec<String>, HashMap<
                 if pos + len > post.len() {
                     break;
                 }
-                extra_names.push(String::from_utf8_lossy(&post[pos..pos + len]).into_owned());
+                extra_slices.push(&post[pos..pos + len]);
                 pos += len;
             }
 
-            names.reserve(num_glyphs);
+            post_names.reserve(num_glyphs);
+            name_to_gid.reserve(num_glyphs);
             for gid in 0..num_glyphs {
                 let idx = usize::from(u16::from_be_bytes([
                     post[34 + gid * 2],
                     post[34 + gid * 2 + 1],
                 ]));
-                let name = if idx < MAC_STANDARD_NAMES.len() {
-                    MAC_STANDARD_NAMES[idx].to_string()
-                } else if let Some(custom) = extra_names.get(idx - MAC_STANDARD_NAMES.len()) {
-                    custom.clone()
+                let name: Cow<'static, str> = if idx < MAC_STANDARD_NAMES.len() {
+                    Cow::Borrowed(MAC_STANDARD_NAMES[idx])
+                } else if let Some(&raw) = extra_slices.get(idx - MAC_STANDARD_NAMES.len()) {
+                    Cow::Owned(String::from_utf8_lossy(raw).into_owned())
                 } else {
-                    String::new()
+                    Cow::Borrowed("")
                 };
                 if !name.is_empty()
                     && let Ok(g16) = u16::try_from(gid)
                 {
-                    map.entry(name.clone()).or_insert(g16);
+                    name_to_gid.entry(name.clone()).or_insert(g16);
                 }
-                names.push(name);
+                post_names.push(name);
             }
         }
         0x0002_5000 => {
             if post.len() < 34 {
-                return (names, map);
+                return ParsedPost::default();
             }
             let num_glyphs = usize::from(u16::from_be_bytes([post[32], post[33]]));
             if 34 + num_glyphs > post.len() {
-                return (names, map);
+                return ParsedPost::default();
             }
+            post_names.reserve(num_glyphs);
+            name_to_gid.reserve(num_glyphs);
             for gid in 0..num_glyphs {
                 let delta = post[34 + gid] as i8;
                 let idx = (gid as isize) + isize::from(delta);
-                let name = if idx >= 0 && (idx as usize) < MAC_STANDARD_NAMES.len() {
-                    MAC_STANDARD_NAMES[idx as usize].to_string()
-                } else {
-                    String::new()
-                };
+                let name: Cow<'static, str> =
+                    if idx >= 0 && (idx as usize) < MAC_STANDARD_NAMES.len() {
+                        Cow::Borrowed(MAC_STANDARD_NAMES[idx as usize])
+                    } else {
+                        Cow::Borrowed("")
+                    };
                 if !name.is_empty()
                     && let Ok(g16) = u16::try_from(gid)
                 {
-                    map.entry(name.clone()).or_insert(g16);
+                    name_to_gid.entry(name.clone()).or_insert(g16);
                 }
-                names.push(name);
+                post_names.push(name);
             }
         }
         _ => {}
     }
 
-    (names, map)
+    ParsedPost {
+        post_names,
+        name_to_gid,
+    }
+}
+
+fn read_file_sfnt_name_table_at(
+    file: &mut File,
+    file_len: u64,
+    sfnt_offset: u64,
+    dir_buf: &mut Vec<u8>,
+    name_buf: &mut Vec<u8>,
+) -> Option<FontNames> {
+    if sfnt_offset.checked_add(12)? > file_len {
+        return None;
+    }
+    file.seek(SeekFrom::Start(sfnt_offset)).ok()?;
+    let mut hdr = [0u8; 12];
+    file.read_exact(&mut hdr).ok()?;
+    let sfnt_version = &hdr[0..4];
+    let valid_magic = sfnt_version == [0x00, 0x01, 0x00, 0x00]
+        || sfnt_version == b"true"
+        || sfnt_version == b"typ1"
+        || sfnt_version == b"OTTO";
+    if !valid_magic {
+        return None;
+    }
+    let num_tables = usize::from(u16::from_be_bytes([hdr[4], hdr[5]]));
+    let dir_bytes = num_tables.checked_mul(16)?;
+    if sfnt_offset.checked_add(12)?.checked_add(dir_bytes as u64)? > file_len {
+        return None;
+    }
+    dir_buf.resize(dir_bytes, 0);
+    file.read_exact(dir_buf).ok()?;
+    for i in 0..num_tables {
+        let rec = i * 16;
+        if &dir_buf[rec..rec + 4] == b"name" {
+            let offset = u64::from(u32::from_be_bytes([
+                dir_buf[rec + 8],
+                dir_buf[rec + 9],
+                dir_buf[rec + 10],
+                dir_buf[rec + 11],
+            ]));
+            let length = u32::from_be_bytes([
+                dir_buf[rec + 12],
+                dir_buf[rec + 13],
+                dir_buf[rec + 14],
+                dir_buf[rec + 15],
+            ]) as usize;
+            if offset.checked_add(length as u64)? > file_len || length > 16 * 1024 * 1024 {
+                return None;
+            }
+            file.seek(SeekFrom::Start(offset)).ok()?;
+            name_buf.resize(length, 0);
+            file.read_exact(name_buf).ok()?;
+            return Some(parse_name_table(name_buf));
+        }
+    }
+    None
 }
 
 // ============================================================================

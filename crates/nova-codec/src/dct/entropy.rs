@@ -3,8 +3,12 @@
 use super::{Block, Frame, Reader, Tables};
 use crate::{NovaResult, invalid, limit};
 
+const LOOK: usize = 10;
 pub(super) struct Huffman {
-    count: [u8; 16],
+    // Low byte: code length. Next byte: symbol. Upper half: signed
+    // amplitude when the whole coefficient fits in the lookahead.
+    fast: Box<[u32]>,
+    ranges: [(u32, usize); 16],
     symbols: Vec<u8>,
 }
 
@@ -22,35 +26,115 @@ impl Huffman {
                 return Err(invalid("oversubscribed JPEG Huffman table"));
             }
         }
+        let symbols = s.take(n)?.to_vec();
+        let mut fast = vec![0; 1 << LOOK].into_boxed_slice();
+        let mut base = 0;
+        let mut syms = symbols.iter();
+        for (i, &number) in count[..LOOK].iter().enumerate() {
+            let len = i + 1;
+            let span = 1 << (LOOK - len);
+            for &symbol in syms.by_ref().take(number as usize) {
+                let size = usize::from(symbol & 15);
+                for (tail, entry) in fast[base..base + span].iter_mut().enumerate() {
+                    *entry = len as u32 | u32::from(symbol) << 8;
+                    if size != 0 && len + size <= LOOK {
+                        let value = tail >> (LOOK - len - size);
+                        let signed = if value < 1 << (size - 1) {
+                            value as i32 + 1 - (1 << size)
+                        } else {
+                            value as i32
+                        };
+                        *entry |= (signed as u32) << 16;
+                    }
+                }
+                base += span;
+            }
+        }
+        let mut code = 0u32;
+        let mut offset = 0usize;
+        let ranges = std::array::from_fn(|i| {
+            code = 2 * code + u32::from(count[i]);
+            offset += count[i] as usize;
+            (code << (15 - i), offset)
+        });
         Ok(Self {
-            count,
-            symbols: s.take(n)?.to_vec(),
+            ranges,
+            symbols,
+            fast,
         })
     }
 }
 
 struct Bits<'a, 'b> {
     reader: &'a mut Reader<'b>,
-    byte: u8,
+    buffer: u64,
     left: u8,
 }
-impl Bits<'_, '_> {
+impl<'b> Bits<'_, 'b> {
+    // Bits are left justified. Never speculate past an unstuffed FF.
+    #[inline]
+    fn refill(&mut self) {
+        let bytes = self.reader.0;
+        if let Some((word, tail)) = bytes.split_first_chunk::<4>() {
+            let word = u32::from_be_bytes(*word);
+            let inv = !word;
+            if inv.wrapping_sub(0x01010101) & !inv & 0x80808080 == 0 {
+                self.buffer |= u64::from(word) << (32 - self.left);
+                self.left += 32;
+                self.reader.0 = tail;
+                return;
+            }
+        }
+        while self.left < 16 {
+            let Some((&byte, tail)) = self.reader.0.split_first() else {
+                break;
+            };
+            self.reader.0 = if byte == 255 {
+                let Some(rest) = tail.strip_prefix(&[0]) else {
+                    break;
+                };
+                rest
+            } else {
+                tail
+            };
+            self.buffer |= u64::from(byte) << (56 - self.left);
+            self.left += 8;
+        }
+    }
+    // Return prefetched whole bytes (possibly stuffed) at a scan boundary.
+    fn finish(&mut self, input: &'b [u8]) {
+        let mut pos = input.len() - self.reader.0.len();
+        for _ in 0..self.left / 8 {
+            pos -= 1;
+            if pos > 0 && input[pos] == 0 && input[pos - 1] == 255 {
+                pos -= 1;
+            }
+        }
+        self.left = 0;
+        self.buffer = 0;
+        self.reader.0 = &input[pos..];
+    }
+    #[inline]
+    fn drop_bits(&mut self, n: u8) {
+        self.left -= n;
+        self.buffer <<= n;
+    }
     fn bit(&mut self) -> NovaResult<i32> {
-        if self.left == 0 {
-            self.byte = self.reader.byte()?;
-            if self.byte == 0xff && self.reader.byte()? != 0 {
+        self.take(1)
+    }
+    #[inline]
+    fn take(&mut self, n: u8) -> NovaResult<i32> {
+        if n == 0 {
+            return Ok(0);
+        }
+        if self.left < n {
+            self.refill();
+            if self.left < n {
                 return Err(invalid("early JPEG marker"));
             }
-            self.left = 8;
         }
-        self.left -= 1;
-        Ok(i32::from((self.byte >> self.left) & 1))
-    }
-    fn take(&mut self, n: u8) -> NovaResult<i32> {
-        let mut value = 0;
-        for _ in 0..n {
-            value = (value << 1) | self.bit()?;
-        }
+        let value = (self.buffer >> (64 - n)) as i32;
+        self.drop_bits(n);
         Ok(value)
     }
     fn signed(&mut self, n: u8) -> NovaResult<i32> {
@@ -64,16 +148,39 @@ impl Bits<'_, '_> {
             value
         })
     }
+    #[inline]
+    fn lookup(&mut self, table: &Huffman) -> u32 {
+        if self.left < LOOK as u8 {
+            self.refill();
+        }
+        table.fast[(self.buffer >> (64 - LOOK)) as usize]
+    }
+    #[inline]
     fn symbol(&mut self, table: Option<&Huffman>) -> NovaResult<u8> {
         let table = table.ok_or_else(|| invalid("missing JPEG Huffman table"))?;
-        let (mut offset, mut code) = (0, 0);
-        for n in table.count {
-            code = 2 * code + self.bit()? as usize;
-            if code < n as usize {
-                return Ok(table.symbols[offset + code]);
+        let entry = self.lookup(table);
+        let len = entry as u8;
+        if len != 0 && len <= self.left {
+            self.drop_bits(len);
+            return Ok((entry >> 8) as u8);
+        }
+        self.long_symbol(table)
+    }
+    #[cold]
+    fn long_symbol(&mut self, table: &Huffman) -> NovaResult<u8> {
+        if self.left < 16 {
+            self.refill();
+        }
+        let prefix = (self.buffer >> 48) as u32;
+        // A missing LUT entry means no shorter code matched. A partial
+        // prefix at a marker can only succeed if it is already complete.
+        for i in LOOK..16 {
+            let (limit, end) = table.ranges[i];
+            if prefix < limit && self.left > i as u8 {
+                let distance = (limit >> (15 - i)) - (prefix >> (15 - i));
+                self.drop_bits(i as u8 + 1);
+                return Ok(table.symbols[end - distance as usize]);
             }
-            code -= n as usize;
-            offset += n as usize;
         }
         Err(invalid("invalid JPEG Huffman code"))
     }
@@ -85,7 +192,6 @@ struct Band {
     high: u8,
     low: u8,
     precision: u8,
-    progressive: bool,
 }
 struct Channel<'a> {
     index: usize,
@@ -152,7 +258,6 @@ impl Frame {
             high,
             low,
             precision: self.precision,
-            progressive: self.progressive,
         };
         for c in &channels {
             let p = &mut self.planes[c.index];
@@ -184,16 +289,17 @@ impl Frame {
                 (self.height * p.v).div_ceil(8 * self.max_v),
             )
         };
+        let input = r.0;
         let mut bits = Bits {
             reader: r,
-            byte: 0,
+            buffer: 0,
             left: 0,
         };
         let mut eob = 0;
         let mut rst = 0;
         for mcu in 0..nx * ny {
             if tables.restart != 0 && mcu != 0 && mcu % tables.restart == 0 {
-                bits.left = 0;
+                bits.finish(input);
                 if bits.reader.marker()? != 0xd0 + rst || eob != 0 {
                     return Err(invalid("bad JPEG restart interval"));
                 }
@@ -218,10 +324,23 @@ impl Frame {
                         if i >= p.blocks.len() {
                             p.blocks.resize(i + 1, [0; 64]);
                         }
-                        band.block(&mut bits, c, &mut eob, &mut p.blocks[i])?;
+                        if self.progressive {
+                            band.block(&mut bits, c, &mut eob, &mut p.blocks[i])?;
+                        } else {
+                            band.sequential(&mut bits, c, &mut p.blocks[i])?;
+                        }
                     }
                 }
             }
+        }
+        bits.finish(input);
+        // Some encoders emit RST after every full interval, even
+        // the last. Consume only the expected sequence number.
+        if tables.restart != 0
+            && (nx * ny).is_multiple_of(tables.restart)
+            && bits.reader.0.starts_with(&[0xff, 0xd0 + rst])
+        {
+            bits.reader.take(2)?;
         }
         if eob != 0 {
             return Err(invalid("JPEG EOB run exceeds scan"));
@@ -235,6 +354,64 @@ fn coefficient(value: i32, low: u8) -> NovaResult<i16> {
 }
 
 impl Band {
+    #[inline]
+    fn sequential(
+        &self,
+        bits: &mut Bits<'_, '_>,
+        c: &mut Channel<'_>,
+        block: &mut Block,
+    ) -> NovaResult<()> {
+        let n = bits.symbol(c.dc)?;
+        if n > self.precision + 3 {
+            return Err(invalid("bad JPEG DC category"));
+        }
+        c.predictor += bits.signed(n)?;
+        block[0] = coefficient(c.predictor, 0)?;
+        let table = c.ac.ok_or_else(|| invalid("missing JPEG Huffman table"))?;
+        let mut k = 1;
+        while k < 64 {
+            let entry = bits.lookup(table);
+            let len = entry as u8;
+            // Short AC code plus amplitude in a single buffer shift.
+            let used = len + ((entry >> 8) as u8 & 15);
+            if entry >> 16 != 0 && used <= bits.left {
+                bits.drop_bits(used);
+                k += ((entry >> 12) & 15) as usize;
+                if k >= 64 {
+                    return Err(invalid("JPEG AC run exceeds band"));
+                }
+                block[k] = (entry >> 16) as i16;
+                k += 1;
+                continue;
+            }
+            let symbol = if len != 0 && len <= bits.left {
+                bits.drop_bits(len);
+                (entry >> 8) as u8
+            } else {
+                bits.long_symbol(table)?
+            };
+            if symbol == 0 {
+                break;
+            }
+            let size = symbol & 15;
+            k += usize::from(symbol >> 4);
+            if k >= 64 {
+                return Err(invalid("JPEG AC run exceeds band"));
+            }
+            if size == 0 {
+                if symbol != 0xf0 {
+                    return Err(invalid("bad sequential JPEG EOB"));
+                }
+            } else if size > self.precision + 2 {
+                return Err(invalid("bad JPEG AC category"));
+            } else {
+                block[k] = bits.signed(size)? as i16;
+            }
+            k += 1;
+        }
+        Ok(())
+    }
+
     fn block(
         &self,
         bits: &mut Bits<'_, '_>,
@@ -263,9 +440,6 @@ impl Band {
             let symbol = bits.symbol(c.ac)?;
             let (run, size) = (symbol >> 4, symbol & 15);
             if size == 0 && run != 15 {
-                if !self.progressive && run != 0 {
-                    return Err(invalid("bad sequential JPEG EOB"));
-                }
                 *eob = (1 << run) + bits.take(run)?;
                 break;
             }

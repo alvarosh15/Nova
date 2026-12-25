@@ -15,6 +15,7 @@ use nova_core::path::{FillRule, Path};
 use nova_core::{Budget, Matrix, NovaError, NovaResult, Point, Rect};
 use nova_ps::{PdfFunction, PostScriptFunction, PsInstr, PsOp};
 
+use crate::gradient::Ramps;
 use crate::pool::par_jobs;
 use crate::raster::{Canvas, CoverageMask, IRect, Winding, rasterize_mask, threads_for};
 use crate::work::WorkMeter;
@@ -26,6 +27,7 @@ pub struct Shading {
     pub background: Option<Vec<f64>>,
     pub bbox: Option<Rect>,
     pub kind: ShadingKind,
+    pub(crate) ramps: Ramps,
 }
 
 #[derive(Debug, Clone)]
@@ -82,7 +84,7 @@ pub enum ShadingKind {
 }
 
 /// Work units of evaluating some functions once, an upper bound.
-fn evaluation_cost(functions: &[Arc<PdfFunction>]) -> u64 {
+pub(crate) fn evaluation_cost(functions: &[Arc<PdfFunction>]) -> u64 {
     /// Operations of a compiled program that take the time of one unit. They work on eight pixels
     /// at once and, unlike most other work, always on every core.
     const COMPILED_SPEED: u64 = 32;
@@ -140,7 +142,7 @@ fn evaluation_cost(functions: &[Arc<PdfFunction>]) -> u64 {
 
 /// Evaluates PDF shading function(s) (single multi-output or array of 1-output functions)
 /// and converts the resulting color components to sRGB `[0, 1]^3`.
-fn eval_shading_color(
+pub(crate) fn eval_shading_color(
     color_space: &ColorSpace,
     functions: &[Arc<PdfFunction>],
     inputs: &[f64],
@@ -422,7 +424,7 @@ fn paint_shading(
 /// ISO 32000-1 §8.7.4.5.4 radial quadratic solver: picks the largest valid `s` with `r(s) >= 0`.
 ///
 /// `scale` is the magnitude of the terms that make up `a`.
-fn solve_radial_s(
+pub(crate) fn solve_radial_s(
     [a, b, c]: [f64; 3],
     scale: f64,
     r0: f64,
@@ -1364,6 +1366,7 @@ mod tests {
                 matrix: Matrix::new(0.9, 0.2, -0.1, 1.1, 1.5, -2.0),
                 functions,
             },
+            ramps: Ramps::default(),
         }
     }
 

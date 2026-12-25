@@ -3,9 +3,11 @@
 //! Every font other than Type 3 ends up as an [`OutlineFont`], which draws with the embedded font
 //! program or, without a usable one, with the substitution glyphs of `nova-font`.
 
+use crate::dots::{Placed, PlacedGlyphs, bounds_on, is_small};
 use crate::interpreter::is_fatal;
 use crate::raster::{IRect, Winding, orient_polygons, rasterize_mask};
 use crate::resources::{ResourceLoader, Resources, WeightedCache};
+use crate::stamp::{self, Stamp};
 use nova_core::path::{FillRule, Path};
 use nova_core::{Budget, Matrix, NovaError, NovaResult, Point, Rect};
 use nova_font::{
@@ -13,10 +15,10 @@ use nova_font::{
     fallback_advance_width, fallback_glyph_outline, glyph_name_to_char, resolve_system_font,
 };
 use nova_parse::{ObjRef, PdfDict, PdfObj};
-use std::cell::{OnceCell, Ref, RefCell};
+use std::cell::{Ref, RefCell, RefMut};
 use std::collections::{BTreeMap, HashMap};
 use std::rc::Rc;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 /// Bytes of decoded glyph procedures that each Type 3 font keeps.
 const PROCEDURE_CACHE_BYTES: usize = 64 << 20;
@@ -236,18 +238,26 @@ impl Type3Font {
 pub(crate) struct Outline {
     pub(crate) path: Path,
     pub(crate) bounds: Rect,
-    area: OnceCell<f64>,
+    area: OnceLock<f64>,
+    is_simple: OnceLock<bool>,
 }
 
 impl Outline {
     /// `None` for paths without area.
-    fn new(path: Path) -> Option<Self> {
+    pub(crate) fn new(path: Path) -> Option<Self> {
         let bounds = path.bounds()?;
         Some(Self {
             path,
             bounds,
-            area: OnceCell::new(),
+            area: OnceLock::new(),
+            is_simple: OnceLock::new(),
         })
+    }
+
+    /// Whether it does not overlap itself.
+    pub(crate) fn is_simple(&self, budget: &Budget) -> bool {
+        let find_out = || stamp::is_simple(&self.path, self.bounds, budget);
+        *self.is_simple.get_or_init(find_out)
     }
 
     /// Area of the filled shape.
@@ -285,6 +295,8 @@ pub(crate) struct OutlineFont {
     substituted: bool,
     codes: Codes,
     outlines: RefCell<KnownOutlines>,
+    /// For the last sizes and orientations. The most recent one is the last.
+    placed: RefCell<Vec<PlacedGlyphs>>,
     /// Why the embedded font program is not used.
     pub(crate) note: Option<String>,
 }
@@ -293,22 +305,22 @@ pub(crate) struct OutlineFont {
 #[derive(Default)]
 pub(crate) struct KnownOutlines {
     /// The first ones, by their number: many fonts have no more.
-    first: Vec<Option<Option<Rc<Outline>>>>,
-    others: HashMap<u32, Option<Rc<Outline>>>,
+    first: Vec<Option<Option<Arc<Outline>>>>,
+    others: HashMap<u32, Option<Arc<Outline>>>,
     count: usize,
 }
 
 impl KnownOutlines {
     const FIRST: usize = 256;
 
-    pub(crate) fn get(&self, glyph: Glyph) -> Option<&Option<Rc<Outline>>> {
+    pub(crate) fn get(&self, glyph: Glyph) -> Option<&Option<Arc<Outline>>> {
         match self.first.get(glyph.id as usize) {
             Some(known) => known.as_ref(),
             None => self.others.get(&glyph.id),
         }
     }
 
-    fn insert(&mut self, glyph: Glyph, outline: Option<Rc<Outline>>) {
+    fn insert(&mut self, glyph: Glyph, outline: Option<Arc<Outline>>) {
         self.count += 1;
         let id = glyph.id as usize;
         if id >= Self::FIRST {
@@ -319,6 +331,49 @@ impl KnownOutlines {
             self.first.resize(Self::FIRST, None);
         }
         self.first[id] = Some(outline);
+    }
+}
+
+/// Outlines of a font with some size and orientation.
+pub(crate) struct PlacedOutlines<'a> {
+    outlines: Ref<'a, KnownOutlines>,
+    placed: RefMut<'a, PlacedGlyphs>,
+    matrix: Matrix,
+}
+
+/// Sizes and orientations of the glyphs of a font that are remembered.
+const PLACED_SETS: usize = 4;
+
+impl PlacedOutlines<'_> {
+    /// `None` if the outline is not known yet, and `Some(None)` if the glyph has no area.
+    #[inline]
+    pub(crate) fn get(
+        &mut self,
+        glyph: Glyph,
+        budget: &Budget,
+    ) -> NovaResult<Option<Option<&Placed>>> {
+        if self.placed.get(glyph.id).is_none() {
+            let Some(outline) = self.outlines.get(glyph) else {
+                return Ok(None);
+            };
+            let place = |outline: &Arc<Outline>| {
+                let m = self.matrix;
+                let bounds = bounds_on(m, outline.bounds);
+                let area = match is_small(bounds) {
+                    true => Some(outline.area(budget)? * (m.a * m.d - m.b * m.c).abs()),
+                    false => None,
+                };
+                Ok::<_, NovaError>(Placed {
+                    outline: Arc::clone(outline),
+                    bounds,
+                    area,
+                    stamp: Stamp::new(outline, m, bounds).map(Arc::new),
+                })
+            };
+            let placed = outline.as_ref().map(place).transpose()?;
+            self.placed.insert(glyph.id, placed);
+        }
+        Ok(self.placed.get(glyph.id))
     }
 }
 
@@ -339,6 +394,10 @@ struct SimpleChar {
 
 struct CompositeCodes {
     cmap: CMap,
+    /// See [`first_latin_cid`].
+    latin: Option<u32>,
+    /// The CIDs are those of one of the Adobe collections of Chinese, Japanese or Korean.
+    is_cjk: bool,
     to_unicode: Option<CMap>,
     widths: CidTable<1>,
     default_width: f64,
@@ -466,6 +525,7 @@ impl OutlineFont {
             substituted,
             codes: Codes::Simple(chars),
             outlines: RefCell::default(),
+            placed: RefCell::default(),
             note,
         })
     }
@@ -518,6 +578,15 @@ impl OutlineFont {
                 }
             }
         };
+        let latin = match loader.doc.resolve(&encoding)?.as_name() {
+            Some(name) => first_latin_cid(name),
+            None => None,
+        };
+        let system = loader.doc.dict_get(descendant, "CIDSystemInfo")?;
+        let ordering = system.as_dict().and_then(|d| d.get("Ordering"));
+        let ordering = ordering.map(|o| loader.doc.resolve(o)).transpose()?;
+        let is_cjk = matches!(&ordering, Some(PdfObj::String(name))
+            if matches!(&name[..], b"GB1" | b"CNS1" | b"Japan1" | b"Korea1"));
         let to_unicode = dict.get("ToUnicode");
         let to_unicode = to_unicode.and_then(|t| read_cmap(loader, t, 0).ok());
         let cid_to_gid = match loader.doc.dict_get(descendant, "CIDToGIDMap")? {
@@ -531,6 +600,8 @@ impl OutlineFont {
             substituted,
             codes: Codes::Composite(Box::new(CompositeCodes {
                 cmap,
+                latin,
+                is_cjk,
                 to_unicode,
                 widths: CidTable::read(loader, descendant, "W")?,
                 default_width: loader.number(descendant, "DW").unwrap_or(1000.0),
@@ -539,6 +610,7 @@ impl OutlineFont {
                 cid_to_gid,
             })),
             outlines: RefCell::default(),
+            placed: RefCell::default(),
             note,
         })
     }
@@ -547,13 +619,35 @@ impl OutlineFont {
         matches!(&self.codes, Codes::Composite(c) if c.cmap.is_vertical())
     }
 
-    /// `None` for glyphs without marks.
-    /// Outlines that have been asked for before.
-    pub(crate) fn known_outlines(&self) -> Ref<'_, KnownOutlines> {
-        self.outlines.borrow()
+    /// Outlines that have been asked for before, transformed by `m`.
+    pub(crate) fn placed_outlines(&self, m: Matrix) -> PlacedOutlines<'_> {
+        let placed = RefMut::map(self.placed.borrow_mut(), |sets| {
+            match sets.iter().position(|set| set.is_for(m)) {
+                Some(at) => sets[at..].rotate_left(1),
+                None if sets.len() < PLACED_SETS => sets.push(PlacedGlyphs::default()),
+                None => sets.rotate_left(1),
+            }
+            let last = sets.len() - 1;
+            sets[last].start(m);
+            &mut sets[last]
+        });
+        PlacedOutlines {
+            outlines: self.outlines.borrow(),
+            placed,
+            matrix: Matrix {
+                e: 0.0,
+                f: 0.0,
+                ..m
+            },
+        }
     }
 
-    pub(crate) fn outline(&self, glyph: Glyph, budget: &Budget) -> NovaResult<Option<Rc<Outline>>> {
+    /// `None` for glyphs without marks.
+    pub(crate) fn outline(
+        &self,
+        glyph: Glyph,
+        budget: &Budget,
+    ) -> NovaResult<Option<Arc<Outline>>> {
         if let Some(known) = self.outlines.borrow().get(glyph) {
             return Ok(known.clone());
         }
@@ -566,7 +660,7 @@ impl OutlineFont {
         built
     }
 
-    fn build_outline(&self, glyph: Glyph, budget: &Budget) -> NovaResult<Option<Rc<Outline>>> {
+    fn build_outline(&self, glyph: Glyph, budget: &Budget) -> NovaResult<Option<Arc<Outline>>> {
         // Substitution glyphs are condensed or expanded to the width of the original, if known.
         let (gid, unicode, width) = match &self.codes {
             Codes::Simple(chars) => {
@@ -614,7 +708,7 @@ impl OutlineFont {
                     .transform(outline.effective_matrix().concat(scale))
             }
         };
-        Ok(Outline::new(path).map(Rc::new))
+        Ok(Outline::new(path).map(Arc::new))
     }
 }
 
@@ -740,7 +834,10 @@ impl CompositeCodes {
             let cid = self.cmap.lookup_cid(code, length).unwrap_or(0);
             let width = self.width(cid);
             let (advance, origin) = if self.cmap.is_vertical() {
-                let [advance, x, y] = self.vertical.get(cid).unwrap_or([
+                let metrics = self
+                    .in_collection(cid)
+                    .and_then(|cid| self.vertical.get(cid));
+                let [advance, x, y] = metrics.unwrap_or([
                     self.default_vertical[1],
                     width * 500.0,
                     self.default_vertical[0],
@@ -759,11 +856,22 @@ impl CompositeCodes {
         }
     }
 
+    /// CID in the character collection of the font for one that `cmap` gives, if it is known.
+    fn in_collection(&self, cid: u32) -> Option<u32> {
+        let Some(latin) = self.latin else {
+            return Some(cid);
+        };
+        // Here `cid` is a Unicode value.
+        (0x20..=0x7E).contains(&cid).then(|| cid - 0x20 + latin)
+    }
+
     fn width(&self, cid: u32) -> f64 {
-        self.widths.get(cid).map_or(self.default_width, |[w]| w) / 1000.0
+        let given = self.in_collection(cid).and_then(|cid| self.widths.get(cid));
+        given.map_or(self.default_width, |[w]| w) / 1000.0
     }
 
     fn glyph_id(&self, program: &EmbeddedFont, cid: u32) -> Option<u16> {
+        let cid = self.in_collection(cid).unwrap_or(cid);
         if let Some(map) = &self.cid_to_gid {
             let at = cid as usize * 2;
             return Some(u16::from_be_bytes([*map.get(at)?, *map.get(at + 1)?]));
@@ -773,9 +881,31 @@ impl CompositeCodes {
 
     fn unicode(&self, glyph: Glyph) -> Option<char> {
         let (code, length) = glyph.code;
-        let text = self.to_unicode.as_ref()?.lookup_unicode(code, length)?;
-        text.chars().next()
+        let text = self.to_unicode.as_ref();
+        let text = text.and_then(|t| t.lookup_unicode(code, length));
+        let given = text.and_then(|t| t.chars().next());
+        given.or_else(|| match self.latin {
+            Some(_) => char::from_u32(glyph.id),
+            // ASCII, in the same order in the four collections.
+            None if self.is_cjk && (1..=95).contains(&glyph.id) => char::from_u32(glyph.id + 0x1F),
+            None => None,
+        })
     }
+}
+
+/// CID of the space in the character collections of the predefined CMaps whose codes are Unicode
+/// (Table 118). `None` for any other CMap.
+///
+/// `nova-font` gives the Unicode value as the CID of these CMaps. In Adobe-GB1, Adobe-CNS1,
+/// Adobe-Japan1 and Adobe-Korea1 the proportional characters of ASCII are the CIDs from 1 to 95, in
+/// the same order. The half-width ones that `UniJIS-UCS2-HW` prefers start at 231.
+fn first_latin_cid(cmap: &[u8]) -> Option<u32> {
+    let families = [&b"UniGB-"[..], b"UniCNS-", b"UniJIS", b"UniKS-"];
+    let is_unicode = families.iter().any(|family| cmap.starts_with(family));
+    is_unicode.then(|| match cmap.starts_with(b"UniJIS-UCS2-HW-") {
+        true => 231,
+        false => 1,
+    })
 }
 
 /// Metrics by ranges of CIDs: arrays `/W` and `/W2` (§9.7.4.3).

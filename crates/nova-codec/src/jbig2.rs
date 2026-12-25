@@ -120,8 +120,9 @@ struct Page {
     flags: u8,
     dynamic: bool,
     stripe: usize,
-    #[allow(dead_code)]
-    stripe_size: usize,
+    striped: bool,
+    region_end: usize,
+    region_floor: usize,
     ended: bool,
 }
 
@@ -151,7 +152,9 @@ impl Page {
             flags,
             dynamic,
             stripe: 0,
-            stripe_size: (stripe & 0x7fff) as usize,
+            striped: stripe & 0x8000 != 0,
+            region_end: 0,
+            region_floor: 0,
             ended: false,
         })
     }
@@ -178,6 +181,16 @@ impl Page {
             return Err(invalid("invalid JBIG2 stripe boundary"));
         }
         self.extend(end, limits)?;
+        // Some fixed-height striped streams give the first row of the
+        // next stripe instead of the last row of the previous stripe.
+        // Permit that boundary only if still blank. The EOS markers
+        // themselves must continue to advance monotonically.
+        self.region_floor =
+            if self.striped && !self.dynamic && end > self.stripe + 1 && self.region_end < end {
+                end - 1
+            } else {
+                end
+            };
         self.stripe = end;
         Ok(())
     }
@@ -201,10 +214,11 @@ impl Page {
         }
         let immediate = seg.kind & 2 != 0;
         if immediate {
-            if y < self.stripe as i64 && self.stripe != 0 {
+            if self.region_floor != 0 && y < self.region_floor as i64 {
                 return Err(invalid("JBIG2 stripe revisited"));
             }
             let end = (y + h as i64).max(0) as usize;
+            self.region_end = self.region_end.max(end);
             self.extend(end, limits)?;
         }
         let image = match seg.kind {

@@ -12,6 +12,7 @@ use crate::GlyphOutline;
 use crate::encoding::StandardEncodingKind;
 use nova_core::path::Path;
 use nova_core::{Budget, Matrix, NovaError, NovaResult};
+use std::borrow::Cow;
 use std::collections::HashMap;
 
 const MAX_CFF_SUBR_DEPTH: usize = 10;
@@ -117,7 +118,7 @@ pub struct CffFont {
     /// For non-CID fonts: GID -> SID. For CID fonts: GID -> CID.
     charset: Vec<u16>,
     /// Reverse lookup for non-CID fonts: glyph name -> GID.
-    name_to_gid: HashMap<String, u16>,
+    name_to_gid: HashMap<Cow<'static, str>, u16>,
     /// Reverse lookup for CID fonts: CID -> GID.
     cid_to_gid: HashMap<u16, u16>,
     /// Built-in CFF Encoding (for non-CID fonts): 8-bit char code -> GID.
@@ -127,18 +128,24 @@ pub struct CffFont {
 impl CffFont {
     /// Parses a standalone CFF / Type 1C stream or an OpenType `CFF ` table payload.
     pub fn parse(data: &[u8]) -> NovaResult<Self> {
-        if data.len() < 4 {
+        Self::parse_owned(data.to_vec())
+    }
+
+    /// Parses an owned CFF byte buffer without an extra copy.
+    pub(crate) fn parse_owned(data: Vec<u8>) -> NovaResult<Self> {
+        let slice = data.as_slice();
+        if slice.len() < 4 {
             return Err(NovaError::Font("CFF data too short for header".into()));
         }
-        let major = data[0];
-        let hdr_size = usize::from(data[2]);
-        let off_size = data[3];
+        let major = slice[0];
+        let hdr_size = usize::from(slice[2]);
+        let off_size = slice[3];
         if major != 1 {
             return Err(NovaError::Font(format!(
                 "unsupported CFF major version {major}"
             )));
         }
-        if hdr_size < 4 || hdr_size > data.len() {
+        if hdr_size < 4 || hdr_size > slice.len() {
             return Err(NovaError::Font("invalid CFF header size".into()));
         }
         if !(1..=4).contains(&off_size) {
@@ -146,33 +153,33 @@ impl CffFont {
         }
 
         // 1. Name INDEX
-        let (name_index, pos) = parse_index(data, hdr_size)?;
+        let (name_index, pos) = parse_index(slice, hdr_size)?;
         if name_index.len() == 0 {
             return Err(NovaError::Font("empty CFF Name INDEX".into()));
         }
         let font_name = name_index
-            .get(data, 0)
+            .get(slice, 0)
             .map(|b| String::from_utf8_lossy(b).into_owned())
             .unwrap_or_default();
 
         // 2. Top DICT INDEX
-        let (top_dict_index, pos) = parse_index(data, pos)?;
+        let (top_dict_index, pos) = parse_index(slice, pos)?;
         let top_dict_bytes = top_dict_index
-            .get(data, 0)
+            .get(slice, 0)
             .ok_or_else(|| NovaError::Font("empty CFF Top DICT INDEX".into()))?;
 
         // 3. String INDEX
-        let (strings, pos) = parse_index(data, pos)?;
+        let (strings, pos) = parse_index(slice, pos)?;
 
         // 4. Global Subr INDEX
-        let (global_subrs, _) = parse_index(data, pos)?;
+        let (global_subrs, _) = parse_index(slice, pos)?;
 
         // Parse Top DICT
         let top = parse_top_dict(top_dict_bytes)?;
         let charstrings_offset = top
             .charstrings_offset
             .ok_or_else(|| NovaError::Font("CFF Top DICT missing CharStrings offset".into()))?;
-        let (charstrings, _) = parse_index(data, charstrings_offset)?;
+        let (charstrings, _) = parse_index(slice, charstrings_offset)?;
         let num_glyphs = charstrings.len();
         if num_glyphs == 0 {
             return Err(NovaError::Font("CFF CharStrings INDEX is empty".into()));
@@ -180,7 +187,7 @@ impl CffFont {
 
         // Parse Private DICT (non-CID or top-level fallback)
         let private = if let Some((size, offset)) = top.private {
-            parse_private_dict(data, offset, size)?
+            parse_private_dict(slice, offset, size)?
         } else {
             PrivateDictData::default()
         };
@@ -190,13 +197,13 @@ impl CffFont {
         let mut fd_select = None;
         if top.is_cid {
             if let Some(fd_arr_off) = top.fd_array_offset {
-                let (fd_idx, _) = parse_index(data, fd_arr_off)?;
+                let (fd_idx, _) = parse_index(slice, fd_arr_off)?;
                 fd_array.reserve(fd_idx.len());
                 for i in 0..fd_idx.len() {
-                    let fd_bytes = fd_idx.get(data, i).unwrap_or(&[]);
+                    let fd_bytes = fd_idx.get(slice, i).unwrap_or(&[]);
                     let fd_top = parse_top_dict(fd_bytes)?;
                     let fd_priv = if let Some((size, offset)) = fd_top.private {
-                        parse_private_dict(data, offset, size)?
+                        parse_private_dict(slice, offset, size)?
                     } else {
                         PrivateDictData::default()
                     };
@@ -207,28 +214,36 @@ impl CffFont {
                 }
             }
             if let Some(fd_sel_off) = top.fd_select_offset {
-                fd_select = Some(parse_fd_select(data, fd_sel_off, num_glyphs)?);
+                fd_select = Some(parse_fd_select(slice, fd_sel_off, num_glyphs)?);
             }
         }
 
         // Parse Charset
-        let charset = parse_charset(data, top.charset_offset, num_glyphs, top.is_cid)?;
+        let charset = parse_charset(slice, top.charset_offset, num_glyphs, top.is_cid)?;
 
         // Build reverse lookups
-        let mut name_to_gid = HashMap::new();
+        let mut name_to_gid: HashMap<Cow<'static, str>, u16> = HashMap::new();
         let mut cid_to_gid = HashMap::new();
         if top.is_cid {
-            for (gid, &cid) in charset.iter().enumerate() {
-                if let Ok(g16) = u16::try_from(gid) {
-                    cid_to_gid.entry(cid).or_insert(g16);
+            let is_identity = charset
+                .iter()
+                .enumerate()
+                .all(|(gid, &cid)| usize::from(cid) == gid);
+            if !is_identity {
+                cid_to_gid.reserve(charset.len());
+                for (gid, &cid) in charset.iter().enumerate() {
+                    if let Ok(g16) = u16::try_from(gid) {
+                        cid_to_gid.entry(cid).or_insert(g16);
+                    }
                 }
             }
         } else {
+            name_to_gid.reserve(charset.len());
             for (gid, &sid) in charset.iter().enumerate() {
                 if let (Ok(g16), Some(name)) =
-                    (u16::try_from(gid), sid_to_string(data, &strings, sid))
+                    (u16::try_from(gid), sid_to_cow_static(slice, &strings, sid))
                 {
-                    name_to_gid.entry(name.into_owned()).or_insert(g16);
+                    name_to_gid.entry(name).or_insert(g16);
                 }
             }
         }
@@ -236,7 +251,7 @@ impl CffFont {
         // Parse Encoding (for non-CID fonts)
         let encoding = if !top.is_cid {
             parse_encoding(
-                data,
+                slice,
                 top.encoding_offset,
                 num_glyphs,
                 &name_to_gid,
@@ -247,7 +262,7 @@ impl CffFont {
         };
 
         Ok(Self {
-            data: data.to_vec(),
+            data,
             font_name,
             font_matrix: top
                 .font_matrix
@@ -315,10 +330,13 @@ impl CffFont {
     /// Extracts the cubic Bézier outline and advance width for `gid`.
     pub fn glyph_outline(&self, gid: u16, budget: &Budget) -> NovaResult<GlyphOutline> {
         let mut path = Path::new();
+        let mut visited_seac = [0u16; MAX_CFF_SEAC_DEPTH + 1];
+        visited_seac[0] = gid;
         let mut state = Type2State {
             font: self,
             path: &mut path,
-            stack: Vec::with_capacity(48),
+            stack: [0.0; MAX_CFF_STACK],
+            stack_len: 0,
             transient: [0.0; 32],
             cur_x: 0.0,
             cur_y: 0.0,
@@ -332,7 +350,8 @@ impl CffFont {
             seac_depth: 0,
             offset_x: 0.0,
             offset_y: 0.0,
-            visited_seac: vec![gid],
+            visited_seac,
+            visited_seac_len: 1,
             rng_state: 0x1234_5678,
         };
 
@@ -840,7 +859,7 @@ fn parse_encoding(
     data: &[u8],
     offset: usize,
     num_glyphs: usize,
-    name_to_gid: &HashMap<String, u16>,
+    name_to_gid: &HashMap<Cow<'static, str>, u16>,
     strings: &CffIndex,
 ) -> NovaResult<Box<[u16; 256]>> {
     let mut enc = Box::new([0u16; 256]);
@@ -1002,18 +1021,25 @@ fn parse_fd_select(data: &[u8], offset: usize, num_glyphs: usize) -> NovaResult<
     }
 }
 
-fn sid_to_string<'a>(
-    data: &'a [u8],
-    strings: &CffIndex,
-    sid: u16,
-) -> Option<std::borrow::Cow<'a, str>> {
+fn sid_to_string<'a>(data: &'a [u8], strings: &CffIndex, sid: u16) -> Option<Cow<'a, str>> {
     let idx = usize::from(sid);
     if idx < CFF_STANDARD_STRINGS.len() {
-        Some(std::borrow::Cow::Borrowed(CFF_STANDARD_STRINGS[idx]))
+        Some(Cow::Borrowed(CFF_STANDARD_STRINGS[idx]))
     } else {
         strings
             .get(data, idx - CFF_STANDARD_STRINGS.len())
             .map(String::from_utf8_lossy)
+    }
+}
+
+fn sid_to_cow_static(data: &[u8], strings: &CffIndex, sid: u16) -> Option<Cow<'static, str>> {
+    let idx = usize::from(sid);
+    if idx < CFF_STANDARD_STRINGS.len() {
+        Some(Cow::Borrowed(CFF_STANDARD_STRINGS[idx]))
+    } else {
+        strings
+            .get(data, idx - CFF_STANDARD_STRINGS.len())
+            .map(|b| Cow::Owned(String::from_utf8_lossy(b).into_owned()))
     }
 }
 
@@ -1024,7 +1050,8 @@ fn sid_to_string<'a>(
 struct Type2State<'a> {
     font: &'a CffFont,
     path: &'a mut Path,
-    stack: Vec<f64>,
+    stack: [f64; MAX_CFF_STACK],
+    stack_len: usize,
     transient: [f64; 32],
     cur_x: f64,
     cur_y: f64,
@@ -1038,11 +1065,13 @@ struct Type2State<'a> {
     seac_depth: usize,
     offset_x: f64,
     offset_y: f64,
-    visited_seac: Vec<u16>,
+    visited_seac: [u16; MAX_CFF_SEAC_DEPTH + 1],
+    visited_seac_len: usize,
     rng_state: u32,
 }
 
 impl<'a> Type2State<'a> {
+    #[inline]
     fn tick_op(&mut self) -> NovaResult<()> {
         self.ops_used += 1;
         if self.ops_used > self.max_ops {
@@ -1058,27 +1087,39 @@ impl<'a> Type2State<'a> {
         Ok(())
     }
 
+    #[inline]
     fn push(&mut self, v: f64) -> NovaResult<()> {
-        if self.stack.len() >= MAX_CFF_STACK {
+        if self.stack_len >= MAX_CFF_STACK {
             return Err(NovaError::LimitExceeded(
                 "CFF Type 2 operand stack overflow".into(),
             ));
         }
-        self.stack.push(v);
+        self.stack[self.stack_len] = v;
+        self.stack_len += 1;
         Ok(())
     }
 
+    #[inline]
     fn pop(&mut self) -> NovaResult<f64> {
-        self.stack
-            .pop()
-            .ok_or_else(|| NovaError::Font("CFF Type 2 operand stack underflow".into()))
+        if self.stack_len == 0 {
+            return Err(NovaError::Font("CFF Type 2 operand stack underflow".into()));
+        }
+        self.stack_len -= 1;
+        Ok(self.stack[self.stack_len])
+    }
+
+    #[inline]
+    fn clear_stack(&mut self) {
+        self.stack_len = 0;
     }
 
     fn consume_optional_width(&mut self, priv_dict: &PrivateDictData, has_extra: bool) {
         if !self.have_width {
             self.have_width = true;
-            if has_extra && !self.stack.is_empty() {
-                let delta = self.stack.remove(0);
+            if has_extra && self.stack_len > 0 {
+                let delta = self.stack[0];
+                self.stack.copy_within(1..self.stack_len, 0);
+                self.stack_len -= 1;
                 if self.seac_depth == 0 {
                     self.width = Some(priv_dict.nominal_width_x + delta);
                 }
@@ -1179,18 +1220,18 @@ impl<'a> Type2State<'a> {
 
                 // Stems: hstem (1), vstem (3), hstemhm (18), vstemhm (23)
                 1 | 3 | 18 | 23 => {
-                    let has_width = self.stack.len() % 2 == 1;
+                    let has_width = self.stack_len % 2 == 1;
                     self.consume_optional_width(priv_dict, has_width);
-                    self.num_stems = self.num_stems.saturating_add(self.stack.len() / 2);
-                    self.stack.clear();
+                    self.num_stems = self.num_stems.saturating_add(self.stack_len / 2);
+                    self.clear_stack();
                 }
 
                 // hintmask (19), cntrmask (20)
                 19 | 20 => {
-                    let has_width = self.stack.len() % 2 == 1;
+                    let has_width = self.stack_len % 2 == 1;
                     self.consume_optional_width(priv_dict, has_width);
-                    self.num_stems = self.num_stems.saturating_add(self.stack.len() / 2);
-                    self.stack.clear();
+                    self.num_stems = self.num_stems.saturating_add(self.stack_len / 2);
+                    self.clear_stack();
                     let mask_bytes = self.num_stems.div_ceil(8);
                     if pos + mask_bytes > code.len() {
                         return Err(NovaError::Font("truncated Type 2 hintmask bytes".into()));
@@ -1200,28 +1241,32 @@ impl<'a> Type2State<'a> {
 
                 // vmoveto (4)
                 4 => {
-                    let has_width = self.stack.len() > 1;
+                    let has_width = self.stack_len > 1;
                     self.consume_optional_width(priv_dict, has_width);
-                    if let Some(&dy) = self.stack.last() {
+                    if self.stack_len > 0 {
+                        let dy = self.stack[self.stack_len - 1];
                         self.move_rel(0.0, dy);
                     }
-                    self.stack.clear();
+                    self.clear_stack();
                 }
 
                 // rlineto (5)
                 5 => {
+                    let n = self.stack_len;
                     let mut i = 0;
-                    while i + 1 < self.stack.len() {
+                    while i + 1 < n {
                         self.line_rel(self.stack[i], self.stack[i + 1]);
                         i += 2;
                     }
-                    self.stack.clear();
+                    self.clear_stack();
                 }
 
                 // hlineto (6)
                 6 => {
+                    let n = self.stack_len;
                     let mut horiz = true;
-                    for &v in &self.stack.clone() {
+                    for i in 0..n {
+                        let v = self.stack[i];
                         if horiz {
                             self.line_rel(v, 0.0);
                         } else {
@@ -1229,13 +1274,15 @@ impl<'a> Type2State<'a> {
                         }
                         horiz = !horiz;
                     }
-                    self.stack.clear();
+                    self.clear_stack();
                 }
 
                 // vlineto (7)
                 7 => {
+                    let n = self.stack_len;
                     let mut horiz = false;
-                    for &v in &self.stack.clone() {
+                    for i in 0..n {
+                        let v = self.stack[i];
                         if horiz {
                             self.line_rel(v, 0.0);
                         } else {
@@ -1243,15 +1290,25 @@ impl<'a> Type2State<'a> {
                         }
                         horiz = !horiz;
                     }
-                    self.stack.clear();
+                    self.clear_stack();
                 }
 
                 // rrcurveto (8)
                 8 => {
-                    let args = std::mem::take(&mut self.stack);
-                    for c in args.chunks_exact(6) {
-                        self.curve_rel(c[0], c[1], c[2], c[3], c[4], c[5]);
+                    let n = self.stack_len;
+                    let mut i = 0;
+                    while i + 5 < n {
+                        self.curve_rel(
+                            self.stack[i],
+                            self.stack[i + 1],
+                            self.stack[i + 2],
+                            self.stack[i + 3],
+                            self.stack[i + 4],
+                            self.stack[i + 5],
+                        );
+                        i += 6;
                     }
+                    self.clear_stack();
                 }
 
                 // callsubr (10)
@@ -1297,107 +1354,143 @@ impl<'a> Type2State<'a> {
 
                 // endchar (14)
                 14 => {
-                    let has_width = self.stack.len() == 1 || self.stack.len() == 5;
+                    let has_width = self.stack_len == 1 || self.stack_len == 5;
                     self.consume_optional_width(priv_dict, has_width);
                     if self.has_open_subpath {
                         self.path.close();
                         self.has_open_subpath = false;
                     }
-                    if self.stack.len() >= 4 {
+                    if self.stack_len >= 4 {
                         // Deprecated seac-style endchar: [width] adx ady bchar achar
-                        let n = self.stack.len();
+                        let n = self.stack_len;
                         let adx = self.stack[n - 4];
                         let ady = self.stack[n - 3];
                         let bchar = self.stack[n - 2] as u8;
                         let achar = self.stack[n - 1] as u8;
-                        self.stack.clear();
+                        self.clear_stack();
                         self.exec_seac(adx, ady, bchar, achar)?;
                     } else {
-                        self.stack.clear();
+                        self.clear_stack();
                     }
                     return Ok(true);
                 }
 
                 // rmoveto (21)
                 21 => {
-                    let has_width = self.stack.len() > 2;
+                    let has_width = self.stack_len > 2;
                     self.consume_optional_width(priv_dict, has_width);
-                    let n = self.stack.len();
+                    let n = self.stack_len;
                     if n >= 2 {
                         let dx = self.stack[n - 2];
                         let dy = self.stack[n - 1];
                         self.move_rel(dx, dy);
                     }
-                    self.stack.clear();
+                    self.clear_stack();
                 }
 
                 // hmoveto (22)
                 22 => {
-                    let has_width = self.stack.len() > 1;
+                    let has_width = self.stack_len > 1;
                     self.consume_optional_width(priv_dict, has_width);
-                    if let Some(&dx) = self.stack.last() {
+                    if self.stack_len > 0 {
+                        let dx = self.stack[self.stack_len - 1];
                         self.move_rel(dx, 0.0);
                     }
-                    self.stack.clear();
+                    self.clear_stack();
                 }
 
                 // rcurveline (24)
                 24 => {
-                    let args = std::mem::take(&mut self.stack);
-                    if args.len() >= 2 {
-                        let curve_end = args.len() - 2;
-                        for c in args[..curve_end].chunks_exact(6) {
-                            self.curve_rel(c[0], c[1], c[2], c[3], c[4], c[5]);
+                    let n = self.stack_len;
+                    if n >= 2 {
+                        let curve_end = n - 2;
+                        let mut i = 0;
+                        while i + 5 < curve_end {
+                            self.curve_rel(
+                                self.stack[i],
+                                self.stack[i + 1],
+                                self.stack[i + 2],
+                                self.stack[i + 3],
+                                self.stack[i + 4],
+                                self.stack[i + 5],
+                            );
+                            i += 6;
                         }
-                        self.line_rel(args[curve_end], args[curve_end + 1]);
+                        self.line_rel(self.stack[curve_end], self.stack[curve_end + 1]);
                     }
+                    self.clear_stack();
                 }
 
                 // rlinecurve (25)
                 25 => {
-                    let args = std::mem::take(&mut self.stack);
-                    if args.len() >= 6 {
-                        let line_end = args.len() - 6;
-                        for l in args[..line_end].chunks_exact(2) {
-                            self.line_rel(l[0], l[1]);
+                    let n = self.stack_len;
+                    if n >= 6 {
+                        let line_end = n - 6;
+                        let mut i = 0;
+                        while i + 1 < line_end {
+                            self.line_rel(self.stack[i], self.stack[i + 1]);
+                            i += 2;
                         }
-                        let c = &args[line_end..];
-                        self.curve_rel(c[0], c[1], c[2], c[3], c[4], c[5]);
+                        self.curve_rel(
+                            self.stack[line_end],
+                            self.stack[line_end + 1],
+                            self.stack[line_end + 2],
+                            self.stack[line_end + 3],
+                            self.stack[line_end + 4],
+                            self.stack[line_end + 5],
+                        );
                     }
+                    self.clear_stack();
                 }
 
                 // vvcurveto (26)
                 26 => {
-                    let args = std::mem::take(&mut self.stack);
+                    let n = self.stack_len;
                     let mut i = 0;
-                    let mut dx1 = if args.len() % 4 == 1 {
+                    let mut dx1 = if n % 4 == 1 {
                         i = 1;
-                        args[0]
+                        self.stack[0]
                     } else {
                         0.0
                     };
-                    while i + 3 < args.len() {
-                        self.curve_rel(dx1, args[i], args[i + 1], args[i + 2], 0.0, args[i + 3]);
+                    while i + 3 < n {
+                        self.curve_rel(
+                            dx1,
+                            self.stack[i],
+                            self.stack[i + 1],
+                            self.stack[i + 2],
+                            0.0,
+                            self.stack[i + 3],
+                        );
                         dx1 = 0.0;
                         i += 4;
                     }
+                    self.clear_stack();
                 }
 
                 // hhcurveto (27)
                 27 => {
-                    let args = std::mem::take(&mut self.stack);
+                    let n = self.stack_len;
                     let mut i = 0;
-                    let mut dy1 = if args.len() % 4 == 1 {
+                    let mut dy1 = if n % 4 == 1 {
                         i = 1;
-                        args[0]
+                        self.stack[0]
                     } else {
                         0.0
                     };
-                    while i + 3 < args.len() {
-                        self.curve_rel(args[i], dy1, args[i + 1], args[i + 2], args[i + 3], 0.0);
+                    while i + 3 < n {
+                        self.curve_rel(
+                            self.stack[i],
+                            dy1,
+                            self.stack[i + 1],
+                            self.stack[i + 2],
+                            self.stack[i + 3],
+                            0.0,
+                        );
                         dy1 = 0.0;
                         i += 4;
                     }
+                    self.clear_stack();
                 }
 
                 // callgsubr (29)
@@ -1429,39 +1522,40 @@ impl<'a> Type2State<'a> {
 
                 // vhcurveto (30) & hvcurveto (31)
                 30 | 31 => {
-                    let args = std::mem::take(&mut self.stack);
+                    let n = self.stack_len;
                     let mut vert_start = b0 == 30;
                     let mut i = 0;
-                    while i + 3 < args.len() {
-                        let rem = args.len() - i;
-                        let extra = if rem == 5 { args[i + 4] } else { 0.0 };
+                    while i + 3 < n {
+                        let rem = n - i;
+                        let extra = if rem == 5 { self.stack[i + 4] } else { 0.0 };
                         if vert_start {
                             self.curve_rel(
                                 0.0,
-                                args[i],
-                                args[i + 1],
-                                args[i + 2],
-                                args[i + 3],
+                                self.stack[i],
+                                self.stack[i + 1],
+                                self.stack[i + 2],
+                                self.stack[i + 3],
                                 extra,
                             );
                         } else {
                             self.curve_rel(
-                                args[i],
+                                self.stack[i],
                                 0.0,
-                                args[i + 1],
-                                args[i + 2],
+                                self.stack[i + 1],
+                                self.stack[i + 2],
                                 extra,
-                                args[i + 3],
+                                self.stack[i + 3],
                             );
                         }
                         i += if rem == 5 { 5 } else { 4 };
                         vert_start = !vert_start;
                     }
+                    self.clear_stack();
                 }
 
                 _ => {
                     // Reserved / obsolete operator: clear stack safely.
-                    self.stack.clear();
+                    self.clear_stack();
                 }
             }
         }
@@ -1584,11 +1678,13 @@ impl<'a> Type2State<'a> {
             29 => {
                 let raw = self.pop()? as isize;
                 let i = raw.max(0) as usize;
-                let len = self.stack.len();
+                let len = self.stack_len;
                 let val = if i < len {
                     self.stack[len - 1 - i]
+                } else if len > 0 {
+                    self.stack[0]
                 } else {
-                    *self.stack.first().unwrap_or(&0.0)
+                    0.0
                 };
                 self.push(val)?;
             }
@@ -1596,55 +1692,59 @@ impl<'a> Type2State<'a> {
             30 => {
                 let j = self.pop()? as isize;
                 let n = self.pop()? as usize;
-                let len = self.stack.len();
+                let len = self.stack_len;
                 if n > 0 && n <= len {
                     let start = len - n;
                     let shift = j.rem_euclid(n as isize) as usize;
-                    self.stack[start..].rotate_right(shift);
+                    self.stack[start..len].rotate_right(shift);
                 }
             }
             // hflex (12 34): dx1 dx2 dy2 dx3 dx4 dx5 dx6
             34 => {
-                let args = std::mem::take(&mut self.stack);
-                if args.len() >= 7 {
-                    self.curve_rel(args[0], 0.0, args[1], args[2], args[3], 0.0);
-                    self.curve_rel(args[4], 0.0, args[5], -args[2], args[6], 0.0);
+                if self.stack_len >= 7 {
+                    let s = self.stack;
+                    self.curve_rel(s[0], 0.0, s[1], s[2], s[3], 0.0);
+                    self.curve_rel(s[4], 0.0, s[5], -s[2], s[6], 0.0);
                 }
+                self.clear_stack();
             }
             // flex (12 35): dx1 dy1 dx2 dy2 dx3 dy3 dx4 dy4 dx5 dy5 dx6 dy6 fd
             35 => {
-                let args = std::mem::take(&mut self.stack);
-                if args.len() >= 12 {
-                    self.curve_rel(args[0], args[1], args[2], args[3], args[4], args[5]);
-                    self.curve_rel(args[6], args[7], args[8], args[9], args[10], args[11]);
+                if self.stack_len >= 12 {
+                    let s = self.stack;
+                    self.curve_rel(s[0], s[1], s[2], s[3], s[4], s[5]);
+                    self.curve_rel(s[6], s[7], s[8], s[9], s[10], s[11]);
                 }
+                self.clear_stack();
             }
             // hflex1 (12 36): dx1 dy1 dx2 dy2 dx3 dx4 dx5 dy5 dx6
             36 => {
-                let args = std::mem::take(&mut self.stack);
-                if args.len() >= 9 {
-                    let dy6 = -(args[1] + args[3] + args[7]);
-                    self.curve_rel(args[0], args[1], args[2], args[3], args[4], 0.0);
-                    self.curve_rel(args[5], 0.0, args[6], args[7], args[8], dy6);
+                if self.stack_len >= 9 {
+                    let s = self.stack;
+                    let dy6 = -(s[1] + s[3] + s[7]);
+                    self.curve_rel(s[0], s[1], s[2], s[3], s[4], 0.0);
+                    self.curve_rel(s[5], 0.0, s[6], s[7], s[8], dy6);
                 }
+                self.clear_stack();
             }
             // flex1 (12 37): dx1 dy1 dx2 dy2 dx3 dy3 dx4 dy4 dx5 dy5 d6
             37 => {
-                let args = std::mem::take(&mut self.stack);
-                if args.len() >= 11 {
-                    let dx = args[0] + args[2] + args[4] + args[6] + args[8];
-                    let dy = args[1] + args[3] + args[5] + args[7] + args[9];
+                if self.stack_len >= 11 {
+                    let s = self.stack;
+                    let dx = s[0] + s[2] + s[4] + s[6] + s[8];
+                    let dy = s[1] + s[3] + s[5] + s[7] + s[9];
                     let (dx6, dy6) = if dx.abs() > dy.abs() {
-                        (args[10], -dy)
+                        (s[10], -dy)
                     } else {
-                        (-dx, args[10])
+                        (-dx, s[10])
                     };
-                    self.curve_rel(args[0], args[1], args[2], args[3], args[4], args[5]);
-                    self.curve_rel(args[6], args[7], args[8], args[9], dx6, dy6);
+                    self.curve_rel(s[0], s[1], s[2], s[3], s[4], s[5]);
+                    self.curve_rel(s[6], s[7], s[8], s[9], dx6, dy6);
                 }
+                self.clear_stack();
             }
             _ => {
-                self.stack.clear();
+                self.clear_stack();
             }
         }
         Ok(())
@@ -1681,7 +1781,8 @@ impl<'a> Type2State<'a> {
                 NovaError::Font(format!("CFF seac missing accent glyph {accent_name}"))
             })?;
 
-        if self.visited_seac.contains(&base_gid) || self.visited_seac.contains(&accent_gid) {
+        let visited = &self.visited_seac[..self.visited_seac_len];
+        if visited.contains(&base_gid) || visited.contains(&accent_gid) {
             return Err(NovaError::Font("cyclic CFF seac glyph reference".into()));
         }
 
@@ -1690,7 +1791,8 @@ impl<'a> Type2State<'a> {
         self.seac_depth += 1;
 
         // Render base glyph
-        self.visited_seac.push(base_gid);
+        self.visited_seac[self.visited_seac_len] = base_gid;
+        self.visited_seac_len += 1;
         self.cur_x = 0.0;
         self.cur_y = 0.0;
         self.have_width = false;
@@ -1706,10 +1808,11 @@ impl<'a> Type2State<'a> {
             self.path.close();
             self.has_open_subpath = false;
         }
-        self.visited_seac.pop();
+        self.visited_seac_len -= 1;
 
         // Render accent glyph translated by (adx, ady)
-        self.visited_seac.push(accent_gid);
+        self.visited_seac[self.visited_seac_len] = accent_gid;
+        self.visited_seac_len += 1;
         self.offset_x = saved_ox + adx;
         self.offset_y = saved_oy + ady;
         self.cur_x = 0.0;
@@ -1727,7 +1830,7 @@ impl<'a> Type2State<'a> {
             self.path.close();
             self.has_open_subpath = false;
         }
-        self.visited_seac.pop();
+        self.visited_seac_len -= 1;
 
         self.offset_x = saved_ox;
         self.offset_y = saved_oy;

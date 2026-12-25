@@ -11,8 +11,11 @@
 //! A pixel with dozens of edges that start and end at many different heights is integrated along a
 //! fixed number of horizontal lines with exact abscissas instead. That number depends only on how
 //! many edges there are, so the output is deterministic.
+//!
+//! All that is only needed in the rows that [`sweep`] does not solve.
 
 use crate::raster::IRect;
+use crate::sweep::{Active, Line, Measured, Side};
 use nova_core::path::FillRule;
 
 /// Rows of a band. Bands are aligned to multiples of this number in device space.
@@ -30,6 +33,8 @@ const LINES: (usize, usize) = (8, 64);
 const MAX_CROSSINGS: usize = 128;
 /// Average number of pieces per pixel from which a whole row is integrated along lines.
 const DENSE_ROW: usize = 48;
+/// Sides that are always followed in order, however narrow the area is.
+const MAX_ORDERED: usize = 8;
 /// Shapes with fewer edges are filtered on the fly instead of indexed by band.
 const INDEXED_EDGES: usize = 256;
 
@@ -118,28 +123,6 @@ impl BandIndex {
     }
 }
 
-/// Edge prepared to be followed row by row.
-#[derive(Clone, Copy)]
-struct Active {
-    x0: f64,
-    y0: f64,
-    x1: f64,
-    y1: f64,
-    /// Horizontal distance per row.
-    slope: f64,
-    /// Abscissas of the edge, which rounding must not exceed.
-    min: f64,
-    max: f64,
-    dir: i32,
-    first_row: i32,
-}
-
-impl Active {
-    fn x_at(&self, y: f64) -> f64 {
-        (self.x0 + (y - self.y0) * self.slope).clamp(self.min, self.max)
-    }
-}
-
 /// Part of an edge inside a pixel, in coordinates relative to the pixel.
 #[derive(Clone, Copy)]
 struct Piece {
@@ -178,7 +161,7 @@ pub(crate) fn inside(rule: FillRule, winding: i32) -> bool {
     }
 }
 
-fn weight(rule: FillRule, winding: i32) -> f64 {
+pub(crate) fn weight(rule: FillRule, winding: i32) -> f64 {
     if inside(rule, winding) { 1.0 } else { 0.0 }
 }
 
@@ -301,10 +284,17 @@ impl Front {
 /// Working memory of the scan converter, reused from one shape to the next.
 #[derive(Default)]
 pub(crate) struct Scanner {
-    /// Edges of the area, their order by first row, and those that cross the current one.
-    edges: Vec<Active>,
+    /// Edges of the band, one side after another.
+    lines: Vec<Line>,
+    /// The sides, their order by the row where they start, and those that cross the current row
+    /// when there are few and when there are many.
+    sides: Vec<Side>,
     order: Vec<u32>,
-    active: Vec<u32>,
+    active: Vec<Measured>,
+    crowd: Vec<Side>,
+    /// Lines that cross the current row.
+    crossing: Vec<u32>,
+    cells: Vec<(f64, f64)>,
     pieces: Vec<Piece>,
     /// Column and index of each piece, to sort them.
     keys: Vec<u64>,
@@ -339,92 +329,79 @@ impl Scanner {
         if area.is_empty() {
             return;
         }
-        self.edges.clear();
-        self.active.clear();
-        let (top, bottom) = (f64::from(area.y0), f64::from(area.y1));
-        // The order of the edges in a row, and so its result to the last bit, must not depend on
-        // where the area starts in the band.
-        let first = band_of(area.y0) * BAND_ROWS;
-        let prepared = &mut self.edges;
-        let mut add = |e: &Edge| {
-            if e.y1 <= top || e.y0 >= bottom {
-                return;
-            }
-            let (dx, dy) = (e.x1 - e.x0, e.y1 - e.y0);
-            prepared.push(Active {
-                x0: e.x0,
-                y0: e.y0,
-                x1: e.x1,
-                y1: e.y1,
-                slope: dx / dy,
-                min: e.x0.min(e.x1),
-                max: e.x0.max(e.x1),
-                dir: e.dir,
-                first_row: (e.y0 as i32).max(first),
-            });
-        };
-        match index {
-            Some(index) => {
-                for &i in index.band(band_of(area.y0)) {
-                    add(&edges[i as usize]);
-                }
-            }
-            None => edges.iter().for_each(&mut add),
+        self.find_sides(edges, index, band_of(area.y0));
+        // Sorting the sides of a tangle in each row would be of no use.
+        if self.sides.len() > MAX_ORDERED.max(area.width()) {
+            let mut crowd = std::mem::take(&mut self.crowd);
+            self.sweep(rule, area, &mut crowd, &mut emit);
+            self.crowd = crowd;
+        } else {
+            let mut active = std::mem::take(&mut self.active);
+            self.sweep(rule, area, &mut active, &mut emit);
+            self.active = active;
         }
-        // Coordinates may be negative, where the cast above rounds up.
-        for e in &mut self.edges {
-            if e.y0 < 0.0 {
-                e.first_row = (e.y0.floor() as i32).max(first);
-            }
-        }
-        // By first row, and otherwise as they come: neighbours in a contour stay together.
-        let mut starts = [0usize; BAND_ROWS as usize + 1];
-        for e in &self.edges {
-            starts[(e.first_row - first) as usize + 1] += 1;
-        }
-        for i in 1..starts.len() {
-            starts[i] += starts[i - 1];
-        }
-        self.order.clear();
-        self.order.resize(self.edges.len(), 0);
-        for (i, e) in self.edges.iter().enumerate() {
-            let at = &mut starts[(e.first_row - first) as usize];
-            self.order[*at] = i as u32;
-            *at += 1;
-        }
-        let mut next = 0;
+    }
 
+    /// Does what is left of `scan` when the sides have been found.
+    fn sweep<A: Active>(
+        &mut self,
+        rule: FillRule,
+        area: IRect,
+        active: &mut Vec<A>,
+        emit: &mut impl FnMut(i32, &[Run]),
+    ) {
+        active.clear();
+        let mut next = 0;
         let mut y = area.y0;
         while y < area.y1 {
             let (top, bottom) = (f64::from(y), f64::from(y + 1));
-            let edges = &self.edges;
-            self.active.retain(|i| edges[*i as usize].y1 > top);
+            active.retain(|s| s.side().last > y);
             let upcoming = loop {
-                match self.order.get(next).map(|i| (*i, &edges[*i as usize])) {
-                    Some((i, e)) if e.first_row <= y => {
+                match self.order.get(next).map(|i| (*i, self.sides[*i as usize])) {
+                    Some((id, side)) if side.first <= y => {
                         next += 1;
-                        if e.y1 > top {
-                            self.active.push(i);
+                        if side.last > y {
+                            active.push(A::new(id, side));
                         }
                     }
-                    other => break other.map(|(_, e)| e.first_row),
+                    other => break other.map(|(_, side)| side.first),
                 }
             };
-            if self.active.is_empty() {
+            if active.is_empty() {
                 match upcoming {
                     Some(row) => y = row,
                     None => return,
                 }
                 continue;
             }
+            let lines = &self.lines;
+            active
+                .iter_mut()
+                .for_each(|s| s.side_mut().skip(lines, top));
             let before = self.work;
-            self.row(top, bottom, rule, area);
+            self.runs.clear();
+            let (cells, runs) = (&mut self.cells, &mut self.runs);
+            match A::sweep(active, lines, (top, bottom), rule, area, cells, runs) {
+                Some(work) => self.work += work as u64,
+                None => {
+                    self.crossing.clear();
+                    for side in active.iter().map(A::side) {
+                        let count = side.in_row(&self.lines, bottom).len() as u32;
+                        self.crossing.extend(side.at..side.at + count);
+                    }
+                    if A::IS_SORTED {
+                        // How ties are solved may depend on the previous rows.
+                        self.crossing.sort_unstable();
+                    }
+                    self.row(top, bottom, rule, area);
+                }
+            }
             let work = self.work - before;
             // Rows crossed by the same vertical edges from side to side are all equal.
             let mut same = y + 1;
-            let active = self.active.iter().map(|i| &self.edges[*i as usize]);
-            if active.clone().all(|e| e.slope == 0.0 && e.y0 <= top) {
-                let end = active.fold(f64::INFINITY, |m, e| m.min(e.y1));
+            let crossing = active.iter().map(|s| &self.lines[s.side().at as usize]);
+            if crossing.clone().all(|e| e.slope == 0.0 && e.y0 <= top) {
+                let end = crossing.fold(f64::INFINITY, |m, e| m.min(e.y1));
                 let next = upcoming.unwrap_or(area.y1);
                 same = same.max((end as i32).min(next).min(area.y1));
             }
@@ -439,11 +416,81 @@ impl Scanner {
         }
     }
 
-    /// Leaves in `runs` the coverage of the row between `top` and `bottom`.
+    /// Fills `lines` and `sides` with the edges of a band, and `order` with the latter by the row
+    /// where they start. All the edges of the band count, because nothing in the result of a row,
+    /// to the last bit, must depend on where the area is cut.
+    fn find_sides(&mut self, edges: &[Edge], index: Option<&BandIndex>, band: i32) {
+        self.lines.clear();
+        self.sides.clear();
+        let first = band * BAND_ROWS;
+        let (top, bottom) = (f64::from(first), f64::from(first + BAND_ROWS));
+        let (lines, sides) = (&mut self.lines, &mut self.sides);
+        // First line of the current side, its direction, and the height where it goes on.
+        let (mut start, mut dir, mut end) = (0, 0, f64::NAN);
+        let mut close = |lines: &mut Vec<Line>, start: usize, dir: i32| {
+            let range = start as u32..lines.len() as u32;
+            let own = &mut lines[start..];
+            if dir < 0 {
+                own.reverse();
+            }
+            if let [highest, ..] = own {
+                sides.push(Side {
+                    at: range.start,
+                    end: range.end,
+                    dir,
+                    first: (highest.y0.floor() as i32).max(first),
+                    last: own[own.len() - 1].y1.ceil() as i32,
+                });
+            }
+        };
+        let mut add = |e: &Edge| {
+            if e.y1 <= top || e.y0 >= bottom {
+                return;
+            }
+            let (from, to) = if e.dir > 0 {
+                (e.y0, e.y1)
+            } else {
+                (e.y1, e.y0)
+            };
+            if e.dir != dir || from != end {
+                close(lines, start, dir);
+                (start, dir) = (lines.len(), e.dir);
+            }
+            end = to;
+            lines.push(Line::new(e));
+        };
+        match index {
+            Some(index) => {
+                for &i in index.band(band) {
+                    add(&edges[i as usize]);
+                }
+            }
+            None => edges.iter().for_each(&mut add),
+        }
+        close(&mut self.lines, start, dir);
+        // By first row, and otherwise as they come: neighbours in a contour stay together.
+        let mut starts = [0usize; BAND_ROWS as usize + 1];
+        for side in &self.sides {
+            starts[(side.first - first) as usize + 1] += 1;
+        }
+        for i in 1..starts.len() {
+            starts[i] += starts[i - 1];
+        }
+        self.order.clear();
+        self.order.resize(self.sides.len(), 0);
+        for (i, side) in self.sides.iter().enumerate() {
+            let at = &mut starts[(side.first - first) as usize];
+            self.order[*at] = i as u32;
+            *at += 1;
+        }
+    }
+
+    /// Leaves in `runs` the coverage of the row between `top` and `bottom`, crossed in any way by the
+    /// lines in `crossing`.
     fn row(&mut self, top: f64, bottom: f64, rule: FillRule, area: IRect) {
         self.runs.clear();
         self.cut_edges(top, bottom, area);
-        self.work += (self.active.len() + self.pieces.len()) as u64;
+        self.work += (self.crossing.len() + self.pieces.len()) as u64;
         self.sort_pieces(area);
         let columns = area.width();
         if self.pieces.len() > DENSE_ROW * columns && self.has_many_heights(top, bottom) {
@@ -495,8 +542,8 @@ impl Scanner {
                 });
             }
         };
-        for i in &self.active {
-            let e = &self.edges[*i as usize];
+        for i in &self.crossing {
+            let e = &self.lines[*i as usize];
             let (from, to) = (e.y0.max(top), e.y1.min(bottom));
             let (mut y0, y1) = (from - top, to - top);
             let (xa, xb) = (e.x_at(from), e.x_at(to));
@@ -722,8 +769,8 @@ impl Scanner {
     /// Whether the edges of a row start or end at too many heights to cut it at all of them.
     fn has_many_heights(&mut self, top: f64, bottom: f64) -> bool {
         self.cuts.clear();
-        let active = self.active.iter().map(|i| &self.edges[*i as usize]);
-        let heights = active.flat_map(|e| [e.y0, e.y1]);
+        let crossing = self.crossing.iter().map(|i| &self.lines[*i as usize]);
+        let heights = crossing.flat_map(|e| [e.y0, e.y1]);
         self.cuts
             .extend(heights.filter(|y| *y > top && *y < bottom));
         self.cuts.sort_unstable_by(f64::total_cmp);
@@ -873,7 +920,7 @@ fn slab(items: &[(f64, f64, i32)], mut winding: i32, rule: FillRule) -> f64 {
     cover + weight(rule, winding) * (1.0 - at)
 }
 
-fn push_run(runs: &mut Vec<Run>, x0: i32, x1: i32, cover: f64) {
+pub(crate) fn push_run(runs: &mut Vec<Run>, x0: i32, x1: i32, cover: f64) {
     let cover = match cover {
         // Rounding residues.
         c if c < 1e-9 => return,
@@ -1140,5 +1187,65 @@ mod tests {
             assert_eq!(whole, scan(&[0, 5, 6, 16]), "case {case}");
             assert_eq!(whole, scan(&(0..=16).collect::<Vec<_>>()), "case {case}");
         }
+    }
+
+    #[test]
+    fn both_ways_of_painting_a_row_agree() {
+        let mut seed = 5;
+        let mut simple = 0;
+        for case in 0..200 {
+            // Letters in miniature: contours around others, some of them touching, and tangles.
+            let mut edges = Vec::new();
+            for _ in 0..1 + case % 4 {
+                let (x, y) = (noise(&mut seed) * 14.0, noise(&mut seed) * 14.0);
+                let size = 1.0 + noise(&mut seed) * 12.0;
+                let count = 3 + (noise(&mut seed) * 30.0) as usize;
+                let turn = if noise(&mut seed) < 0.5 { 1.0 } else { -1.0 };
+                let round = case % 3 == 0;
+                let points: Vec<(f64, f64)> = (0..count)
+                    .map(|i| {
+                        let angle = turn * i as f64 / count as f64 * std::f64::consts::TAU;
+                        let radius = size * (0.7 + 0.3 * noise(&mut seed));
+                        let (px, py) = (x + radius * angle.cos(), y + radius * angle.sin());
+                        if round {
+                            (px.round(), py.round())
+                        } else {
+                            (px, py)
+                        }
+                    })
+                    .collect();
+                edges.extend(contour(&points));
+            }
+            let area = IRect::new(1, 0, 15, 16);
+            for rule in [FillRule::NonZero, FillRule::EvenOdd] {
+                let mut scanner = Scanner::default();
+                scanner.find_sides(&edges, None, 0);
+                let mut covers = [vec![0.0f32; 256], vec![0.0f32; 256]];
+                let [ordered, general] = &mut covers;
+                let fill = |out: &mut Vec<f32>, y: i32, runs: &[Run]| {
+                    for r in runs {
+                        out[(y * 16 + r.x0) as usize..(y * 16 + r.x1) as usize].fill(r.cover);
+                    }
+                };
+                let mut active: Vec<Measured> = Vec::new();
+                scanner.sweep(rule, area, &mut active, &mut |y, runs: &[Run]| {
+                    fill(ordered, y, runs);
+                });
+                let with_order = std::mem::take(&mut scanner.work);
+                let mut crowd: Vec<Side> = Vec::new();
+                scanner.sweep(rule, area, &mut crowd, &mut |y, runs: &[Run]| {
+                    fill(general, y, runs);
+                });
+                simple += usize::from(with_order != scanner.work);
+                for (i, (a, b)) in ordered.iter().zip(general).enumerate() {
+                    assert!(
+                        (*a - *b).abs() < 1e-6,
+                        "case {case} {rule:?} {i}: {a} != {b}"
+                    );
+                }
+            }
+        }
+        // Many shapes have rows that are painted in each way.
+        assert!(simple > 150, "{simple}");
     }
 }

@@ -239,28 +239,55 @@ struct RequestedStyle {
     black: bool,
 }
 
+const DIRECT_FONT_DIRS: &[&str] = &[
+    "/System/Library/Fonts",
+    "/System/Library/Fonts/Supplemental",
+    "/Library/Fonts",
+    "/usr/share/fonts",
+    "/usr/local/share/fonts",
+];
+
+fn find_by_filenames_fast(candidates: &[&str]) -> Option<PathBuf> {
+    // Fast path: probe exact known filenames directly in standard top-level font directories
+    // (1-2 `stat` calls instead of walking 350+ OS font files on every fresh process launch).
+    for cand in candidates {
+        for &dir in DIRECT_FONT_DIRS {
+            let path = Path::new(dir).join(cand);
+            if let Ok(meta) = fs::metadata(&path)
+                && meta.is_file()
+                && meta.len() > 0
+                && meta.len() <= MAX_SYSTEM_FONT_FILE_BYTES
+            {
+                return Some(path);
+            }
+        }
+    }
+    // Fallback for nested Linux font trees (`/usr/share/fonts/truetype/...`) or case differences.
+    font_index().find_by_filenames(candidates).cloned()
+}
+
 fn resolve_system_font_uncached(
     base_font: &str,
     is_symbolic: bool,
     flags: u32,
 ) -> Option<Arc<EmbeddedFont>> {
-    let idx = font_index();
     let stripped = strip_subset_prefix(base_font);
     let style = detect_style(stripped, flags);
     let norm_full = normalize_key(stripped);
     let family_norm = strip_style_tokens(&norm_full);
 
-    // 1. Standard 14 & exact well-known PDF font families/aliases
-    if let Some(font) = resolve_known_family(idx, &norm_full, &family_norm, style) {
+    // 1. Standard 14 & exact well-known PDF font families/aliases (fast direct path probe)
+    if let Some(font) = resolve_known_family(&norm_full, &family_norm, style) {
         return Some(font);
     }
 
     // 2. Non-embedded CJK font families (Japanese, Simplified/Traditional Chinese, Korean)
-    if let Some(font) = resolve_cjk_family(idx, &norm_full, style) {
+    if let Some(font) = resolve_cjk_family(&norm_full, style) {
         return Some(font);
     }
 
-    // 3. Direct arbitrary named system font lookup (exact stem or family + style)
+    // 3. Direct arbitrary named system font lookup (lazily scans OS font directories)
+    let idx = font_index();
     if let Some(path) = idx
         .find_by_family_stem(&norm_full, style.bold, style.italic)
         .or_else(|| idx.find_by_family_stem(&family_norm, style.bold, style.italic))
@@ -273,19 +300,18 @@ fn resolve_system_font_uncached(
     let symbolic = is_symbolic || (flags & FLAG_SYMBOLIC) != 0;
     if !symbolic {
         if (flags & FLAG_FIXED_PITCH) != 0 {
-            return resolve_courier(idx, style, false);
+            return resolve_courier(style, false);
         }
         if (flags & FLAG_SERIF) != 0 {
-            return resolve_times(idx, style, false);
+            return resolve_times(style, false);
         }
-        return resolve_helvetica(idx, style, false);
+        return resolve_helvetica(style, false);
     }
 
     None
 }
 
 fn resolve_known_family(
-    idx: &FontIndex,
     norm_full: &str,
     family_norm: &str,
     style: RequestedStyle,
@@ -298,7 +324,6 @@ fn resolve_known_family(
         || norm_full == "symbolmt"
     {
         return load_first_available(
-            idx,
             &[
                 "Symbol.ttf",
                 "Apple Symbols.ttf",
@@ -317,7 +342,6 @@ fn resolve_known_family(
     ) || norm_full.contains("zapfdingbats")
     {
         return load_first_available(
-            idx,
             &[
                 "ZapfDingbats.ttf",
                 "Wingdings.ttf",
@@ -331,22 +355,21 @@ fn resolve_known_family(
 
     // Wingdings / Webdings
     if norm_full.starts_with("wingdings3") {
-        return load_first_available(idx, &["Wingdings 3.ttf", "Wingdings.ttf"], &[], style);
+        return load_first_available(&["Wingdings 3.ttf", "Wingdings.ttf"], &[], style);
     }
     if norm_full.starts_with("wingdings2") {
-        return load_first_available(idx, &["Wingdings 2.ttf", "Wingdings.ttf"], &[], style);
+        return load_first_available(&["Wingdings 2.ttf", "Wingdings.ttf"], &[], style);
     }
     if norm_full.starts_with("wingdings") {
-        return load_first_available(idx, &["Wingdings.ttf"], &[], style);
+        return load_first_available(&["Wingdings.ttf"], &[], style);
     }
     if norm_full.starts_with("webdings") {
-        return load_first_available(idx, &["Webdings.ttf"], &[], style);
+        return load_first_available(&["Webdings.ttf"], &[], style);
     }
 
     // Arial Unicode MS
     if norm_full.starts_with("arialunicode") {
         return load_first_available(
-            idx,
             &["Arial Unicode.ttf", "Arial.ttf", "Helvetica.ttc"],
             &["ArialUnicodeMS"],
             style,
@@ -374,22 +397,21 @@ fn resolve_known_family(
             ],
             (false, false) => &["Arial Narrow.ttf", "Arial.ttf"],
         };
-        if let Some(f) = load_first_available(idx, files, &[], style) {
+        if let Some(f) = load_first_available(files, &[], style) {
             return Some(f);
         }
     }
 
     // Arial Black
     if (norm_full.starts_with("arialblack") || (family_norm == "arial" && style.black))
-        && let Some(f) =
-            load_first_available(idx, &["Arial Black.ttf", "Arial Bold.ttf"], &[], style)
+        && let Some(f) = load_first_available(&["Arial Black.ttf", "Arial Bold.ttf"], &[], style)
     {
         return Some(f);
     }
 
     // Arial / ArialMT (prefer Arial*.ttf, fallback to Helvetica.ttc)
     if matches!(family_norm, "arial" | "arialmt" | "arialps" | "arialpsmt") {
-        return resolve_helvetica(idx, style, true);
+        return resolve_helvetica(style, true);
     }
 
     // Helvetica / HelveticaNeue / common sans-serif Standard-14 aliases
@@ -418,11 +440,11 @@ fn resolve_known_family(
     ) {
         if family_norm == "helveticaneue"
             && let Some(f) =
-                load_first_available(idx, &["HelveticaNeue.ttc", "Helvetica.ttc"], &[], style)
+                load_first_available(&["HelveticaNeue.ttc", "Helvetica.ttc"], &[], style)
         {
             return Some(f);
         }
-        return resolve_helvetica(idx, style, false);
+        return resolve_helvetica(style, false);
     }
 
     // Times New Roman (prefer Times New Roman*.ttf, fallback to Times.ttc)
@@ -430,7 +452,7 @@ fn resolve_known_family(
         family_norm,
         "timesnewroman" | "timesnewromanps" | "timesnewromanpsmt" | "timesnewromanmt" | "timesnr"
     ) {
-        return resolve_times(idx, style, true);
+        return resolve_times(style, true);
     }
 
     // Times-Roman / common serif Standard-14 aliases
@@ -454,7 +476,7 @@ fn resolve_known_family(
             | "bookmanoldstyle"
             | "dejavuserif"
     ) {
-        return resolve_times(idx, style, false);
+        return resolve_times(style, false);
     }
 
     // Courier New (prefer Courier New*.ttf, fallback to Courier.ttc)
@@ -462,7 +484,7 @@ fn resolve_known_family(
         family_norm,
         "couriernew" | "couriernewps" | "couriernewpsmt" | "couriernewmt"
     ) {
-        return resolve_courier(idx, style, true);
+        return resolve_courier(style, true);
     }
 
     // Courier / common monospace Standard-14 aliases
@@ -479,7 +501,7 @@ fn resolve_known_family(
             | "dejavusansmono"
             | "lucidaconsole"
     ) {
-        return resolve_courier(idx, style, false);
+        return resolve_courier(style, false);
     }
 
     // Common named desktop fonts with multi-word filenames
@@ -491,7 +513,7 @@ fn resolve_known_family(
                 (false, true) => &["Georgia Italic.ttf", "Georgia.ttf"],
                 (false, false) => &["Georgia.ttf"],
             };
-            return load_first_available(idx, files, &[], style);
+            return load_first_available(files, &[], style);
         }
         "verdana" => {
             let files: &[&str] = match (style.bold, style.italic) {
@@ -500,7 +522,7 @@ fn resolve_known_family(
                 (false, true) => &["Verdana Italic.ttf", "Verdana.ttf"],
                 (false, false) => &["Verdana.ttf"],
             };
-            return load_first_available(idx, files, &[], style);
+            return load_first_available(files, &[], style);
         }
         "tahoma" => {
             let files: &[&str] = if style.bold {
@@ -508,7 +530,7 @@ fn resolve_known_family(
             } else {
                 &["Tahoma.ttf"]
             };
-            return load_first_available(idx, files, &[], style);
+            return load_first_available(files, &[], style);
         }
         "trebuchetms" | "trebuchet" => {
             let files: &[&str] = match (style.bold, style.italic) {
@@ -521,7 +543,7 @@ fn resolve_known_family(
                 (false, true) => &["Trebuchet MS Italic.ttf", "Trebuchet MS.ttf"],
                 (false, false) => &["Trebuchet MS.ttf"],
             };
-            return load_first_available(idx, files, &[], style);
+            return load_first_available(files, &[], style);
         }
         "comicsansms" | "comicsans" => {
             let files: &[&str] = if style.bold {
@@ -529,34 +551,34 @@ fn resolve_known_family(
             } else {
                 &["Comic Sans MS.ttf"]
             };
-            return load_first_available(idx, files, &[], style);
+            return load_first_available(files, &[], style);
         }
         "impact" => {
-            return load_first_available(idx, &["Impact.ttf"], &[], style);
+            return load_first_available(&["Impact.ttf"], &[], style);
         }
         "palatino" | "palatinolinotype" | "bookantiqua" => {
-            return load_first_available(idx, &["Palatino.ttc"], &[], style);
+            return load_first_available(&["Palatino.ttc"], &[], style);
         }
         "optima" => {
-            return load_first_available(idx, &["Optima.ttc"], &[], style);
+            return load_first_available(&["Optima.ttc"], &[], style);
         }
         "baskerville" => {
-            return load_first_available(idx, &["Baskerville.ttc"], &[], style);
+            return load_first_available(&["Baskerville.ttc"], &[], style);
         }
         "futura" => {
-            return load_first_available(idx, &["Futura.ttc"], &[], style);
+            return load_first_available(&["Futura.ttc"], &[], style);
         }
         "lucidagrande" | "lucidasans" | "lucidasansunicode" => {
-            return load_first_available(idx, &["LucidaGrande.ttc"], &[], style);
+            return load_first_available(&["LucidaGrande.ttc"], &[], style);
         }
         "menlo" => {
-            return load_first_available(idx, &["Menlo.ttc"], &[], style);
+            return load_first_available(&["Menlo.ttc"], &[], style);
         }
         "monaco" => {
-            return load_first_available(idx, &["Monaco.ttf"], &[], style);
+            return load_first_available(&["Monaco.ttf"], &[], style);
         }
         "geneva" => {
-            return load_first_available(idx, &["Geneva.ttf"], &[], style);
+            return load_first_available(&["Geneva.ttf"], &[], style);
         }
         _ => {}
     }
@@ -564,11 +586,7 @@ fn resolve_known_family(
     None
 }
 
-fn resolve_helvetica(
-    idx: &FontIndex,
-    style: RequestedStyle,
-    prefer_arial: bool,
-) -> Option<Arc<EmbeddedFont>> {
+fn resolve_helvetica(style: RequestedStyle, prefer_arial: bool) -> Option<Arc<EmbeddedFont>> {
     let ps_targets: &[&str] = match (style.bold, style.italic) {
         (true, true) => &["Helvetica-BoldOblique", "Helvetica-BoldItalic"],
         (true, false) => &["Helvetica-Bold"],
@@ -605,21 +623,17 @@ fn resolve_helvetica(
     };
 
     if prefer_arial {
-        load_first_available(idx, arial_files, &[], style)
-            .or_else(|| load_first_available(idx, &["Helvetica.ttc"], ps_targets, style))
-            .or_else(|| load_first_available(idx, linux_files, &[], style))
+        load_first_available(arial_files, &[], style)
+            .or_else(|| load_first_available(&["Helvetica.ttc"], ps_targets, style))
+            .or_else(|| load_first_available(linux_files, &[], style))
     } else {
-        load_first_available(idx, &["Helvetica.ttc"], ps_targets, style)
-            .or_else(|| load_first_available(idx, arial_files, &[], style))
-            .or_else(|| load_first_available(idx, linux_files, &[], style))
+        load_first_available(&["Helvetica.ttc"], ps_targets, style)
+            .or_else(|| load_first_available(arial_files, &[], style))
+            .or_else(|| load_first_available(linux_files, &[], style))
     }
 }
 
-fn resolve_times(
-    idx: &FontIndex,
-    style: RequestedStyle,
-    prefer_tnr: bool,
-) -> Option<Arc<EmbeddedFont>> {
+fn resolve_times(style: RequestedStyle, prefer_tnr: bool) -> Option<Arc<EmbeddedFont>> {
     let ps_targets: &[&str] = match (style.bold, style.italic) {
         (true, true) => &["Times-BoldItalic"],
         (true, false) => &["Times-Bold"],
@@ -660,21 +674,17 @@ fn resolve_times(
     };
 
     if prefer_tnr {
-        load_first_available(idx, tnr_files, &[], style)
-            .or_else(|| load_first_available(idx, &["Times.ttc"], ps_targets, style))
-            .or_else(|| load_first_available(idx, linux_files, &[], style))
+        load_first_available(tnr_files, &[], style)
+            .or_else(|| load_first_available(&["Times.ttc"], ps_targets, style))
+            .or_else(|| load_first_available(linux_files, &[], style))
     } else {
-        load_first_available(idx, &["Times.ttc"], ps_targets, style)
-            .or_else(|| load_first_available(idx, tnr_files, &[], style))
-            .or_else(|| load_first_available(idx, linux_files, &[], style))
+        load_first_available(&["Times.ttc"], ps_targets, style)
+            .or_else(|| load_first_available(tnr_files, &[], style))
+            .or_else(|| load_first_available(linux_files, &[], style))
     }
 }
 
-fn resolve_courier(
-    idx: &FontIndex,
-    style: RequestedStyle,
-    prefer_courier_new: bool,
-) -> Option<Arc<EmbeddedFont>> {
+fn resolve_courier(style: RequestedStyle, prefer_courier_new: bool) -> Option<Arc<EmbeddedFont>> {
     let ps_targets: &[&str] = match (style.bold, style.italic) {
         (true, true) => &["Courier-BoldOblique", "Courier-BoldItalic"],
         (true, false) => &["Courier-Bold"],
@@ -702,21 +712,17 @@ fn resolve_courier(
     };
 
     if prefer_courier_new {
-        load_first_available(idx, cnew_files, &[], style)
-            .or_else(|| load_first_available(idx, &["Courier.ttc"], ps_targets, style))
-            .or_else(|| load_first_available(idx, linux_files, &[], style))
+        load_first_available(cnew_files, &[], style)
+            .or_else(|| load_first_available(&["Courier.ttc"], ps_targets, style))
+            .or_else(|| load_first_available(linux_files, &[], style))
     } else {
-        load_first_available(idx, &["Courier.ttc"], ps_targets, style)
-            .or_else(|| load_first_available(idx, cnew_files, &[], style))
-            .or_else(|| load_first_available(idx, linux_files, &[], style))
+        load_first_available(&["Courier.ttc"], ps_targets, style)
+            .or_else(|| load_first_available(cnew_files, &[], style))
+            .or_else(|| load_first_available(linux_files, &[], style))
     }
 }
 
-fn resolve_cjk_family(
-    idx: &FontIndex,
-    norm_full: &str,
-    style: RequestedStyle,
-) -> Option<Arc<EmbeddedFont>> {
+fn resolve_cjk_family(norm_full: &str, style: RequestedStyle) -> Option<Arc<EmbeddedFont>> {
     // Korean
     let is_korean = contains_any(
         norm_full,
@@ -757,7 +763,7 @@ fn resolve_cjk_family(
                 "NotoSansCJK-Regular.ttc",
             ]
         };
-        return load_first_available(idx, files, &[], style);
+        return load_first_available(files, &[], style);
     }
 
     // Serif / Song / Mincho (Chinese / Japanese)
@@ -789,7 +795,6 @@ fn resolve_cjk_family(
     );
     if is_cjk_serif {
         return load_first_available(
-            idx,
             &[
                 "Songti.ttc",
                 "Hiragino Sans GB.ttc",
@@ -872,20 +877,19 @@ fn resolve_cjk_family(
                 "DroidSansFallbackFull.ttf",
             ]
         };
-        return load_first_available(idx, files, &[], style);
+        return load_first_available(files, &[], style);
     }
 
     None
 }
 
 fn load_first_available(
-    idx: &FontIndex,
     filenames: &[&str],
     preferred_ps_names: &[&str],
     style: RequestedStyle,
 ) -> Option<Arc<EmbeddedFont>> {
-    let path = idx.find_by_filenames(filenames)?;
-    load_font_face(path, preferred_ps_names, style)
+    let path = find_by_filenames_fast(filenames)?;
+    load_font_face(&path, preferred_ps_names, style)
 }
 
 fn load_font_face(
@@ -893,13 +897,13 @@ fn load_font_face(
     preferred_ps_names: &[&str],
     style: RequestedStyle,
 ) -> Option<Arc<EmbeddedFont>> {
-    let is_ttc = path
-        .extension()
-        .and_then(|e| e.to_str())
-        .is_some_and(|e| e.eq_ignore_ascii_case("ttc"));
+    let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("");
+    let is_ttc = ext.eq_ignore_ascii_case("ttc");
+    let is_sfnt = is_ttc || ext.eq_ignore_ascii_case("ttf") || ext.eq_ignore_ascii_case("otf");
 
+    let mut opened_file: Option<(fs::File, u64)> = None;
     let face_index = if is_ttc {
-        select_ttc_face_index(path, preferred_ps_names, style)
+        select_ttc_face_index(path, preferred_ps_names, style, &mut opened_file)
     } else {
         0usize
     };
@@ -911,15 +915,25 @@ fn load_font_face(
         return cached.clone();
     }
 
-    let parsed = fs::read(path).ok().and_then(|bytes| {
-        if is_ttc {
-            TrueTypeFont::parse_ttc_face(&bytes, face_index)
+    let parsed = if is_sfnt {
+        let file_and_len = if let Some(pair) = opened_file {
+            Some(pair)
+        } else {
+            fs::File::open(path).ok().and_then(|f| {
+                let len = f.metadata().ok()?.len();
+                (len > 0 && len <= MAX_SYSTEM_FONT_FILE_BYTES).then_some((f, len))
+            })
+        };
+        file_and_len.and_then(|(mut file, file_len)| {
+            TrueTypeFont::parse_ttc_face_from_file(&mut file, file_len, face_index)
                 .ok()
                 .map(|tt| Arc::new(EmbeddedFont::TrueType(tt)))
-        } else {
-            EmbeddedFont::parse(&bytes).ok().map(Arc::new)
-        }
-    });
+        })
+    } else {
+        fs::read(path)
+            .ok()
+            .and_then(|bytes| EmbeddedFont::parse(&bytes).ok().map(Arc::new))
+    };
 
     if let Ok(mut guard) = face_cache().lock() {
         guard.insert(key, parsed.clone());
@@ -927,16 +941,29 @@ fn load_font_face(
     parsed
 }
 
-fn select_ttc_face_index(path: &Path, preferred_ps_names: &[&str], style: RequestedStyle) -> usize {
+fn select_ttc_face_index(
+    path: &Path,
+    preferred_ps_names: &[&str],
+    style: RequestedStyle,
+    opened_file: &mut Option<(fs::File, u64)>,
+) -> usize {
     let faces: Vec<FontNames> = {
         if let Ok(guard) = ttc_names_cache().lock()
             && let Some(cached) = guard.get(path)
         {
             cached.clone()
         } else {
-            let names = fs::read(path)
+            let names = fs::File::open(path)
                 .ok()
-                .map(|bytes| TrueTypeFont::read_ttc_face_names(&bytes))
+                .and_then(|mut f| {
+                    let len = f.metadata().ok()?.len();
+                    if len == 0 || len > MAX_SYSTEM_FONT_FILE_BYTES {
+                        return None;
+                    }
+                    let n = TrueTypeFont::read_ttc_face_names_from_file(&mut f, len);
+                    *opened_file = Some((f, len));
+                    Some(n)
+                })
                 .unwrap_or_default();
             if let Ok(mut guard) = ttc_names_cache().lock() {
                 guard.insert(path.to_path_buf(), names.clone());

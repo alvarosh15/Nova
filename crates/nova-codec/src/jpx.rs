@@ -164,8 +164,32 @@ fn decode_with_mapping(
     for tile in tiles {
         let available = limits.memory;
         let mut planes = packet::decode(&tile, &mut limits)?;
-        for (plane, component) in planes.iter_mut().zip(&tile.components) {
-            wavelet::inverse(plane, component)?;
+        // Each component needs one lifting row or column. Packet
+        // scratch has been released, and independent planes can run
+        // concurrently when their combined scratch fits.
+        let scratch = tile
+            .components
+            .iter()
+            .map(|c| c.bounds.width().max(c.bounds.height()) as u64 * 8)
+            .sum::<u64>();
+        if tile.bounds.area() >= 32768 && planes.len() > 1 && scratch <= limits.memory as u64 {
+            let errors: [std::sync::OnceLock<NovaResult<()>>; MAX_COMPONENTS] =
+                std::array::from_fn(|_| std::sync::OnceLock::new());
+            nova_core::pool::par_chunks_mut(
+                &mut planes,
+                1,
+                nova_core::pool::default_threads().min(4),
+                |i, p| {
+                    errors[i].get_or_init(|| wavelet::inverse(&mut p[0], &tile.components[i]));
+                },
+            );
+            for result in errors.into_iter().take(planes.len()) {
+                result.into_inner().ok_or_else(limit)??;
+            }
+        } else {
+            for (plane, component) in planes.iter_mut().zip(&tile.components) {
+                wavelet::inverse(plane, component)?;
+            }
         }
         if tile.mct {
             wavelet::inverse_color(&mut planes, tile.components[0].coding.reversible);

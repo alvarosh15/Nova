@@ -2,6 +2,8 @@
 //! in progression order. Tier 1 sees complete codeword segments across layers.
 use super::markers::{Part, Step};
 use super::{Component, Limits, NovaResult, Reader, Rect, Tile, filled, invalid, limit, tier1};
+use nova_core::pool;
+use std::sync::OnceLock;
 
 struct Resolution {
     r: u8,
@@ -512,22 +514,95 @@ pub(super) fn decode(tile: &Tile<'_>, limits: &mut Limits) -> NovaResult<Vec<Vec
         .iter()
         .map(|c| filled(c.bounds.area() as usize, 0.))
         .collect::<NovaResult<_>>()?;
-    for q in list {
+    // Precharge every pass in codestream order. Workers have no access
+    // to the shared budget or destination planes. Use the serial path
+    // when the additional bounded scratch space would exceed the budget.
+    struct Job<'a> {
+        c: usize,
+        group: &'a Group,
+        block: &'a Block,
+        result: OnceLock<NovaResult<Vec<f64>>>,
+    }
+    let before = limits.operations;
+    let mut count = 0usize;
+    let mut samples = 0usize;
+    let mut workspace = 0usize;
+    for q in &list {
+        for b in q
+            .groups
+            .iter()
+            .flat_map(|g| &g.blocks)
+            .filter(|b| b.passes != 0)
+        {
+            limits.work((b.w * b.h) as u64 * u64::from(b.passes))?;
+            samples += b.w * b.h;
+            workspace = workspace.max(tier1::workspace(b));
+            count += 1;
+        }
+    }
+    let threads = if before - limits.operations >= 100_000 && count >= 4 {
+        pool::default_threads().min(8).min(count)
+    } else {
+        1
+    };
+    let extra = (samples as u64) * 8
+        + (count * size_of::<Job>()) as u64
+        + ((threads - 1) * workspace) as u64;
+    let parallel = threads > 1 && extra <= limits.memory as u64;
+    let mut jobs = Vec::new();
+    if parallel {
+        limits.charge(extra as usize)?;
+        jobs.try_reserve_exact(count).map_err(|_| limit())?;
+    }
+    for q in &list {
         let c = &tile.components[q.c];
-        for g in q.groups {
-            for b in g.blocks {
-                if b.passes > 0 {
-                    limits.work((b.w * b.h) as u64 * u64::from(b.passes))?;
+        for g in &q.groups {
+            for b in g.blocks.iter().filter(|b| b.passes != 0) {
+                if parallel {
+                    jobs.push(Job {
+                        c: q.c,
+                        group: g,
+                        block: b,
+                        result: OnceLock::new(),
+                    });
+                } else {
                     tier1::decode(
-                        &b,
+                        b,
                         g.orientation,
                         g.step,
                         c.coding.style,
                         &mut planes[q.c],
                         c.bounds.width(),
+                        b.offset,
                     )?;
                 }
             }
+        }
+    }
+    pool::par_for_range(jobs.len(), threads, |i| {
+        let job = &jobs[i];
+        let (b, g) = (job.block, job.group);
+        job.result.get_or_init(|| {
+            let mut out = filled(b.w * b.h, 0.)?;
+            tier1::decode(
+                b,
+                g.orientation,
+                g.step,
+                tile.components[job.c].coding.style,
+                &mut out,
+                b.w,
+                0,
+            )?;
+            Ok(out)
+        });
+    });
+    for job in jobs {
+        let b = job.block;
+        let stride = tile.components[job.c].bounds.width();
+        let data = job.result.into_inner().ok_or_else(limit)??;
+        for (row, src) in data.chunks_exact(b.w).enumerate() {
+            let at = b.offset + row * stride;
+            planes[job.c][at..at + b.w].copy_from_slice(src);
         }
     }
     Ok(planes)

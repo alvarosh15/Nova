@@ -3,25 +3,31 @@
 //! Errors in one object of the page skip that object and leave a warning. Exceeding a limit of the
 //! [`Budget`] or failing to read the file abort the page: its result would not be reliable.
 
-use crate::batch::{Batch, Chunk, Paint};
+use crate::batch::{Chunk, Paint};
 use crate::content::{Operand, Scanned, name, numbers, scan, string};
+use crate::dots::{Dots, bounds_on, dot_rect, is_small, share_dot};
+use crate::gradient::Gradient;
 use crate::image::{Image, ImageData};
+use crate::ink::Ink;
 use crate::ocg::OptionalContent;
-use crate::pattern::{CellKey, Tiles, corners, extent, polygon};
-use crate::raster::{CoverageMask, IRect, Winding, rasterize_mask};
+use crate::pattern::{CellKey, Pattern, ShadingPattern, Tiles, corners, extent, polygon};
+use crate::picture::{Picture, Place};
+use crate::raster::{Canvas, CoverageMask, IRect, Winding, rasterize_mask};
 use crate::resources::{ExtGState, ResourceLoader, Resources, WeightedCache, device_space};
 use crate::reuse::{GroupKey, GroupTexture, GroupUse};
-use crate::shading::render_shading;
+use crate::shading::{Shading, render_shading};
 use crate::shape::Shape;
 use crate::state::{Clip, Color, GraphicsState, PatternPaint, SoftMask, StateStack};
 use crate::stream::{CONTENT_AHEAD, ContentOutcome, ContentPart, ContentReader, read_ahead};
 use crate::stroke::{Scratch, stroke};
+use crate::tape::{Step, Tape, Tapes, read_tapes};
 use crate::text::{Font, Glyph, Outline, OutlineFont, Type3Font};
 use crate::texture::Texture;
 use crate::transparency::{AlphaMeaning, Compositing, GroupKind, Layer, SoftMaskValues, Source};
 use crate::work::{OPERATOR_COST, WorkMeter};
-use nova_color::ColorSpace;
+use nova_color::{BlendMode, ColorSpace};
 use nova_core::path::{FillRule, LineCap, LineJoin, Path, PathVerb, StrokeStyle};
+use nova_core::pool::default_threads;
 use nova_core::{Budget, Matrix, NovaError, NovaResult, Point, Rect};
 use nova_parse::lexer::{is_regular, is_whitespace};
 use nova_parse::{
@@ -42,13 +48,18 @@ const LONG_CONTENT: u64 = 256 << 10;
 /// Bytes of decoded content examined at once, when it is long and when it is not.
 const LONG_WINDOW: usize = 1 << 20;
 const SHORT_WINDOW: usize = 1 << 13;
+/// Threads that read long content, and pieces of it that can wait to run.
+const TAPE_READERS: usize = 4;
+const TAPES_AHEAD: usize = 12;
 /// Operands kept for an operator. None takes more than 33.
 const MAX_OPERANDS: usize = 1024;
 /// Limit of segments of one path, about 2 GB.
 const MAX_PATH_VERBS: usize = 1 << 25;
 /// Segments of a path that is moved instead of copied, and of one that grows more slowly.
 const HUGE_PATH: usize = 1 << 12;
-const BIG_PATH: usize = 1 << 20;
+const BIG_PATH: usize = 1 << 18;
+/// Segments that may be appended to a path before its length is checked again.
+const MAX_PATH_MARGIN: usize = 1 << 20;
 /// Segments of the glyphs of one string that are filled together.
 const MAX_TEXT_VERBS: usize = 1 << 20;
 const FORM_CACHE_BYTES: usize = 256 << 20;
@@ -229,7 +240,7 @@ struct CachedMask {
 /// Image together with the resources that its colour space comes from, if it does not say it itself.
 #[derive(Clone)]
 struct KnownImage {
-    image: Rc<Image>,
+    image: Arc<Image>,
     resources: Option<Rc<Resources>>,
 }
 
@@ -252,6 +263,8 @@ pub(crate) struct Renderer<'a> {
     pub(crate) refused: u64,
     optional_content: OptionalContent,
     layer_bytes: usize,
+    /// Layers that enclose the current one, from the outermost one.
+    below: Vec<Layer>,
     /// Streams being run, from the outermost one, to detect recursion.
     active: Vec<ObjRef>,
     depth: usize,
@@ -265,6 +278,8 @@ pub(crate) struct Renderer<'a> {
     pub(crate) group_uses: HashMap<ObjRef, GroupUse>,
     /// Work units that copying groups has avoided.
     pub(crate) work_avoided: u64,
+    /// Estimation of the work of the groups that have been left to be painted later.
+    pub(crate) work_waiting: u64,
     /// Resources of the last page, which usually serve for the next one too.
     page_resources: Option<Rc<Resources>>,
     /// Buffer for the glyphs of a string.
@@ -298,6 +313,7 @@ impl<'a> Renderer<'a> {
             refused: 0,
             optional_content: OptionalContent::from_catalog(doc),
             layer_bytes: 0,
+            below: Vec::new(),
             active: Vec::new(),
             depth: 0,
             forms: WeightedCache::new(FORM_CACHE_BYTES),
@@ -308,6 +324,7 @@ impl<'a> Renderer<'a> {
             groups: WeightedCache::new(TEXTURE_CACHE_BYTES),
             group_uses: HashMap::new(),
             work_avoided: 0,
+            work_waiting: 0,
             page_resources: None,
             glyphs: Vec::new(),
             budget,
@@ -337,6 +354,7 @@ impl<'a> Renderer<'a> {
         self.groups = WeightedCache::new(TEXTURE_CACHE_BYTES);
         self.group_uses.clear();
         self.work_avoided = 0;
+        self.work_waiting = 0;
         self.replays.weigh(|r| r.byte_size());
         Ok(())
     }
@@ -447,8 +465,14 @@ impl<'a> Renderer<'a> {
         let outcome = Mutex::new(ContentOutcome::default());
         std::thread::scope(|scope| {
             let reader = ContentReader::new(doc, parts, &outcome);
-            let mut content = read_ahead(scope, reader, window, CONTENT_AHEAD);
-            self.nested(None, |r| r.run_long(ctx, &mut content, window))
+            let readers = default_threads().saturating_sub(1).min(TAPE_READERS);
+            if window < LONG_WINDOW || readers < 2 {
+                let mut content = read_ahead(scope, reader, window, CONTENT_AHEAD);
+                return self.nested(None, |r| r.run_long(ctx, &mut content, window));
+            }
+            let budget = self.budget;
+            let mut tapes = read_tapes(scope, reader, window, TAPES_AHEAD, readers, budget);
+            self.nested(None, |r| r.run_tapes(ctx, &mut tapes))
         })?;
         let outcome = outcome.into_inner().unwrap_or_else(PoisonError::into_inner);
         for (i, e) in outcome.errors.into_iter().enumerate() {
@@ -592,6 +616,102 @@ impl<'a> Renderer<'a> {
         }
     }
 
+    /// Runs content that other threads read. The result is that of [`Renderer::run_long`].
+    fn run_tapes(&mut self, ctx: &mut Ctx, tapes: &mut Tapes) -> NovaResult<()> {
+        let mut operands = Vec::new();
+        // Text to run as such, and how long it has to be for that to be of any use.
+        let mut rest = Vec::new();
+        let mut needed = 0;
+        while let Some(tape) = tapes.next()? {
+            self.work.charge(tape.text.len() as u64)?;
+            // Tapes start where a token does only if nothing is left from the previous one.
+            let done = match rest.is_empty() {
+                true => {
+                    self.run_tape(ctx, &tape, &mut operands)?;
+                    tape.end
+                }
+                false => 0,
+            };
+            rest.extend_from_slice(&tape.text[done..]);
+            tapes.give_back(tape);
+            if rest.is_empty() || rest.len() < needed {
+                continue;
+            }
+            let used = self.run(ctx, &rest, &mut operands, true)?;
+            rest.drain(..used);
+            needed = if used == 0 { rest.len() * 2 } else { 0 };
+            if needed > self.budget.max_stream_output_bytes {
+                return Err(NovaError::LimitExceeded("page content too long".into()));
+            }
+        }
+        self.run(ctx, &rest, &mut operands, false)?;
+        Ok(())
+    }
+
+    /// Runs the steps of a tape. `operands` holds the ones read for the next operator.
+    fn run_tape(
+        &mut self,
+        ctx: &mut Ctx,
+        tape: &Tape,
+        operands: &mut Vec<Operand<'static>>,
+    ) -> NovaResult<()> {
+        let mut args: Vec<Operand<'_>> = std::mem::take(operands);
+        let mut work = 0;
+        let mut steps = tape.steps.iter().peekable();
+        while let Some(step) = steps.next() {
+            let (at, length, range) = match step {
+                Step::Operator {
+                    at,
+                    length,
+                    operands,
+                } => (*at as usize, usize::from(*length), operands),
+                Step::Path {
+                    verbs,
+                    start,
+                    current,
+                    operators,
+                } => {
+                    work += u64::from(*operators) * OPERATOR_COST;
+                    let verbs = &tape.verbs[verbs.start as usize..verbs.end as usize];
+                    // Most paths are painted at once, without having to be kept.
+                    if let Some(Step::Operator { at, length, .. }) = steps.peek()
+                        && let operator = &tape.text[*at as usize..][..usize::from(*length)]
+                        && let Some((fill, stroke)) = simple_painting(operator)
+                        && ctx.path.is_empty()
+                        && ctx.pending_clip.is_none()
+                    {
+                        steps.next();
+                        self.charge_operator(operator, &mut work)?;
+                        if ctx.hidden == 0 {
+                            let result = self.paint_shape(ctx, verbs, fill, stroke);
+                            self.report(operator, result)?;
+                        }
+                        args.clear();
+                        continue;
+                    }
+                    ctx.path.verbs.extend_from_slice(verbs);
+                    set_points(&mut ctx.path, *start, *current);
+                    check_path(&mut ctx.path)?;
+                    continue;
+                }
+            };
+            for operand in tape.operands(range) {
+                push_operand(&mut args, operand);
+            }
+            let operator = &tape.text[at..at + length];
+            self.charge_operator(operator, &mut work)?;
+            let result = self.operator(ctx, operator, &args);
+            self.report(operator, result)?;
+            args.clear();
+        }
+        self.work.charge(work)?;
+        for operand in tape.operands(&tape.left) {
+            push_operand(&mut args, operand);
+        }
+        operands.extend(args.into_iter().map(Operand::into_owned));
+        Ok(())
+    }
+
     /// Runs the operators of `content`. `operands` holds the ones read for the next operator.
     ///
     /// With `more`, `content` is the start of something longer. The run stops at the first token
@@ -720,28 +840,166 @@ impl<'a> Renderer<'a> {
         }
     }
 
-    /// Runs `f` with `layer` as the surface to paint on and returns the result of the group.
-    pub(crate) fn in_layer(
+    /// Runs `f` with `layer` as the surface to paint on, and gives it back.
+    fn on_layer(
         &mut self,
         layer: Layer,
         f: impl FnOnce(&mut Self) -> NovaResult<()>,
-    ) -> NovaResult<(crate::raster::Canvas, Option<CoverageMask>)> {
+    ) -> NovaResult<Layer> {
         let bytes = layer.byte_size();
-        self.work.charge(layer.rect().area() as u64 * 4)?;
+        self.work.charge(layer.rect().area() as u64)?;
         if self.layer_bytes.saturating_add(bytes) > self.budget.max_memory_bytes {
             return Err(NovaError::LimitExceeded(
                 "nested transparency groups need too much memory".into(),
             ));
         }
         self.layer_bytes += bytes;
-        let parent = std::mem::replace(&mut self.layer, layer);
+        self.below.push(std::mem::replace(&mut self.layer, layer));
         let result = f(self);
         // Which error is reported does not depend on how fast each thread is.
         let result = self.layer.settle().and(result);
-        let result = result.and_then(|()| self.layer.flush(&self.budget, &self.work));
-        let layer = std::mem::replace(&mut self.layer, parent);
         self.layer_bytes -= bytes;
-        result.map(|()| layer.finish())
+        let Some(parent) = self.below.pop() else {
+            return Err(bad("transparency group without a parent")); // it was there
+        };
+        let layer = std::mem::replace(&mut self.layer, parent);
+        result.map(|()| layer)
+    }
+
+    /// Paints what is waiting in the current layer.
+    fn flush(&mut self) -> NovaResult<()> {
+        self.reach_backdrop()?;
+        self.layer.flush(&self.budget, &self.work)
+    }
+
+    /// Gives the current layer the pixels below it if it does not have them yet.
+    fn reach_backdrop(&mut self) -> NovaResult<()> {
+        let mut from = self.below.len();
+        while from > 0 && self.below.get(from).unwrap_or(&self.layer).lacks_backdrop() {
+            from -= 1;
+        }
+        for i in from..self.below.len() {
+            let (enclosing, inside) = self.below.split_at_mut(i + 1);
+            let above = inside.first_mut().unwrap_or(&mut self.layer);
+            enclosing[i].flush(&self.budget, &self.work)?;
+            above.copy_backdrop(&enclosing[i], &self.budget)?;
+        }
+        Ok(())
+    }
+
+    /// Pixels of a group nested in the current one, and its shape if it is needed.
+    fn finish(&mut self, mut layer: Layer) -> NovaResult<(Canvas, Option<CoverageMask>)> {
+        self.work.charge(layer.rect().area() as u64 * 3)?;
+        if layer.lacks_backdrop() {
+            self.flush()?;
+            layer.copy_backdrop(&self.layer, &self.budget)?;
+        }
+        layer.flush(&self.budget, &self.work)?;
+        Ok(layer.finish())
+    }
+
+    /// Runs `f` with `layer` as the surface to paint on and returns the result of the group.
+    pub(crate) fn in_layer(
+        &mut self,
+        layer: Layer,
+        f: impl FnOnce(&mut Self) -> NovaResult<()>,
+    ) -> NovaResult<(Canvas, Option<CoverageMask>)> {
+        let layer = self.on_layer(layer, f)?;
+        self.finish(layer)
+    }
+
+    /// Paints with the state `gs` a group whose elements are what `f` paints on `layer`. If they
+    /// can wait to be painted, so does the group.
+    pub(crate) fn paint_group(
+        &mut self,
+        gs: &GraphicsState,
+        layer: Layer,
+        coverage: Option<CoverageMask>,
+        alpha: f64,
+        f: impl FnOnce(&mut Self) -> NovaResult<()>,
+    ) -> NovaResult<()> {
+        let rect = layer.rect();
+        let sees_below = layer.lacks_backdrop();
+        let layer = self.on_layer(layer, f)?;
+        let layer = match (layer.into_waiting(), self.layer.batch()) {
+            (Ok(waiting), _) if waiting.is_empty() => return Ok(()),
+            (Ok(waiting), Some(batch)) => {
+                let group = waiting.into_group(rect, sees_below, batch);
+                self.work_waiting = self.work_waiting.saturating_add(group.cost() as u64);
+                return self.paint_ink(gs, Ink::Group(group), coverage, alpha);
+            }
+            (Ok(_), None) => return Ok(()), // its shape would have been needed
+            (Err(layer), _) => *layer,
+        };
+        let (canvas, shape) = self.finish(layer)?;
+        match &shape {
+            None => self.paint_canvas(gs, canvas, coverage, alpha),
+            Some(shape) => {
+                let source = Source::Raster(&canvas, AlphaMeaning::Both(shape));
+                self.composite(gs, source, coverage.as_ref(), alpha)
+            }
+        }
+    }
+
+    /// Paints some pixels whose alpha is their shape, through a mask if there is one.
+    pub(crate) fn paint_canvas(
+        &mut self,
+        gs: &GraphicsState,
+        canvas: Canvas,
+        coverage: Option<CoverageMask>,
+        alpha: f64,
+    ) -> NovaResult<()> {
+        if self.layer.batch().is_some() {
+            return self.paint_ink(gs, Ink::Canvas(canvas), coverage, alpha);
+        }
+        let source = Source::Raster(&canvas, AlphaMeaning::Shape);
+        self.composite(gs, source, coverage.as_ref(), alpha)
+    }
+
+    /// Adds to the batch, which must exist, something that has its own colours.
+    fn paint_ink(
+        &mut self,
+        gs: &GraphicsState,
+        ink: Ink,
+        coverage: Option<CoverageMask>,
+        alpha: f64,
+    ) -> NovaResult<()> {
+        let clip = self.clip_of(gs)?;
+        let window = clip.bounds.intersect(self.layer.rect());
+        let window = window.intersect(ink.rect());
+        if window.is_empty() || alpha <= 0.0 {
+            return Ok(());
+        }
+        let paint = Paint {
+            rgb: [0.0; 3],
+            alpha: alpha.min(1.0) as f32,
+            mode: gs.blend_mode,
+        };
+        if let Some(batch) = self.layer.batch() {
+            batch.with_ink(ink, |batch| match coverage {
+                Some(mask) => batch.mask(mask, &clip, window, paint),
+                None => batch.window(&clip, window, paint),
+            });
+        }
+        self.paint_if_full()
+    }
+
+    /// Clip for what is painted with the state `gs`, which includes its soft mask.
+    fn clip_of(&mut self, gs: &GraphicsState) -> NovaResult<Clip> {
+        let Some(mask) = &gs.soft_mask else {
+            return Ok(gs.clip.clone());
+        };
+        if let Some((from, clip)) = &*mask.clip.borrow()
+            && from.is(&gs.clip)
+        {
+            return Ok(clip.clone());
+        }
+        let Some(values) = self.soft_mask(gs)? else {
+            return Ok(gs.clip.clone());
+        };
+        let clip = gs.clip.soften(&values);
+        mask.clip.replace(Some((gs.clip.clone(), clip.clone())));
+        Ok(clip)
     }
 
     /// Composites `source` with the transparency parameters of `gs`.
@@ -754,7 +1012,7 @@ impl<'a> Renderer<'a> {
     ) -> NovaResult<()> {
         let soft_mask = self.soft_mask(gs)?;
         let clip = gs.clip.mask(&self.budget, &self.work)?;
-        self.layer.flush(&self.budget, &self.work)?;
+        self.flush()?;
         let area = coverage.map_or(gs.clip.bounds, |c| c.rect);
         self.work
             .charge(area.intersect(self.layer.rect()).area() as u64)?;
@@ -771,7 +1029,7 @@ impl<'a> Renderer<'a> {
         Ok(())
     }
 
-    fn soft_mask(&mut self, gs: &GraphicsState) -> NovaResult<Option<Rc<SoftMaskValues>>> {
+    fn soft_mask(&mut self, gs: &GraphicsState) -> NovaResult<Option<Arc<SoftMaskValues>>> {
         let Some(mask) = &gs.soft_mask else {
             return Ok(None);
         };
@@ -790,7 +1048,7 @@ impl<'a> Renderer<'a> {
             Some(values) => values.clone(),
             None => {
                 let rendered = match self.render_soft_mask(mask) {
-                    Ok(values) => Some(Rc::new(values)),
+                    Ok(values) => Some(Arc::new(values)),
                     Err(e) if is_fatal(&e) => return Err(e),
                     Err(e) => {
                         self.warn(format!("soft mask: {e}"));
@@ -827,10 +1085,21 @@ impl<'a> Renderer<'a> {
         self.clip_to_box(&mut ctx, form.bbox)?;
         // Marks outside the group have no shape, so its area is enough.
         let layer = Layer::isolated(ctx.gs.clip.bounds, &self.budget)?;
-        let (canvas, _) = self.in_layer(layer, |r| {
+        let rect = layer.rect();
+        let layer = self.on_layer(layer, |r| {
             r.run_nested(dict.group_ref, &mut ctx, &form.content)
         })?;
-        SoftMaskValues::from_group(&canvas, dict.kind, dict.transfer.as_deref(), &self.budget)
+        let transfer = dict.transfer.as_deref();
+        match layer.into_waiting() {
+            Ok(group) => {
+                let (budget, work) = (&self.budget, &self.work);
+                SoftMaskValues::from_waiting(group, rect, dict.kind, transfer, budget, work)
+            }
+            Err(layer) => {
+                let (canvas, _) = self.finish(*layer)?;
+                SoftMaskValues::from_group(&canvas, dict.kind, transfer, &self.budget)
+            }
+        }
     }
 
     // ---- Operators ----------------------------------------------------------------------------
@@ -1036,17 +1305,7 @@ impl<'a> Renderer<'a> {
             _ if ctx.compatibility > 0 => {}
             _ => return Err(bad("unknown operator")),
         }
-        let verbs = &mut ctx.path.verbs;
-        if verbs.len() > MAX_PATH_VERBS {
-            return Err(NovaError::LimitExceeded(
-                "path has too many segments".into(),
-            ));
-        }
-        if verbs.len() >= BIG_PATH && verbs.capacity() - verbs.len() < 8 {
-            // Doubling hundreds of megabytes would waste too many.
-            verbs.reserve_exact(verbs.len() / 4);
-        }
-        Ok(())
+        check_path(&mut ctx.path)
     }
 
     fn hides_content(&self, ctx: &Ctx, args: &[Operand<'_>]) -> bool {
@@ -1065,8 +1324,10 @@ impl<'a> Renderer<'a> {
                 }
                 &named
             }
-            (None, Operand::Object(direct)) => direct,
-            _ => return false,
+            (None, direct) => match direct.object() {
+                Some(direct) => direct,
+                None => return false,
+            },
         };
         !self.is_visible(Some(properties))
     }
@@ -1127,6 +1388,7 @@ impl<'a> Renderer<'a> {
                     ctm: gs.ctm,
                     tiles: tiles.clone(),
                     values: Default::default(),
+                    clip: Default::default(),
                 })
             });
         }
@@ -1237,7 +1499,7 @@ impl<'a> Renderer<'a> {
             if is_last_use && path.verbs.len() >= HUGE_PATH {
                 return self.paint_huge(ctx, path, fill);
             }
-            result = self.paint_shape(ctx, &path, fill, stroke);
+            result = self.paint_shape(ctx, &path.verbs, fill, stroke);
         }
         if let Some(rule) = clip
             && !path.is_empty()
@@ -1261,7 +1523,7 @@ impl<'a> Renderer<'a> {
             &ctx.gs.stroke
         };
         if !self.can_wait(ctx, color) {
-            return self.paint_shape(ctx, &path, fill, fill.is_none());
+            return self.paint_shape(ctx, &path.verbs, fill, fill.is_none());
         }
         self.queue(ctx, Cow::Owned(path.verbs), ctx.gs.ctm, fill)
     }
@@ -1312,7 +1574,7 @@ impl<'a> Renderer<'a> {
     fn paint_shape(
         &mut self,
         ctx: &Ctx,
-        path: &Path,
+        verbs: &[PathVerb],
         fill: Option<FillRule>,
         with_stroke: bool,
     ) -> NovaResult<()> {
@@ -1323,15 +1585,19 @@ impl<'a> Renderer<'a> {
             && (!with_stroke || self.can_wait(ctx, &gs.stroke))
         {
             if let Some(rule) = fill {
-                self.queue(ctx, Cow::Borrowed(&path.verbs), gs.ctm, Some(rule))?;
+                self.queue(ctx, Cow::Borrowed(verbs), gs.ctm, Some(rule))?;
             }
             if with_stroke {
-                self.queue(ctx, Cow::Borrowed(&path.verbs), gs.ctm, None)?;
+                self.queue(ctx, Cow::Borrowed(verbs), gs.ctm, None)?;
             }
             return Ok(());
         }
 
-        let interior = fill.map(|rule| (path.transform(gs.ctm), Winding::Fill(rule)));
+        let interior = fill.map(|rule| {
+            let mut path = Path::new();
+            path.verbs.extend_from_slice(verbs);
+            (path.transform(gs.ctm), Winding::Fill(rule))
+        });
         // Outline of the stroke and fraction of it that is painted.
         let outline = match with_stroke {
             true => {
@@ -1341,7 +1607,7 @@ impl<'a> Renderer<'a> {
                 };
                 let mut outline = Path::new();
                 let painted = stroke(
-                    &path.verbs,
+                    verbs,
                     &self.line_style(gs),
                     gs.ctm,
                     visible,
@@ -1388,23 +1654,23 @@ impl<'a> Renderer<'a> {
             return Ok(());
         }
         let kind = GroupKind {
-            isolated: false,
+            // What is below does not change the result.
+            isolated: gs.blend_mode == BlendMode::Normal,
             knockout: true,
         };
         let layer = self.nested_layer(rect, kind)?;
-        let (canvas, shape) = self.in_layer(layer, paint_both)?;
-        let meaning = shape
-            .as_ref()
-            .map_or(AlphaMeaning::Shape, AlphaMeaning::Both);
         let plain = GraphicsState::new(gs.ctm, Clip::rect(rect));
-        self.composite(&plain, Source::Raster(&canvas, meaning), None, 1.0)
+        self.paint_group(&plain, layer, None, 1.0, paint_both)
     }
 
     /// Group nested in the current one.
     pub(crate) fn nested_layer(&mut self, rect: IRect, kind: GroupKind) -> NovaResult<Layer> {
+        if !kind.isolated && !kind.knockout && self.layer.batch().is_some() {
+            return self.layer.nested_above(rect, &self.budget);
+        }
         if !kind.isolated {
             // It starts with what is painted below.
-            self.layer.flush(&self.budget, &self.work)?;
+            self.flush()?;
         }
         self.layer.nested(rect, kind, &self.budget)
     }
@@ -1424,10 +1690,7 @@ impl<'a> Renderer<'a> {
 
     /// Whether what is painted with `color` can wait in the batch of the current group.
     fn can_wait(&mut self, ctx: &Ctx, color: &Color) -> bool {
-        color.pattern.is_none()
-            && ctx.gs.soft_mask.is_none()
-            && ctx.tiles.is_single()
-            && self.layer.batch().is_some()
+        color.pattern.is_none() && ctx.tiles.is_single() && self.layer.batch().is_some()
     }
 
     /// Paint of the current state for strokes or for the rest of the objects.
@@ -1457,7 +1720,7 @@ impl<'a> Renderer<'a> {
         fill: Option<FillRule>,
     ) -> NovaResult<()> {
         let paint = Self::plain_paint(ctx, fill.is_none());
-        let clip = &ctx.gs.clip;
+        let clip = &self.clip_of(&ctx.gs)?;
         let window = clip.bounds.intersect(self.layer.rect());
         if window.is_empty() || paint.alpha <= 0.0 {
             return Ok(());
@@ -1475,7 +1738,10 @@ impl<'a> Renderer<'a> {
 
     fn paint_if_full(&mut self) -> NovaResult<()> {
         match self.layer.batch() {
-            Some(batch) if batch.is_full() => self.layer.paint_ahead(&self.budget, &self.work),
+            Some(batch) if batch.is_full() => {
+                self.reach_backdrop()?;
+                self.layer.paint_ahead(&self.budget, &self.work)
+            }
             Some(batch) => {
                 batch.prepare_ahead(&self.budget);
                 Ok(())
@@ -1498,6 +1764,9 @@ impl<'a> Renderer<'a> {
         if !color.marks {
             return Ok(());
         }
+        if painted >= 1.0 && self.paint_with_gradient(ctx, path, winding, stroke)? {
+            return Ok(());
+        }
         let coverage = |r: &Self, offsets: &[Point]| {
             let mut mask = r.coverage(ctx, path, winding, offsets)?;
             if painted < 1.0 {
@@ -1514,6 +1783,86 @@ impl<'a> Renderer<'a> {
             self.paint_mask(ctx, mask, *offset, stroke)?;
         }
         Ok(())
+    }
+
+    /// Adds to the batch a device-space path painted with a shading pattern. Returns `false`,
+    /// without doing anything, if that is not possible.
+    fn paint_with_gradient(
+        &mut self,
+        ctx: &Ctx,
+        path: &Path,
+        winding: Winding,
+        stroke: bool,
+    ) -> NovaResult<bool> {
+        let gs = &*ctx.gs;
+        let (color, alpha) = match stroke {
+            true => (&gs.stroke, gs.stroke_alpha),
+            false => (&gs.fill, gs.fill_alpha),
+        };
+        let Some(pattern) = &color.pattern else {
+            return Ok(false);
+        };
+        let (Pattern::Shading(shading), Some(bounds), true, true) = (
+            &*pattern.pattern,
+            path.bounds(),
+            ctx.tiles.is_single(),
+            self.layer.batch().is_some(),
+        ) else {
+            return Ok(false);
+        };
+        let (state, alpha) = self.shading_state(gs, shading, alpha, &ctx.tiles);
+        let seen = state.clip.bounds.intersect(self.layer.rect());
+        let area = IRect::covering(bounds).intersect(seen);
+        if area.is_empty() {
+            return Ok(true);
+        }
+        let found = self.gradient(&state, &shading.shading, pattern.matrix, area, true)?;
+        let Some((gradient, clip)) = found else {
+            return Ok(false);
+        };
+        self.work.charge(path.verbs.len() as u64 * 16)?;
+        let mut state = state;
+        if let Some(clip) = clip {
+            state.to_mut().clip = clip;
+        }
+        let clip = self.clip_of(&state)?;
+        let area = area.intersect(clip.bounds);
+        let paint = Paint {
+            rgb: [0.0; 3],
+            alpha: alpha.min(1.0) as f32,
+            mode: state.blend_mode,
+        };
+        let rule = match winding {
+            Winding::Fill(rule) => rule,
+            Winding::Union => FillRule::NonZero,
+        };
+        if !area.is_empty()
+            && paint.alpha > 0.0
+            && let Some(batch) = self.layer.batch()
+        {
+            batch.with_ink(Ink::Gradient(gradient), |batch| {
+                let verbs = Cow::Borrowed(&path.verbs[..]);
+                batch.fill(verbs, Matrix::IDENTITY, rule, &clip, area, paint);
+            });
+        }
+        self.paint_if_full()?;
+        Ok(true)
+    }
+
+    /// State and alpha to paint a shading pattern with, which may have parameters of its own.
+    pub(crate) fn shading_state<'s>(
+        &self,
+        gs: &'s GraphicsState,
+        pattern: &ShadingPattern,
+        alpha: f64,
+        tiles: &Tiles,
+    ) -> (Cow<'s, GraphicsState>, f64) {
+        let Some(params) = &pattern.ext_gstate else {
+            return (Cow::Borrowed(gs), alpha);
+        };
+        let mut state = gs.clone();
+        self.set_transparency(&mut state, params, tiles);
+        (Cow::Owned(state), params.fill_alpha.unwrap_or(alpha))
     }
 
     /// Paints through `mask` with the current colour or pattern. `offset` is the copy painted.
@@ -1547,8 +1896,9 @@ impl<'a> Renderer<'a> {
         alpha: f64,
     ) -> NovaResult<()> {
         let gs = &*ctx.gs;
-        if gs.soft_mask.is_none()
-            && let window = gs.clip.bounds.intersect(self.layer.rect())
+        if self.layer.batch().is_some()
+            && let clip = self.clip_of(gs)?
+            && let window = clip.bounds.intersect(self.layer.rect())
             && let Some(batch) = self.layer.batch()
         {
             let paint = Paint {
@@ -1556,7 +1906,7 @@ impl<'a> Renderer<'a> {
                 alpha: alpha.min(1.0) as f32,
                 mode: gs.blend_mode,
             };
-            batch.mask(mask, &gs.clip, window, paint);
+            batch.mask(mask, &clip, window, paint);
             return self.paint_if_full();
         }
         self.composite(gs, Source::Solid(rgb), Some(&mask), alpha)
@@ -1582,14 +1932,69 @@ impl<'a> Renderer<'a> {
             if area.is_empty() {
                 continue;
             }
-            let clip = gs.clip.mask(&self.budget, &self.work)?;
-            let through: Vec<&CoverageMask> = clip.as_deref().into_iter().chain(&cell).collect();
-            let (budget, work) = (&self.budget, &self.work);
-            let canvas = render_shading(&shading, ctm, area, &through, false, budget, work)?;
-            let source = Source::Raster(&canvas, AlphaMeaning::Shape);
-            self.composite(gs, source, cell.as_ref(), gs.fill_alpha)?;
+            self.paint_shading(gs, &shading, ctm, area, false, cell, gs.fill_alpha)?;
         }
         Ok(())
+    }
+
+    /// Paints a shading placed by `ctm` on `area`, through a mask if there is one.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn paint_shading(
+        &mut self,
+        gs: &GraphicsState,
+        shading: &Shading,
+        ctm: Matrix,
+        area: IRect,
+        with_background: bool,
+        coverage: Option<CoverageMask>,
+        alpha: f64,
+    ) -> NovaResult<()> {
+        if let Some((gradient, clip)) = self.gradient(gs, shading, ctm, area, with_background)? {
+            let ink = Ink::Gradient(gradient);
+            let Some(clip) = clip else {
+                return self.paint_ink(gs, ink, coverage, alpha);
+            };
+            let gs = GraphicsState { clip, ..gs.clone() };
+            return self.paint_ink(&gs, ink, coverage, alpha);
+        }
+        let clip = gs.clip.mask(&self.budget, &self.work)?;
+        let through: Vec<&CoverageMask> = clip.as_deref().into_iter().chain(&coverage).collect();
+        let (budget, work) = (&self.budget, &self.work);
+        let canvas = render_shading(shading, ctm, area, &through, with_background, budget, work)?;
+        self.paint_canvas(gs, canvas, coverage, alpha)
+    }
+
+    /// Shading that can be computed while it is painted, if that is better, and the clip that
+    /// includes its box if it has one.
+    fn gradient(
+        &mut self,
+        gs: &GraphicsState,
+        shading: &Shading,
+        ctm: Matrix,
+        area: IRect,
+        with_background: bool,
+    ) -> NovaResult<Option<(Gradient, Option<Clip>)>> {
+        // The background is painted outside of the box too.
+        let is_simple = shading.bbox.is_none() || !with_background || shading.background.is_none();
+        if self.layer.batch().is_none() || !is_simple {
+            return Ok(None);
+        }
+        let (budget, work) = (&self.budget, &self.work);
+        let gradient = Gradient::new(shading, ctm, area, with_background, budget, work)?;
+        let Some(gradient) = gradient else {
+            return Ok(None);
+        };
+        let clip = match shading.bbox {
+            None => None,
+            Some(bbox) => {
+                let path = polygon(&corners(bbox).map(|p| ctm.transform_point(p)));
+                let origin = [Point::new(0.0, 0.0)];
+                let rule = Winding::Fill(FillRule::NonZero);
+                let shape = Shape::new(&path, &origin, rule, gs.clip.bounds, budget)?;
+                Some(gs.clip.intersect(shape))
+            }
+        };
+        Ok(Some((gradient, clip)))
     }
 
     // ---- External objects ---------------------------------------------------------------------
@@ -1624,7 +2029,7 @@ impl<'a> Renderer<'a> {
                     Some(known) => self.settled(known.image)?,
                     None => {
                         let data = ImageData::Stream(stream);
-                        Rc::new(Image::load(&self.loader, data, Some(&ctx.resources))?)
+                        Arc::new(Image::load(&self.loader, data, Some(&ctx.resources))?)
                     }
                 };
                 let result = self.draw_image(ctx, &mut image);
@@ -1748,53 +2153,86 @@ impl<'a> Renderer<'a> {
         if rect.is_empty() {
             return Ok(());
         }
-        let Some(kind) = form.group else {
+        let Some(mut kind) = form.group else {
             return self.run_nested(key, &mut inner, &form.content);
         };
+        // An opaque object hides the previous ones in any kind of group.
+        kind.knockout = kind.knockout && self.loader.may_show_through(&inner.resources);
         let outer = (*inner.gs).clone();
         let state = inner.gs.edit();
         state.reset_transparency();
-        // A non-isolated group composited as is gives the same result as its elements on their own.
-        let transparent = kind.isolated || kind.knockout || !outer.is_opaque(false);
+        // What is painted below only matters to blend modes other than the normal one. A group that
+        // sees the same as its elements and is composited as is gives the same result as them.
+        let sees_backdrop = self.loader.may_blend(&inner.resources);
+        let transparent =
+            kind.knockout || kind.isolated && sees_backdrop || !outer.is_opaque(false);
         if !transparent && !self.layer.is_knockout() {
             return self.run_nested(key, &mut inner, &form.content);
         }
         state.clip = Clip::rect(rect);
+        let kind = GroupKind {
+            isolated: kind.isolated || !sees_backdrop,
+            ..kind
+        };
         let layer = self.nested_layer(rect, kind)?;
-        let (canvas, shape) =
-            self.in_layer(layer, |r| r.run_nested(key, &mut inner, &form.content))?;
-        let meaning = shape
-            .as_ref()
-            .map_or(AlphaMeaning::Shape, AlphaMeaning::Both);
-        self.composite(
-            &outer,
-            Source::Raster(&canvas, meaning),
-            None,
-            outer.fill_alpha,
-        )
+        self.paint_group(&outer, layer, None, outer.fill_alpha, |r| {
+            r.run_nested(key, &mut inner, &form.content)
+        })
     }
 
     // ---- Images -------------------------------------------------------------------------------
 
     /// Image that is going to be drawn more than once, in memory if it fits there.
-    fn settled(&self, image: Rc<Image>) -> NovaResult<Rc<Image>> {
+    fn settled(&self, image: Arc<Image>) -> NovaResult<Arc<Image>> {
         let limit = self.budget.max_stream_output_bytes.min(IMAGE_CACHE_BYTES);
         match image.streamed_bytes() {
-            Some(bytes) if bytes <= limit => Ok(Rc::new(image.in_memory(self.loader.doc)?)),
+            Some(bytes) if bytes <= limit => Ok(Arc::new(image.in_memory(self.loader.doc)?)),
             _ => Ok(image),
         }
     }
 
     /// Draws an image, which is replaced if it turns out to be better to have it in memory.
-    fn draw_image(&mut self, ctx: &Ctx, image: &mut Rc<Image>) -> NovaResult<()> {
+    fn draw_image(&mut self, ctx: &Ctx, image: &mut Arc<Image>) -> NovaResult<()> {
         if ctx.tiles.offsets.len() > 1 {
-            *image = self.settled(Rc::clone(image))?;
+            *image = self.settled(Arc::clone(image))?;
         }
-        let gs = &*ctx.gs;
+        let mut gs = Cow::Borrowed(&*ctx.gs);
+        if gs.soft_mask.is_some() && image.has_soft_mask() {
+            // The mask of the image replaces the current one (§11.6.5.3).
+            gs.to_mut().soft_mask = None;
+        }
+        let gs = &*gs;
         let bounds = gs.clip.bounds.intersect(self.layer.rect());
         let fits = ctx.tiles.holds(&unit_square(gs.ctm));
+        let can_wait = fits && !(image.stencil && gs.fill.pattern.is_some());
         for offset in &*ctx.tiles.offsets {
-            let ctm = translated(gs.ctm, *offset);
+            let picture = self.with_image(image, |r, image| {
+                let place = Place {
+                    ctm: translated(gs.ctm, *offset),
+                    bounds,
+                    doc: r.loader.doc,
+                    budget: &r.budget,
+                    work: &r.work,
+                };
+                Picture::new(image, &place)
+            })?;
+            let Some(picture) = picture else {
+                continue;
+            };
+            let mut paint = Self::plain_paint(ctx, false);
+            if !image.stencil {
+                paint.alpha = gs.fill_alpha.min(1.0) as f32;
+            }
+            if can_wait && self.layer.batch().is_some() {
+                if paint.alpha > 0.0
+                    && let clip = self.clip_of(gs)?
+                    && let Some(batch) = self.layer.batch()
+                {
+                    batch.picture(picture, &clip, clip.bounds.intersect(bounds), paint);
+                    self.paint_if_full()?;
+                }
+                continue;
+            }
             let cell = match fits {
                 true => None,
                 false => ctx.tiles.cell_mask(*offset, bounds, &self.budget)?,
@@ -1804,29 +2242,18 @@ impl<'a> Renderer<'a> {
                 None => Ok(coverage),
             };
             if image.stencil {
-                let coverage = self.with_image(image, |r, image| {
-                    image.stencil_coverage(ctm, bounds, r.loader.doc, &r.budget, &r.work)
-                })?;
-                let coverage = within(coverage)?;
+                let coverage = within(picture.coverage(&self.budget)?)?;
                 self.paint_mask(ctx, coverage, *offset, false)?;
                 continue;
             }
-            let drawn = self.with_image(image, |r, image| {
-                image.draw(ctm, bounds, r.loader.doc, &r.budget, &r.work)
-            })?;
-            let Some(drawn) = drawn else {
-                continue;
-            };
+            let drawn = picture.draw(&self.budget)?;
             let coverage = within(drawn.coverage)?;
-            let source = Source::Raster(&drawn.colors, AlphaMeaning::Opacity);
-            if image.has_soft_mask() && gs.soft_mask.is_some() {
-                // The mask of the image replaces the current one (§11.6.5.3).
-                let mut gs = gs.clone();
-                gs.soft_mask = None;
-                self.composite(&gs, source, Some(&coverage), gs.fill_alpha)?;
-            } else {
-                self.composite(gs, source, Some(&coverage), gs.fill_alpha)?;
+            if self.layer.batch().is_some() {
+                self.paint_canvas(gs, drawn.colors, Some(coverage), gs.fill_alpha)?;
+                continue;
             }
+            let source = Source::Raster(&drawn.colors, AlphaMeaning::Opacity);
+            self.composite(gs, source, Some(&coverage), gs.fill_alpha)?;
         }
         Ok(())
     }
@@ -1835,14 +2262,14 @@ impl<'a> Renderer<'a> {
     /// general way decides what to do with damaged data.
     fn with_image<T>(
         &self,
-        image: &mut Rc<Image>,
-        f: impl Fn(&Self, &Image) -> NovaResult<T>,
+        image: &mut Arc<Image>,
+        f: impl Fn(&Self, &Arc<Image>) -> NovaResult<T>,
     ) -> NovaResult<T> {
         let result = f(self, image);
         match result {
             Err(e) if !is_fatal(&e) => {
-                let settled = self.settled(Rc::clone(image))?;
-                if Rc::ptr_eq(&settled, image) {
+                let settled = self.settled(Arc::clone(image))?;
+                if Arc::ptr_eq(&settled, image) {
                     return Err(e);
                 }
                 *image = settled;
@@ -1882,7 +2309,7 @@ impl<'a> Renderer<'a> {
         if ctx.hidden == 0 {
             let data = ImageData::Inline(&dict, &rest[..length]);
             let image = Image::load(&self.loader, data, Some(&ctx.resources))?;
-            self.draw_image(ctx, &mut Rc::new(image))?;
+            self.draw_image(ctx, &mut Arc::new(image))?;
         }
         Ok(true)
     }
@@ -2004,14 +2431,15 @@ impl<'a> Renderer<'a> {
 
     fn show_glyphs(&mut self, ctx: &mut Ctx, font: &Font, glyphs: &[Glyph]) -> NovaResult<()> {
         self.work.charge(glyphs.len() as u64 * OPERATOR_COST)?;
-        let done = match font {
-            Font::Outline(font) => self.show_dots(ctx, font, glyphs)?,
-            Font::Type3(_) => 0,
-        };
+        if let Font::Outline(font) = font
+            && self.is_plain_text(ctx)
+        {
+            return self.show_plain(ctx, font, glyphs);
+        }
         // Outlines not painted yet, in user space.
         let mut pending = Path::new();
         let mut result = Ok(());
-        for &glyph in &glyphs[done..] {
+        for &glyph in glyphs {
             let text = &ctx.gs.text;
             let origin = Matrix::new(1.0, 0.0, 0.0, 1.0, -glyph.origin.x, -glyph.origin.y);
             let size = Matrix::new(
@@ -2058,26 +2486,27 @@ impl<'a> Renderer<'a> {
         result
     }
 
-    /// Paints the first glyphs of a string, as long as they are out of sight or so small that only
-    /// their area matters, and moves the text position after them. Returns how many they were.
+    /// Whether text is filled with an opaque colour and can wait in the batch.
+    fn is_plain_text(&mut self, ctx: &Ctx) -> bool {
+        let gs = &*ctx.gs;
+        ctx.hidden == 0
+            && gs.text.render_mode == 0
+            && gs.fill.marks
+            && gs.is_opaque(false)
+            && self.can_wait(ctx, &gs.fill)
+    }
+
+    /// Paints plain text, and moves the text position after it.
     ///
-    /// The result is the same as painting them one by one: how several layers of an opaque colour
-    /// cover a pixel does not depend on their order.
-    fn show_dots(
+    /// The result is the same as painting its glyphs one by one: how several layers of an opaque
+    /// colour cover a pixel does not depend on their order.
+    fn show_plain(
         &mut self,
         ctx: &mut Ctx,
         font: &OutlineFont,
         glyphs: &[Glyph],
-    ) -> NovaResult<usize> {
+    ) -> NovaResult<()> {
         let gs = &*ctx.gs;
-        let plain = ctx.hidden == 0
-            && gs.text.render_mode == 0
-            && gs.fill.marks
-            && gs.is_opaque(false)
-            && ctx.tiles.is_single();
-        if !plain || !self.can_wait(ctx, &gs.fill) {
-            return Ok(0);
-        }
         let text = &gs.text;
         let line = text.tm.concat(gs.ctm);
         let size = Matrix::new(
@@ -2090,39 +2519,54 @@ impl<'a> Renderer<'a> {
         );
         // Glyph space to device space, except for the position of each glyph.
         let m = size.concat(line);
-        let stretch = (m.a * m.d - m.b * m.c).abs();
         let clip = gs.clip.bounds.intersect(self.layer.rect());
         let seen = clip.to_rect();
         let vertical = font.is_vertical();
         // Distance from the start of the string, in text space.
         let (mut x, mut y) = (0.0, 0.0);
         let mut dots = Dots::default();
-        let outlines = font.known_outlines();
+        let mut outlines = font.placed_outlines(m);
         let paint = Self::plain_paint(ctx, false);
-        let mut done = 0;
+        // The remaining glyphs are shown and the first error is reported.
+        let mut result = Ok(());
         for glyph in glyphs {
-            let Some(outline) = outlines.get(*glyph) else {
-                break;
-            };
-            if let Some(outline) = outline {
-                let to = Matrix {
-                    e: m.e + x * line.a + y * line.c - glyph.origin.x * m.a - glyph.origin.y * m.c,
-                    f: m.f + x * line.b + y * line.d - glyph.origin.x * m.b - glyph.origin.y * m.d,
-                    ..m
+            let mut placed = outlines.get(*glyph, &self.budget)?;
+            if placed.is_none() {
+                drop(outlines);
+                match font.outline(*glyph, &self.budget) {
+                    Err(e) if is_fatal(&e) => return Err(e),
+                    Err(e) if result.is_ok() => result = Err(e),
+                    _ => {}
+                }
+                outlines = font.placed_outlines(m);
+                placed = outlines.get(*glyph, &self.budget)?;
+            }
+            if let Some(Some(placed)) = placed
+                && let Some(batch) = self.layer.batch()
+            {
+                let at = Point::new(
+                    m.e + x * line.a + y * line.c - glyph.origin.x * m.a - glyph.origin.y * m.c,
+                    m.f + x * line.b + y * line.d - glyph.origin.x * m.b - glyph.origin.y * m.d,
+                );
+                let b = Rect {
+                    x0: at.x + placed.bounds.x0,
+                    y0: at.y + placed.bounds.y0,
+                    x1: at.x + placed.bounds.x1,
+                    y1: at.y + placed.bounds.y1,
                 };
-                let b = bounds_on(to, outline.bounds);
                 let outside =
                     b.x1 <= seen.x0 || b.x0 >= seen.x1 || b.y1 <= seen.y0 || b.y0 >= seen.y1;
-                if !outside {
-                    let Some(rect) = dot_rect(b, clip) else {
-                        break;
-                    };
-                    let area = outline.area(&self.budget)? * stretch;
-                    if !dots.add(rect, b, area)
-                        && let Some(batch) = self.layer.batch()
-                    {
-                        dots.paint(batch, &gs.clip, paint);
-                        dots.add(rect, b, area);
+                if !outside && !placed.area.is_some_and(|area| dots.add_one(b, area)) {
+                    let dot = placed.area.and_then(|a| Some((a, dot_rect(b, a, clip)?)));
+                    if let Some((area, rect)) = dot {
+                        if !dots.add(rect, b, area) {
+                            dots.paint(batch, &gs.clip, paint);
+                            dots.add(rect, b, area);
+                        }
+                    } else {
+                        self.work
+                            .charge(placed.outline.path.verbs.len() as u64 * 16)?;
+                        batch.glyph(placed, m, at, &gs.clip, clip, paint);
                     }
                 }
             }
@@ -2133,17 +2577,15 @@ impl<'a> Renderer<'a> {
             } else {
                 x += distance * text.h_scale;
             }
-            done += 1;
         }
+        drop(outlines);
         if let Some(batch) = self.layer.batch() {
             dots.paint(batch, &gs.clip, paint);
         }
-        if done > 0 {
-            let text = &mut ctx.gs.edit().text;
-            text.tm = Matrix::new(1.0, 0.0, 0.0, 1.0, x, y).concat(text.tm);
-        }
+        let text = &mut ctx.gs.edit().text;
+        text.tm = Matrix::new(1.0, 0.0, 0.0, 1.0, x, y).concat(text.tm);
         self.paint_if_full()?;
-        Ok(done)
+        result
     }
 
     /// Paints a glyph that is out of sight, or so small that only its area matters. Returns whether
@@ -2172,10 +2614,13 @@ impl<'a> Renderer<'a> {
         if b.x1 <= seen.x0 || b.x0 >= seen.x1 || b.y1 <= seen.y0 || b.y0 >= seen.y1 {
             return Ok(true);
         }
-        let Some(rect) = dot_rect(b, clip) else {
+        if !is_small(b) {
+            return Ok(false);
+        }
+        let area = glyph.area(&self.budget)? * (m.a * m.d - m.b * m.c).abs();
+        let Some(rect) = dot_rect(b, area, clip) else {
             return Ok(false);
         };
-        let area = glyph.area(&self.budget)? * (m.a * m.d - m.b * m.c).abs();
         let mut alpha = Vec::with_capacity(rect.area());
         share_dot(rect, b, area, |_, _, a| alpha.push(a));
         self.paint_mask(ctx, CoverageMask { rect, alpha }, *offset, false)?;
@@ -2195,7 +2640,7 @@ impl<'a> Renderer<'a> {
                 return Err(NovaError::LimitExceeded("text clip too complex".into()));
             }
         }
-        self.paint_shape(ctx, path, fill, stroke)
+        self.paint_shape(ctx, &path.verbs, fill, stroke)
     }
 
     fn show_type3(
@@ -2221,84 +2666,6 @@ impl<'a> Renderer<'a> {
     }
 }
 
-/// Bounds of a rectangle transformed by `m`.
-fn bounds_on(m: Matrix, r: Rect) -> Rect {
-    let span = |a: f64, b: f64, c: f64| {
-        let (x0, x1) = (a * r.x0, a * r.x1);
-        let (y0, y1) = (b * r.y0, b * r.y1);
-        (c + x0.min(x1) + y0.min(y1), c + x0.max(x1) + y0.max(y1))
-    };
-    let (x0, x1) = span(m.a, m.c, m.e);
-    let (y0, y1) = span(m.b, m.d, m.f);
-    Rect { x0, y0, x1, y1 }
-}
-
-/// Pixels of a glyph with the bounds `b` if it is so small that only its area matters.
-fn dot_rect(b: Rect, clip: IRect) -> Option<IRect> {
-    /// Where a smaller glyph is cut by the edge of a pixel changes its colour by less than one
-    /// level out of 255.
-    const DOT: f64 = 1.0 / 16.0;
-    let rect = IRect::covering(b);
-    let is_dot = b.x1 - b.x0 <= DOT && b.y1 - b.y0 <= DOT;
-    // Only finite bounds with some area pass.
-    let fits = b.x1 > b.x0 && b.y1 > b.y0 && (is_dot || rect.area() == 1) && clip.contains(rect);
-    fits.then_some(rect)
-}
-
-/// Shares out an area, spread evenly over the bounds `b`, among the pixels of `rect`.
-fn share_dot(rect: IRect, b: Rect, area: f64, mut to: impl FnMut(i32, i32, f32)) {
-    if rect.area() == 1 {
-        return to(rect.x0, rect.y0, area.clamp(0.0, 1.0) as f32);
-    }
-    let share = |pixel: i32, from: f64, to: f64| {
-        let pixel = f64::from(pixel);
-        (to.min(pixel + 1.0) - from.max(pixel)) / (to - from)
-    };
-    for y in rect.y0..rect.y1 {
-        let row = area * share(y, b.y0, b.y1);
-        for x in rect.x0..rect.x1 {
-            to(x, y, (row * share(x, b.x0, b.x1)).clamp(0.0, 1.0) as f32);
-        }
-    }
-}
-
-/// Coverage of the pixels where some dots of the same colour have fallen.
-#[derive(Default)]
-struct Dots {
-    pixels: [(i32, i32, f32); 8],
-    used: usize,
-}
-
-impl Dots {
-    /// Adds a dot. Returns false, without changes, if there is no room for its pixels.
-    fn add(&mut self, rect: IRect, b: Rect, area: f64) -> bool {
-        if self.used + rect.area() > self.pixels.len() {
-            return false;
-        }
-        share_dot(rect, b, area, |x, y, a| {
-            let known = &mut self.pixels[..self.used];
-            // The last ones are the most likely.
-            match known.iter_mut().rev().find(|p| p.0 == x && p.1 == y) {
-                Some((_, _, cover)) => *cover += a - *cover * a,
-                None => {
-                    self.pixels[self.used] = (x, y, a);
-                    self.used += 1;
-                }
-            }
-        });
-        true
-    }
-
-    fn paint(&mut self, batch: &mut Batch, clip: &Clip, paint: Paint) {
-        for (x, y, alpha) in &self.pixels[..self.used] {
-            if *alpha > 0.0 {
-                batch.pixel(*x, *y, *alpha, clip, paint);
-            }
-        }
-        self.used = 0;
-    }
-}
-
 /// Current point for a new segment, which starts a subpath there if the last one is closed.
 fn start_segment(ctx: &mut Ctx) -> NovaResult<Point> {
     let point = ctx.path.current_point();
@@ -2307,6 +2674,42 @@ fn start_segment(ctx: &mut Ctx) -> NovaResult<Point> {
         ctx.path.move_to(point.x, point.y);
     }
     Ok(point)
+}
+
+/// Sets the start of the last subpath and the current point of a path.
+fn set_points(path: &mut Path, start: Point, current: Point) {
+    path.move_to(start.x, start.y);
+    path.line_to(current.x, current.y);
+    path.verbs.truncate(path.verbs.len() - 2);
+}
+
+/// Limits the length of a path, and gets it ready to grow.
+fn check_path(path: &mut Path) -> NovaResult<()> {
+    let verbs = &mut path.verbs;
+    if verbs.len() > MAX_PATH_VERBS {
+        return Err(NovaError::LimitExceeded(
+            "path has too many segments".into(),
+        ));
+    }
+    if verbs.len() >= BIG_PATH && verbs.capacity() <= MAX_PATH_VERBS {
+        // Memory that is not used costs nothing, but moving hundreds of megabytes every time that
+        // they grow does. If there is no room for so much, it grows as usual.
+        let missing = MAX_PATH_VERBS + MAX_PATH_MARGIN - verbs.len();
+        let _ = verbs.try_reserve_exact(missing);
+    }
+    Ok(())
+}
+
+/// Rule to fill and whether to stroke, for the painting operators that do not change the path.
+fn simple_painting(operator: &[u8]) -> Option<(Option<FillRule>, bool)> {
+    match operator {
+        b"f" | b"F" => Some((Some(FillRule::NonZero), false)),
+        b"f*" => Some((Some(FillRule::EvenOdd), false)),
+        b"S" => Some((None, true)),
+        b"B" => Some((Some(FillRule::NonZero), true)),
+        b"B*" => Some((Some(FillRule::EvenOdd), true)),
+        _ => None,
+    }
 }
 
 /// Adds an operand. Those that no operator could need are forgotten.
@@ -2437,9 +2840,18 @@ mod tests {
         ));
     }
 
-    /// Pixels and warnings of a page whose content is `content`, read by windows of `window`
-    /// bytes, or whole if it is zero.
-    fn picture(content: &[u8], window: usize) -> (Vec<u8>, Vec<String>) {
+    /// How the content of a page reaches the interpreter.
+    #[derive(Debug, Clone, Copy)]
+    enum Way {
+        Whole,
+        /// Windows of some bytes.
+        Long(usize),
+        /// Tapes made from pieces of some bytes.
+        Tapes(usize),
+    }
+
+    /// Pixels, warnings and work.
+    fn picture(content: &[u8], way: Way) -> (Vec<u8>, Vec<String>, u64) {
         let doc = document("", &chain(1, 1));
         let mut renderer = Renderer::new(&doc, IRect::new(0, 0, 40, 40)).unwrap();
         let resources = doc.page(0).unwrap().resources.clone();
@@ -2448,20 +2860,31 @@ mod tests {
             Clip::rect(renderer.device),
         );
         let mut ctx = Ctx::new(gs, Rc::new(Resources::new(resources)), Tiles::single());
-        match window {
-            0 => renderer.run_nested(None, &mut ctx, content),
-            _ => renderer.run_long(&mut ctx, &mut &content[..], window),
+        match way {
+            Way::Whole => {
+                renderer.work.charge(content.len() as u64).unwrap();
+                renderer
+                    .run(&mut ctx, content, &mut Vec::new(), false)
+                    .map(|_| ())
+            }
+            Way::Long(window) => renderer.run_long(&mut ctx, &mut &content[..], window),
+            Way::Tapes(size) => std::thread::scope(|scope| {
+                let budget = renderer.budget;
+                let mut tapes = read_tapes(scope, content, size, 3, 2, budget);
+                renderer.run_tapes(&mut ctx, &mut tapes)
+            }),
         }
         .unwrap();
+        let work = renderer.work.used();
         let empty = Layer::isolated(IRect::EMPTY, &renderer.budget).unwrap();
         let layer = std::mem::replace(&mut renderer.layer, empty);
         let pixmap = layer.print(&renderer.budget, &renderer.work).unwrap();
-        (pixmap.rgb, renderer.warnings)
+        (pixmap.rgb, renderer.warnings, work)
     }
 
     #[test]
     fn content_can_be_cut_anywhere() {
-        let cases: [&[u8]; 10] = [
+        let cases: [&[u8]; 13] = [
             b"q 1 0 0 rg 0 0 5 5 re f Q % a comment ( with < things\n0 0 1 rg 5.25 5 +4 -.5 re\nf",
             // Strings and arrays with every kind of delimiter and escape.
             b"/Tag <</A [1 (a\\)(b\\051)) <41 4>] /B<<>>>> BDC 0 1 0 rg 1 1 3 3 re f* EMC\r",
@@ -2477,14 +2900,26 @@ mod tests {
             b"1 0 0 rg ) } 0 0 4 4 re f foo 1 2 m >> ] 5 /Name#20x gs 5 5 3 3 re f <</K [1 2} f (open",
             b"0 1 1 rg 0 0 9 9 re f BI /W 2 /H 2 /BPC 8 /CS /G ID ab 1 0 0 rg 0 0 3 3 re f",
             b"0 1 1 rg 0 0 9 9 re f BI /W 2 /H",
+            // Every way to build and use a path.
+            b"0 0 m 9 0 l 9 9 l h 1 1 l 0 5 l f 1 0 0 rg 1 1 3 3 re 5 5 m 7 9 9 7 v 5 5 8 1 y h B* \
+              0 1 0 RG 1 8 m 2 2 3 3 8 8 c S 0 0 1 rg 2 2 4 4 re W n 0 0 9 9 re F",
+            // Paths that last: without painting them, across other operators and with errors.
+            b"3 3 l 1 1 m 5 1 l 4 l q 2 0 0 1 0 0 cm 2 5 l Q 1 4 l W* 0 1 0 rg f 6 6 re h 5 9 m b \
+              7 7 m 9 9 l 0 9 l s n h 1 1 l /N sh f",
+            b"/OC /Hidden BDC 0 0 5 5 re f 3 3 m 9 9 l S EMC 1 1 1 0 k 0 0 m 5 0 l 5 5 l (a) f",
         ];
         for (i, content) in cases.iter().enumerate() {
-            let whole = picture(content, 0);
+            let whole = picture(content, Way::Whole);
             assert!(whole.0.iter().any(|v| *v != 255), "case {i}");
-            for window in 1..=content.len() + 1 {
-                let cut = picture(content, window);
-                assert_eq!(cut.1, whole.1, "warnings of case {i}, {window} bytes");
-                assert!(cut.0 == whole.0, "case {i}, {window} bytes");
+            for size in 1..=content.len() + 1 {
+                for way in [Way::Long(size), Way::Tapes(size)] {
+                    let cut = picture(content, way);
+                    assert_eq!(cut.1, whole.1, "warnings of case {i}, {way:?}");
+                    assert!(cut.0 == whole.0, "case {i}, {way:?}");
+                    // Limits apply to the same extent. Inline images may be tried several times.
+                    let has_images = content.windows(2).any(|w| w == b"BI");
+                    assert!(cut.2 == whole.2 || has_images, "work of case {i}, {way:?}");
+                }
             }
         }
     }
@@ -2497,7 +2932,16 @@ mod tests {
         let mut run = |content: &[u8]| {
             let gs = GraphicsState::new(Matrix::IDENTITY, Clip::rect(renderer.device));
             let mut ctx = Ctx::new(gs, Rc::new(Resources::default()), Tiles::single());
-            renderer.run_long(&mut ctx, &mut &content[..], 16)
+            renderer.run_long(&mut ctx, &mut &content[..], 16)?;
+            let mut ctx = Ctx::new(
+                (*ctx.gs).clone(),
+                Rc::new(Resources::default()),
+                Tiles::single(),
+            );
+            std::thread::scope(|scope| {
+                let mut tapes = read_tapes(scope, content, 16, 3, 2, renderer.budget);
+                renderer.run_tapes(&mut ctx, &mut tapes)
+            })
         };
         let comment = |n: usize| {
             ["%", &"x".repeat(n), "\n0 0 1 1 re f"]
@@ -2510,5 +2954,40 @@ mod tests {
         run(&comment(500)).unwrap();
         let error = run(&comment(5000)).unwrap_err();
         assert!(matches!(error, NovaError::LimitExceeded(_)), "{error}");
+    }
+
+    #[test]
+    fn fonts_and_images_are_built_once() {
+        let image = "<< /Subtype /Image /Width 1 /Height 1 /BitsPerComponent 8 /ColorSpace \
+                     /DeviceGray /Length 1 >> stream\na\nendstream";
+        let font = "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>";
+        let doc = document(
+            "/F Do BT /Font 5 Tf (a) Tj ET",
+            &[image.to_owned(), font.to_owned()],
+        );
+        let device = IRect::new(0, 0, 10, 10);
+        let mut renderer = Renderer::new(&doc, device).unwrap();
+        // The dictionary of each page is its own.
+        let mut draw = |more: &str| {
+            let mut page = doc.page(0).unwrap();
+            let fonts = [("Font", 6), (more, 6)];
+            let fonts = fonts.map(|(name, number)| {
+                (
+                    name.as_bytes().to_vec(),
+                    PdfObj::Ref(ObjRef::new(number, 0)),
+                )
+            });
+            let fonts = PdfDict::from_pairs(fonts.to_vec());
+            page.resources.insert("Font", PdfObj::Dict(fonts));
+            renderer.start_page(device).unwrap();
+            renderer.page(&page, Matrix::IDENTITY).unwrap();
+            assert_eq!(renderer.warnings, Vec::<String>::new());
+            let image = renderer.images.get(&ObjRef::new(5, 0)).unwrap().image;
+            let font = PdfObj::Ref(ObjRef::new(6, 0));
+            (image, renderer.loader.font(&font).unwrap())
+        };
+        let (first, second) = (draw("One"), draw("Other"));
+        assert!(Arc::ptr_eq(&first.0, &second.0));
+        assert!(Rc::ptr_eq(&first.1, &second.1));
     }
 }

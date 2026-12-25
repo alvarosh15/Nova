@@ -652,3 +652,32 @@ fn retained_dictionary_contexts_must_match() {
     globals[13] = 3;
     assert!(decode_jbig2(&stream, Some(&globals), 8).is_err());
 }
+
+#[test]
+fn fixed_stripes_can_report_exclusive_boundary_but_cannot_repaint() {
+    let mut header = info(8, 3, 0);
+    header[17..].copy_from_slice(&[128, 3]);
+    let black = |id, y| {
+        let mut data = region(8, 1, 0, y, 0);
+        data.push(1);
+        data.extend(mmr_black());
+        segment(id, 38, 1, &[], &data)
+    };
+    for first in [None, Some(0), Some(1)] {
+        let mut stream = segment(1, 48, 1, &[], &header);
+        if let Some(y) = first {
+            stream.extend(black(2, y));
+        }
+        stream.extend(segment(3, 50, 1, &[], &1u32.to_be_bytes()));
+        stream.extend(black(4, 1));
+        let result = decode_jbig2(&stream, None, 3);
+        if first == Some(1) {
+            assert!(result.is_err());
+        } else {
+            assert_eq!(
+                result.unwrap(),
+                [if first.is_some() { 0 } else { 255 }, 0, 255]
+            );
+        }
+    }
+}

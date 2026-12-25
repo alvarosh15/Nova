@@ -218,6 +218,7 @@ struct Coefficient {
     refined: bool,
     shift: u8,
     low: u16,
+    neighbors: u8,
 }
 impl Coefficient {
     fn update(&mut self, plane: u16, bit: u8) {
@@ -241,44 +242,70 @@ impl Coefficient {
     }
 }
 
+// T.800 Table D.1, indexed by horizontal, vertical and diagonal counts.
+const CONTEXTS: [[u8; 128]; 4] = {
+    let mut table = [[0; 128]; 4];
+    let mut o = 0;
+    while o < 4 {
+        let mut i = 0;
+        while i < 128 {
+            let (h, v, d) = (i & 3, (i >> 2) & 3, i >> 4);
+            let (h, v) = if o == 1 { (v, h) } else { (h, v) };
+            table[o][i] = if o == 3 {
+                match d {
+                    0 | 1 => 3 * d + if h + v < 2 { h + v } else { 2 },
+                    2 => 6 + (h + v != 0) as usize,
+                    _ => 8,
+                }
+            } else {
+                match (h, v) {
+                    (0, 0) => {
+                        if d < 2 {
+                            d
+                        } else {
+                            2
+                        }
+                    }
+                    (0, 1) => 3,
+                    (0, _) => 4,
+                    (1, 0) => 5 + (d != 0) as usize,
+                    (1, _) => 7,
+                    _ => 8,
+                }
+            } as u8;
+            i += 1;
+        }
+        o += 1;
+    }
+    table
+};
+
 struct Model {
     stride: usize,
     cells: Vec<Coefficient>,
     states: [u8; 19],
-    orientation: u8,
+    contexts: &'static [u8; 128],
     style: u8,
     roi: u8,
 }
 impl Model {
-    fn context(&self, i: usize, causal: bool) -> usize {
+    // A coefficient becomes significant once. Maintain the three
+    // neighbour counts incrementally in one byte (2+2+3 bits).
+    fn mark_neighbors(&mut self, i: usize) {
         let s = self.stride;
-        let sig = |k: usize| usize::from(self.cells[k].sign != 0);
-        let mut h = sig(i - 1) + sig(i + 1);
-        let mut v = sig(i - s);
-        let mut d = sig(i - s - 1) + sig(i - s + 1);
-        if !causal {
-            v += sig(i + s);
-            d += sig(i + s - 1) + sig(i + s + 1);
+        let cells = &mut self.cells[i - s - 1..=i + s + 1];
+        cells[s].neighbors += 1;
+        cells[s + 2].neighbors += 1;
+        // Vertical stripe causality excludes contributions from below
+        // the bottom row of a four-row stripe.
+        if self.style & 8 == 0 || (i / s) % 4 != 1 {
+            cells[0].neighbors += 16;
+            cells[1].neighbors += 4;
+            cells[2].neighbors += 16;
         }
-        if self.orientation == 3 {
-            return match d {
-                0 => (h + v).min(2),
-                1 => 3 + (h + v).min(2),
-                2 => 6 + usize::from(h + v != 0),
-                _ => 8,
-            };
-        }
-        if self.orientation == 1 {
-            std::mem::swap(&mut h, &mut v);
-        }
-        match (h, v) {
-            (0, 0) => d.min(2),
-            (0, 1) => 3,
-            (0, _) => 4,
-            (1, 0) => 5 + usize::from(d != 0),
-            (1, _) => 7,
-            _ => 8,
-        }
+        cells[2 * s].neighbors += 16;
+        cells[2 * s + 1].neighbors += 4;
+        cells[2 * s + 2].neighbors += 16;
     }
     fn significant(
         &mut self,
@@ -314,11 +341,17 @@ impl Model {
             0
         };
         cell.update(plane, 1);
+        self.mark_neighbors(i);
         Ok(())
     }
-    fn pass(&mut self, block: &Block, pass: u16, decoder: &mut Decoder<'_>) -> NovaResult<()> {
+    fn pass<const KIND: u16>(
+        &mut self,
+        block: &Block,
+        pass: u16,
+        decoder: &mut Decoder<'_>,
+    ) -> NovaResult<()> {
         let plane = block.planes - 1 - pass.div_ceil(3);
-        let kind = pass % 3; // cleanup, significance propagation, refinement
+        let kind = KIND; // cleanup, significance propagation, refinement
         let vsc = self.style & 8 != 0;
         for top in (0..block.h).step_by(4) {
             let count = (block.h - top).min(4);
@@ -330,7 +363,7 @@ impl Model {
                     && (0..4).all(|row| {
                         let i = first + row * self.stride;
                         let c = self.cells[i];
-                        c.sign == 0 && !c.visited && self.context(i, vsc && row == 3) == 0
+                        c.sign == 0 && !c.visited && c.neighbors == 0
                     })
                 {
                     if decoder.bit(&mut self.states[17]) == 0 {
@@ -350,14 +383,14 @@ impl Model {
                             let ctx = if c.refined {
                                 16
                             } else {
-                                14 + usize::from(self.context(i, causal) != 0)
+                                14 + usize::from(c.neighbors != 0)
                             };
                             let bit = decoder.bit(&mut self.states[ctx]);
                             self.cells[i].update(plane, bit);
                             self.cells[i].refined = true;
                         }
                     } else if c.sign == 0 && !c.visited {
-                        let ctx = self.context(i, causal);
+                        let ctx = self.contexts[c.neighbors as usize] as usize;
                         if kind == 1 && ctx == 0 {
                             continue;
                         }
@@ -387,6 +420,10 @@ impl Model {
     }
 }
 
+pub(super) fn workspace(block: &Block) -> usize {
+    (block.w + 2) * (block.h + 2) * size_of::<Coefficient>()
+}
+
 pub(super) fn decode(
     block: &Block,
     orientation: u8,
@@ -394,12 +431,13 @@ pub(super) fn decode(
     style: u8,
     out: &mut [f64],
     stride: usize,
+    offset: usize,
 ) -> NovaResult<()> {
     let mut model = Model {
         stride: block.w + 2,
         cells: vec![Coefficient::default(); (block.w + 2) * (block.h + 2)],
         states: initial(),
-        orientation,
+        contexts: &CONTEXTS[orientation as usize],
         style,
         roi: step.roi,
     };
@@ -436,14 +474,18 @@ pub(super) fn decode(
             Decoder::Arithmetic(Mq::new(data, predictable))
         };
         while pass < stop {
-            model.pass(block, pass, &mut decoder)?;
+            match pass % 3 {
+                0 => model.pass::<0>(block, pass, &mut decoder)?,
+                1 => model.pass::<1>(block, pass, &mut decoder)?,
+                _ => model.pass::<2>(block, pass, &mut decoder)?,
+            }
             pass += 1;
         }
         decoder.check(predictable)?;
         start = end;
     }
     for y in 0..block.h {
-        let row = block.offset + y * stride;
+        let row = offset + y * stride;
         for x in 0..block.w {
             out[row + x] = model.cells[(y + 1) * model.stride + x + 1].value(step);
         }

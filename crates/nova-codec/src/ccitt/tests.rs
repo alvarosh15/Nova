@@ -140,3 +140,15 @@ fn truncated_wide_row_fails_without_allocating_the_declared_width() {
         Err(NovaError::Codec(_))
     ));
 }
+
+#[test]
+fn shortened_t4_rtc_only_at_eof() {
+    let mut p = params(0, 1);
+    p.end_of_block = true;
+    let rtc = "000000000001".repeat(3);
+    let stream = format!("000000000001 10011 {rtc}");
+    assert_eq!(decode_ccitt(&pack(&stream), &p, 2).unwrap(), [0]);
+    assert!(decode_ccitt(&pack(&format!("{stream}10011")), &p, 2).is_err());
+    p.rows = 2;
+    assert!(decode_ccitt(&pack(&stream), &p, 2).is_err());
+}

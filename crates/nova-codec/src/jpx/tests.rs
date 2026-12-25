@@ -668,3 +668,39 @@ fn pdf_indexed_retains_four_bit_indices_with_or_without_jp2_palette() {
         assert!(decode_jpx_indexed(&input, 0).is_err());
     }
 }
+
+#[test]
+fn tile_total_as_last_index_requires_contiguous_parts() {
+    let mut cod = LOSSLESS.to_vec();
+    cod[3] = 2;
+    for (last, total, ok) in [
+        (1, 1, true),
+        (1, 2, true),
+        (1, 0, true),
+        (2, 1, false),
+        (0, 1, false),
+        (1, 3, false),
+    ] {
+        let mut s = grid(1, 1, 1);
+        headers(&mut s, &cod, Q8);
+        part(&mut s, 0, 0, total, &[], &[0]);
+        part(&mut s, 0, last, total, &[], &[0]);
+        s.extend([255, 0xd9]);
+        assert_eq!(decode_jpx(&s, 1).is_ok(), ok);
+    }
+}
+
+#[test]
+fn tile_final_index_cannot_be_extended_by_changing_totals() {
+    let mut cod = LOSSLESS.to_vec();
+    cod[3] = 3;
+    for total in [0, 1, 2] {
+        let mut s = grid(1, 1, 1);
+        headers(&mut s, &cod, Q8);
+        part(&mut s, 0, 0, 1, &[], &[0]);
+        part(&mut s, 0, 1, 1, &[], &[0]);
+        part(&mut s, 0, 2, total, &[], &[0]);
+        s.extend([255, 0xd9]);
+        assert!(decode_jpx(&s, 1).is_err());
+    }
+}

@@ -5,7 +5,7 @@ pub mod path;
 pub mod pool;
 
 use std::fmt;
-use std::io::{self, Write};
+use std::io::{self, IoSlice, Write};
 use std::path::Path;
 
 pub type NovaResult<T> = Result<T, NovaError>;
@@ -154,6 +154,7 @@ impl Matrix {
         Self { a, b, c, d, e, f }
     }
 
+    #[inline]
     pub fn transform_point(self, p: Point) -> Point {
         Point {
             x: self.a * p.x + self.c * p.y + self.e,
@@ -162,6 +163,7 @@ impl Matrix {
     }
 
     /// Concatenates `self` (applied first) followed by `next` (`self * next` in PDF row-vector order).
+    #[inline]
     pub fn concat(self, next: Self) -> Self {
         Self {
             a: self.a * next.a + self.b * next.c,
@@ -173,6 +175,7 @@ impl Matrix {
         }
     }
 
+    #[inline]
     pub fn determinant(self) -> f64 {
         self.a * self.d - self.b * self.c
     }
@@ -237,11 +240,44 @@ impl Pixmap {
     }
 
     pub fn write_ppm(&self, path: &Path) -> NovaResult<()> {
-        let file = std::fs::File::create(path)?;
-        let mut writer = io::BufWriter::new(file);
-        write!(writer, "P6\n{} {}\n255\n", self.width, self.height)?;
-        writer.write_all(&self.rgb)?;
-        writer.flush()?;
+        let mut file = std::fs::File::create(path)?;
+        let mut hdr_buf = [0u8; 64];
+        let hdr_len = {
+            let mut cursor = io::Cursor::new(&mut hdr_buf[..]);
+            write!(cursor, "P6\n{} {}\n255\n", self.width, self.height)?;
+            cursor.position() as usize
+        };
+        // Combine the stack-formatted header and packed RGB buffer in a single vectored write
+        // loop (zero extra heap buffer allocation, single `writev` syscall in the common case).
+        let mut hdr = &hdr_buf[..hdr_len];
+        let mut rgb = self.rgb.as_slice();
+        while !hdr.is_empty() || !rgb.is_empty() {
+            let written = if !hdr.is_empty() {
+                let bufs = [IoSlice::new(hdr), IoSlice::new(rgb)];
+                file.write_vectored(&bufs)
+            } else {
+                file.write(rgb)
+            };
+            match written {
+                Ok(0) => {
+                    return Err(NovaError::Io(io::Error::new(
+                        io::ErrorKind::WriteZero,
+                        "failed to write whole PPM file",
+                    )));
+                }
+                Ok(n) => {
+                    if n >= hdr.len() {
+                        let rem = n - hdr.len();
+                        hdr = &[];
+                        rgb = &rgb[rem..];
+                    } else {
+                        hdr = &hdr[n..];
+                    }
+                }
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(NovaError::Io(e)),
+            }
+        }
         Ok(())
     }
 }
@@ -268,5 +304,28 @@ mod tests {
         assert!((id.d - 1.0).abs() < 1e-12);
         assert!((id.e).abs() < 1e-12);
         assert!((id.f).abs() < 1e-12);
+    }
+
+    #[test]
+    fn pixmap_write_ppm_emits_exact_p6_bytes() {
+        let mut pm = Pixmap::new_white(3, 2, 1024).unwrap();
+        pm.rgb[0] = 10;
+        pm.rgb[1] = 20;
+        pm.rgb[2] = 30;
+        let last = pm.rgb.len() - 1;
+        pm.rgb[last] = 42;
+
+        let path = std::env::temp_dir().join(format!(
+            "nova_core_ppm_test_{}_{}.ppm",
+            std::process::id(),
+            pm.rgb.len()
+        ));
+        pm.write_ppm(&path).unwrap();
+        let written = std::fs::read(&path).unwrap();
+        let _ = std::fs::remove_file(&path);
+
+        let mut expected = b"P6\n3 2\n255\n".to_vec();
+        expected.extend_from_slice(&pm.rgb);
+        assert_eq!(written, expected);
     }
 }

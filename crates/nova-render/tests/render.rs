@@ -1079,6 +1079,52 @@ fn composite_fonts_place_glyphs_by_their_metrics() {
 }
 
 #[test]
+fn metrics_of_unicode_cmaps_go_by_the_cids_of_the_collection() {
+    let show = |ordering: &str, cmap: &str, widths: &str, text: &str| {
+        Doc::new()
+            .resources("/Font << /F 10 0 R >>")
+            .object(
+                10,
+                &format!(
+                    "<< /Type /Font /Subtype /Type0 /BaseFont /None /Encoding /{cmap} \
+                     /DescendantFonts [11 0 R] >>"
+                ),
+            )
+            .object(
+                11,
+                &format!(
+                    "<< /Type /Font /Subtype /CIDFontType0 /BaseFont /None /DW 1000 /W {widths} \
+                     /CIDSystemInfo << /Registry (Adobe) /Ordering ({ordering}) /Supplement 0 >> >>"
+                ),
+            )
+            .render(format!("BT /F 20 Tf 10 50 Td <{text}> Tj ET"))
+    };
+    // Right edge of what is painted.
+    let end = |picture: &Picture| {
+        let is_inked = |x: &u32| (0..100).any(|y| picture.at(*x, y) != WHITE);
+        (0..100).rev().find(is_inked).expect("the text is visible")
+    };
+    // `H`, U+0048, is the CID 41 of the four collections. The widths of the CID 72 are not its own.
+    let widths = "[41 [500] 72 [3000]]";
+    for (ordering, cmap) in [
+        ("GB1", "UniGB-UCS2-H"),
+        ("CNS1", "UniCNS-UTF16-H"),
+        ("Japan1", "UniJIS-UCS2-H"),
+        ("Korea1", "UniKS-UCS2-H"),
+    ] {
+        let three = end(&show(ordering, cmap, widths, "004800480048"));
+        assert!((34..=41).contains(&three), "{cmap}: {three}");
+    }
+    let half = "[41 [3000] 271 [500]]";
+    let three = end(&show("Japan1", "UniJIS-UCS2-HW-H", half, "004800480048"));
+    assert!((34..=41).contains(&three), "{three}");
+    // Other characters keep the default width, whatever the table says about their code.
+    let far = "[41 [500] 233 [3000]]";
+    let two = end(&show("Korea1", "UniKS-UCS2-H", far, "00E90048"));
+    assert!((34..=41).contains(&two), "{two}");
+}
+
+#[test]
 fn tiny_glyphs_add_up_to_their_area() {
     let doc = Doc::new()
         .resources("/Font << /F << /Type /Font /Subtype /Type1 /BaseFont /Helvetica >> >>");

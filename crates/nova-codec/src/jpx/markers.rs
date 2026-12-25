@@ -572,7 +572,7 @@ pub(super) fn headers<'a>(
             sot.byte()?,
         );
         sot.done()?;
-        if id >= grid.count || (total != 0 && part >= total) || part == 255 {
+        if id >= grid.count || (total != 0 && part > total) || part == 255 {
             return Err(invalid("invalid JPX tile-part index"));
         }
         // Psot includes the 12-byte SOT. Zero denotes the last tile-part.
@@ -608,7 +608,14 @@ pub(super) fn headers<'a>(
         if part as usize != t.parts.len() || (t.total != 0 && total != 0 && total != t.total) {
             return Err(invalid("out of order JPX tile-part"));
         }
-        t.total = t.total.max(total);
+        // Some encoders put the final zero-based index in TNsot.
+        // Accept that last part only after a contiguous sequence with
+        // the same declared total. Still require the exact count at EOC.
+        let declared = t.total.max(total);
+        if declared != 0 && part >= declared && !(part == declared && total == t.total) {
+            return Err(invalid("invalid JPX tile-part index"));
+        }
+        t.total = declared;
         if !local.poc.is_empty() {
             limits.charge(local.poc.len() * size_of::<Progression>())?;
             t.progression.extend(local.poc);
@@ -639,8 +646,10 @@ pub(super) fn headers<'a>(
     tiles
         .into_iter()
         .map(|t| {
-            t.filter(|t| t.total == 0 || t.total as usize == t.parts.len())
-                .ok_or_else(|| invalid("incomplete JPX tile sequence"))
+            t.filter(|t| {
+                t.total == 0 || (t.total as usize..=t.total as usize + 1).contains(&t.parts.len())
+            })
+            .ok_or_else(|| invalid("incomplete JPX tile sequence"))
         })
         .collect()
 }
