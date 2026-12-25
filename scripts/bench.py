@@ -118,29 +118,34 @@ def compute_novapdf_scores(A, I, C, E, P, V):
     inter = inter_mod.puntuar(inter_reg)[1] if inter_reg else None
 
     # 6 & 7. Rendimiento (16) & Fidelidad (14)
-    SESIONES = [(p["id"], s["id"]) for p in A["pruebas"] for s in p["sesiones"]]
-    SES_REF = [(p["id"], s["id"]) for p in A["pruebas"] for s in p["sesiones"] if s.get("referencia")]
+    SESIONES = [(p["id"], s["id"], s["pagina"], bool(s.get("referencia"))) for p in A["pruebas"] for s in p["sesiones"]]
+    SES_REF_COUNT = sum(1 for _, _, _, has_ref in SESIONES if has_ref)
     res_all = arena_mod.ultimos()
+    veredictos = {}
     nova_ses = {k: v for k, v in res_all.items() if k[0] == "novapdf"}
+    monster_details = []
     if nova_ses:
         ok_count = 0
         fid_sum = 0.0
         tot_t = 0.0
-        for pdf, ses in SESIONES:
+        for pdf, ses, pag, has_ref in SESIONES:
             r = nova_ses.get(("novapdf", pdf, ses))
             if not r:
+                monster_details.append((f"{pdf}:{ses}", "-", None, None, None))
                 continue
-            clase, s_val, _motivo = arena_mod.valor_paso(r, "pagina")
+            clase, s_val, motivo = arena_mod.valor_paso(r, veredictos, "pagina", pag)
+            img = arena_mod.dibujo(r, pag) if clase == "ok" else None
+            dif = arena_mod.diferencia(img, pdf, pag, r.get("semilla")) if (img and has_ref) else None
+            clase, motivo = arena_mod.con_referencia(clase, motivo, pdf, dif)
+            monster_details.append((f"{pdf}:{ses}", clase, s_val, dif, motivo))
             if clase == "ok":
                 ok_count += 1
                 if s_val is not None:
                     tot_t += s_val
-                if (pdf, ses) in SES_REF:
-                    dif = arena_mod.diferencia(r)
-                    if dif is not None:
-                        fid_sum += max(0.0, 1.0 - dif / 16.0)
+                if has_ref and dif is not None:
+                    fid_sum += max(0.0, 1.0 - dif / 16.0)
         rend = ok_count / len(SESIONES)
-        fid = fid_sum / len(SES_REF)
+        fid = fid_sum / SES_REF_COUNT
     else:
         ok_count = 0
         tot_t = 0.0
@@ -157,6 +162,7 @@ def compute_novapdf_scores(A, I, C, E, P, V):
         "real": real,
         "ok": ok_count,
         "tot_t": tot_t,
+        "monsters": monster_details,
     }
 
 
@@ -248,6 +254,14 @@ def cmd_rank(_args=None):
             f"{fmt(rend)} {fmt(inter)} {fmt(fid)} {fmt(est)} {fmt(conf)} | {fmt(corr)} {fmt(real)}"
         )
         last = i
+
+    if ns.get("monsters"):
+        print(f"\n=== NovaPDF Per-Monster Breakdown ({ns['ok']}/16 OK, sum={ns['tot_t']:.2f}s) ===")
+        for label, clase, s_val, dif, motivo in ns["monsters"]:
+            ts = f"{s_val:6.2f}s" if s_val is not None else "      -"
+            ds = f"dif={dif:5.2f}" if dif is not None else "         "
+            ms = f"  [{motivo[:70]}]" if motivo else ""
+            print(f"  {label:<22} {str(clase):<7} {ts}  {ds}{ms}")
 
 
 def cmd_run(args):

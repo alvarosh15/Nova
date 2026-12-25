@@ -9,3 +9,4 @@ Formula:
 |---|---|---:|---:|---:|---:|---:|---:|---:|---:|---|
 | 2026-12-25 | Phase 0 bootstrap | — | 0/16 | — | — | — | 0/98 | 0/320 | 0/813 | Workspace & orchestration ready |
 | 2026-12-25 | `267c008` Milestone 1 | 20.0%* | — | — | — | 120/120 | 98/98 | 320/320 | — | 100% on all 3 measured axes (+150/150 fuzz); 4 axes pending |
+| 2026-12-25 | `0e5f82c` Milestone 2 | 77.2% (#16/42) | 10/16 | 78.4% | 54.1% | 120/120 | 98/98 | 320/320 | 95.4% (768/805) | First full 7-axis run! scroll=2ms, salto=8ms, zoom=11ms; 6 sessions remaining |
