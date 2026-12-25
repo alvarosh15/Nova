@@ -27,14 +27,23 @@ impl WorkMeter {
         }
     }
 
+    /// Fails if the page does not have `units` left. Whether some charge fails depends only on the
+    /// sum of them all, not on the order in which several threads make them.
     pub fn charge(&self, units: u64) -> NovaResult<()> {
         let used = self.used.fetch_add(units.min(1 << 40), Ordering::Relaxed);
-        if used > self.limit {
+        if used.saturating_add(units) > self.limit {
             return Err(NovaError::LimitExceeded(
                 "page needs more work than allowed".into(),
             ));
         }
         Ok(())
+    }
+}
+
+impl WorkMeter {
+    /// Units charged so far.
+    pub(crate) fn used(&self) -> u64 {
+        self.used.load(Ordering::Relaxed)
     }
 }
 
@@ -52,8 +61,10 @@ mod tests {
     fn stops_after_the_limit_without_overflowing() {
         let meter = WorkMeter::new(100);
         assert!(meter.charge(60).is_ok());
-        assert!(meter.charge(60).is_ok());
-        assert!(meter.charge(u64::MAX).is_err());
+        assert!(meter.charge(40).is_ok());
+        assert!(meter.charge(1).is_err());
+        // A single charge cannot exceed the limit either.
+        assert!(WorkMeter::new(100).charge(101).is_err());
         for _ in 0..1000 {
             assert!(meter.charge(u64::MAX).is_err());
         }

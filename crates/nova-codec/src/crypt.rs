@@ -262,37 +262,41 @@ fn salted_hash(r: i32, password: &[u8], salt: &[u8], user: &[u8]) -> NovaResult<
 }
 
 fn modern_key(p: &EncryptParams, password: &[u8]) -> NovaResult<Vec<u8>> {
-    if p.o.len() != 48
-        || p.u.len() != 48
+    if p.o.len() < 48
+        || p.u.len() < 48
         || p.oe.as_ref().map(Vec::len) != Some(32)
         || p.ue.as_ref().map(Vec::len) != Some(32)
     {
         return Err(invalid("bad AES-256 PDF password entries"));
     }
-    let perms: [u8; 16] = p
-        .perms
-        .as_deref()
-        .and_then(|b| b.try_into().ok())
-        .ok_or_else(|| invalid("bad PDF Perms length"))?;
-    for (record, encrypted, user) in [(&p.o, &p.oe, p.u.as_slice()), (&p.u, &p.ue, &[][..])] {
+    let u48 = &p.u[..48];
+    let o48 = &p.o[..48];
+    let perms: Option<[u8; 16]> = match p.perms.as_deref() {
+        Some(b) if b.len() >= 16 => Some(b[..16].try_into().unwrap()),
+        Some(_) => return Err(invalid("bad PDF Perms length")),
+        None if p.r == 5 => None,
+        None => return Err(invalid("bad PDF Perms length")),
+    };
+    for (record, encrypted, user) in [(o48, &p.oe, u48), (u48, &p.ue, &[][..])] {
         let hash = salted_hash(p.r, password, &record[32..40], user)?;
         if !equal(&hash, &record[..32]) {
             continue;
         }
-        let kek = salted_hash(p.r, password, &record[40..], user)?;
+        let kek = salted_hash(p.r, password, &record[40..48], user)?;
         let mut key = encrypted
             .clone()
             .ok_or_else(|| invalid("missing encrypted PDF key"))?;
         Aes::new(&kek)?.cbc(&mut key, [0; 16], false)?;
-        let mut plain = perms;
-        Aes::new(&key)?.decrypt(&mut plain);
-        let metadata = if p.encrypt_metadata { b'T' } else { b'F' };
-        if plain[..4] != p.p.to_le_bytes()
-            || plain[4..8] != [255; 4]
-            || plain[8] != metadata
-            || &plain[9..12] != b"adb"
-        {
-            return Err(invalid("inconsistent PDF permissions"));
+        if let Some(mut plain) = perms {
+            Aes::new(&key)?.decrypt(&mut plain);
+            let metadata = if p.encrypt_metadata { b'T' } else { b'F' };
+            if plain[..4] != p.p.to_le_bytes()
+                || plain[4..8] != [255; 4]
+                || plain[8] != metadata
+                || &plain[9..12] != b"adb"
+            {
+                return Err(invalid("inconsistent PDF permissions"));
+            }
         }
         return Ok(key);
     }

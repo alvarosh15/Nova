@@ -3,18 +3,28 @@
 //! Images are never enlarged or materialized at their own size to combine them with a mask:
 //! the image and its mask are each resampled directly to the device pixels they cover, so the cost
 //! depends on the page and on the stored samples, never on the product of both sizes.
+//!
+//! Very large images are resampled as they are decoded (see [`crate::stream`]), with the same
+//! result as from memory.
 
-use crate::codec_bridge::{CodecStreamDecoder, ImageFilter, dct_params};
+use crate::codec_bridge::{CodecStreamDecoder, ImageFilter, dct_params, filter_spec};
 use crate::raster::{Canvas, CoverageMask, IRect, Winding, rasterize_mask, threads_for};
 use crate::resources::{ResourceLoader, Resources};
+use crate::stream::{RowReader, StreamedRows, in_order};
 use crate::work::WorkMeter;
-use nova_codec::{JpxColorSpace, decode_dct_image, decode_jpx_image};
+use nova_codec::{FilterSpec, JpxColorSpace, decode_dct_image, decode_jpx_image};
 use nova_color::ColorSpace;
 use nova_core::path::{FillRule, Path};
-use nova_core::pool::par_chunks_mut;
+use nova_core::pool::{default_threads, par_chunks_mut};
 use nova_core::{Budget, Matrix, NovaError, NovaResult, Point, Rect};
-use nova_parse::{PdfDict, PdfObj, PdfStream, StreamDecoder};
+use nova_parse::{PdfDict, PdfDoc, PdfObj, PdfStream, StreamDecoder};
+use std::ops::Range;
 use std::sync::Arc;
+
+/// Images with more pixels are not decoded into memory the first time they are drawn.
+const MAX_PIXELS_IN_MEMORY: usize = 16_000_000;
+/// Samples of an image, or of an image and its mask, that are processed at once while decoding.
+const BLOCK_BYTES: usize = 1 << 20;
 
 fn bad(message: &str) -> NovaError {
     NovaError::Render(format!("image: {message}"))
@@ -127,7 +137,7 @@ impl Layout {
 
 struct Samples {
     layout: Layout,
-    data: Vec<u8>,
+    data: Data,
     /// Opacity channel stored with the colours.
     alpha: Option<Vec<u8>>,
 }
@@ -153,7 +163,7 @@ impl Samples {
             let jpeg = decode_dct_image(encoded, &dct_params(parms), max)?;
             return Ok(Self {
                 layout: layout(jpeg.width, jpeg.height, usize::from(jpeg.components)),
-                data: jpeg.data,
+                data: Data::Memory(jpeg.data),
                 alpha: None,
             });
         }
@@ -170,7 +180,7 @@ impl Samples {
         if colors == channels {
             return Ok(Self {
                 layout: layout(jpx.width, jpx.height, channels),
-                data: jpx.data,
+                data: Data::Memory(jpx.data),
                 alpha: None,
             });
         }
@@ -182,7 +192,7 @@ impl Samples {
         let data = pixels.flat_map(|p| &p[..colors]).copied().collect();
         Ok(Self {
             layout: layout(jpx.width, jpx.height, colors),
-            data,
+            data: Data::Memory(data),
             alpha: Some(alpha),
         })
     }
@@ -198,13 +208,22 @@ fn device_space_of(components: usize) -> Option<ColorSpace> {
 }
 
 /// `/Filter` and `/DecodeParms` as lists of the same length.
-struct Filters {
+pub(crate) struct Filters {
     names: Vec<Vec<u8>>,
     parms: Vec<Option<PdfDict>>,
 }
 
 impl Filters {
-    fn read(loader: &ResourceLoader<'_>, dict: &PdfDict) -> NovaResult<Self> {
+    /// The only filter, `Some(None)` if there is none at all, or `None` if there are several.
+    pub(crate) fn single(&self) -> Option<Option<FilterSpec>> {
+        match &self.names[..] {
+            [] => Some(None),
+            [name] => Some(Some(filter_spec(name, self.parms[0].as_ref()))),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn read(loader: &ResourceLoader<'_>, dict: &PdfDict) -> NovaResult<Self> {
         let list = |key: &str| -> NovaResult<Vec<PdfObj>> {
             Ok(match loader.doc.dict_get(dict, key)? {
                 PdfObj::Null => Vec::new(),
@@ -238,13 +257,22 @@ pub(crate) struct Image {
     bits: usize,
     components: usize,
     row_bytes: usize,
-    data: Vec<u8>,
+    data: Data,
     colors: Converter,
     /// Colour key: range of samples of each component that are not painted (§8.9.6.4).
     key: Option<Vec<(u32, u32)>>,
     mask: Option<Mask>,
+    /// Whether its colour space was looked up by name in the resources of who draws it.
+    pub(crate) needs_resources: bool,
 }
 
+#[derive(Clone)]
+enum Data {
+    Memory(Vec<u8>),
+    Stream(StreamedRows),
+}
+
+#[derive(Clone)]
 struct Mask {
     image: Arc<Image>,
     /// Colour that the samples were preblended with, in sRGB (§11.6.5.3).
@@ -254,6 +282,7 @@ struct Mask {
 }
 
 /// From raw samples to RGBA.
+#[derive(Clone)]
 enum Converter {
     /// Single component of at most 8 bits.
     Table(Vec<[u8; 4]>),
@@ -267,7 +296,47 @@ enum Converter {
 
 impl Image {
     pub(crate) fn byte_size(&self) -> usize {
-        self.data.len() + self.mask.as_ref().map_or(0, |m| m.image.byte_size())
+        let own = match &self.data {
+            Data::Memory(data) => data.len(),
+            Data::Stream(_) => 0,
+        };
+        size_of::<Self>() + own + self.mask.as_ref().map_or(0, |m| m.image.byte_size())
+    }
+
+    /// Bytes needed to have in memory what is decoded each time that the image is drawn. `None` if
+    /// everything is already there.
+    pub(crate) fn streamed_bytes(&self) -> Option<usize> {
+        let own = match &self.data {
+            Data::Memory(_) => None,
+            Data::Stream(rows) => Some(rows.len()),
+        };
+        let mask = self.mask.as_ref().and_then(|m| m.image.streamed_bytes());
+        match (own, mask) {
+            (None, None) => None,
+            (a, b) => Some(a.unwrap_or(0).saturating_add(b.unwrap_or(0))),
+        }
+    }
+
+    /// The same image, decoded.
+    pub(crate) fn in_memory(&self, doc: &PdfDoc) -> NovaResult<Self> {
+        let data = match &self.data {
+            Data::Memory(data) => data.clone(),
+            Data::Stream(rows) => doc.stream_decoded_bytes(rows.stream())?,
+        };
+        let mask = match &self.mask {
+            Some(mask) if mask.image.streamed_bytes().is_some() => Some(Mask {
+                image: Arc::new(mask.image.in_memory(doc)?),
+                ..*mask
+            }),
+            other => other.clone(),
+        };
+        Ok(Self {
+            data: Data::Memory(data),
+            mask,
+            colors: self.colors.clone(),
+            key: self.key.clone(),
+            ..*self
+        })
     }
 
     pub(crate) fn load(
@@ -294,10 +363,16 @@ impl Image {
         let filters = Filters::read(loader, dict)?;
         let last = filters.names.last().and_then(|n| ImageFilter::from_name(n));
 
+        let mut names_used = false;
         let mut space = match (stencil, dict.get("ColorSpace")) {
             (true, _) => Some(ColorSpace::DeviceGray),
             (false, None) => None,
-            (false, Some(cs)) => Some((*loader.color_space(cs, resources)?).clone()),
+            (false, Some(cs)) => {
+                loader.names_used.set(false);
+                let space = loader.color_space(cs, resources)?;
+                names_used = loader.names_used.get();
+                Some((*space).clone())
+            }
         };
         while let Some(ColorSpace::IccBased { alternate, .. }) = space {
             space = Some(*alternate);
@@ -319,9 +394,13 @@ impl Image {
                 if pixels > budget.max_image_pixels {
                     return Err(NovaError::LimitExceeded("image has too many pixels".into()));
                 }
+                let data = match streamed(loader, source, &filters, &layout) {
+                    Some(rows) => Data::Stream(rows),
+                    None => Data::Memory(source.decode(loader, &filters, filters.names.len())?),
+                };
                 Samples {
                     layout,
-                    data: source.decode(loader, &filters, filters.names.len())?,
+                    data,
                     alpha: None,
                 }
             }
@@ -412,6 +491,7 @@ impl Image {
             colors,
             key,
             mask,
+            needs_resources: names_used,
         })
     }
 
@@ -425,10 +505,11 @@ impl Image {
             bits: 8,
             components: 1,
             row_bytes: width,
-            data,
+            data: Data::Memory(data),
             colors: Converter::new(ColorSpace::DeviceGray, 8, None, budget)?,
             key: None,
             mask: None,
+            needs_resources: false,
         })
     }
 
@@ -467,6 +548,29 @@ impl Image {
             }
         }
     }
+}
+
+/// The samples of a large image, if they can be decoded in pieces.
+fn streamed(
+    loader: &ResourceLoader<'_>,
+    source: ImageData<'_>,
+    filters: &Filters,
+    layout: &Layout,
+) -> Option<StreamedRows> {
+    let ImageData::Stream(stream) = source else {
+        return None;
+    };
+    if layout.width.checked_mul(layout.height)? <= MAX_PIXELS_IN_MEMORY {
+        return None;
+    }
+    let filter = filters.single()?;
+    StreamedRows::new(
+        loader.doc,
+        stream,
+        filter.as_ref(),
+        layout.row_bytes()?,
+        layout.height,
+    )
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -531,16 +635,20 @@ trait Rows: Sync {
     fn size(&self) -> (usize, usize);
     /// Pixels of row `y` starting at column `x`.
     fn read(&self, y: usize, x: usize, out: &mut [[u8; 4]]);
+    /// The source, when its rows cannot be read in any order.
+    fn streamed(&self) -> Option<Source<'_>> {
+        None
+    }
 }
 
-impl Rows for Image {
+impl Image {
     fn size(&self) -> (usize, usize) {
         (self.width, self.height)
     }
 
-    fn read(&self, y: usize, x: usize, out: &mut [[u8; 4]]) {
-        let start = y * self.row_bytes;
-        let Some(row) = self.data.get(start..start + self.row_bytes) else {
+    /// Converts the samples of a row from column `x` on.
+    fn convert(&self, row: Option<&[u8]>, x: usize, out: &mut [[u8; 4]]) {
+        let Some(row) = row else {
             // Data that ends early leaves the rest of the image unpainted.
             out.fill([0; 4]);
             return;
@@ -608,49 +716,166 @@ impl Rows for Image {
     }
 }
 
-/// Image whose mask has the same dimensions: colours are weighted by the alpha of each sample.
-struct Masked<'a> {
-    image: &'a Image,
-    mask: &'a Mask,
+/// What is resampled.
+#[derive(Clone, Copy)]
+enum Source<'a> {
+    Image(&'a Image),
+    /// Image whose mask has the same dimensions: colours are weighted by the alpha of each sample.
+    Masked(&'a Image, &'a Mask),
+    /// Values of a mask as an opaque gray image.
+    Values(&'a Image),
 }
 
-impl Rows for Masked<'_> {
-    fn size(&self) -> (usize, usize) {
-        self.image.size()
+/// Decoded rows of the parts of a source that are not in memory.
+#[derive(Default)]
+struct Block {
+    rows: Range<usize>,
+    data: [Vec<u8>; 2],
+}
+
+impl<'a> Source<'a> {
+    /// The image and its mask.
+    fn parts(self) -> [Option<&'a Image>; 2] {
+        match self {
+            Self::Image(image) | Self::Values(image) => [Some(image), None],
+            Self::Masked(image, mask) => [Some(image), Some(&mask.image)],
+        }
     }
 
-    fn read(&self, y: usize, x: usize, out: &mut [[u8; 4]]) {
-        self.image.read(y, x, out);
-        let mut alphas = vec![[0u8; 4]; out.len()];
-        AlphaAsGray(&self.mask.image).read(y, x, &mut alphas);
-        for (px, a) in out.iter_mut().zip(&alphas) {
-            if let (Some(matte), 1..) = (self.mask.matte, a[0]) {
-                // c = m + (c' - m) / alpha
-                let alpha = f32::from(a[0]) / 255.0;
-                for (c, m) in px.iter_mut().zip(matte) {
-                    let v = m + (f32::from(*c) / 255.0 - m) / alpha;
-                    *c = (v * 255.0 + 0.5) as u8;
+    fn is_streamed(self) -> bool {
+        let streamed = |i: &Image| matches!(i.data, Data::Stream(_));
+        self.parts().into_iter().flatten().any(streamed)
+    }
+
+    /// Pixels of row `y` starting at column `x`. Those of images that are not in memory come from
+    /// `block`.
+    fn read(self, block: &Block, y: usize, x: usize, out: &mut [[u8; 4]]) {
+        let row = |part: usize, image: &'a Image| -> Option<&[u8]> {
+            let (data, y): (&[u8], usize) = match &image.data {
+                Data::Memory(data) => (data, y),
+                Data::Stream(_) => (&block.data[part], y.checked_sub(block.rows.start)?),
+            };
+            let start = y * image.row_bytes;
+            data.get(start..start + image.row_bytes)
+        };
+        let values = |part: usize, image: &'a Image, out: &mut [[u8; 4]]| {
+            image.convert(row(part, image), x, out);
+            for px in out {
+                let v = if image.stencil { px[3] } else { px[0] };
+                *px = [v, v, v, 255];
+            }
+        };
+        match self {
+            Self::Image(image) => image.convert(row(0, image), x, out),
+            Self::Values(image) => values(0, image, out),
+            Self::Masked(image, mask) => {
+                image.convert(row(0, image), x, out);
+                let mut alphas = vec![[0u8; 4]; out.len()];
+                values(1, &mask.image, &mut alphas);
+                for (px, a) in out.iter_mut().zip(&alphas) {
+                    if let (Some(matte), 1..) = (mask.matte, a[0]) {
+                        // c = m + (c' - m) / alpha
+                        let alpha = f32::from(a[0]) / 255.0;
+                        for (c, m) in px.iter_mut().zip(matte) {
+                            let v = m + (f32::from(*c) / 255.0 - m) / alpha;
+                            *c = (v * 255.0 + 0.5) as u8;
+                        }
+                    }
+                    px[3] = (u16::from(px[3]) * u16::from(a[0]) / 255) as u8;
                 }
             }
-            px[3] = (u16::from(px[3]) * u16::from(a[0]) / 255) as u8;
         }
+    }
+
+    /// Decodes the image once and hands its rows in `needed` to `process`, by blocks and in
+    /// parallel. The results reach `combine` in the order of the rows.
+    ///
+    /// All the data are decoded, needed or not, because damaged images are not painted.
+    fn decode<T: Send>(
+        self,
+        doc: &PdfDoc,
+        needed: Range<usize>,
+        process: impl Fn(&dyn Rows, Range<usize>) -> T + Sync,
+        mut combine: impl FnMut(Range<usize>, T) + Send,
+    ) -> NovaResult<()> {
+        std::thread::scope(|scope| {
+            let mut readers = self.parts().map(|part| match part?.data {
+                Data::Memory(_) => None,
+                Data::Stream(ref rows) => Some(rows.open(doc, scope)),
+            });
+            for reader in readers.iter_mut().flatten() {
+                reader.skip(needed.start)?;
+            }
+            self.decode_with(&mut readers, needed, process, &mut combine)?;
+            readers
+                .into_iter()
+                .flatten()
+                .try_for_each(RowReader::finish)
+        })
+    }
+
+    fn decode_with<T: Send>(
+        self,
+        readers: &mut [Option<RowReader>; 2],
+        needed: Range<usize>,
+        process: impl Fn(&dyn Rows, Range<usize>) -> T + Sync,
+        combine: &mut (impl FnMut(Range<usize>, T) + Send),
+    ) -> NovaResult<()> {
+        let parts = self.parts().into_iter().flatten();
+        let row_bytes: usize = parts.map(|image| image.row_bytes).sum();
+        let at_once = (BLOCK_BYTES / row_bytes.max(1)).max(1);
+        let mut next = needed.start;
+        in_order(
+            default_threads(),
+            |block: &mut Block| {
+                block.rows = next..needed.end.min(next + at_once);
+                next = block.rows.end;
+                for (reader, data) in readers.iter_mut().zip(&mut block.data) {
+                    if let Some(reader) = reader {
+                        reader.read(block.rows.len(), data)?;
+                    }
+                }
+                Ok(!block.rows.is_empty())
+            },
+            |block| {
+                let rows = &Decoded {
+                    source: self,
+                    block,
+                };
+                process(rows, block.rows.clone())
+            },
+            |block, result| combine(block.rows.clone(), result),
+        )
     }
 }
 
-/// Values of a mask as an opaque gray image.
-struct AlphaAsGray<'a>(&'a Image);
-
-impl Rows for AlphaAsGray<'_> {
+impl Rows for Source<'_> {
     fn size(&self) -> (usize, usize) {
-        self.0.size()
+        self.parts()[0].map_or((0, 0), Image::size)
     }
 
     fn read(&self, y: usize, x: usize, out: &mut [[u8; 4]]) {
-        self.0.read(y, x, out);
-        for px in out {
-            let v = if self.0.stencil { px[3] } else { px[0] };
-            *px = [v, v, v, 255];
-        }
+        (*self).read(&Block::default(), y, x, out);
+    }
+
+    fn streamed(&self) -> Option<Source<'_>> {
+        self.is_streamed().then_some(*self)
+    }
+}
+
+/// Part of a source that has just been decoded.
+struct Decoded<'a> {
+    source: Source<'a>,
+    block: &'a Block,
+}
+
+impl Rows for Decoded<'_> {
+    fn size(&self) -> (usize, usize) {
+        self.source.size()
+    }
+
+    fn read(&self, y: usize, x: usize, out: &mut [[u8; 4]]) {
+        self.source.read(self.block, y, x, out);
     }
 }
 
@@ -680,8 +905,40 @@ struct Crop {
     reduce: (usize, usize),
 }
 
+/// Totals of a block of samples: colours weighted by alpha, alpha, and number of samples.
+type Sums = [u64; 5];
+
+/// Adds a row of samples to the blocks of `rx` columns.
+fn add_row(row: &[[u8; 4]], rx: usize, sums: &mut [Sums]) {
+    for (sum, block) in sums.iter_mut().zip(row.chunks(rx)) {
+        for px in block {
+            let a = u64::from(px[3]);
+            for c in 0..3 {
+                sum[c] += u64::from(px[c]) * a;
+            }
+            sum[3] += a;
+            sum[4] += 1;
+        }
+    }
+}
+
+fn block_means(sums: &[Sums], out: &mut [[u8; 4]]) {
+    for (px, s) in out.iter_mut().zip(sums) {
+        let half = s[3] / 2;
+        let color = |c: usize| (s[c] + half).checked_div(s[3]).unwrap_or(0) as u8;
+        let alpha = (s[3] + s[4] / 2) / s[4].max(1);
+        *px = [color(0), color(1), color(2), alpha as u8];
+    }
+}
+
 impl Window {
-    fn copy(rows: &dyn Rows, crop: Crop, transpose: bool, budget: &Budget) -> NovaResult<Self> {
+    fn copy(
+        rows: &dyn Rows,
+        crop: Crop,
+        transpose: bool,
+        doc: &PdfDoc,
+        budget: &Budget,
+    ) -> NovaResult<Self> {
         let (rx, ry) = crop.reduce;
         let source_width = crop.x.1 - crop.x.0;
         let (w, h) = (
@@ -693,6 +950,43 @@ impl Window {
         let area = area.ok_or_else(|| NovaError::LimitExceeded("image too large".into()))?;
         let mut pixels = vec![[0u8; 4]; area];
         let threads = threads_for(source_width.saturating_mul(crop.y.1 - crop.y.0));
+        if let Some(source) = rows.streamed() {
+            // Sums of whole numbers do not depend on how the rows are divided.
+            let sum = |rows: &dyn Rows, range: Range<usize>| {
+                let mut row = vec![[0u8; 4]; source_width];
+                let mut blocks: Vec<(usize, Vec<Sums>)> = Vec::new();
+                for y in range {
+                    let j = (y - crop.y.0) / ry;
+                    if blocks.last().is_none_or(|b| b.0 != j) {
+                        blocks.push((j, vec![[0; 5]; w]));
+                    }
+                    rows.read(y, crop.x.0, &mut row);
+                    if let Some((_, sums)) = blocks.last_mut() {
+                        add_row(&row, rx, sums);
+                    }
+                }
+                blocks
+            };
+            let mut open: (usize, Vec<Sums>) = (0, vec![[0; 5]; w]);
+            let mut lines = pixels.chunks_exact_mut(w);
+            source.decode(doc, crop.y.0..crop.y.1, sum, |_, blocks| {
+                for (j, sums) in blocks {
+                    if j != open.0 {
+                        if let Some(line) = lines.next() {
+                            block_means(&open.1, line);
+                        }
+                        open = (j, vec![[0; 5]; w]);
+                    }
+                    for (total, s) in open.1.iter_mut().zip(&sums) {
+                        total.iter_mut().zip(s).for_each(|(t, v)| *t += v);
+                    }
+                }
+            })?;
+            if let Some(line) = lines.next() {
+                block_means(&open.1, line);
+            }
+            return Ok(Self::turned(w, h, pixels, transpose));
+        }
         par_chunks_mut(&mut pixels, w, threads, |j, out| {
             let first = crop.y.0 + j * ry;
             if (rx, ry) == (1, 1) {
@@ -700,46 +994,35 @@ impl Window {
                 return;
             }
             let mut row = vec![[0u8; 4]; source_width];
-            // Colours weighted by alpha, alpha, and number of samples.
-            let mut sums = vec![[0u64; 5]; w];
+            let mut sums = vec![[0; 5]; w];
             for y in first..(first + ry).min(crop.y.1) {
                 rows.read(y, crop.x.0, &mut row);
-                for (sum, block) in sums.iter_mut().zip(row.chunks(rx)) {
-                    for px in block {
-                        let a = u64::from(px[3]);
-                        for c in 0..3 {
-                            sum[c] += u64::from(px[c]) * a;
-                        }
-                        sum[3] += a;
-                        sum[4] += 1;
-                    }
-                }
+                add_row(&row, rx, &mut sums);
             }
-            for (px, s) in out.iter_mut().zip(&sums) {
-                let half = s[3] / 2;
-                let color = |c: usize| (s[c] + half).checked_div(s[3]).unwrap_or(0) as u8;
-                let alpha = (s[3] + s[4] / 2) / s[4].max(1);
-                *px = [color(0), color(1), color(2), alpha as u8];
-            }
+            block_means(&sums, out);
         });
+        Ok(Self::turned(w, h, pixels, transpose))
+    }
+
+    fn turned(w: usize, h: usize, pixels: Vec<[u8; 4]>, transpose: bool) -> Self {
         if !transpose {
-            return Ok(Self {
+            return Self {
                 width: w,
                 height: h,
                 pixels,
-            });
+            };
         }
-        let mut turned = vec![[0u8; 4]; area];
+        let mut turned = vec![[0u8; 4]; w * h];
         for (y, row) in pixels.chunks_exact(w).enumerate() {
             for (x, px) in row.iter().enumerate() {
                 turned[x * h + y] = *px;
             }
         }
-        Ok(Self {
+        Self {
             width: h,
             height: w,
             pixels: turned,
-        })
+        }
     }
 }
 
@@ -917,6 +1200,17 @@ impl Span {
         }
     }
 
+    /// Weight of one of the samples.
+    fn weight(&self, i: usize) -> f32 {
+        if i == self.first {
+            self.first_weight
+        } else if i == self.last {
+            self.last_weight
+        } else {
+            1.0
+        }
+    }
+
     /// Calls `f` with each sample and its weight.
     fn for_each(&self, mut f: impl FnMut(usize, f32)) {
         f(self.first, self.first_weight);
@@ -959,6 +1253,7 @@ impl Image {
         &self,
         ctm: Matrix,
         bounds: IRect,
+        doc: &PdfDoc,
         budget: &Budget,
         work: &WorkMeter,
     ) -> NovaResult<Option<Drawn>> {
@@ -974,27 +1269,27 @@ impl Image {
             area,
             whole: true,
             smooth: self.interpolate,
+            doc,
             budget,
             work,
         };
         let Some(mask) = &self.mask else {
-            let Resampled { colors, coverage } = job.run(self)?;
+            let Resampled { colors, coverage } = job.run(&Source::Image(self))?;
             return Ok(Some(Drawn { colors, coverage }));
         };
         if mask.image.size() == self.size() {
-            let rows = Masked { image: self, mask };
-            let Resampled { colors, coverage } = job.run(&rows)?;
+            let Resampled { colors, coverage } = job.run(&Source::Masked(self, mask))?;
             return Ok(Some(Drawn { colors, coverage }));
         }
         let Resampled {
             mut colors,
             coverage,
-        } = job.run(self)?;
+        } = job.run(&Source::Image(self))?;
         let values = Resampling {
             smooth: mask.image.interpolate,
             ..job
         }
-        .run(&AlphaAsGray(&mask.image))?
+        .run(&Source::Values(&mask.image))?
         .colors;
         for (px, m) in colors
             .data
@@ -1011,6 +1306,7 @@ impl Image {
         &self,
         ctm: Matrix,
         bounds: IRect,
+        doc: &PdfDoc,
         budget: &Budget,
         work: &WorkMeter,
     ) -> NovaResult<CoverageMask> {
@@ -1026,13 +1322,14 @@ impl Image {
             area,
             whole: false,
             smooth: false,
+            doc,
             budget,
             work,
         };
         let Resampled {
             colors,
             mut coverage,
-        } = job.run(self)?;
+        } = job.run(&Source::Image(self))?;
         for (c, px) in coverage.alpha.iter_mut().zip(colors.data.chunks_exact(4)) {
             *c *= px[3];
         }
@@ -1045,14 +1342,20 @@ struct Resampling<'a> {
     area: IRect,
     whole: bool,
     smooth: bool,
+    doc: &'a PdfDoc,
     budget: &'a Budget,
     work: &'a WorkMeter,
 }
 
 impl Resampling<'_> {
-    fn run(&self, rows: &dyn Rows) -> NovaResult<Resampled> {
+    fn run(&self, rows: &Source<'_>) -> NovaResult<Resampled> {
         let (w, h) = rows.size();
         self.work.charge(self.area.area() as u64 * 4)?;
+        for image in rows.parts().into_iter().flatten() {
+            if let Data::Stream(rows) = &image.data {
+                self.work.charge(rows.len() as u64 / 16)?;
+            }
+        }
         let (x0, x1) = (f64::from(self.area.x0), f64::from(self.area.x1));
         let (y0, y1) = (f64::from(self.area.y0), f64::from(self.area.y1));
         match *self.placement {
@@ -1104,7 +1407,7 @@ impl Resampling<'_> {
     fn window(&self, rows: &dyn Rows, crop: Crop, transpose: bool) -> NovaResult<Window> {
         let samples = (crop.x.1 - crop.x.0) as u64 * (crop.y.1 - crop.y.0) as u64;
         self.work.charge(samples / 4)?;
-        Window::copy(rows, crop, transpose, self.budget)
+        Window::copy(rows, crop, transpose, self.doc, self.budget)
     }
 
     /// Averages of the samples under each pixel, when both sides are parallel to the axes. `u` and
@@ -1139,6 +1442,45 @@ impl Resampling<'_> {
             .fold(0, usize::saturating_add);
         self.work.charge(samples as u64 / 4)?;
         let threads = threads_for(samples.saturating_add(area.area()));
+        if let Some(source) = rows.streamed() {
+            // Like below, but each row of samples goes to the lines that need it.
+            let mut order: Vec<usize> = (0..lines.len()).collect();
+            order.retain(|i| lines[*i].coverage > 0.0);
+            order.sort_by_key(|i| lines[*i].first);
+            let first = order.first().map_or(0, |i| lines[*i].first);
+            let last = order.last().map_or(0, |i| lines[*i].last + 1);
+            let average = |rows: &dyn Rows, range: Range<usize>| {
+                let mut source = vec![[0u8; 4]; right - left];
+                let mut averaged = vec![0.0f32; range.len() * width * 4];
+                for (y, averaged) in range.zip(averaged.chunks_exact_mut(width * 4)) {
+                    rows.read(y, left, &mut source);
+                    average_columns(&source, left, &columns, averaged);
+                }
+                averaged
+            };
+            let mut done = 0;
+            source.decode(self.doc, first..last, average, |range, averaged| {
+                for (y, averaged) in range.zip(averaged.chunks_exact(width * 4)) {
+                    while order.get(done).is_some_and(|i| lines[*i].last < y) {
+                        done += 1;
+                    }
+                    for &i in &order[done..] {
+                        let line = &lines[i];
+                        if line.first > y {
+                            break;
+                        }
+                        let weight = line.weight(y);
+                        if weight > 0.0 {
+                            let k = weight * line.scale;
+                            let out = &mut colors.data[i * width * 4..(i + 1) * width * 4];
+                            out.iter_mut().zip(averaged).for_each(|(o, a)| *o += a * k);
+                        }
+                    }
+                }
+            })?;
+            colors.data.chunks_exact_mut(4).for_each(unpremultiply);
+            return Ok(Resampled { colors, coverage });
+        }
         par_chunks_mut(&mut colors.data, width * 4 * BAND, threads, |band, out| {
             let mut source = vec![[0u8; 4]; right - left];
             // Last row of samples averaged by columns. The next line uses it again when enlarging.
@@ -1300,5 +1642,243 @@ fn unpremultiply(px: &mut [f32]) {
             *c = (*c / a).min(1.0);
         }
         px[3] = a.min(1.0);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// zlib data with uncompressed blocks.
+    fn stored(data: &[u8]) -> Vec<u8> {
+        let mut out = vec![0x78, 0x01];
+        let blocks = data.chunks(1000).count();
+        for (i, block) in data.chunks(1000).enumerate() {
+            let n = block.len() as u16;
+            out.push(u8::from(i + 1 == blocks));
+            out.extend(n.to_le_bytes());
+            out.extend((!n).to_le_bytes());
+            out.extend(block);
+        }
+        let (mut a, mut b) = (1u32, 0u32);
+        for v in data {
+            a = (a + u32::from(*v)) % 65521;
+            b = (b + a) % 65521;
+        }
+        out.extend((b << 16 | a).to_be_bytes());
+        out
+    }
+
+    fn noise(n: usize, seed: u64) -> Vec<u8> {
+        let mut state = seed;
+        let mut next = || {
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (state >> 56) as u8
+        };
+        (0..n).map(|_| next()).collect()
+    }
+
+    /// Document whose object 2 is the image, and object 3 its mask if there is one.
+    fn document(streams: &[(String, Vec<u8>)]) -> PdfDoc {
+        let mut file =
+            b"%PDF-1.7\n1 0 obj\n<< /Type /Catalog /Pages << /Type /Pages /Count 1 /Kids \
+                         [<< /Type /Page /MediaBox [0 0 9 9] >>] >> >>\nendobj\n"
+                .to_vec();
+        let mut table = String::from("0000000000 65535 f \n0000000009 00000 n \n");
+        for (i, (dict, data)) in streams.iter().enumerate() {
+            table.push_str(&format!("{:010} 00000 n \n", file.len()));
+            let header = format!(
+                "{} 0 obj\n<< {dict} /Length {} >> stream\n",
+                i + 2,
+                data.len()
+            );
+            file.extend(header.bytes());
+            file.extend(data);
+            file.extend(b"\nendstream\nendobj\n");
+        }
+        let (start, count) = (file.len(), streams.len() + 2);
+        file.extend(
+            format!(
+                "xref\n0 {count}\n{table}trailer\n<< /Size {count} /Root 1 0 R >>\nstartxref\n{start}\n%%EOF"
+            )
+            .bytes(),
+        );
+        PdfDoc::from_bytes(file, Arc::new(CodecStreamDecoder), Budget::default()).unwrap()
+    }
+
+    /// The image of object 2 and the same one decoded in pieces.
+    fn both(doc: &PdfDoc) -> (Image, Image) {
+        let loader = ResourceLoader::new(doc, *doc.budget());
+        let object = doc
+            .resolve(&PdfObj::Ref(nova_parse::ObjRef::new(2, 0)))
+            .unwrap();
+        let stream = object.as_stream().unwrap();
+        let image = Image::load(&loader, ImageData::Stream(stream), None).unwrap();
+        let in_pieces = |image: &Image, stream: &PdfStream| {
+            let filters = Filters::read(&loader, &stream.dict).unwrap();
+            let filter = filters.names.first();
+            let filter = filter.map(|name| filter_spec(name, filters.parms[0].as_ref()));
+            let (row, rows) = (image.row_bytes, image.height);
+            let rows = StreamedRows::new(doc, stream, filter.as_ref(), row, rows);
+            Data::Stream(rows.expect("it can be decoded in pieces"))
+        };
+        let mut other = image.in_memory(doc).unwrap();
+        other.data = in_pieces(&image, stream);
+        if let Some(mask) = &mut other.mask {
+            let object = doc
+                .resolve(&PdfObj::Ref(nova_parse::ObjRef::new(3, 0)))
+                .unwrap();
+            let data = in_pieces(&mask.image, object.as_stream().unwrap());
+            let decoded = mask.image.in_memory(doc).unwrap();
+            mask.image = Arc::new(Image { data, ..decoded });
+        }
+        assert!(image.streamed_bytes().is_none() && other.streamed_bytes().is_some());
+        (image, other)
+    }
+
+    #[test]
+    fn decoding_in_pieces_changes_nothing() {
+        const W: usize = 157;
+        const H: usize = 211;
+        let flate = "/Filter /FlateDecode";
+        let png = |colors: usize, bits: usize| {
+            format!(
+                "{flate} /DecodeParms << /Predictor 15 /Colors {colors} /BitsPerComponent {bits} \
+                 /Columns {W} >>"
+            )
+        };
+        let tiff = format!("{flate} /DecodeParms << /Predictor 2 /Colors 3 /Columns {W} >>");
+        // Extra entries, colour space, components, bits.
+        let cases = [
+            (String::new(), "/DeviceGray", 1, 8),
+            (flate.to_owned(), "/DeviceRGB", 3, 8),
+            (png(3, 8), "/DeviceRGB", 3, 8),
+            (tiff, "/DeviceRGB", 3, 8),
+            (png(4, 8), "/DeviceCMYK", 4, 8),
+            (
+                png(1, 4),
+                "[/Indexed /DeviceRGB 15 (abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUV)]",
+                1,
+                4,
+            ),
+            (png(1, 16) + " /Decode [1 0]", "/DeviceGray", 1, 16),
+            (png(3, 8) + " /Mask [0 90 0 255 0 255]", "/DeviceRGB", 3, 8),
+            (png(3, 8) + " /SMask 3 0 R", "/DeviceRGB", 3, 8),
+        ];
+        let matrices = [
+            Matrix::new(40.0, 0.0, 0.0, -40.0, 3.3, 44.6),
+            Matrix::new(37.7, 0.0, 0.0, 29.1, 4.0, 5.5),
+            Matrix::new(0.0, 31.3, 44.4, 0.0, 2.0, 7.7),
+            Matrix::new(30.0, 11.0, -9.0, 25.0, 14.0, 6.0),
+            // Enlarged, seen in part.
+            Matrix::new(900.0, 0.0, 0.0, -700.0, -300.0, 500.0),
+            Matrix::new(500.0, 90.0, 80.0, -400.0, -200.0, 200.0),
+        ];
+        let bounds = IRect::new(0, 0, 50, 48);
+        for (seed, (extra, space, components, bits)) in cases.into_iter().enumerate() {
+            let row = (W * components * bits).div_ceil(8);
+            let mut data = Vec::new();
+            for (y, samples) in noise(row * H, seed as u64).chunks(row).enumerate() {
+                if extra.contains("/Predictor 15") {
+                    data.push((y * 7 % 5) as u8);
+                }
+                data.extend(samples);
+            }
+            let data = match extra.contains(flate) {
+                true => stored(&data),
+                false => data,
+            };
+            let image = format!(
+                "/Subtype /Image /Width {W} /Height {H} /BitsPerComponent {bits} /ColorSpace \
+                 {space} {extra}"
+            );
+            let mask = format!(
+                "/Subtype /Image /Width {W} /Height {H} /BitsPerComponent 8 /ColorSpace \
+                 /DeviceGray /Matte [0.1 0.2 0.3]"
+            );
+            let doc = document(&[(image, data), (mask, noise(W * H, 99))]);
+            let (whole, pieces) = both(&doc);
+            for ctm in matrices {
+                let draw = |image: &Image| {
+                    let work = WorkMeter::default();
+                    let drawn = image.draw(ctm, bounds, &doc, doc.budget(), &work);
+                    drawn.unwrap().unwrap()
+                };
+                let (a, b) = (draw(&whole), draw(&pieces));
+                assert_eq!(a.colors.rect, b.colors.rect, "{space} {extra} {ctm:?}");
+                assert!(a.colors.data == b.colors.data, "{space} {extra} {ctm:?}");
+                assert!(
+                    a.coverage.alpha == b.coverage.alpha,
+                    "{space} {extra} {ctm:?}"
+                );
+                assert!(a.colors.data.iter().any(|v| *v > 0.0));
+            }
+        }
+    }
+
+    #[test]
+    fn damage_is_noticed_wherever_it_is() {
+        let dict = "/Subtype /Image /Width 40 /Height 40 /BitsPerComponent 8 /ColorSpace \
+                    /DeviceGray /Filter /FlateDecode";
+        let good = stored(&noise(1600, 1));
+        let mut broken = good.clone();
+        broken[1010] ^= 0x55; // length of the second block
+        // Rows from the first half only.
+        let (ctm, bounds) = (
+            Matrix::new(10.0, 0.0, 0.0, -10.0, 0.0, 10.0),
+            IRect::new(0, 0, 10, 4),
+        );
+        for (data, fails) in [
+            (good.clone(), false),
+            (broken, true),
+            (good[..900].to_vec(), true),
+            (stored(&noise(1500, 1)), true),
+            // Some excess is harmless.
+            (stored(&noise(1700, 1)), false),
+        ] {
+            let doc = document(&[(dict.to_owned(), good.clone())]);
+            let (_, mut image) = both(&doc);
+            let other = document(&[(dict.to_owned(), data)]);
+            let loader = ResourceLoader::new(&other, *other.budget());
+            let object = other.resolve(&PdfObj::Ref(nova_parse::ObjRef::new(2, 0)));
+            let object = object.unwrap();
+            let stream = object.as_stream().unwrap();
+            let filters = Filters::read(&loader, &stream.dict).unwrap();
+            let filter = filter_spec(&filters.names[0], None);
+            let rows = StreamedRows::new(&other, stream, Some(&filter), 40, 40).unwrap();
+            image.data = Data::Stream(rows);
+            let work = WorkMeter::default();
+            let result = image.draw(ctm, bounds, &other, other.budget(), &work);
+            assert_eq!(result.is_err(), fails);
+        }
+    }
+
+    #[test]
+    fn only_simple_streams_are_decoded_in_pieces() {
+        let dict =
+            "/Subtype /Image /Width 40 /Height 40 /BitsPerComponent 8 /ColorSpace /DeviceGray";
+        let doc = document(&[(dict.to_owned(), noise(1600, 1))]);
+        let object = doc
+            .resolve(&PdfObj::Ref(nova_parse::ObjRef::new(2, 0)))
+            .unwrap();
+        let stream = object.as_stream().unwrap();
+        let accepts = |name: &[u8], predictor: i64, colors: i64, columns: i64| {
+            let mut parms = PdfDict::new();
+            parms.insert("Predictor", PdfObj::Int(predictor));
+            parms.insert("Colors", PdfObj::Int(colors));
+            parms.insert("Columns", PdfObj::Int(columns));
+            let filter = filter_spec(name, Some(&parms));
+            StreamedRows::new(&doc, stream, Some(&filter), 40, 40).is_some()
+        };
+        assert!(StreamedRows::new(&doc, stream, None, 40, 40).is_some());
+        assert!(accepts(b"FlateDecode", 1, 9, 9));
+        assert!(accepts(b"FlateDecode", 15, 1, 40));
+        assert!(accepts(b"FlateDecode", 2, 4, 10)); // same bytes per row
+        assert!(!accepts(b"FlateDecode", 15, 1, 41));
+        assert!(!accepts(b"FlateDecode", 3, 1, 40));
+        assert!(!accepts(b"LZWDecode", 1, 1, 40));
+        assert!(!accepts(b"ASCII85Decode", 1, 1, 40));
     }
 }

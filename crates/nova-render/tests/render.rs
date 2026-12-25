@@ -263,6 +263,79 @@ fn content_split_in_several_streams() {
     Picture(page).check((50, 50), RED, 0);
 }
 
+/// More content than what is decoded before running it.
+fn long_content() -> String {
+    let square = |i: u32| {
+        let (x, y, shade) = (i * 7 % 97, i * 13 % 89, f64::from(i % 1000) / 1000.0);
+        format!(
+            "{shade} {} 0.5 rg {x}.25 {y}.5 5.5 4.25 re f\n",
+            1.0 - shade
+        )
+    };
+    (0..12_000).map(square).collect()
+}
+
+#[test]
+fn long_content_runs_while_it_is_decoded() {
+    let content = long_content();
+    assert!(content.len() > 300_000);
+    // Forms are always decoded first.
+    let form = Doc::new().resources("/XObject << /F 10 0 R >>").stream(
+        10,
+        "/Subtype /Form /BBox [0 0 100 100]",
+        &content,
+    );
+    let expected = form.render("/F Do").0.pixmap;
+    assert!(Doc::new().render(&content).0.pixmap.rgb == expected.rgb);
+
+    // In several streams with different filters, cut between the operands of an operator.
+    let third = content.len() / 3;
+    let cut = |at: usize| at + content[at..].find(" rg").unwrap();
+    let (a, b) = (cut(third), cut(2 * third));
+    let doc = Doc::new()
+        .stream(5, "", &content[..a])
+        .stream(6, "/Filter /FlateDecode", flate(&content.as_bytes()[a..b]))
+        .stream(
+            7,
+            "/Filter [/A85 /Fl]",
+            ascii85(&flate(&content.as_bytes()[b..])),
+        );
+    let (page, warnings) = render(doc.with_content(b"[5 0 R 6 0 R 7 0 R]".to_vec())).unwrap();
+    assert_eq!(warnings, Vec::<String>::new());
+    assert!(page.pixmap.rgb == expected.rgb);
+}
+
+#[test]
+fn long_damaged_content_is_painted_up_to_the_damage() {
+    let content = format!(
+        "0 0 1 rg 0 0 40 40 re f {} 1 0 0 rg 0 0 40 40 re f ",
+        long_content()
+    );
+    let mut data = flate(content.as_bytes());
+    // Length of the third stored block.
+    data[2 + 2 * (5 + 0xFFFF) + 1] ^= 1;
+    let doc = Doc::new().stream(5, "/Filter /FlateDecode", &data).stream(
+        6,
+        "",
+        "0 1 0 rg 60 60 40 40 re f",
+    );
+    let (page, warnings) = render(doc.with_content(b"[5 0 R 6 0 R]".to_vec())).unwrap();
+    assert_eq!(warnings.len(), 1, "{warnings:?}");
+    let page = Picture(page);
+    assert_ne!(page.at(20, 20), RED);
+    assert_ne!(page.at(20, 20), WHITE);
+    // The next stream is not lost.
+    page.check((80, 80), GREEN, 0);
+
+    // Nothing at all can be read: the page fails, as when its content is short.
+    let mut broken = flate(content.as_bytes());
+    broken[2] = 7;
+    let doc = Doc::new().stream(5, "/Filter /FlateDecode", &broken);
+    assert!(render(doc.with_content(b"5 0 R".to_vec())).is_err());
+    let doc = Doc::new().stream(5, "/Filter /FlateDecode", &broken[..1000]);
+    assert!(render(doc.with_content(b"5 0 R".to_vec())).is_err());
+}
+
 // ---- Colour -----------------------------------------------------------------------------------
 
 #[test]

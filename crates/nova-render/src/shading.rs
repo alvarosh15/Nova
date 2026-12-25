@@ -8,15 +8,15 @@
 //! - Type 7: Tensor-product patch mesh
 
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 
 use nova_color::space::ColorSpace;
 use nova_core::path::{FillRule, Path};
-use nova_core::pool::par_chunks_mut;
 use nova_core::{Budget, Matrix, NovaError, NovaResult, Point, Rect};
-use nova_ps::{PdfFunction, PostScriptFunction, PsInstr};
+use nova_ps::{PdfFunction, PostScriptFunction, PsInstr, PsOp};
 
-use crate::raster::{Canvas, IRect, Winding, rasterize_mask, threads_for};
+use crate::pool::par_jobs;
+use crate::raster::{Canvas, CoverageMask, IRect, Winding, rasterize_mask, threads_for};
 use crate::work::WorkMeter;
 
 /// Complete shading definition ready for evaluation.
@@ -83,16 +83,27 @@ pub enum ShadingKind {
 
 /// Work units of evaluating some functions once, an upper bound.
 fn evaluation_cost(functions: &[Arc<PdfFunction>]) -> u64 {
-    fn longest_run(program: &[PsInstr]) -> u64 {
+    /// Operations of a compiled program that take the time of one unit. They work on eight pixels
+    /// at once and, unlike most other work, always on every core.
+    const COMPILED_SPEED: u64 = 32;
+    /// Instructions of the longest path. Compiling a program leaves neither constants nor moves of
+    /// the stack to run.
+    fn longest_run(program: &[PsInstr], compiled: bool) -> u64 {
         program
             .iter()
             .map(|instruction| match instruction {
-                PsInstr::If(then) => 1 + longest_run(then),
+                PsInstr::If(then) => 1 + longest_run(then, compiled),
                 PsInstr::IfElse {
                     then_branch,
                     else_branch,
-                } => 1 + longest_run(then_branch).max(longest_run(else_branch)),
-                _ => 1,
+                } => 1 + longest_run(then_branch, compiled).max(longest_run(else_branch, compiled)),
+                PsInstr::PushInt(_)
+                | PsInstr::PushReal(_)
+                | PsInstr::PushBool(_)
+                | PsInstr::Op(
+                    PsOp::Copy | PsOp::Dup | PsOp::Exch | PsOp::Index | PsOp::Pop | PsOp::Roll,
+                ) => u64::from(!compiled),
+                PsInstr::Op(_) => 1,
             })
             .sum()
     }
@@ -103,10 +114,9 @@ fn evaluation_cost(functions: &[Arc<PdfFunction>]) -> u64 {
         }
         let units = match &**f {
             PdfFunction::PostScript(f) => {
-                let operations = longest_run(&f.program.body);
-                // Compiled programs run many operations in the time of one interpreted.
-                let speed = if f.compile_stats().is_compiled { 16 } else { 1 };
-                8 + operations / speed
+                let compiled = f.compile_stats().is_compiled;
+                let speed = if compiled { COMPILED_SPEED } else { 1 };
+                8 + longest_run(&f.program.body, compiled) / speed
             }
             PdfFunction::Stitching(f) => {
                 // Only one of the functions is evaluated.
@@ -157,10 +167,14 @@ fn eval_shading_color(
 /// `ctm` maps shading space to device space. `/BBox` limits the shading itself. `/Background` is
 /// painted below it over the whole region, only when `with_background` is set: shading patterns
 /// use it and the `sh` operator does not (ISO 32000-1 §8.7.4.3, Table 78).
-pub fn render_shading(
+///
+/// `through` holds masks the result will be painted through, each covering `region`. Functions are
+/// not evaluated at the pixels they hide.
+pub(crate) fn render_shading(
     shading: &Shading,
     ctm: Matrix,
     region: IRect,
+    through: &[&CoverageMask],
     with_background: bool,
     budget: &Budget,
     work: &WorkMeter,
@@ -170,7 +184,7 @@ pub fn render_shading(
     if region.is_empty() {
         return Ok(canvas);
     }
-    paint_shading(shading, ctm, &mut canvas, budget, work)?;
+    paint_shading(shading, ctm, &mut canvas, through, budget, work)?;
 
     if let Some(bbox) = shading.bbox {
         let mut path = Path::new();
@@ -205,15 +219,12 @@ fn paint_shading(
     shading: &Shading,
     ctm: Matrix,
     canvas: &mut Canvas,
+    through: &[&CoverageMask],
     budget: &Budget,
     work: &WorkMeter,
 ) -> NovaResult<()> {
     let Some(inv_ctm) = ctm.invert() else {
         return Ok(());
-    };
-    let area = canvas.rect.area() as u64;
-    let charge_pixels = |functions: &[Arc<PdfFunction>]| {
-        work.charge(area.saturating_mul(evaluation_cost(functions)))
     };
 
     match &shading.kind {
@@ -229,28 +240,29 @@ fn paint_shading(
                 return Ok(());
             };
             let dev_to_dom = inv_ctm.concat(inv_mat);
-            charge_pixels(functions)?;
-            if let [function] = functions.as_slice()
-                && let PdfFunction::PostScript(program) = &**function
-                && program.num_outputs() <= 4
-            {
-                let space = &shading.color_space;
-                return render_program(canvas, program, *domain, dev_to_dom, space, budget);
+            let to_domain = |p: Point| {
+                let p = dev_to_dom.transform_point(p);
+                let inside = (domain[0]..=domain[1]).contains(&p.x)
+                    && (domain[2]..=domain[3]).contains(&p.y);
+                inside.then_some([p.x, p.y])
+            };
+            let space = &shading.color_space;
+            let pixels = Pixels::new(canvas, through, functions, work)?;
+            if let Some(programs) = Programs::new(functions) {
+                pixels.paint(BatchBuffers::default, |buffers, points, colors| {
+                    programs.colors(points, to_domain, space, budget, buffers, colors)
+                })?;
+            } else {
+                pixels.paint(Vec::new, |comps, points, colors| {
+                    for (p, color) in points.iter().zip(colors) {
+                        if let Some(at) = to_domain(*p) {
+                            *color =
+                                Some(eval_shading_color(space, functions, &at, budget, comps)?);
+                        }
+                    }
+                    Ok(())
+                })?;
             }
-            render_per_pixel(canvas, |px, py, buf| {
-                let dp = dev_to_dom.transform_point(Point::new(px, py));
-                if dp.x < domain[0] || dp.x > domain[1] || dp.y < domain[2] || dp.y > domain[3] {
-                    return Ok(None);
-                }
-                let rgb = eval_shading_color(
-                    &shading.color_space,
-                    functions,
-                    &[dp.x, dp.y],
-                    budget,
-                    buf,
-                )?;
-                Ok(Some(rgb))
-            })?;
         }
         ShadingKind::Axial {
             coords,
@@ -269,21 +281,20 @@ fn paint_shading(
                 return Ok(());
             }
             let [t0, t1] = *domain;
-            charge_pixels(functions)?;
-            render_per_pixel(canvas, |px, py, buf| {
-                let sp = inv_ctm.transform_point(Point::new(px, py));
+            let parameter = |p: Point| {
+                let sp = inv_ctm.transform_point(p);
                 let s = ((sp.x - x0) * dx + (sp.y - y0) * dy) / len2;
                 let s_clamped = if s < 0.0 {
-                    if extend[0] { 0.0 } else { return Ok(None) }
+                    extend[0].then_some(0.0)?
                 } else if s > 1.0 {
-                    if extend[1] { 1.0 } else { return Ok(None) }
+                    extend[1].then_some(1.0)?
                 } else {
                     s
                 };
-                let t = t0 + s_clamped * (t1 - t0);
-                let rgb = eval_shading_color(&shading.color_space, functions, &[t], budget, buf)?;
-                Ok(Some(rgb))
-            })?;
+                Some(t0 + s_clamped * (t1 - t0))
+            };
+            let pixels = Pixels::new(canvas, through, functions, work)?;
+            pixels.paint_along(&shading.color_space, functions, budget, parameter)?;
         }
         ShadingKind::Radial {
             coords,
@@ -301,21 +312,17 @@ fn paint_shading(
             let a = dx * dx + dy * dy - dr * dr;
             let scale = dx * dx + dy * dy + dr * dr;
             let [t0, t1] = *domain;
-            charge_pixels(functions)?;
-            render_per_pixel(canvas, |px, py, buf| {
-                let sp = inv_ctm.transform_point(Point::new(px, py));
+            let parameter = |p: Point| {
+                let sp = inv_ctm.transform_point(p);
                 let px0 = sp.x - x0;
                 let py0 = sp.y - y0;
                 let b = -2.0 * (px0 * dx + py0 * dy + r0 * dr);
                 let c = px0 * px0 + py0 * py0 - r0 * r0;
-                let Some(s) = solve_radial_s([a, b, c], scale, r0, dr, *extend) else {
-                    return Ok(None);
-                };
-                let s_clamped = s.clamp(0.0, 1.0);
-                let t = t0 + s_clamped * (t1 - t0);
-                let rgb = eval_shading_color(&shading.color_space, functions, &[t], budget, buf)?;
-                Ok(Some(rgb))
-            })?;
+                let s = solve_radial_s([a, b, c], scale, r0, dr, *extend)?;
+                Some(t0 + s.clamp(0.0, 1.0) * (t1 - t0))
+            };
+            let pixels = Pixels::new(canvas, through, functions, work)?;
+            pixels.paint_along(&shading.color_space, functions, budget, parameter)?;
         }
         ShadingKind::FreeFormGouraud {
             bits_per_coordinate,
@@ -461,92 +468,189 @@ fn solve_radial_s(
     }
 }
 
-/// Evaluates `eval_pixel` at the centre of every pixel; `None` leaves it transparent.
-fn render_per_pixel<F>(canvas: &mut Canvas, eval_pixel: F) -> NovaResult<()>
-where
-    F: Fn(f64, f64, &mut Vec<f64>) -> NovaResult<Option<[f64; 3]>> + Sync,
-{
-    const BAND_ROWS: usize = 8;
-    let rect = canvas.rect;
-    let width = rect.width();
-    let first_err: std::sync::Mutex<Option<NovaError>> = std::sync::Mutex::new(None);
-    // Evaluating a function costs far more than touching a pixel.
-    let threads = threads_for(rect.area().saturating_mul(16));
+/// Pixels of a canvas whose colour is worth computing.
+struct Pixels<'a> {
+    canvas: &'a mut Canvas,
+    through: &'a [&'a CoverageMask],
+    /// Work units of computing them all, already charged.
+    effort: u64,
+}
 
-    par_chunks_mut(
-        &mut canvas.data,
-        BAND_ROWS * width * 4,
-        threads,
-        |band, out| {
-            let mut comps = Vec::with_capacity(8);
-            for (i, px) in out.chunks_exact_mut(4).enumerate() {
-                let x = f64::from(rect.x0) + (i % width) as f64 + 0.5;
-                let y = f64::from(rect.y0) + (band * BAND_ROWS + i / width) as f64 + 0.5;
-                match eval_pixel(x, y, &mut comps) {
-                    Ok(Some(rgb)) => {
-                        px.copy_from_slice(&[rgb[0] as f32, rgb[1] as f32, rgb[2] as f32, 1.0]);
+impl<'a> Pixels<'a> {
+    /// Charges the evaluation of `functions` at every pixel that `through` lets see.
+    fn new(
+        canvas: &'a mut Canvas,
+        through: &'a [&'a CoverageMask],
+        functions: &[Arc<PdfFunction>],
+        work: &WorkMeter,
+    ) -> NovaResult<Self> {
+        let mut pixels = Self {
+            canvas,
+            through,
+            effort: 0,
+        };
+        let rect = pixels.canvas.rect;
+        let mut seen = rect.area() as u64;
+        if !through.is_empty() {
+            let mut points = Vec::new();
+            seen = 0;
+            for y in rect.y0..rect.y1 {
+                seen_points(rect, through, y, &mut points);
+                seen += points.len() as u64;
+            }
+        }
+        pixels.effort = seen.saturating_mul(evaluation_cost(functions));
+        work.charge(pixels.effort)?;
+        Ok(pixels)
+    }
+
+    /// Paints every row. `eval` receives the centres of some pixels and writes their colours, or
+    /// leaves `None` where nothing is painted. Each thread keeps a state of its own.
+    ///
+    /// The error returned is the one of the first row that fails, whatever thread finds it.
+    fn paint<S>(
+        self,
+        state: impl Fn() -> S + Sync,
+        eval: impl Fn(&mut S, &[Point], &mut [Option<[f64; 3]>]) -> NovaResult<()> + Sync,
+    ) -> NovaResult<()> {
+        let rect = self.canvas.rect;
+        let threads = threads_for(usize::try_from(self.effort).unwrap_or(usize::MAX));
+        let failure: Mutex<Option<(i32, NovaError)>> = Mutex::new(None);
+        let failed_before = |y: i32| {
+            let failure = failure.lock().unwrap_or_else(PoisonError::into_inner);
+            failure.as_ref().is_some_and(|(row, _)| *row < y)
+        };
+        let rows = self.canvas.data.chunks_exact_mut(rect.width() * 4);
+        par_jobs(
+            (rect.y0..rect.y1).zip(rows).collect(),
+            threads,
+            || (state(), Vec::new(), Vec::new()),
+            |(state, points, colors), (y, out)| {
+                if failed_before(y) {
+                    return;
+                }
+                seen_points(rect, self.through, y, points);
+                colors.clear();
+                colors.resize(points.len(), None);
+                if let Err(e) = eval(state, points, colors) {
+                    let mut failure = failure.lock().unwrap_or_else(PoisonError::into_inner);
+                    if failure.as_ref().is_none_or(|(row, _)| y < *row) {
+                        *failure = Some((y, e));
                     }
-                    Ok(None) => {}
-                    Err(e) => {
-                        let mut slot = first_err.lock().unwrap_or_else(|p| p.into_inner());
-                        slot.get_or_insert(e);
-                        return;
+                    return;
+                }
+                for (p, color) in points.iter().zip(colors) {
+                    if let Some(rgb) = color {
+                        let column = (p.x.floor() as i32 - rect.x0) as usize;
+                        let [r, g, b] = rgb.map(|c| c as f32);
+                        out[column * 4..column * 4 + 4].copy_from_slice(&[r, g, b, 1.0]);
                     }
                 }
+            },
+        );
+        let failure = failure.into_inner().unwrap_or_else(PoisonError::into_inner);
+        failure.map_or(Ok(()), |(_, e)| Err(e))
+    }
+
+    /// Paints with functions of a single variable, which `parameter` gives for each point.
+    fn paint_along(
+        self,
+        space: &ColorSpace,
+        functions: &[Arc<PdfFunction>],
+        budget: &Budget,
+        parameter: impl Fn(Point) -> Option<f64> + Sync,
+    ) -> NovaResult<()> {
+        self.paint(Vec::new, |comps, points, colors| {
+            for (p, color) in points.iter().zip(colors) {
+                if let Some(t) = parameter(*p) {
+                    *color = Some(eval_shading_color(space, functions, &[t], budget, comps)?);
+                }
             }
-        },
-    );
-    match first_err.into_inner().unwrap_or_else(|p| p.into_inner()) {
-        Some(e) => Err(e),
-        None => Ok(()),
+            Ok(())
+        })
     }
 }
 
-/// Function-based shading whose function is a single PostScript program, evaluated by batches.
-fn render_program(
-    canvas: &mut Canvas,
-    program: &PostScriptFunction,
-    domain: [f64; 4],
-    to_domain: Matrix,
-    space: &ColorSpace,
-    budget: &Budget,
-) -> NovaResult<()> {
-    let rect = canvas.rect;
-    let width = rect.width();
-    let outputs = program.num_outputs();
-    let first_err: std::sync::Mutex<Option<NovaError>> = std::sync::Mutex::new(None);
-    let threads = threads_for(rect.area().saturating_mul(16));
-    par_chunks_mut(&mut canvas.data, width * 4, threads, |row, out| {
-        let y = f64::from(rect.y0) + row as f64 + 0.5;
-        // Pixels of the row inside the domain, and their coordinates in it.
-        let mut columns = Vec::with_capacity(width);
-        let mut points = Vec::with_capacity(width);
-        for column in 0..width {
-            let x = f64::from(rect.x0) + column as f64 + 0.5;
-            let p = to_domain.transform_point(Point::new(x, y));
-            if (domain[0]..=domain[1]).contains(&p.x) && (domain[2]..=domain[3]).contains(&p.y) {
-                columns.push(column);
-                points.push([p.x, p.y]);
+/// Centres of the pixels of row `y` of `rect` that every mask of `through` lets see.
+fn seen_points(rect: IRect, through: &[&CoverageMask], y: i32, points: &mut Vec<Point>) {
+    points.clear();
+    let center = f64::from(y) + 0.5;
+    points.extend((rect.x0..rect.x1).map(|x| Point::new(f64::from(x) + 0.5, center)));
+    for mask in through {
+        let row = mask.row(y, rect.x0, rect.x1);
+        points.retain(|p| row[(p.x.floor() as i32 - rect.x0) as usize] > 0.0);
+    }
+}
+
+/// Functions of a shading that are all PostScript programs, evaluated by batches of points.
+struct Programs<'a>(Vec<&'a PostScriptFunction>);
+
+/// Buffers of a thread that evaluates [`Programs`].
+#[derive(Default)]
+struct BatchBuffers {
+    /// Points inside the domain, and their positions among those given.
+    inputs: Vec<[f64; 2]>,
+    positions: Vec<usize>,
+    outputs: Vec<[f64; 4]>,
+    /// Colour components of all the points.
+    comps: Vec<f64>,
+}
+
+impl<'a> Programs<'a> {
+    /// `None` when some function cannot be evaluated by batches.
+    fn new(functions: &'a [Arc<PdfFunction>]) -> Option<Self> {
+        let most = if functions.len() == 1 { 4 } else { 1 };
+        let programs = functions.iter().map(|f| match &**f {
+            PdfFunction::PostScript(f) => {
+                (f.num_inputs() == 2 && (1..=most).contains(&f.num_outputs())).then_some(f)
+            }
+            _ => None,
+        });
+        programs.collect::<Option<Vec<_>>>().map(Self)
+    }
+
+    fn colors(
+        &self,
+        points: &[Point],
+        to_domain: impl Fn(Point) -> Option<[f64; 2]>,
+        space: &ColorSpace,
+        budget: &Budget,
+        buffers: &mut BatchBuffers,
+        colors: &mut [Option<[f64; 3]>],
+    ) -> NovaResult<()> {
+        let BatchBuffers {
+            inputs,
+            positions,
+            outputs,
+            comps,
+        } = buffers;
+        inputs.clear();
+        positions.clear();
+        for (i, p) in points.iter().enumerate() {
+            if let Some(input) = to_domain(*p) {
+                inputs.push(input);
+                positions.push(i);
             }
         }
-        let mut row = || -> NovaResult<()> {
-            let mut values = vec![[0.0; 4]; points.len()];
-            program.eval_batch(&points, &mut values, outputs, budget)?;
-            for (column, value) in columns.iter().zip(&values) {
-                let rgb = space.to_rgb(&value[..outputs], budget)?.map(|c| c as f32);
-                let px = &mut out[column * 4..column * 4 + 4];
-                px.copy_from_slice(&[rgb[0], rgb[1], rgb[2], 1.0]);
-            }
-            Ok(())
-        };
-        if let Err(e) = row() {
-            let mut slot = first_err.lock().unwrap_or_else(|p| p.into_inner());
-            slot.get_or_insert(e);
+        if inputs.is_empty() {
+            return Ok(());
         }
-    });
-    match first_err.into_inner().unwrap_or_else(|p| p.into_inner()) {
-        Some(e) => Err(e),
-        None => Ok(()),
+        let count: usize = self.0.iter().map(|f| f.num_outputs()).sum();
+        outputs.resize(inputs.len(), [0.0; 4]);
+        comps.resize(inputs.len() * count, 0.0);
+        let mut first = 0;
+        for f in &self.0 {
+            let n = f.num_outputs();
+            f.eval_batch(inputs, outputs, n, budget)?;
+            for (comps, values) in comps.chunks_exact_mut(count).zip(&*outputs) {
+                comps[first..first + n].copy_from_slice(&values[..n]);
+            }
+            first += n;
+        }
+        for (i, comps) in positions.iter().zip(comps.chunks_exact(count)) {
+            colors[*i] = Some(space.to_rgb(comps, budget)?);
+        }
+        Ok(())
     }
 }
 
@@ -1230,4 +1334,180 @@ fn render_patch_mesh(
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const REGION: IRect = IRect {
+        x0: -3,
+        y0: 5,
+        x1: 58,
+        y1: 46,
+    };
+
+    fn program(code: &str, outputs: usize) -> Arc<PdfFunction> {
+        let domain = vec![(0.0, 50.0), (0.0, 50.0)];
+        let range = vec![(0.0, 1.0); outputs];
+        let f = PostScriptFunction::parse(domain, range, code.as_bytes()).unwrap();
+        Arc::new(PdfFunction::PostScript(f))
+    }
+
+    fn shading(color_space: ColorSpace, functions: Vec<Arc<PdfFunction>>) -> Shading {
+        Shading {
+            color_space,
+            background: None,
+            bbox: None,
+            kind: ShadingKind::FunctionBased {
+                domain: [0.0, 50.0, 0.0, 50.0],
+                matrix: Matrix::new(0.9, 0.2, -0.1, 1.1, 1.5, -2.0),
+                functions,
+            },
+        }
+    }
+
+    fn render(shading: &Shading, through: &[&CoverageMask]) -> NovaResult<Vec<f32>> {
+        let work = WorkMeter::default();
+        let budget = Budget::default();
+        let ctm = Matrix::new(1.0, 0.1, 0.0, 1.0, 0.25, 0.0);
+        render_shading(shading, ctm, REGION, through, false, &budget, &work).map(|c| c.data)
+    }
+
+    /// What each pixel should be, evaluated one by one.
+    fn expected(shading: &Shading) -> Vec<f32> {
+        let ShadingKind::FunctionBased {
+            domain,
+            matrix,
+            functions,
+        } = &shading.kind
+        else {
+            unreachable!()
+        };
+        let budget = Budget::default();
+        let ctm = Matrix::new(1.0, 0.1, 0.0, 1.0, 0.25, 0.0);
+        let inverse = ctm.invert().unwrap().concat(matrix.invert().unwrap());
+        let mut out = Vec::new();
+        for y in REGION.y0..REGION.y1 {
+            for x in REGION.x0..REGION.x1 {
+                let p = Point::new(f64::from(x) + 0.5, f64::from(y) + 0.5);
+                let p = inverse.transform_point(p);
+                let outside =
+                    p.x < domain[0] || p.x > domain[1] || p.y < domain[2] || p.y > domain[3];
+                if outside {
+                    out.extend([0.0; 4]);
+                    continue;
+                }
+                let mut comps = Vec::new();
+                for f in functions {
+                    let mut values = vec![0.0; f.num_outputs()];
+                    f.eval(&[p.x, p.y], &mut values, &budget).unwrap();
+                    comps.extend(values);
+                }
+                let rgb = shading.color_space.to_rgb(&comps, &budget).unwrap();
+                out.extend(rgb.map(|c| c as f32));
+                out.push(1.0);
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn batches_match_pixels_evaluated_one_by_one() {
+        let waves = "{ 2 copy mul sin 2 div 0.5 add 3 1 roll 50 div exch 50 div }";
+        let branches =
+            "{ 2 copy gt { exch } if 50 div exch dup 20 lt { 40 div } { pop 0.25 } ifelse 0.5 }";
+        let four = "{ 50 div exch 50 div 2 copy mul 3 copy add add 3 div }";
+        let cases = [
+            shading(ColorSpace::DeviceRGB, vec![program(waves, 3)]),
+            shading(ColorSpace::DeviceRGB, vec![program(branches, 3)]),
+            shading(ColorSpace::DeviceCMYK, vec![program(four, 4)]),
+            shading(ColorSpace::DeviceGray, vec![program("{ mul 2500 div }", 1)]),
+            // One function per component.
+            shading(
+                ColorSpace::DeviceRGB,
+                vec![
+                    program("{ add 100 div }", 1),
+                    program("{ pop 50 div }", 1),
+                    program("{ 2 copy gt { pop } { exch pop } ifelse 50 div }", 1),
+                ],
+            ),
+        ];
+        for (i, case) in cases.iter().enumerate() {
+            let ShadingKind::FunctionBased { functions, .. } = &case.kind else {
+                unreachable!()
+            };
+            assert!(Programs::new(functions).is_some(), "case {i}");
+            let expected = expected(case);
+            assert!(expected.iter().any(|v| *v > 0.0 && *v < 1.0), "case {i}");
+            assert!(render(case, &[]).unwrap() == expected, "case {i}");
+        }
+    }
+
+    #[test]
+    fn other_functions_are_evaluated_one_by_one() {
+        let two = program("{ 50 div exch 50 div }", 2);
+        // More than one output each: not something the batches accept.
+        assert!(Programs::new(&[Arc::clone(&two), two]).is_none());
+        let five = program("{ 50 div exch 50 div 0 0 0 }", 5);
+        assert!(Programs::new(&[five]).is_none());
+    }
+
+    #[test]
+    fn hidden_pixels_are_neither_evaluated_nor_charged() {
+        // Divides by zero on the left part.
+        let code = "{ pop dup 20 lt { pop 1 0 idiv } { 50 div } ifelse }";
+        let case = shading(ColorSpace::DeviceGray, vec![program(code, 1)]);
+        assert!(render(&case, &[]).is_err());
+
+        let max = usize::MAX;
+        let mut right = CoverageMask::filled(REGION, 0.0, max).unwrap();
+        let mut top = CoverageMask::filled(REGION, 1.0, max).unwrap();
+        let width = REGION.width();
+        for (i, (a, b)) in right.alpha.iter_mut().zip(&mut top.alpha).enumerate() {
+            *a = if i % width > 40 { 0.5 } else { 0.0 };
+            *b = if i / width < 10 { 1.0 } else { 0.0 };
+        }
+        let data = render(&case, &[&right, &top]).unwrap();
+        for (i, px) in data.chunks_exact(4).enumerate() {
+            let seen = i % width > 40 && i / width < 10;
+            assert!(seen || px == [0.0; 4], "pixel {i}");
+        }
+        assert!(data.iter().any(|v| *v > 0.0));
+
+        let charged = |through: &[&CoverageMask]| {
+            let ShadingKind::FunctionBased { functions, .. } = &case.kind else {
+                unreachable!()
+            };
+            let work = WorkMeter::default();
+            let mut canvas = Canvas::transparent(REGION, max).unwrap();
+            Pixels::new(&mut canvas, through, functions, &work).unwrap();
+            work.used()
+        };
+        let seen = (width as u64 - 41) * 10;
+        assert_eq!(
+            charged(&[&right, &top]) * REGION.area() as u64,
+            charged(&[]) * seen
+        );
+    }
+
+    #[test]
+    fn the_first_row_that_fails_gives_the_error() {
+        let functions = [program("{ add 100 div }", 1)];
+        for _ in 0..50 {
+            let work = WorkMeter::default();
+            let mut canvas = Canvas::transparent(REGION, usize::MAX).unwrap();
+            let mut pixels = Pixels::new(&mut canvas, &[], &functions, &work).unwrap();
+            // As if it were expensive, to use every thread.
+            pixels.effort = u64::MAX;
+            let result = pixels.paint(
+                || (),
+                |(), points, _| match points[0].y {
+                    y if y > 20.0 => Err(NovaError::Function(format!("row {y}"))),
+                    _ => Ok(()),
+                },
+            );
+            assert!(format!("{:?}", result.unwrap_err()).contains("row 20.5"));
+        }
+    }
 }

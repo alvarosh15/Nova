@@ -129,7 +129,7 @@ impl Frame {
         let approx = header.byte()?;
         header.end()?;
         let (high, low) = (approx >> 4, approx & 15);
-        if self.progressive {
+        let (start, end, high, low) = if self.progressive {
             if end > 63
                 || end < start
                 || (start == 0 && end != 0)
@@ -140,9 +140,12 @@ impl Frame {
             {
                 return Err(invalid("bad progressive JPEG scan band"));
             }
-        } else if start != 0 || end != 63 || approx != 0 {
-            return Err(invalid("bad sequential JPEG scan band"));
-        }
+            (start, end, high, low)
+        } else {
+            // Real-world sequential PDFs occasionally set non-standard Ss/Se/Ah/Al bytes;
+            // sequential DCT always decodes full bands 0..=63 with no successive approximation.
+            (0, 63, 0, 0)
+        };
         let band = Band {
             start,
             end,

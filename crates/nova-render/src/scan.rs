@@ -1,0 +1,1094 @@
+//! Exact scan conversion of polygons into sparse runs of coverage.
+//!
+//! Each row of pixels is swept from left to right. The edges that cross it are cut at the columns,
+//! so every pixel only deals with the pieces that lie inside it. What happens to the left of a
+//! pixel is summarized by its *front*: the winding number along its left side, as a function of
+//! `y`. Between two cuts the pieces of a pixel are straight and keep their order, and bound
+//! trapezoids whose area has a closed form. The result is the exact area of the filled region
+//! (non-zero or even-odd, self-intersections and overlaps included) in each pixel, whatever the
+//! number of edges elsewhere in the row.
+//!
+//! A pixel with dozens of edges that start and end at many different heights is integrated along a
+//! fixed number of horizontal lines with exact abscissas instead. That number depends only on how
+//! many edges there are, so the output is deterministic.
+
+use crate::raster::IRect;
+use nova_core::path::FillRule;
+
+/// Rows of a band. Bands are aligned to multiples of this number in device space.
+pub(crate) const BAND_ROWS: i32 = 16;
+/// Pieces that a pixel may have to be cut at every vertex, however many heights they add up to.
+const MAX_EXACT_PIECES: usize = 32;
+/// Pieces of the longest chain that is looked for.
+const MAX_CHAIN: usize = 16;
+/// Heights that a pixel is cut at, however many pieces it has.
+const MAX_EXACT_CUTS: usize = 16;
+/// Lines that integrate a pixel times the pieces it has, and limits of the former.
+const LINE_BUDGET: usize = 8192;
+const LINES: (usize, usize) = (8, 64);
+/// Crossings that a pixel is cut at.
+const MAX_CROSSINGS: usize = 128;
+/// Average number of pieces per pixel from which a whole row is integrated along lines.
+const DENSE_ROW: usize = 48;
+/// Shapes with fewer edges are filtered on the fly instead of indexed by band.
+const INDEXED_EDGES: usize = 256;
+
+/// Band that contains row `y`.
+pub(crate) const fn band_of(y: i32) -> i32 {
+    y.div_euclid(BAND_ROWS)
+}
+
+/// Non-horizontal segment with `y0 < y1`, in device space.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct Edge {
+    pub(crate) x0: f64,
+    pub(crate) y0: f64,
+    pub(crate) x1: f64,
+    pub(crate) y1: f64,
+    /// 1 when the contour goes down along the edge, -1 when it goes up.
+    pub(crate) dir: i32,
+}
+
+/// Pixels `x0..x1` of a row, all with the same coverage, which is never zero.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct Run {
+    pub(crate) x0: i32,
+    pub(crate) x1: i32,
+    pub(crate) cover: f32,
+}
+
+/// Edges that touch each band of rows.
+#[derive(Debug)]
+pub(crate) struct BandIndex {
+    first: i32,
+    /// Where the list of each band starts in `ids`, plus the end of the last one.
+    starts: Vec<u32>,
+    ids: Vec<u32>,
+}
+
+impl BandIndex {
+    /// `None` when there are so few edges or bands that it is not worth it.
+    pub(crate) fn new(edges: &[Edge], rect: IRect) -> Option<Self> {
+        let first = band_of(rect.y0);
+        let bands = (band_of(rect.y1 - 1) - first + 1).max(0) as usize;
+        if edges.len() < INDEXED_EDGES || bands < 2 {
+            return None;
+        }
+        let range = |e: &Edge| {
+            let from = band_of(e.y0.floor() as i32) - first;
+            let to = band_of(e.y1.ceil() as i32 - 1) - first;
+            let last = bands - 1;
+            (from.max(0) as usize).min(last)..=(to.max(0) as usize).min(last)
+        };
+        let mut starts = vec![0u32; bands + 1];
+        for e in edges {
+            for band in range(e) {
+                starts[band + 1] += 1;
+            }
+        }
+        for i in 0..bands {
+            starts[i + 1] += starts[i];
+        }
+        let mut next = starts.clone();
+        let mut ids = vec![0u32; starts[bands] as usize];
+        for (i, e) in edges.iter().enumerate() {
+            for band in range(e) {
+                ids[next[band] as usize] = i as u32;
+                next[band] += 1;
+            }
+        }
+        Some(Self { first, starts, ids })
+    }
+
+    fn band(&self, band: i32) -> &[u32] {
+        let i = (band - self.first).max(0) as usize;
+        match (self.starts.get(i), self.starts.get(i + 1)) {
+            (Some(&from), Some(&to)) => &self.ids[from as usize..to as usize],
+            _ => &[],
+        }
+    }
+
+    /// Number of edges that touch a band.
+    pub(crate) fn count(&self, band: i32) -> usize {
+        self.band(band).len()
+    }
+
+    pub(crate) fn byte_size(&self) -> usize {
+        (self.starts.len() + self.ids.len()) * size_of::<u32>()
+    }
+}
+
+/// Edge prepared to be followed row by row.
+#[derive(Clone, Copy)]
+struct Active {
+    x0: f64,
+    y0: f64,
+    x1: f64,
+    y1: f64,
+    /// Horizontal distance per row.
+    slope: f64,
+    /// Abscissas of the edge, which rounding must not exceed.
+    min: f64,
+    max: f64,
+    dir: i32,
+    first_row: i32,
+}
+
+impl Active {
+    fn x_at(&self, y: f64) -> f64 {
+        (self.x0 + (y - self.y0) * self.slope).clamp(self.min, self.max)
+    }
+}
+
+/// Part of an edge inside a pixel, in coordinates relative to the pixel.
+#[derive(Clone, Copy)]
+struct Piece {
+    y0: f64,
+    y1: f64,
+    /// Abscissas at `y0` and `y1`.
+    x0: f64,
+    x1: f64,
+    dir: i32,
+}
+
+impl Piece {
+    fn x_at(&self, y: f64) -> f64 {
+        let height = self.y1 - self.y0;
+        let t = if height > 0.0 {
+            (y - self.y0) / height
+        } else {
+            0.0
+        };
+        self.x0 + (self.x1 - self.x0) * t
+    }
+
+    fn is_full(&self) -> bool {
+        self.y0 == 0.0 && self.y1 == 1.0
+    }
+
+    fn mean(&self) -> f64 {
+        0.5 * (self.x0 + self.x1)
+    }
+}
+
+pub(crate) fn inside(rule: FillRule, winding: i32) -> bool {
+    match rule {
+        FillRule::NonZero => winding != 0,
+        FillRule::EvenOdd => winding & 1 != 0,
+    }
+}
+
+fn weight(rule: FillRule, winding: i32) -> f64 {
+    if inside(rule, winding) { 1.0 } else { 0.0 }
+}
+
+/// Winding number along a vertical line that crosses a row: each entry holds from its `y` to the
+/// next one. The first entry starts at zero.
+#[derive(Default)]
+struct Front {
+    steps: Vec<(f64, i32)>,
+    deltas: Vec<(f64, i32)>,
+    merged: Vec<(f64, i32)>,
+}
+
+impl Front {
+    fn reset(&mut self) {
+        self.steps.clear();
+        self.steps.push((0.0, 0));
+    }
+
+    /// The winding number, if it is the same in the whole row.
+    fn constant(&self) -> Option<i32> {
+        match self.steps[..] {
+            [(_, winding)] => Some(winding),
+            _ => None,
+        }
+    }
+
+    fn end(&self, i: usize) -> f64 {
+        self.steps.get(i + 1).map_or(1.0, |s| s.0)
+    }
+
+    /// Fraction of the line that is inside.
+    fn cover(&self, rule: FillRule) -> f64 {
+        let steps = self.steps.iter().enumerate();
+        steps
+            .map(|(i, (y, w))| weight(rule, *w) * (self.end(i) - y))
+            .sum()
+    }
+
+    /// Adds `dir` between `y0` and `y1`.
+    fn add(&mut self, y0: f64, y1: f64, dir: i32) {
+        if y0 == 0.0 && y1 == 1.0 {
+            self.steps.iter_mut().for_each(|s| s.1 += dir);
+            return;
+        }
+        if let [(_, winding)] = self.steps[..] {
+            if y0 > 0.0 {
+                self.steps.push((y0, winding + dir));
+            } else {
+                self.steps[0].1 = winding + dir;
+            }
+            if y1 < 1.0 {
+                self.steps.push((y1, winding));
+            }
+            return;
+        }
+        if let [(_, first), (cut, second)] = self.steps[..]
+            && (y0 == 0.0 && y1 == cut && first + dir == second
+                || y0 == cut && y1 == 1.0 && second + dir == first)
+        {
+            // What a contour does when it comes back to the pixel on the right.
+            self.steps.pop();
+            self.steps[0].1 = if y0 == 0.0 { second } else { first };
+            return;
+        }
+        let mut i = self.steps.partition_point(|s| s.0 < y0);
+        if self.steps.get(i).is_none_or(|s| s.0 != y0) {
+            // `i` is never zero here because the first step starts at zero.
+            self.steps.insert(i, (y0, self.steps[i - 1].1));
+        }
+        let start = i;
+        while self.steps.get(i).is_some_and(|s| s.0 < y1) {
+            self.steps[i].1 += dir;
+            i += 1;
+        }
+        if y1 < 1.0 && self.steps.get(i).is_none_or(|s| s.0 != y1) {
+            self.steps.insert(i, (y1, self.steps[i - 1].1 - dir));
+        }
+        if i < self.steps.len() && self.steps[i].1 == self.steps[i - 1].1 {
+            self.steps.remove(i);
+        }
+        if start > 0 && self.steps[start].1 == self.steps[start - 1].1 {
+            self.steps.remove(start);
+        }
+    }
+
+    /// Same as calling `add` for each piece, in less time when there are many.
+    fn add_all(&mut self, pieces: impl Iterator<Item = Piece>) {
+        self.deltas.clear();
+        for p in pieces {
+            self.deltas.push((p.y0, p.dir));
+            if p.y1 < 1.0 {
+                self.deltas.push((p.y1, -p.dir));
+            }
+        }
+        self.deltas.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
+        self.merged.clear();
+        let (mut i, mut j) = (0, 0);
+        let (mut base, mut change) = (0, 0);
+        while i < self.steps.len() || j < self.deltas.len() {
+            let a = self.steps.get(i).map_or(f64::INFINITY, |s| s.0);
+            let b = self.deltas.get(j).map_or(f64::INFINITY, |s| s.0);
+            let y = a.min(b);
+            if a == y {
+                base = self.steps[i].1;
+                i += 1;
+            }
+            while self.deltas.get(j).is_some_and(|d| d.0 == y) {
+                change += self.deltas[j].1;
+                j += 1;
+            }
+            let winding = base + change;
+            if self.merged.last().is_none_or(|s| s.1 != winding) {
+                self.merged.push((y, winding));
+            }
+        }
+        std::mem::swap(&mut self.steps, &mut self.merged);
+    }
+}
+
+/// Working memory of the scan converter, reused from one shape to the next.
+#[derive(Default)]
+pub(crate) struct Scanner {
+    /// Edges of the area, their order by first row, and those that cross the current one.
+    edges: Vec<Active>,
+    order: Vec<u32>,
+    active: Vec<u32>,
+    pieces: Vec<Piece>,
+    /// Column and index of each piece, to sort them.
+    keys: Vec<u64>,
+    starts: Vec<u32>,
+    sorted: Vec<u64>,
+    front: Front,
+    cuts: Vec<f64>,
+    /// Pieces of a pixel from top to bottom, with the inverse of their height, and those that
+    /// cross the current slab.
+    coming: Vec<(Piece, f64)>,
+    crossed: Vec<(Piece, f64)>,
+    /// `(x at the top, x at the bottom, direction)` of the pieces that cross a slab.
+    items: Vec<(f64, f64, i32)>,
+    pending: Vec<(f64, f64)>,
+    crossings: Vec<u64>,
+    runs: Vec<Run>,
+    /// Work done, in pieces and runs.
+    pub(crate) work: u64,
+}
+
+impl Scanner {
+    /// Calls `emit` with the runs of each row of `area` that the shape touches, in order. `area`
+    /// must lie inside one band. Edges outside its rows are ignored.
+    pub(crate) fn scan(
+        &mut self,
+        edges: &[Edge],
+        index: Option<&BandIndex>,
+        rule: FillRule,
+        area: IRect,
+        mut emit: impl FnMut(i32, &[Run]),
+    ) {
+        if area.is_empty() {
+            return;
+        }
+        self.edges.clear();
+        self.active.clear();
+        let (top, bottom) = (f64::from(area.y0), f64::from(area.y1));
+        let prepared = &mut self.edges;
+        let mut add = |e: &Edge| {
+            if e.y1 <= top || e.y0 >= bottom {
+                return;
+            }
+            let (dx, dy) = (e.x1 - e.x0, e.y1 - e.y0);
+            prepared.push(Active {
+                x0: e.x0,
+                y0: e.y0,
+                x1: e.x1,
+                y1: e.y1,
+                slope: dx / dy,
+                min: e.x0.min(e.x1),
+                max: e.x0.max(e.x1),
+                dir: e.dir,
+                first_row: (e.y0 as i32).max(area.y0),
+            });
+        };
+        match index {
+            Some(index) => {
+                for &i in index.band(band_of(area.y0)) {
+                    add(&edges[i as usize]);
+                }
+            }
+            None => edges.iter().for_each(&mut add),
+        }
+        // Coordinates may be negative, where the cast above rounds up.
+        for e in &mut self.edges {
+            if e.y0 < 0.0 {
+                e.first_row = (e.y0.floor() as i32).max(area.y0);
+            }
+        }
+        self.work += self.edges.len() as u64;
+        // By first row, and otherwise as they come: neighbours in a contour stay together.
+        let mut starts = [0usize; BAND_ROWS as usize + 1];
+        for e in &self.edges {
+            starts[(e.first_row - area.y0) as usize + 1] += 1;
+        }
+        for i in 1..starts.len() {
+            starts[i] += starts[i - 1];
+        }
+        self.order.clear();
+        self.order.resize(self.edges.len(), 0);
+        for (i, e) in self.edges.iter().enumerate() {
+            let at = &mut starts[(e.first_row - area.y0) as usize];
+            self.order[*at] = i as u32;
+            *at += 1;
+        }
+        let mut next = 0;
+
+        let mut y = area.y0;
+        while y < area.y1 {
+            let (top, bottom) = (f64::from(y), f64::from(y + 1));
+            let edges = &self.edges;
+            self.active.retain(|i| edges[*i as usize].y1 > top);
+            let upcoming = loop {
+                match self.order.get(next).map(|i| (*i, &edges[*i as usize])) {
+                    Some((i, e)) if e.first_row <= y => {
+                        next += 1;
+                        if e.y1 > top {
+                            self.active.push(i);
+                        }
+                    }
+                    other => break other.map(|(_, e)| e.first_row),
+                }
+            };
+            if self.active.is_empty() {
+                match upcoming {
+                    Some(row) => y = row,
+                    None => return,
+                }
+                continue;
+            }
+            self.row(top, bottom, rule, area);
+            // Rows crossed by the same vertical edges from side to side are all equal.
+            let mut same = y + 1;
+            let active = self.active.iter().map(|i| &self.edges[*i as usize]);
+            if active.clone().all(|e| e.slope == 0.0 && e.y0 <= top) {
+                let end = active.fold(f64::INFINITY, |m, e| m.min(e.y1));
+                let next = upcoming.unwrap_or(area.y1);
+                same = same.max((end as i32).min(next).min(area.y1));
+            }
+            if !self.runs.is_empty() {
+                for row in y..same {
+                    emit(row, &self.runs);
+                }
+            }
+            y = same;
+        }
+    }
+
+    /// Leaves in `runs` the coverage of the row between `top` and `bottom`.
+    fn row(&mut self, top: f64, bottom: f64, rule: FillRule, area: IRect) {
+        self.runs.clear();
+        self.cut_edges(top, bottom, area);
+        self.work += self.pieces.len() as u64;
+        self.sort_pieces(area);
+        let columns = area.width();
+        if self.pieces.len() > DENSE_ROW * columns && self.has_many_heights(top, bottom) {
+            return self.dense_row(rule, area);
+        }
+        self.front.reset();
+        let mut x = area.x0;
+        let mut outside = 0.0;
+        let mut i = 0;
+        while i < self.keys.len() {
+            let column = (self.keys[i] >> 32) as u32;
+            let mut j = i + 1;
+            while self.keys.get(j).is_some_and(|k| (k >> 32) as u32 == column) {
+                j += 1;
+            }
+            let at = area.x0 + column as i32;
+            if at > x {
+                push_run(&mut self.runs, x, at, outside);
+            }
+            let cover = self.pixel(i, j, rule);
+            push_run(&mut self.runs, at, at + 1, cover);
+            x = at + 1;
+            i = j;
+            outside = match self.front.constant() {
+                Some(winding) => weight(rule, winding),
+                None => self.front.cover(rule),
+            };
+        }
+        if x < area.x1 {
+            push_run(&mut self.runs, x, area.x1, outside);
+        }
+    }
+
+    /// Cuts the active edges at the columns.
+    fn cut_edges(&mut self, top: f64, bottom: f64, area: IRect) {
+        self.pieces.clear();
+        self.keys.clear();
+        let (left, right) = (f64::from(area.x0), f64::from(area.x1));
+        let (pieces, keys) = (&mut self.pieces, &mut self.keys);
+        let mut push = |column: i32, y0: f64, y1: f64, x0: f64, x1: f64, dir: i32| {
+            if y1 > y0 {
+                keys.push(((column - area.x0) as u64) << 32 | pieces.len() as u64);
+                pieces.push(Piece {
+                    y0,
+                    y1,
+                    x0,
+                    x1,
+                    dir,
+                });
+            }
+        };
+        for i in &self.active {
+            let e = &self.edges[*i as usize];
+            let (from, to) = (e.y0.max(top), e.y1.min(bottom));
+            let (mut y0, y1) = (from - top, to - top);
+            let (xa, xb) = (e.x_at(from), e.x_at(to));
+            let (lo, hi) = if xa <= xb { (xa, xb) } else { (xb, xa) };
+            if lo >= right {
+                continue; // nothing to the right of the area can affect it
+            }
+            if hi <= left {
+                push(area.x0, y0, y1, 0.0, 0.0, e.dir);
+                continue;
+            }
+            let column = lo.floor();
+            if hi <= column + 1.0 && lo >= left {
+                push(column as i32, y0, y1, xa - column, xb - column, e.dir);
+                continue;
+            }
+            let inverse = (e.y1 - e.y0) / (e.x1 - e.x0);
+            // Height at which the edge reaches the abscissa `x`.
+            let y_at = |x: f64, after: f64| {
+                let y = from - top + (x - xa) * inverse;
+                y.max(after).min(y1)
+            };
+            let mut x = xa;
+            if xa <= xb {
+                if x < left {
+                    let y = y_at(left, y0);
+                    push(area.x0, y0, y, 0.0, 0.0, e.dir);
+                    (x, y0) = (left, y);
+                }
+                let mut column = x.floor();
+                while column + 1.0 < xb && column < right {
+                    let y = y_at(column + 1.0, y0);
+                    push(column as i32, y0, y, x - column, 1.0, e.dir);
+                    column += 1.0;
+                    (x, y0) = (column, y);
+                }
+                if column < right {
+                    push(column as i32, y0, y1, x - column, xb - column, e.dir);
+                }
+            } else {
+                if x > right {
+                    y0 = y_at(right, y0);
+                    x = right;
+                }
+                let mut column = x.ceil() - 1.0;
+                while column > xb && column >= left {
+                    let y = y_at(column, y0);
+                    push(column as i32, y0, y, x - column, 0.0, e.dir);
+                    (x, y0) = (column, y);
+                    column -= 1.0;
+                }
+                if column >= left {
+                    push(column as i32, y0, y1, x - column, xb - column, e.dir);
+                } else {
+                    push(area.x0, y0, y1, 0.0, 0.0, e.dir);
+                }
+            }
+        }
+    }
+
+    /// Sorts `keys` by column. The order inside a column does not matter.
+    fn sort_pieces(&mut self, area: IRect) {
+        if self.keys.is_sorted() {
+            return;
+        }
+        if self.keys.len() < 16 || self.keys.len() < area.width() / 8 {
+            self.keys.sort_unstable();
+            return;
+        }
+        self.starts.clear();
+        self.starts.resize(area.width() + 1, 0);
+        for k in &self.keys {
+            self.starts[(k >> 32) as usize + 1] += 1;
+        }
+        for i in 1..self.starts.len() {
+            self.starts[i] += self.starts[i - 1];
+        }
+        self.sorted.clear();
+        self.sorted.resize(self.keys.len(), 0);
+        for k in &self.keys {
+            let at = &mut self.starts[(k >> 32) as usize];
+            self.sorted[*at as usize] = *k;
+            *at += 1;
+        }
+        std::mem::swap(&mut self.keys, &mut self.sorted);
+    }
+
+    fn piece(&self, i: usize) -> Piece {
+        self.pieces[self.keys[i] as u32 as usize]
+    }
+
+    /// Coverage of the pixel whose pieces are `from..to`. Moves the front to its right side.
+    fn pixel(&mut self, from: usize, to: usize, rule: FillRule) -> f64 {
+        if let (Some(w), 1 | 2) = (self.front.constant(), to - from) {
+            let p = self.piece(from);
+            if to - from == 1 {
+                if p.is_full() {
+                    self.front.steps[0].1 = w + p.dir;
+                    let m = p.mean();
+                    return weight(rule, w) * m + weight(rule, w + p.dir) * (1.0 - m);
+                }
+            } else {
+                let mut p = p;
+                let mut q = self.piece(from + 1);
+                if p.is_full() && q.is_full() {
+                    if p.mean() > q.mean() {
+                        (p, q) = (q, p);
+                    }
+                    if p.x0 <= q.x0 && p.x1 <= q.x1 {
+                        let (between, after) = (w + p.dir, w + p.dir + q.dir);
+                        self.front.steps[0].1 = after;
+                        let (a, b) = (p.mean(), q.mean());
+                        return weight(rule, w) * a
+                            + weight(rule, between) * (b - a)
+                            + weight(rule, after) * (1.0 - b);
+                    }
+                }
+            }
+        }
+        if to - from <= MAX_CHAIN
+            && let Some(cover) = self.chain(from, to, rule)
+        {
+            return cover;
+        }
+        self.find_cuts(from, to);
+        if to - from > MAX_EXACT_PIECES {
+            let cover = if self.cuts.len() <= MAX_EXACT_CUTS {
+                self.exact(from, to, rule)
+            } else {
+                self.sampled(from, to, rule)
+            };
+            let pieces = &self.pieces;
+            let keys = self.keys[from..to].iter();
+            self.front.add_all(keys.map(|k| pieces[*k as u32 as usize]));
+            return cover;
+        }
+        let cover = self.exact(from, to, rule);
+        for i in from..to {
+            let p = self.piece(i);
+            self.front.add(p.y0, p.y1, p.dir);
+        }
+        cover
+    }
+
+    /// Pixel whose pieces all have the same direction and lie one below the other, which is what a
+    /// contour leaves when it goes through. No horizontal line crosses two of them, so each one
+    /// adds its area on its own. Otherwise it returns `None` and changes nothing.
+    fn chain(&mut self, from: usize, to: usize, rule: FillRule) -> Option<f64> {
+        let n = to - from;
+        let mut order = [0u32; MAX_CHAIN];
+        let dir = self.piece(from).dir;
+        for i in 0..n {
+            let id = self.keys[from + i] as u32;
+            let p = &self.pieces[id as usize];
+            if p.dir != dir {
+                return None;
+            }
+            let mut j = i;
+            while j > 0 && self.pieces[order[j - 1] as usize].y0 > p.y0 {
+                order[j] = order[j - 1];
+                j -= 1;
+            }
+            order[j] = id;
+        }
+        let order = &order[..n];
+        let pieces = &self.pieces;
+        let piece = |i: u32| &pieces[i as usize];
+        if order.windows(2).any(|p| piece(p[0]).y1 > piece(p[1]).y0) {
+            return None;
+        }
+        let cover = match self.front.constant() {
+            Some(w) => {
+                let (before, after) = (weight(rule, w), weight(rule, w + dir));
+                let right = |i: &u32| (piece(*i).y1 - piece(*i).y0) * (1.0 - piece(*i).mean());
+                before + (after - before) * order.iter().map(right).sum::<f64>()
+            }
+            None => {
+                let start = self.front.cover(rule);
+                let single = |i: &u32| self.change(piece(*i), rule);
+                start + order.iter().map(single).sum::<f64>()
+            }
+        };
+        let mut i = 0;
+        while i < n {
+            let (y0, mut y1) = (piece(order[i]).y0, piece(order[i]).y1);
+            i += 1;
+            while i < n && piece(order[i]).y0 == y1 {
+                y1 = piece(order[i]).y1;
+                i += 1;
+            }
+            self.front.add(y0, y1, dir);
+        }
+        Some(cover)
+    }
+
+    /// What a piece changes in the coverage of a pixel where no other one is at its height.
+    fn change(&self, p: &Piece, rule: FillRule) -> f64 {
+        let mut change = 0.0;
+        for (i, &(start, w)) in self.front.steps.iter().enumerate() {
+            let (lo, hi) = (start.max(p.y0), self.front.end(i).min(p.y1));
+            let (before, after) = (weight(rule, w), weight(rule, w + p.dir));
+            if lo < hi && before != after {
+                let mean = 0.5 * (p.x_at(lo) + p.x_at(hi));
+                change += (after - before) * (hi - lo) * (1.0 - mean);
+            }
+        }
+        change
+    }
+
+    /// Fills `cuts` with the heights at which something changes in a pixel.
+    fn find_cuts(&mut self, from: usize, to: usize) {
+        self.cuts.clear();
+        self.cuts.extend(self.front.steps.iter().map(|s| s.0));
+        self.cuts.push(1.0);
+        for i in from..to {
+            let p = self.piece(i);
+            self.cuts.extend([p.y0, p.y1]);
+        }
+        self.cuts.sort_unstable_by(f64::total_cmp);
+        self.cuts.dedup_by(|b, a| *b - *a <= 1e-12);
+    }
+
+    /// Whether the edges of a row start or end at too many heights to cut it at all of them.
+    fn has_many_heights(&mut self, top: f64, bottom: f64) -> bool {
+        self.cuts.clear();
+        let active = self.active.iter().map(|i| &self.edges[*i as usize]);
+        let heights = active.flat_map(|e| [e.y0, e.y1]);
+        self.cuts
+            .extend(heights.filter(|y| *y > top && *y < bottom));
+        self.cuts.sort_unstable_by(f64::total_cmp);
+        self.cuts.dedup();
+        self.cuts.len() > MAX_EXACT_CUTS
+    }
+
+    /// Pixel cut at every vertex and crossing.
+    fn exact(&mut self, from: usize, to: usize, rule: FillRule) -> f64 {
+        self.coming.clear();
+        for k in &self.keys[from..to] {
+            let p = self.pieces[*k as u32 as usize];
+            let inverse = 1.0 / (p.y1 - p.y0);
+            self.coming.push((p, inverse));
+        }
+        self.coming
+            .sort_unstable_by(|a, b| a.0.y0.total_cmp(&b.0.y0));
+        self.crossed.clear();
+        let mut next = 0;
+        let mut crossings = MAX_CROSSINGS;
+        let mut cover = 0.0;
+        let mut step = 0;
+        for i in 1..self.cuts.len() {
+            let (y0, y1) = (self.cuts[i - 1], self.cuts[i]);
+            // Heights closer than the tolerance of the cuts are at one side of the middle.
+            let mid = 0.5 * (y0 + y1);
+            while self.front.end(step) <= mid && step + 1 < self.front.steps.len() {
+                step += 1;
+            }
+            let winding = self.front.steps[step].1;
+            self.crossed.retain(|p| p.0.y1 > mid);
+            while let Some(p) = self.coming.get(next).filter(|p| p.0.y0 < mid) {
+                self.crossed.extend((p.0.y1 > mid).then_some(*p));
+                next += 1;
+            }
+            self.work += self.crossed.len() as u64 / 4;
+            self.pending.clear();
+            self.pending.push((y0, y1));
+            while let Some((y0, y1)) = self.pending.pop() {
+                self.collect(y0, y1);
+                let crossing = self.items.windows(2).find_map(|p| {
+                    let (d0, d1) = (p[1].0 - p[0].0, p[1].1 - p[0].1);
+                    // Order lost at the top or at the bottom by a visible amount.
+                    (d0 < -1e-7 || d1 < -1e-7).then(|| y0 + (y1 - y0) * (d0 / (d0 - d1)))
+                });
+                match crossing {
+                    Some(y) if crossings > 0 && y > y0 + 1e-9 && y < y1 - 1e-9 => {
+                        crossings -= 1;
+                        self.pending.push((y0, y));
+                        self.pending.push((y, y1));
+                    }
+                    _ => cover += (y1 - y0) * slab(&self.items, winding, rule),
+                }
+            }
+        }
+        self.work += (MAX_CROSSINGS - crossings) as u64;
+        cover
+    }
+
+    /// Fills `items` with the pieces that cross a slab without vertices, from left to right.
+    fn collect(&mut self, y0: f64, y1: f64) {
+        self.items.clear();
+        self.items.extend(self.crossed.iter().map(|(p, inverse)| {
+            let x_at = |y: f64| p.x0 + (p.x1 - p.x0) * ((y - p.y0) * inverse);
+            (x_at(y0), x_at(y1), p.dir)
+        }));
+        if self.items.len() > 1 {
+            self.items
+                .sort_unstable_by(|a, b| (a.0 + a.1).total_cmp(&(b.0 + b.1)));
+        }
+    }
+
+    /// Pixel with many pieces: average of its coverage along some horizontal lines.
+    fn sampled(&mut self, from: usize, to: usize, rule: FillRule) -> f64 {
+        let lines = (LINE_BUDGET / (to - from)).clamp(LINES.0, LINES.1);
+        let mut cover = 0.0;
+        let mut step = 0;
+        for line in 0..lines {
+            let y = (line as f64 + 0.5) / lines as f64;
+            while self.front.end(step) <= y && step + 1 < self.front.steps.len() {
+                step += 1;
+            }
+            let mut winding = self.front.steps[step].1;
+            cover += self.line(from, to, rule, y, &mut winding);
+        }
+        cover / lines as f64
+    }
+
+    /// Fraction inside of the line at height `y` of a pixel. `winding` is the winding number at its
+    /// start, and becomes the one at its end.
+    fn line(&mut self, from: usize, to: usize, rule: FillRule, y: f64, winding: &mut i32) -> f64 {
+        const ONE: f64 = (1u64 << 40) as f64;
+        self.crossings.clear();
+        for k in &self.keys[from..to] {
+            let p = &self.pieces[*k as u32 as usize];
+            if p.y0 <= y && y < p.y1 {
+                // Abscissa in fixed point, with the direction in the lowest bit.
+                let x = (p.x_at(y) * ONE) as u64;
+                self.crossings.push(x << 1 | u64::from(p.dir > 0));
+            }
+        }
+        self.crossings.sort_unstable();
+        self.work += self.crossings.len() as u64;
+        let (mut cover, mut at) = (0.0, 0.0);
+        for c in &self.crossings {
+            let x = (c >> 1) as f64 / ONE;
+            cover += weight(rule, *winding) * (x - at);
+            at = x;
+            *winding += if c & 1 == 1 { 1 } else { -1 };
+        }
+        cover + weight(rule, *winding) * (1.0 - at)
+    }
+
+    /// Row in which nearly every pixel has many pieces.
+    fn dense_row(&mut self, rule: FillRule, area: IRect) {
+        let per_pixel = self.pieces.len() / area.width();
+        let lines = (LINE_BUDGET / per_pixel).clamp(LINES.0, LINES.1);
+        let mut fronts = [0i32; LINES.1];
+        let fronts = &mut fronts[..lines];
+        let mut i = 0;
+        for column in 0..area.width() {
+            let mut j = i;
+            while self.keys.get(j).is_some_and(|k| k >> 32 == column as u64) {
+                j += 1;
+            }
+            let mut cover = 0.0;
+            for (line, front) in fronts.iter_mut().enumerate() {
+                let y = (line as f64 + 0.5) / lines as f64;
+                cover += self.line(i, j, rule, y, front);
+            }
+            let x = area.x0 + column as i32;
+            push_run(&mut self.runs, x, x + 1, cover / lines as f64);
+            i = j;
+        }
+    }
+}
+
+/// Mean coverage of a slab crossed by `items`, which do not cross each other.
+fn slab(items: &[(f64, f64, i32)], mut winding: i32, rule: FillRule) -> f64 {
+    let (mut cover, mut at) = (0.0, 0.0);
+    for (x0, x1, dir) in items {
+        let mean = 0.5 * (x0 + x1);
+        cover += weight(rule, winding) * (mean - at);
+        at = mean;
+        winding += dir;
+    }
+    cover + weight(rule, winding) * (1.0 - at)
+}
+
+fn push_run(runs: &mut Vec<Run>, x0: i32, x1: i32, cover: f64) {
+    let cover = match cover {
+        // Rounding residues.
+        c if c < 1e-9 => return,
+        c if c > 1.0 - 1e-9 => 1.0,
+        c => c as f32,
+    };
+    match runs.last_mut() {
+        Some(last) if last.x1 == x0 && last.cover == cover => last.x1 = x1,
+        _ => runs.push(Run { x0, x1, cover }),
+    }
+}
+
+/// Calls `f` with the pixels that two rows share and the product of their coverages.
+pub(crate) fn intersect_runs(a: &[Run], b: &[Run], mut f: impl FnMut(Run)) {
+    let (mut i, mut j) = (0, 0);
+    while let (Some(p), Some(q)) = (a.get(i), b.get(j)) {
+        let (x0, x1) = (p.x0.max(q.x0), p.x1.min(q.x1));
+        if x0 < x1 {
+            let cover = p.cover * q.cover;
+            if cover > 0.0 {
+                f(Run { x0, x1, cover });
+            }
+        }
+        if p.x1 <= q.x1 {
+            i += 1;
+        } else {
+            j += 1;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn edge(x0: f64, y0: f64, x1: f64, y1: f64) -> Edge {
+        if y0 < y1 {
+            Edge {
+                x0,
+                y0,
+                x1,
+                y1,
+                dir: 1,
+            }
+        } else {
+            Edge {
+                x0: x1,
+                y0: y1,
+                x1: x0,
+                y1: y0,
+                dir: -1,
+            }
+        }
+    }
+
+    fn contour(points: &[(f64, f64)]) -> Vec<Edge> {
+        (0..points.len())
+            .map(|i| (points[i], points[(i + 1) % points.len()]))
+            .filter(|(a, b)| a.1 != b.1)
+            .map(|(a, b)| edge(a.0, a.1, b.0, b.1))
+            .collect()
+    }
+
+    /// Coverage of a 16 by 16 area, row by row.
+    fn scan(edges: &[Edge], rule: FillRule) -> Vec<f64> {
+        let mut out = vec![0.0; 256];
+        let area = IRect::new(0, 0, 16, 16);
+        Scanner::default().scan(edges, None, rule, area, |y, runs| {
+            for r in runs {
+                assert!(r.cover > 0.0 && r.x0 < r.x1);
+                for x in r.x0..r.x1 {
+                    out[(y * 16 + x) as usize] = f64::from(r.cover);
+                }
+            }
+        });
+        out
+    }
+
+    /// Coverage estimated by testing many points.
+    fn brute(edges: &[Edge], rule: FillRule, x: i32, y: i32) -> f64 {
+        const N: usize = 400;
+        let mut hits = 0;
+        for j in 0..N {
+            let py = f64::from(y) + (j as f64 + 0.5) / N as f64;
+            let crossing: Vec<(f64, i32)> = edges
+                .iter()
+                .filter(|e| e.y0 <= py && py < e.y1)
+                .map(|e| {
+                    let t = (py - e.y0) / (e.y1 - e.y0);
+                    (e.x0 + (e.x1 - e.x0) * t, e.dir)
+                })
+                .collect();
+            for i in 0..N {
+                let px = f64::from(x) + (i as f64 + 0.5) / N as f64;
+                let winding = crossing.iter().filter(|c| c.0 <= px).map(|c| c.1).sum();
+                hits += usize::from(inside(rule, winding));
+            }
+        }
+        hits as f64 / (N * N) as f64
+    }
+
+    /// Reproducible numbers in `0..1`.
+    fn noise(seed: &mut u64) -> f64 {
+        *seed = seed
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        (*seed >> 40) as f64 / (1u64 << 24) as f64
+    }
+
+    #[test]
+    fn random_polygons_match_point_sampling() {
+        let mut seed = 7;
+        for case in 0..60 {
+            // From a triangle to a tangle, some of them leaving the area.
+            let count = 3 + case % 14;
+            let size = [4.0, 16.0, 40.0][case % 3];
+            let points: Vec<(f64, f64)> = (0..count)
+                .map(|_| {
+                    let x = 8.0 + (noise(&mut seed) - 0.5) * size;
+                    (x, 8.0 + (noise(&mut seed) - 0.5) * size)
+                })
+                .collect();
+            let edges = contour(&points);
+            for rule in [FillRule::NonZero, FillRule::EvenOdd] {
+                let out = scan(&edges, rule);
+                for _ in 0..6 {
+                    let x = (noise(&mut seed) * 16.0) as i32;
+                    let y = (noise(&mut seed) * 16.0) as i32;
+                    let (got, expected) = (out[(y * 16 + x) as usize], brute(&edges, rule, x, y));
+                    assert!(
+                        (got - expected).abs() < 0.006,
+                        "case {case} {rule:?} ({x},{y}): {got} != {expected}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn crowded_pixels_match_point_sampling() {
+        // Hundreds of slivers over a few pixels, which need the sampled path.
+        let mut seed = 3;
+        for count in [40, 300, 3000] {
+            let mut edges = Vec::new();
+            for _ in 0..count {
+                let (x, y) = (4.0 + noise(&mut seed) * 4.0, 4.0 + noise(&mut seed) * 4.0);
+                let mut corner = || {
+                    let x = x + noise(&mut seed) * 0.5;
+                    (x, y + noise(&mut seed) * 0.5)
+                };
+                edges.extend(contour(&[corner(), corner(), corner()]));
+            }
+            for rule in [FillRule::NonZero, FillRule::EvenOdd] {
+                let out = scan(&edges, rule);
+                for (x, y) in [(5, 5), (6, 4), (7, 7)] {
+                    let (got, expected) = (out[(y * 16 + x) as usize], brute(&edges, rule, x, y));
+                    assert!(
+                        (got - expected).abs() < 0.03,
+                        "{count} {rule:?} ({x},{y}): {got} != {expected}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn geometry_outside_the_area_only_counts_on_the_left() {
+        let big = contour(&[
+            (-100.0, -50.0),
+            (100.0, -50.0),
+            (100.0, 50.0),
+            (-100.0, 50.0),
+        ]);
+        assert!(scan(&big, FillRule::NonZero).iter().all(|c| *c == 1.0));
+        let left = contour(&[(-9.0, 0.0), (-2.0, 0.0), (-2.0, 9.0), (-9.0, 9.0)]);
+        assert!(scan(&left, FillRule::NonZero).iter().all(|c| *c == 0.0));
+        // A line that crosses every column within one row.
+        let flat = contour(&[(-4.0, 3.1), (20.0, 3.9), (20.0, 5.0), (-4.0, 5.0)]);
+        let out = scan(&flat, FillRule::NonZero);
+        for x in 0..16 {
+            let height = 3.1 + (f64::from(x) + 4.5) / 24.0 * 0.8;
+            assert!((out[(3 * 16 + x) as usize] - (4.0 - height)).abs() < 1e-6);
+            assert_eq!(out[(4 * 16 + x) as usize], 1.0);
+        }
+    }
+
+    #[test]
+    fn indexed_edges_give_the_same_result() {
+        let mut edges = Vec::new();
+        for i in 0..200 {
+            let (x, y) = (f64::from(i % 14) + 0.3, f64::from(i) * 0.4);
+            edges.extend(contour(&[(x, y), (x + 1.7, y), (x + 1.1, y + 2.9)]));
+        }
+        let rect = IRect::new(0, 0, 16, 96);
+        let index = BandIndex::new(&edges, rect).unwrap();
+        for band in 0..6 {
+            let area = IRect::new(0, band * 16, 16, band * 16 + 16);
+            let rows = |index| {
+                let mut rows = Vec::new();
+                Scanner::default().scan(&edges, index, FillRule::NonZero, area, |y, runs| {
+                    rows.push((y, runs.to_vec()));
+                });
+                rows
+            };
+            assert_eq!(rows(None), rows(Some(&index)));
+        }
+    }
+
+    #[test]
+    fn runs_multiply() {
+        let run = |x0, x1, cover| Run { x0, x1, cover };
+        let a = [run(0, 4, 1.0), run(4, 5, 0.5), run(8, 12, 1.0)];
+        let b = [run(2, 9, 0.5), run(11, 20, 1.0)];
+        let mut out = Vec::new();
+        intersect_runs(&a, &b, |r| out.push(r));
+        let expected = [
+            run(2, 4, 0.5),
+            run(4, 5, 0.25),
+            run(8, 9, 0.5),
+            run(11, 12, 1.0),
+        ];
+        assert_eq!(out, expected);
+    }
+}

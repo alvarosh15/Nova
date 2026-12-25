@@ -1,10 +1,13 @@
 //! Graphics state (ISO 32000-1 §8.4) and clipping (§8.5.4).
 
+use crate::clip::ClipNode;
 use crate::pattern::{Pattern, Tiles};
 use crate::raster::{CoverageMask, IRect};
 use crate::resources::SoftMaskDict;
+use crate::shape::{Shape, covers};
 use crate::text::Font;
 use crate::transparency::SoftMaskValues;
+use crate::work::WorkMeter;
 use nova_color::{BlendMode, ColorSpace};
 use nova_core::path::StrokeStyle;
 use nova_core::{Budget, Matrix, NovaError, NovaResult};
@@ -16,30 +19,54 @@ use std::sync::Arc;
 /// stack to a few tens of megabytes. Far beyond the 28 levels that Annex C recommends.
 const MAX_SAVED_STATES: usize = 4_000_000;
 
-/// Clipping region: `bounds`, further reduced by `mask` where it is present.
+/// Clipping region: `bounds`, further reduced by some paths.
 #[derive(Debug, Clone)]
 pub struct Clip {
+    /// Only shrinks as paths are added.
     pub bounds: IRect,
-    /// Covers at least `bounds`. `None` means every pixel of `bounds` is inside.
-    pub mask: Option<Arc<CoverageMask>>,
+    /// `None` means that every pixel of `bounds` is inside.
+    pub(crate) node: Option<Arc<ClipNode>>,
 }
 
 impl Clip {
     pub const fn rect(bounds: IRect) -> Self {
-        Self { bounds, mask: None }
+        Self { bounds, node: None }
     }
 
-    /// Clip reduced to the area covered by `mask`.
-    pub fn intersect(&self, mask: CoverageMask, budget: &Budget) -> NovaResult<Self> {
-        let bounds = self.bounds.intersect(mask.rect);
-        let mask = match &self.mask {
-            Some(current) => current.intersect(&mask, budget.max_memory_bytes)?,
-            None => mask,
+    /// Clip reduced to the area of `shape`.
+    pub(crate) fn intersect(&self, shape: Shape) -> Self {
+        let bounds = self.bounds.intersect(shape.rect);
+        if bounds.is_empty() {
+            return Self::rect(IRect::EMPTY);
+        }
+        let node = if covers(&shape.edges, shape.rule, bounds) {
+            self.node.clone()
+        } else {
+            let node = ClipNode::new(self.node.clone(), shape, bounds);
+            Some(Arc::new(node))
         };
-        Ok(Self {
-            bounds,
-            mask: (!mask.is_fully_covered()).then(|| Arc::new(mask)),
-        })
+        Self { bounds, node }
+    }
+
+    /// Whether two clips are known to be equal.
+    fn is_same(&self, other: &Self) -> bool {
+        self.bounds == other.bounds
+            && match (&self.node, &other.node) {
+                (None, None) => true,
+                (Some(a), Some(b)) => a.is_same(b),
+                _ => false,
+            }
+    }
+
+    /// Coverage of the pixels of the clip, or of more. `None` when all of `bounds` is inside.
+    pub(crate) fn mask(
+        &self,
+        budget: &Budget,
+        work: &WorkMeter,
+    ) -> NovaResult<Option<Arc<CoverageMask>>> {
+        self.node
+            .as_ref()
+            .map_or(Ok(None), |n| n.mask(budget, work))
     }
 }
 
@@ -93,6 +120,26 @@ impl Color {
         })
     }
 
+    fn is_same(&self, other: &Self) -> bool {
+        let Self {
+            space,
+            components,
+            rgb,
+            marks,
+            pattern,
+        } = self;
+        let device = |s: &ColorSpace| {
+            use ColorSpace::{DeviceCMYK, DeviceGray, DeviceRGB};
+            matches!(s, DeviceGray | DeviceRGB | DeviceCMYK)
+        };
+        pattern.is_none()
+            && other.pattern.is_none()
+            && *components == other.components
+            && *rgb == other.rgb
+            && *marks == other.marks
+            && (Arc::ptr_eq(space, &other.space) || device(space) && *space == other.space)
+    }
+
     pub fn black() -> Self {
         Self {
             space: Arc::new(ColorSpace::DeviceGray),
@@ -128,6 +175,38 @@ pub struct TextState {
     pub rise: f64,
     pub tm: Matrix,
     pub tlm: Matrix,
+}
+
+impl TextState {
+    fn is_same(&self, other: &Self) -> bool {
+        let Self {
+            font,
+            font_size,
+            char_space,
+            word_space,
+            h_scale,
+            leading,
+            render_mode,
+            rise,
+            tm,
+            tlm,
+        } = self;
+        let same_font = match (font, &other.font) {
+            (None, None) => true,
+            (Some(a), Some(b)) => Rc::ptr_eq(a, b),
+            _ => false,
+        };
+        same_font
+            && *font_size == other.font_size
+            && *char_space == other.char_space
+            && *word_space == other.word_space
+            && *h_scale == other.h_scale
+            && *leading == other.leading
+            && *render_mode == other.render_mode
+            && *rise == other.rise
+            && *tm == other.tm
+            && *tlm == other.tlm
+    }
 }
 
 impl Default for TextState {
@@ -188,6 +267,37 @@ impl GraphicsState {
         self.soft_mask = None;
     }
 
+    /// Whether painting anything with both states gives the same result. When it is hard to tell the
+    /// answer is no, and so it always is with patterns and soft masks.
+    pub(crate) fn is_same(&self, other: &Self) -> bool {
+        // Without `..` so that no field is ever forgotten.
+        let Self {
+            ctm,
+            clip,
+            fill,
+            stroke,
+            fill_alpha,
+            stroke_alpha,
+            alpha_is_shape,
+            blend_mode,
+            soft_mask,
+            stroke_style,
+            text,
+        } = self;
+        *ctm == other.ctm
+            && soft_mask.is_none()
+            && other.soft_mask.is_none()
+            && fill.is_same(&other.fill)
+            && stroke.is_same(&other.stroke)
+            && *fill_alpha == other.fill_alpha
+            && *stroke_alpha == other.stroke_alpha
+            && *alpha_is_shape == other.alpha_is_shape
+            && *blend_mode == other.blend_mode
+            && *stroke_style == other.stroke_style
+            && text.is_same(&other.text)
+            && clip.is_same(&other.clip)
+    }
+
     /// Whether painting only replaces the backdrop in proportion to coverage.
     pub fn is_opaque(&self, stroke_too: bool) -> bool {
         self.fill_alpha >= 1.0
@@ -209,6 +319,11 @@ impl StateStack {
             current: Rc::new(state),
             saved: Vec::new(),
         }
+    }
+
+    /// The current state, as it is now.
+    pub(crate) fn share(&self) -> Rc<GraphicsState> {
+        Rc::clone(&self.current)
     }
 
     pub fn save(&mut self) -> NovaResult<()> {
@@ -253,6 +368,9 @@ impl std::ops::Deref for StateStack {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::raster::Winding;
+    use nova_core::Point;
+    use nova_core::path::{FillRule, Path};
 
     #[test]
     fn a_million_saves_are_cheap_and_unbalanced_restores_are_ignored() {
@@ -282,19 +400,27 @@ mod tests {
     }
 
     #[test]
-    fn clips_multiply_and_forget_full_coverage() {
+    fn clips_shrink_and_forget_full_coverage() {
         let budget = Budget::default();
-        let full = |r| CoverageMask::filled(r, 1.0, 1 << 20).unwrap();
+        let work = WorkMeter::default();
         let clip = Clip::rect(IRect::new(0, 0, 10, 10));
-        let clip = clip
-            .intersect(full(IRect::new(2, 2, 20, 20)), &budget)
-            .unwrap();
+        let cut = |clip: &Clip, x: f64, y: f64, w: f64, h: f64| {
+            let mut path = Path::new();
+            path.push_rect(x, y, w, h);
+            let origin = [Point::new(0.0, 0.0)];
+            let rule = Winding::Fill(FillRule::NonZero);
+            clip.intersect(Shape::new(&path, &origin, rule, clip.bounds, &budget).unwrap())
+        };
+        let clip = cut(&clip, 2.0, 2.0, 18.0, 18.0);
         assert_eq!(clip.bounds, IRect::new(2, 2, 10, 10));
-        assert!(clip.mask.is_none());
-        let half = CoverageMask::filled(IRect::new(0, 0, 5, 5), 0.5, 1 << 20).unwrap();
-        let clip = clip.intersect(half.clone(), &budget).unwrap();
-        let clip = clip.intersect(half, &budget).unwrap();
+        assert!(clip.node.is_none());
+        let clip = cut(&clip, 0.0, 0.0, 4.5, 5.0);
+        let clip = cut(&clip, 0.0, 0.0, 4.5, 5.0);
         assert_eq!(clip.bounds, IRect::new(2, 2, 5, 5));
-        assert_eq!(clip.mask.unwrap().get(3, 3), 0.25);
+        // A path that surrounds everything adds nothing.
+        let clip = cut(&clip, -5.0, -5.0, 50.0, 50.0);
+        let mask = clip.mask(&budget, &work).unwrap().unwrap();
+        assert_eq!((mask.get(3, 3), mask.get(4, 3)), (1.0, 0.25));
+        assert!(cut(&clip, 7.0, 7.0, 1.0, 1.0).bounds.is_empty());
     }
 }

@@ -3,11 +3,25 @@
 //! Only the dashes near the visible area are generated, whatever the length of the line, and their
 //! positions come from the distance along the path, so they do not drift.
 
-use nova_core::path::{LineCap, Polyline};
+use nova_core::path::LineCap;
 use nova_core::{NovaError, NovaResult, Point, Rect};
 
 /// Length given to zero-length dashes, which keeps the direction of their caps.
 const DOT: f64 = 1e-3;
+
+/// Point of a line.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Vertex {
+    pub(crate) at: Point,
+    /// Whether it is an inner point of a curve, where the line has no join.
+    pub(crate) smooth: bool,
+}
+
+impl Vertex {
+    pub(crate) const fn new(at: Point) -> Self {
+        Self { at, smooth: false }
+    }
+}
 
 /// Dash pattern with an even number of entries and a positive period.
 pub(crate) struct Dashes {
@@ -42,101 +56,137 @@ impl Dashes {
         })
     }
 
-    /// Dashes of some lines whose points are at most `margin` away from `visible`, measured in
-    /// pixels. At least the dashes that reach that area are complete.
-    pub(crate) fn apply(
+    pub(crate) fn period(&self) -> f64 {
+        self.period
+    }
+
+    /// Fraction of a long line that is painted, averaged across its width, when half of it is
+    /// `half` and each dash ends in the given caps.
+    pub(crate) fn painted_fraction(&self, cap: LineCap, half: f64) -> f64 {
+        let ends = self.marks.iter().map(|m| m.1);
+        let starts = self.marks.iter().skip(1).map(|m| m.0);
+        let gaps = ends
+            .zip(starts.chain([self.period + self.marks[0].0]))
+            .map(|(end, start)| start - end);
+        let left: f64 = match cap {
+            LineCap::Butt => gaps.sum(),
+            // Dashes grow by half the width at each end.
+            LineCap::Square => gaps.map(|g| (g - 2.0 * half).max(0.0)).sum(),
+            LineCap::Round => gaps.map(|g| round_gap(g, half)).sum(),
+        };
+        (1.0 - left / self.period).clamp(0.0, 1.0)
+    }
+
+    /// Calls `emit` with each dash of a line whose points are at most `margin` away from
+    /// `visible`, measured in pixels, and whether it is closed. At least the dashes that reach that
+    /// area are complete. `left` is the number of dashes that may still be tried.
+    pub(crate) fn split(
         &self,
-        lines: &[Polyline],
+        line: &[Vertex],
+        closed: bool,
         cap: LineCap,
         visible: Rect,
-        max_dashes: usize,
-    ) -> NovaResult<Vec<Polyline>> {
-        let mut out: Vec<Polyline> = Vec::new();
-        for line in lines {
-            let mut points = line.points.clone();
-            if line.closed {
-                points.extend(line.points.first().copied());
+        left: &mut usize,
+        mut emit: impl FnMut(&[Vertex], bool) -> NovaResult<()>,
+    ) -> NovaResult<()> {
+        let mut points = line.to_vec();
+        if closed {
+            points.extend(line.first().copied());
+        }
+        let length = |p: &[Vertex]| (p[1].at.x - p[0].at.x).hypot(p[1].at.y - p[0].at.y);
+        let Some(last) = points.windows(2).rposition(|e| length(e) > 0.0) else {
+            // A single point is painted if the pattern starts with a dash.
+            let on = |(from, to): &(f64, f64)| *from <= self.phase && self.phase <= *to;
+            if self.marks.iter().any(on) {
+                emit(line, closed)?;
             }
-            let length = |p: &[Point]| (p[1].x - p[0].x).hypot(p[1].y - p[0].y);
-            let Some(last) = points.windows(2).rposition(|e| length(e) > 0.0) else {
-                // A single point is painted if the pattern starts with a dash.
-                let on = |(from, to): &(f64, f64)| *from <= self.phase && self.phase <= *to;
-                if self.marks.iter().any(on) {
-                    out.push(line.clone());
-                }
+            return Ok(());
+        };
+        let mut walked = 0.0;
+        // Dash that reached the end of the previous edge, and its points so far.
+        let mut open: Option<(f64, usize)> = None;
+        let mut dash: Vec<Vertex> = Vec::new();
+        for (i, edge) in points.windows(2).enumerate().take(last + 1) {
+            let length = length(edge);
+            if length <= 0.0 || !length.is_finite() {
+                continue;
+            }
+            let (p, q) = (edge[0].at, edge[1].at);
+            let at = |s: f64| {
+                let t = s / length;
+                Vertex::new(Point::new(p.x + (q.x - p.x) * t, p.y + (q.y - p.y) * t))
+            };
+            let start = walked;
+            walked += length;
+            let Some((from, to)) = inside(p, q, visible) else {
+                open = None;
                 continue;
             };
-            let mut walked = 0.0;
-            // Dash that reached the end of the previous edge.
-            let mut open: Option<(f64, usize)> = None;
-            for (i, edge) in points.windows(2).enumerate().take(last + 1) {
-                let length = length(edge);
-                if length <= 0.0 || !length.is_finite() {
-                    continue;
-                }
-                let at = |s: f64| {
-                    let t = s / length;
-                    Point::new(
-                        edge[0].x + (edge[1].x - edge[0].x) * t,
-                        edge[0].y + (edge[1].y - edge[0].y) * t,
-                    )
-                };
-                let start = walked;
-                walked += length;
-                let Some((from, to)) = inside(edge[0], edge[1], visible) else {
-                    open = None;
-                    continue;
-                };
-                let (from, to) = (from * length, to * length);
-                let first = ((start + from + self.phase) / self.period).floor();
-                let end = ((start + to + self.phase) / self.period).floor();
-                let count = (end - first + 1.0) * self.marks.len() as f64;
-                if count.is_nan() || count + out.len() as f64 > max_dashes as f64 {
-                    return Err(NovaError::LimitExceeded(
-                        "stroke with too many dashes".into(),
-                    ));
-                }
-                let mut still_open = None;
-                for k in 0..(end - first + 1.0) as usize {
-                    // Position of the period along the edge.
-                    let base = (first + k as f64) * self.period - self.phase - start;
-                    for (j, mark) in self.marks.iter().enumerate() {
-                        let (a, b) = (base + mark.0, base + mark.1);
-                        if a == b {
-                            // Shared vertices belong to the edge that starts there.
-                            let within = a >= 0.0 && (a < length || (i == last && a <= length));
-                            if within && cap != LineCap::Butt {
-                                out.push(Polyline {
-                                    points: vec![at(a), at(a + DOT)],
-                                    closed: false,
-                                });
-                            }
-                            continue;
+            let (from, to) = (from * length, to * length);
+            let first = ((start + from + self.phase) / self.period).floor();
+            let end = ((start + to + self.phase) / self.period).floor();
+            let count = (end - first + 1.0) * self.marks.len() as f64;
+            if count.is_nan() || count > *left as f64 {
+                return Err(NovaError::LimitExceeded(
+                    "stroke with too many dashes".into(),
+                ));
+            }
+            *left -= count as usize;
+            let mut still_open = None;
+            for k in 0..(end - first + 1.0) as usize {
+                // Position of the period along the edge.
+                let base = (first + k as f64) * self.period - self.phase - start;
+                for (j, mark) in self.marks.iter().enumerate() {
+                    let (a, b) = (base + mark.0, base + mark.1);
+                    if a == b {
+                        // Shared vertices belong to the edge that starts there.
+                        let within = a >= 0.0 && (a < length || (i == last && a <= length));
+                        if within && cap != LineCap::Butt {
+                            emit(&[at(a), at(a + DOT)], false)?;
                         }
-                        let (from, to) = (a.max(0.0), b.min(length));
-                        if from >= to {
-                            continue;
+                        continue;
+                    }
+                    let (from, to) = (a.max(0.0), b.min(length));
+                    if from >= to {
+                        continue;
+                    }
+                    let key = (first + k as f64, j);
+                    // A dash that goes on turns at the end of the edge.
+                    let to = if b > length { edge[1] } else { at(to) };
+                    if from == 0.0 && open == Some(key) {
+                        dash.push(to);
+                    } else {
+                        if dash.len() > 1 {
+                            emit(&dash, false)?;
                         }
-                        let key = (first + k as f64, j);
-                        match out.last_mut() {
-                            Some(dash) if from == 0.0 && open == Some(key) => {
-                                dash.points.push(at(to));
-                            }
-                            _ => out.push(Polyline {
-                                points: vec![at(from), at(to)],
-                                closed: false,
-                            }),
-                        }
-                        if b > length {
-                            still_open = Some(key);
-                        }
+                        dash.clear();
+                        dash.extend([at(from), to]);
+                    }
+                    if b > length {
+                        still_open = Some(key);
                     }
                 }
-                open = still_open;
             }
+            open = still_open;
         }
-        Ok(out)
+        if dash.len() > 1 {
+            emit(&dash, false)?;
+        }
+        Ok(())
     }
+}
+
+/// Average across the line of a gap of length `g` that two round caps of radius `r` reduce.
+fn round_gap(g: f64, r: f64) -> f64 {
+    if r <= 0.0 {
+        return g;
+    }
+    // Where the caps do not meet, at a distance `v` from the axis, `g - 2 √(r² - v²)` is left.
+    let from = (r * r - 0.25 * g * g).max(0.0).sqrt();
+    // Integral of `√(r² - v²)` between `from` and `r`.
+    let chord = (r * r - from * from).max(0.0).sqrt();
+    let segment = 0.5 * (r * r * (from / r).clamp(0.0, 1.0).acos() - from * chord);
+    ((g * (r - from) - 2.0 * segment) / r).max(0.0)
 }
 
 /// Part of the segment from `a` to `b` inside a rectangle, as fractions of its length.
@@ -160,6 +210,29 @@ fn inside(a: Point, b: Point, r: Rect) -> Option<(f64, f64)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use nova_core::path::Polyline;
+
+    impl Dashes {
+        fn apply(
+            &self,
+            lines: &[Polyline],
+            cap: LineCap,
+            visible: Rect,
+            mut max: usize,
+        ) -> NovaResult<Vec<Polyline>> {
+            let mut out = Vec::new();
+            for l in lines {
+                let line: Vec<Vertex> = l.points.iter().map(|p| Vertex::new(*p)).collect();
+                let emit = |points: &[Vertex], closed| {
+                    let points = points.iter().map(|v| v.at).collect();
+                    out.push(Polyline { points, closed });
+                    Ok(())
+                };
+                self.split(&line, l.closed, cap, visible, &mut max, emit)?;
+            }
+            Ok(out)
+        }
+    }
 
     const EVERYWHERE: Rect = Rect {
         x0: -1e9,

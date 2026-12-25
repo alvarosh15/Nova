@@ -756,6 +756,7 @@ impl CompiledProgram {
         let mut compiled = pass2_fold_and_compact_fn(p1);
         pass3_analyze_repeat_loops(&mut compiled);
         pass4_specialize(&mut compiled, domain);
+        pass5_allocate_registers(&mut compiled);
         Self::Compiled(Box::new(compiled))
     }
 
@@ -4503,6 +4504,193 @@ fn pass4_specialize(func: &mut CompiledFn, domain: &[(f64, f64)]) {
     specialize_stmts(&mut func.body, &func.reg_types, &mut int_ranges, &mut real_ranges);
 }
 
+/// Lifetimes of the registers of a program, in the order its statements are written.
+struct Lifetimes {
+    pos: usize,
+    /// Position of each definition; `None` until it is seen.
+    def: Vec<Option<usize>>,
+    last: Vec<usize>,
+    /// Definitions in order.
+    order: Vec<RegId>,
+    /// Open branches and loops: where each starts and the outer registers it reads.
+    open: Vec<(usize, Vec<RegId>)>,
+    /// Every register is defined once, and before it is read.
+    sound: bool,
+}
+
+impl Lifetimes {
+    fn define(&mut self, r: RegId) {
+        self.sound &= self.def[r as usize].is_none();
+        self.def[r as usize] = Some(self.pos);
+        self.last[r as usize] = self.last[r as usize].max(self.pos);
+        self.order.push(r);
+    }
+
+    fn read(&mut self, r: RegId) {
+        let Some(def) = self.def[r as usize] else {
+            self.sound = false;
+            return;
+        };
+        self.last[r as usize] = self.last[r as usize].max(self.pos);
+        if let Some((start, outer)) = self.open.last_mut()
+            && def < *start
+        {
+            outer.push(r);
+        }
+    }
+
+    fn enter(&mut self) {
+        self.pos += 1;
+        self.open.push((self.pos, Vec::new()));
+    }
+
+    /// Outer registers read inside live until the end: a loop reads them again on every
+    /// iteration, and a branch may be run again lane by lane.
+    fn leave(&mut self) {
+        let (_, outer) = self.open.pop().unwrap_or_default();
+        for r in outer {
+            self.read(r);
+        }
+    }
+
+    fn visit(&mut self, stmts: &[Stmt]) {
+        for stmt in stmts {
+            match stmt {
+                Stmt::Op { dst, op } => {
+                    self.pos += 1;
+                    let (a, b) = op.operands();
+                    a.into_iter().chain(b).for_each(|r| self.read(r));
+                    self.define(*dst);
+                }
+                Stmt::IfElse {
+                    cond,
+                    then_body,
+                    else_body,
+                    merges,
+                    ..
+                } => {
+                    self.enter();
+                    self.read(*cond);
+                    self.visit(then_body);
+                    self.visit(else_body);
+                    self.pos += 1;
+                    for &(t, e, _) in merges {
+                        self.read(t);
+                        self.read(e);
+                    }
+                    self.leave();
+                    merges.iter().for_each(|&(_, _, d)| self.define(d));
+                }
+                Stmt::RepeatLoop(lp) => self.visit_loop(
+                    [&lp.init_regs, &lp.state_in_regs, &lp.state_out_regs, &lp.exit_regs],
+                    &lp.final_extras,
+                    &lp.body,
+                ),
+                Stmt::ParamLoop(lp) => self.visit_loop(
+                    [&lp.init_regs, &lp.state_in_regs, &lp.state_out_regs, &lp.exit_regs],
+                    &lp.final_extras,
+                    &lp.body,
+                ),
+            }
+        }
+    }
+
+    fn visit_loop(
+        &mut self,
+        [init, state_in, state_out, exit]: [&Vec<RegId>; 4],
+        extras: &[(RegId, RegId)],
+        body: &[Stmt],
+    ) {
+        self.enter();
+        init.iter().for_each(|&r| self.read(r));
+        state_in.iter().for_each(|&r| self.define(r));
+        self.visit(body);
+        self.pos += 1;
+        state_in.iter().chain(state_out).for_each(|&r| self.read(r));
+        extras.iter().for_each(|&(b, _)| self.read(b));
+        self.leave();
+        exit.iter().for_each(|&r| self.define(r));
+        extras.iter().for_each(|&(_, e)| self.define(e));
+    }
+}
+
+/// Lets registers that are never alive at once share a place, so that a program of any length
+/// works on a small register file: evaluating it clears, copies and caches that file.
+fn pass5_allocate_registers(func: &mut CompiledFn) {
+    fn remap_kernels(stmts: &mut [Stmt], place: &[RegId]) {
+        for stmt in stmts {
+            match stmt {
+                Stmt::Op { .. } => {}
+                Stmt::IfElse {
+                    then_body,
+                    else_body,
+                    ..
+                } => {
+                    remap_kernels(then_body, place);
+                    remap_kernels(else_body, place);
+                }
+                Stmt::RepeatLoop(lp) => remap_kernels(&mut lp.body, place),
+                Stmt::ParamLoop(lp) => {
+                    remap_kernels(&mut lp.body, place);
+                    if let Some(kernel) = &mut lp.fast_int_kernel {
+                        for (r, _) in &mut kernel.invariant_loads {
+                            *r = place[*r as usize];
+                        }
+                        for (_, r) in &mut kernel.final_extra_kregs {
+                            *r = place[*r as usize];
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let n = func.reg_types.len();
+    let mut lives = Lifetimes {
+        pos: 0,
+        def: vec![None; n],
+        last: vec![0; n],
+        order: Vec::with_capacity(n),
+        open: Vec::new(),
+        sound: true,
+    };
+    (0..func.num_inputs).for_each(|r| lives.define(r as RegId));
+    lives.visit(&func.body);
+    lives.pos += 1;
+    func.output_regs.iter().for_each(|&(r, _)| lives.read(r));
+    if !lives.sound {
+        return;
+    }
+
+    // Inputs keep the first places, in order: nothing is free when they are given out.
+    let mut place = vec![0 as RegId; n];
+    let mut free: Vec<RegId> = Vec::new();
+    let mut busy = std::collections::BinaryHeap::new();
+    let mut places = 0 as RegId;
+    for &r in &lives.order {
+        let now = lives.def[r as usize].unwrap_or(0);
+        while let Some(&std::cmp::Reverse((last, p))) = busy.peek()
+            && last < now
+        {
+            busy.pop();
+            free.push(p);
+        }
+        let p = free.pop().unwrap_or_else(|| {
+            places += 1;
+            places - 1
+        });
+        place[r as usize] = p;
+        busy.push(std::cmp::Reverse((lives.last[r as usize], p)));
+    }
+    compact_stmts(&mut func.body, &mut |r| place[r as usize]);
+    remap_kernels(&mut func.body, &place);
+    for (r, _) in &mut func.output_regs {
+        *r = place[*r as usize];
+    }
+    // The types were those of the registers; only the number of places matters from here on.
+    func.reg_types.truncate(places as usize);
+}
+
 fn eval_op_ranges(
     op: &mut RegOp,
     int_ranges: &[Option<IntRange>],
@@ -4751,21 +4939,21 @@ fn specialize_stmts(
                 merges,
                 ..
             } => {
-                let mut t_int = int_ranges.to_vec();
-                let mut t_real = real_ranges.to_vec();
-                let mut e_int = int_ranges.to_vec();
-                let mut e_real = real_ranges.to_vec();
-                specialize_stmts(then_body, reg_types, &mut t_int, &mut t_real);
-                specialize_stmts(else_body, reg_types, &mut e_int, &mut e_real);
+                // Every register is defined once, so neither branch can disturb the ranges that the
+                // other one reads. Copying the tables here would cost ifs x registers.
+                specialize_stmts(then_body, reg_types, int_ranges, real_ranges);
+                specialize_stmts(else_body, reg_types, int_ranges, real_ranges);
                 for &(t, e, dst) in merges.iter() {
-                    int_ranges[dst as usize] = match (t_int[t as usize], e_int[e as usize]) {
+                    int_ranges[dst as usize] = match (int_ranges[t as usize], int_ranges[e as usize])
+                    {
                         (Some(a), Some(b)) => Some(a.join(b)),
                         _ => None,
                     };
-                    real_ranges[dst as usize] = match (t_real[t as usize], e_real[e as usize]) {
-                        (Some(a), Some(b)) => Some(a.join(b)),
-                        _ => None,
-                    };
+                    real_ranges[dst as usize] =
+                        match (real_ranges[t as usize], real_ranges[e as usize]) {
+                            (Some(a), Some(b)) => Some(a.join(b)),
+                            _ => None,
+                        };
                 }
             }
             Stmt::RepeatLoop(lp) => {
@@ -6602,6 +6790,18 @@ fn exec_stmts_batch8(
                     exec_stmts_batch8(else_body, regs, param_ints, param_reals, param_ops)?;
                     for &(_, e, dst) in merges {
                         regs[dst as usize] = regs[e as usize];
+                    }
+                } else if exec_stmts_batch8(then_body, regs, param_ints, param_reals, param_ops)
+                    .is_ok()
+                    && exec_stmts_batch8(else_body, regs, param_ints, param_reals, param_ops)
+                        .is_ok()
+                {
+                    // Divergent lanes, and no lane fails in either branch. Every register is
+                    // defined once, so both branches can run in place: each lane keeps its own.
+                    for &(t, e, dst) in merges {
+                        let (then, other) = (regs[t as usize], regs[e as usize]);
+                        regs[dst as usize] =
+                            std::array::from_fn(|l| if c[l] != 0 { then[l] } else { other[l] });
                     }
                 } else {
                     // Divergent lanes: execute per-lane scalar so inactive lanes never trigger

@@ -3,31 +3,37 @@
 //! Errors in one object of the page skip that object and leave a warning. Exceeding a limit of the
 //! [`Budget`] or failing to read the file abort the page: its result would not be reliable.
 
-use crate::dash::Dashes;
+use crate::batch::{Chunk, Paint};
 use crate::image::{Image, ImageData};
 use crate::ocg::OptionalContent;
 use crate::pattern::{Tiles, corners, extent, polygon};
-use crate::raster::{CoverageMask, FLATNESS, IRect, Winding, rasterize_mask};
+use crate::raster::{CoverageMask, IRect, Winding, rasterize_mask};
 use crate::resources::{ExtGState, ResourceLoader, Resources, WeightedCache, device_space};
 use crate::shading::render_shading;
+use crate::shape::Shape;
 use crate::state::{Clip, Color, GraphicsState, PatternPaint, SoftMask, StateStack};
+use crate::stream::{ContentOutcome, ContentPart, ContentReader, read_ahead};
+use crate::stroke::{Scratch, stroke};
 use crate::text::{Font, Glyph, Outline, Type3Font};
 use crate::transparency::{AlphaMeaning, Compositing, GroupKind, Layer, SoftMaskValues, Source};
 use crate::work::{OPERATOR_COST, WorkMeter};
 use nova_color::ColorSpace;
-use nova_core::path::{
-    FillRule, LineCap, LineJoin, Path, PathVerb, Polyline, StrokeStyle, expand_stroke, flatten_path,
-};
+use nova_core::path::{FillRule, LineCap, LineJoin, Path, PathVerb, StrokeStyle};
 use nova_core::{Budget, Matrix, NovaError, NovaResult, Point, Rect};
 use nova_parse::lexer::{is_regular, is_whitespace};
 use nova_parse::{
     Lexer, ObjRef, PageInfo, PdfDict, PdfDoc, PdfObj, PdfStream, RefMode, Token, parse_object_from,
 };
+use std::io::Read;
 use std::rc::Rc;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 
 /// Work units charged for each content stream that starts to run.
 const STREAM_COST: u64 = 2048;
+/// Pages whose content takes more bytes than these in the file are run while they are decoded.
+const MAX_STORED_CONTENT: u64 = 256 << 10;
+/// Bytes of decoded content examined at once in that case.
+const CONTENT_WINDOW: usize = 1 << 20;
 /// Operands kept for an operator. None takes more than 33.
 const MAX_OPERANDS: usize = 1024;
 /// Limit of segments of one path, about 2 GB.
@@ -36,11 +42,14 @@ const MAX_PATH_VERBS: usize = 1 << 25;
 const MAX_TEXT_VERBS: usize = 1 << 20;
 const FORM_CACHE_BYTES: usize = 256 << 20;
 const IMAGE_CACHE_BYTES: usize = 512 << 20;
+/// Memory for what forms have painted, and length of the shortest form worth remembering.
+const REPLAY_CACHE_BYTES: usize = 64 << 20;
+const MIN_REPLAY_CONTENT: usize = 1024;
+/// Everything kept from one page to the next is dropped when it may come to more than this.
+const MAX_RETAINED_BYTES: usize = 64 << 20;
 /// Soft masks kept, each one the size of the page.
 const MAX_CACHED_MASKS: usize = 8;
 const MAX_WARNINGS: usize = 100;
-/// Dashes of one stroke.
-const MAX_DASHES: usize = 2_000_000;
 /// Positions tried when looking for the end of an inline image by decoding its data.
 const MAX_INLINE_ATTEMPTS: usize = 16;
 
@@ -51,6 +60,22 @@ fn bad(message: impl Into<String>) -> NovaError {
 /// Whether an error invalidates the whole page instead of a single object.
 pub(crate) fn is_fatal(e: &NovaError) -> bool {
     matches!(e, NovaError::LimitExceeded(_) | NovaError::Io(_))
+}
+
+/// Where the data of an inline image end.
+enum InlineEnd {
+    /// Length of the data, and position after their `EI`.
+    Found(usize, usize),
+    Missing,
+    /// It depends on content that is not in memory yet.
+    Unknown,
+}
+
+/// Content streams of a page.
+enum PageContent {
+    Whole(Vec<u8>),
+    /// To be decoded while they run.
+    Long(Vec<ContentPart>),
 }
 
 /// State of one content stream while it runs.
@@ -123,13 +148,75 @@ struct Form {
     content: Vec<u8>,
 }
 
+/// What a form without a group added to the batch, to add it again without running it.
+struct Replay {
+    /// Everything that the result depends on.
+    from: Invocation,
+    chunks: Vec<Arc<Chunk>>,
+    work: u64,
+}
+
+impl Replay {
+    fn byte_size(&self) -> usize {
+        let chunks = self.chunks.iter().map(|c| c.byte_size());
+        1024 + chunks.sum::<usize>()
+    }
+}
+
+/// Circumstances in which a form is painted.
+struct Invocation {
+    gs: Rc<GraphicsState>,
+    /// Area of the group that it paints on.
+    rect: IRect,
+    color_locked: bool,
+    /// Resources of the invoking stream, if the form has none of its own.
+    resources: Option<Rc<Resources>>,
+    /// Streams being run, which it cannot invoke, and how many more can be nested.
+    active: Vec<ObjRef>,
+    depth: usize,
+}
+
+impl Invocation {
+    fn is_same(&self, other: &Self) -> bool {
+        let Self {
+            gs,
+            rect,
+            color_locked,
+            resources,
+            active,
+            depth,
+        } = self;
+        let same_resources = match (resources, &other.resources) {
+            (None, None) => true,
+            (Some(a), Some(b)) => Rc::ptr_eq(a, b),
+            _ => false,
+        };
+        *rect == other.rect
+            && *color_locked == other.color_locked
+            && *active == other.active
+            && *depth == other.depth
+            && same_resources
+            && (Rc::ptr_eq(gs, &other.gs) && gs.soft_mask.is_none() || gs.is_same(&other.gs))
+    }
+}
+
+/// A form and the matrix it is painted with, bit by bit.
+type ReplayKey = (ObjRef, [u64; 6]);
+
 /// Soft mask already rendered, with what it depends on.
 struct CachedMask {
     mask: Rc<SoftMask>,
     device: IRect,
 }
 
-/// Everything shared by the content streams of a page.
+/// Image together with the resources that its colour space comes from, if it does not say it itself.
+#[derive(Clone)]
+struct KnownImage {
+    image: Rc<Image>,
+    resources: Option<Rc<Resources>>,
+}
+
+/// Everything shared by the content streams of a page, and what is useful for the next ones.
 pub(crate) struct Renderer<'a> {
     pub(crate) loader: ResourceLoader<'a>,
     pub(crate) budget: Budget,
@@ -139,14 +226,19 @@ pub(crate) struct Renderer<'a> {
     /// Whole area of the device, which soft masks are rendered for.
     pub(crate) device: IRect,
     pub(crate) warnings: Vec<String>,
+    /// Problems found, whether or not they ended up in `warnings`.
+    problems: u64,
     optional_content: OptionalContent,
     layer_bytes: usize,
     /// Streams being run, from the outermost one, to detect recursion.
     active: Vec<ObjRef>,
     depth: usize,
     forms: WeightedCache<ObjRef, Rc<Form>>,
-    images: WeightedCache<ObjRef, Rc<Image>>,
+    images: WeightedCache<ObjRef, KnownImage>,
     masks: Vec<CachedMask>,
+    replays: WeightedCache<ReplayKey, Rc<Replay>>,
+    /// Resources of the last page, which usually serve for the next one too.
+    page_resources: Option<Rc<Resources>>,
 }
 
 fn translated(m: Matrix, by: Point) -> Matrix {
@@ -191,6 +283,7 @@ impl<'a> Renderer<'a> {
             work: WorkMeter::default(),
             device,
             warnings: Vec::new(),
+            problems: 0,
             optional_content: OptionalContent::from_catalog(doc),
             layer_bytes: 0,
             active: Vec::new(),
@@ -198,11 +291,36 @@ impl<'a> Renderer<'a> {
             forms: WeightedCache::new(FORM_CACHE_BYTES),
             images: WeightedCache::new(IMAGE_CACHE_BYTES),
             masks: Vec::new(),
+            replays: WeightedCache::new(REPLAY_CACHE_BYTES),
+            page_resources: None,
             budget,
         })
     }
 
+    /// Gets ready for another page on a new surface. Only what does not depend on the page stays,
+    /// so pages come out the same in any order.
+    pub(crate) fn start_page(&mut self, device: IRect) -> NovaResult<()> {
+        let retained = self.loader.retained();
+        if retained > MAX_RETAINED_BYTES {
+            *self = Self::new(self.loader.doc, device)?;
+            return Ok(());
+        }
+        self.layer = Layer::isolated(device, &self.budget)?;
+        self.device = device;
+        self.work = WorkMeter::default();
+        self.warnings.clear();
+        self.problems = 0;
+        self.layer_bytes = 0;
+        self.active.clear();
+        self.depth = 0;
+        // Rendering them is part of the work of each page.
+        self.masks.clear();
+        self.replays.weigh(|r| r.byte_size());
+        Ok(())
+    }
+
     pub(crate) fn warn(&mut self, message: impl Into<String>) {
+        self.problems += 1;
         if self.warnings.len() < MAX_WARNINGS {
             self.warnings.push(message.into());
         }
@@ -227,29 +345,42 @@ impl<'a> Renderer<'a> {
         let group = self.loader.doc.dict_get(&page.page_dict, "Group")?;
         let knockout = group.as_dict().and_then(|g| self.loader.boolean(g, "K"));
         let gs = GraphicsState::new(ctm, Clip::rect(self.device));
-        let resources = Rc::new(Resources::new(page.resources.clone()));
+        let known = self.page_resources.take();
+        let resources = match known.filter(|r| r.is_for(&page.resources)) {
+            Some(known) => known,
+            None => Rc::new(Resources::new(page.resources.clone())),
+        };
+        self.page_resources = Some(Rc::clone(&resources));
         let mut ctx = Ctx::new(gs, resources, Tiles::single());
         if knockout == Some(true) {
             let kind = GroupKind {
                 isolated: true,
                 knockout: true,
             };
-            let layer = self.layer.nested(self.device, kind, &self.budget)?;
+            let layer = self.nested_layer(self.device, kind)?;
             let gs = (*ctx.gs).clone();
-            let (canvas, shape) =
-                self.in_layer(layer, |r| r.run_nested(None, &mut ctx, &content))?;
+            let (canvas, shape) = self.in_layer(layer, |r| r.run_page(&mut ctx, content))?;
             let meaning = shape
                 .as_ref()
                 .map_or(AlphaMeaning::Shape, AlphaMeaning::Both);
             self.composite(&gs, Source::Raster(&canvas, meaning), None, 1.0)?;
         } else {
-            self.run_nested(None, &mut ctx, &content)?;
+            self.run_page(&mut ctx, content)?;
         }
         self.annotations(page, ctm)
     }
 
-    /// Content streams of the page as a single one (§7.8.2). Damaged ones are left out.
-    fn page_content(&mut self, page: &PageInfo) -> NovaResult<Vec<u8>> {
+    /// Content streams of the page as a single one (§7.8.2). Damaged ones are left out, or cut
+    /// where the damage starts when they are decoded while they run.
+    fn page_content(&mut self, page: &PageInfo) -> NovaResult<PageContent> {
+        let streams = &page.content_streams;
+        let stored = streams
+            .iter()
+            .fold(0u64, |n, s| n.saturating_add(s.data_len));
+        if stored > MAX_STORED_CONTENT {
+            let parts = streams.iter().map(|s| ContentPart::new(&self.loader, s));
+            return Ok(PageContent::Long(parts.collect()));
+        }
         let mut content = Vec::new();
         let mut first_error = None;
         let mut decoded_any = false;
@@ -277,8 +408,29 @@ impl<'a> Renderer<'a> {
         }
         match first_error {
             Some(e) if !decoded_any => Err(e),
-            _ => Ok(content),
+            _ => Ok(PageContent::Whole(content)),
         }
+    }
+
+    fn run_page(&mut self, ctx: &mut Ctx, content: PageContent) -> NovaResult<()> {
+        let parts = match content {
+            PageContent::Whole(content) => return self.run_nested(None, ctx, &content),
+            PageContent::Long(parts) => parts,
+        };
+        let doc = self.loader.doc;
+        let outcome = Mutex::new(ContentOutcome::default());
+        std::thread::scope(|scope| {
+            let mut content = read_ahead(scope, ContentReader::new(doc, parts, &outcome));
+            self.nested(None, |r| r.run_long(ctx, &mut content, CONTENT_WINDOW))
+        })?;
+        let outcome = outcome.into_inner().unwrap_or_else(PoisonError::into_inner);
+        for (i, e) in outcome.errors.into_iter().enumerate() {
+            if is_fatal(&e) || (i == 0 && !outcome.decoded_any) {
+                return Err(e);
+            }
+            self.warn(format!("page content: {e}"));
+        }
+        Ok(())
     }
 
     /// Appearance streams of the visible annotations, in order (§12.5.5).
@@ -355,6 +507,17 @@ impl<'a> Renderer<'a> {
         ctx: &mut Ctx,
         content: &[u8],
     ) -> NovaResult<()> {
+        self.nested(key, |r| {
+            r.run(ctx, content, &mut Vec::new(), false).map(|_| ())
+        })
+    }
+
+    /// Runs `f`, which runs the content stream identified by `key`, one level deeper.
+    fn nested(
+        &mut self,
+        key: Option<ObjRef>,
+        f: impl FnOnce(&mut Self) -> NovaResult<()>,
+    ) -> NovaResult<()> {
         if let Some(key) = key
             && self.active.contains(&key)
         {
@@ -366,7 +529,7 @@ impl<'a> Renderer<'a> {
         self.work.charge(STREAM_COST)?;
         self.depth += 1;
         self.active.extend(key);
-        let result = self.run(ctx, content);
+        let result = f(self);
         if key.is_some() {
             self.active.pop();
         }
@@ -374,12 +537,55 @@ impl<'a> Renderer<'a> {
         result
     }
 
-    fn run(&mut self, ctx: &mut Ctx, content: &[u8]) -> NovaResult<()> {
+    /// Runs a content stream of any length, of which only a window of `usual` bytes is in memory.
+    fn run_long(&mut self, ctx: &mut Ctx, content: &mut impl Read, usual: usize) -> NovaResult<()> {
+        let mut window = Vec::new();
+        let mut size = usual;
+        let mut operands = Vec::new();
+        loop {
+            let known = window.len();
+            let missing = size.saturating_sub(known) as u64;
+            content.by_ref().take(missing).read_to_end(&mut window)?;
+            let more = window.len() >= size;
+            self.work.charge((window.len() - known) as u64)?;
+            let used = self.run(ctx, &window, &mut operands, more)?;
+            if !more {
+                return Ok(());
+            }
+            window.drain(..used);
+            // A token longer than the window needs a larger one.
+            size = match used {
+                0 => size * 2,
+                _ => usual,
+            };
+            if size > self.budget.max_stream_output_bytes {
+                return Err(NovaError::LimitExceeded("page content too long".into()));
+            }
+        }
+    }
+
+    /// Runs the operators of `content`. `operands` holds the ones read for the next operator.
+    ///
+    /// With `more`, `content` is the start of something longer. The run stops at the first token
+    /// that could be different when seeing the rest, and returns its position.
+    fn run(
+        &mut self,
+        ctx: &mut Ctx,
+        content: &[u8],
+        operands: &mut Vec<PdfObj>,
+        more: bool,
+    ) -> NovaResult<usize> {
         let mut lexer = Lexer::new(content);
-        let mut operands: Vec<PdfObj> = Vec::new();
         loop {
             let start = lexer.pos();
-            let token = match lexer.next_token() {
+            let token = lexer.next_token();
+            // Reading a token always looks at the byte after it, except when a delimiter ends it.
+            if more && lexer.pos() >= content.len() {
+                // White space can be forgotten, but the rest of a comment would look like tokens.
+                let blank = content[start..].iter().all(|b| is_whitespace(*b));
+                return Ok(if blank { content.len() } else { start });
+            }
+            let token = match token {
                 Ok(token) => token,
                 Err(e) => {
                     self.warn(e.to_string());
@@ -387,19 +593,26 @@ impl<'a> Renderer<'a> {
                         lexer.set_pos(start + 1);
                     }
                     if lexer.pos() >= content.len() {
-                        return Ok(());
+                        return Ok(content.len());
                     }
                     continue;
                 }
             };
             let operand = match token {
-                Token::Eof => return Ok(()),
+                Token::Eof => return Ok(content.len()),
                 Token::Keyword(b"true") => PdfObj::Bool(true),
                 Token::Keyword(b"false") => PdfObj::Bool(false),
                 Token::Keyword(b"null") => PdfObj::Null,
                 Token::Keyword(operator) => {
                     self.work.charge(OPERATOR_COST)?;
-                    let result = self.operator(ctx, operator, &operands, &mut lexer);
+                    let result = if operator == b"BI" {
+                        match self.inline_image(ctx, &mut lexer, more) {
+                            Ok(false) => return Ok(start),
+                            result => result.map(|_| ()),
+                        }
+                    } else {
+                        self.operator(ctx, operator, operands)
+                    };
                     if let Err(e) = result {
                         if is_fatal(&e) {
                             return Err(e);
@@ -411,7 +624,12 @@ impl<'a> Renderer<'a> {
                 }
                 Token::ArrayEnd | Token::DictEnd => continue,
                 first => {
-                    match parse_object_from(&mut lexer, first, &self.budget, RefMode::Forbid) {
+                    let object =
+                        parse_object_from(&mut lexer, first, &self.budget, RefMode::Forbid);
+                    if more && lexer.pos() >= content.len() {
+                        return Ok(start);
+                    }
+                    match object {
                         Ok(object) => object,
                         Err(e) => {
                             self.tolerate(Err(e))?;
@@ -442,7 +660,7 @@ impl<'a> Renderer<'a> {
         }
         self.layer_bytes += bytes;
         let parent = std::mem::replace(&mut self.layer, layer);
-        let result = f(self);
+        let result = f(self).and_then(|()| self.layer.flush(&self.budget, &self.work));
         let layer = std::mem::replace(&mut self.layer, parent);
         self.layer_bytes -= bytes;
         result.map(|()| layer.finish())
@@ -457,12 +675,15 @@ impl<'a> Renderer<'a> {
         alpha: f64,
     ) -> NovaResult<()> {
         let soft_mask = self.soft_mask(gs)?;
+        let clip = gs.clip.mask(&self.budget, &self.work)?;
+        self.layer.flush(&self.budget, &self.work)?;
         let area = coverage.map_or(gs.clip.bounds, |c| c.rect);
         self.work
             .charge(area.intersect(self.layer.rect()).area() as u64)?;
         let with = Compositing {
             coverage,
-            clip: &gs.clip,
+            bounds: gs.clip.bounds,
+            clip: clip.as_deref(),
             alpha,
             soft_mask: soft_mask.as_deref(),
             alpha_is_shape: gs.alpha_is_shape,
@@ -534,13 +755,7 @@ impl<'a> Renderer<'a> {
 
     // ---- Operators ----------------------------------------------------------------------------
 
-    fn operator(
-        &mut self,
-        ctx: &mut Ctx,
-        operator: &[u8],
-        args: &[PdfObj],
-        lexer: &mut Lexer<'_>,
-    ) -> NovaResult<()> {
+    fn operator(&mut self, ctx: &mut Ctx, operator: &[u8], args: &[PdfObj]) -> NovaResult<()> {
         match operator {
             // Graphics state.
             b"q" => ctx.gs.save()?,
@@ -647,7 +862,6 @@ impl<'a> Renderer<'a> {
             // Shadings, images and forms.
             b"sh" => self.shade(ctx, name(args)?)?,
             b"Do" => self.external_object(ctx, name(args)?)?,
-            b"BI" => self.inline_image(ctx, lexer)?,
 
             // Text.
             b"BT" => {
@@ -779,9 +993,11 @@ impl<'a> Renderer<'a> {
         text.font = Some(Rc::clone(&font));
         if let Font::Outline(f) = &*font
             && let Some(note) = &f.note
-            && !self.warnings.contains(note)
         {
-            self.warn(note.clone());
+            self.problems += 1;
+            if !self.warnings.contains(note) {
+                self.warn(note.clone());
+            }
         }
         Ok(())
     }
@@ -965,9 +1181,10 @@ impl<'a> Renderer<'a> {
         self.work
             .charge((path.verbs.len() * 16) as u64 * ctx.tiles.offsets.len() as u64)?;
         let path = ctx.tiles.cut(path, &self.budget)?;
-        let mask = rasterize_mask(&path, &ctx.tiles.offsets, winding, bounds, &self.budget)?;
-        self.work.charge(mask.rect.area() as u64)?;
-        let clip = ctx.gs.clip.intersect(mask, &self.budget)?;
+        let shape = Shape::new(&path, &ctx.tiles.offsets, winding, bounds, &self.budget)?;
+        self.work
+            .charge((shape.edges.len() + shape.rect.height()) as u64)?;
+        let clip = ctx.gs.clip.intersect(shape);
         ctx.gs.edit().clip = clip;
         Ok(())
     }
@@ -986,36 +1203,62 @@ impl<'a> Renderer<'a> {
         ctx: &Ctx,
         path: &Path,
         fill: Option<FillRule>,
-        stroke: bool,
+        with_stroke: bool,
     ) -> NovaResult<()> {
         let gs = &*ctx.gs;
+        let together = fill.is_some() && with_stroke && !gs.is_opaque(true);
+        if !together
+            && (fill.is_none() || self.can_wait(ctx, &gs.fill))
+            && (!with_stroke || self.can_wait(ctx, &gs.stroke))
+        {
+            if let Some(rule) = fill {
+                self.queue(ctx, &path.verbs, gs.ctm, Some(rule))?;
+            }
+            if with_stroke {
+                self.queue(ctx, &path.verbs, gs.ctm, None)?;
+            }
+            return Ok(());
+        }
+
         let interior = fill.map(|rule| (path.transform(gs.ctm), Winding::Fill(rule)));
-        let outline = match stroke {
+        // Outline of the stroke and fraction of it that is painted.
+        let outline = match with_stroke {
             true => {
                 let visible = match &ctx.tiles.cell {
                     Some(cell) => extent(cell),
                     None => gs.clip.bounds.intersect(self.layer.rect()).to_rect(),
                 };
-                let outline =
-                    stroke_outline(path, &gs.stroke_style, gs.ctm, visible, &self.budget)?;
+                let mut outline = Path::new();
+                let painted = stroke(
+                    &path.verbs,
+                    &gs.stroke_style,
+                    gs.ctm,
+                    visible,
+                    &self.budget,
+                    &mut Scratch::default(),
+                    &mut outline,
+                )?;
                 self.work.charge(outline.verbs.len() as u64 * 16)?;
-                Some(outline)
+                Some((outline, painted))
             }
             false => None,
         };
-        let (interior, outline) = match (interior, outline) {
-            (Some(interior), Some(outline)) => (interior, outline),
-            (Some((path, winding)), None) => return self.paint_area(ctx, &path, winding, false),
-            (None, Some(outline)) => return self.paint_area(ctx, &outline, Winding::Union, true),
-            (None, None) => return Ok(()),
+        let fill_interior = |r: &mut Self| match &interior {
+            Some((path, winding)) => r.paint_area(ctx, path, *winding, 1.0, false),
+            None => Ok(()),
         };
-        let both = |r: &mut Self| {
-            r.paint_area(ctx, &interior.0, interior.1, false)?;
-            r.paint_area(ctx, &outline, Winding::Union, true)
+        let paint_both = |r: &mut Self| {
+            fill_interior(r)?;
+            match &outline {
+                Some((path, painted)) => r.paint_area(ctx, path, Winding::Union, *painted, true),
+                None => Ok(()),
+            }
         };
-        if gs.is_opaque(true) && !self.layer.is_knockout() {
-            return both(self);
-        }
+        let (true, false, Some(interior), Some((outline, _))) =
+            (together, self.layer.is_knockout(), &interior, &outline)
+        else {
+            return paint_both(self);
+        };
         // The stroke replaces the fill below it instead of being composited with it (§11.7.4.4).
         let mut rect = gs.clip.bounds.intersect(self.layer.rect());
         if let ([only], Some(a), Some(b)) =
@@ -1036,8 +1279,8 @@ impl<'a> Renderer<'a> {
             isolated: false,
             knockout: true,
         };
-        let layer = self.layer.nested(rect, kind, &self.budget)?;
-        let (canvas, shape) = self.in_layer(layer, both)?;
+        let layer = self.nested_layer(rect, kind)?;
+        let (canvas, shape) = self.in_layer(layer, paint_both)?;
         let meaning = shape
             .as_ref()
             .map_or(AlphaMeaning::Shape, AlphaMeaning::Both);
@@ -1045,25 +1288,103 @@ impl<'a> Renderer<'a> {
         self.composite(&plain, Source::Raster(&canvas, meaning), None, 1.0)
     }
 
-    /// Paints the area of a device-space path with the current colour or pattern.
+    /// Group nested in the current one.
+    pub(crate) fn nested_layer(&mut self, rect: IRect, kind: GroupKind) -> NovaResult<Layer> {
+        if !kind.isolated {
+            // It starts with what is painted below.
+            self.layer.flush(&self.budget, &self.work)?;
+        }
+        self.layer.nested(rect, kind, &self.budget)
+    }
+
+    /// Whether what is painted with `color` can wait in the batch of the current group.
+    fn can_wait(&mut self, ctx: &Ctx, color: &Color) -> bool {
+        color.pattern.is_none()
+            && ctx.gs.soft_mask.is_none()
+            && ctx.tiles.is_single()
+            && self.layer.batch().is_some()
+    }
+
+    /// Paint of the current state for strokes or for the rest of the objects.
+    fn plain_paint(ctx: &Ctx, stroke: bool) -> Paint {
+        let gs = &*ctx.gs;
+        let (color, alpha) = match stroke {
+            true => (&gs.stroke, gs.stroke_alpha),
+            false => (&gs.fill, gs.fill_alpha),
+        };
+        Paint {
+            rgb: color.rgb,
+            alpha: if color.marks {
+                alpha.min(1.0) as f32
+            } else {
+                0.0
+            },
+            mode: gs.blend_mode,
+        }
+    }
+
+    /// Adds to the batch a path transformed by `matrix`, filled with some rule or stroked.
+    fn queue(
+        &mut self,
+        ctx: &Ctx,
+        verbs: &[PathVerb],
+        matrix: Matrix,
+        fill: Option<FillRule>,
+    ) -> NovaResult<()> {
+        let paint = Self::plain_paint(ctx, fill.is_none());
+        let clip = &ctx.gs.clip;
+        let window = clip.bounds.intersect(self.layer.rect());
+        if window.is_empty() || paint.alpha <= 0.0 {
+            return Ok(());
+        }
+        self.work.charge(verbs.len() as u64 * 16)?;
+        if let Some(batch) = self.layer.batch() {
+            match fill {
+                Some(rule) => batch.fill(verbs, matrix, rule, clip, window, paint),
+                None => {
+                    let style = &ctx.gs.stroke_style;
+                    batch.stroke(verbs, matrix, style, clip, window, paint);
+                }
+            }
+        }
+        self.paint_if_full()
+    }
+
+    fn paint_if_full(&mut self) -> NovaResult<()> {
+        match self.layer.batch() {
+            Some(batch) if batch.is_full() => self.layer.flush(&self.budget, &self.work),
+            _ => Ok(()),
+        }
+    }
+
+    /// Paints the area of a device-space path with the current colour or pattern. `painted` scales
+    /// its coverage.
     fn paint_area(
         &mut self,
         ctx: &Ctx,
         path: &Path,
         winding: Winding,
+        painted: f64,
         stroke: bool,
     ) -> NovaResult<()> {
         let color = if stroke { &ctx.gs.stroke } else { &ctx.gs.fill };
         if !color.marks {
             return Ok(());
         }
+        let coverage = |r: &Self, offsets: &[Point]| {
+            let mut mask = r.coverage(ctx, path, winding, offsets)?;
+            if painted < 1.0 {
+                mask.alpha.iter_mut().for_each(|a| *a *= painted as f32);
+            }
+            Ok::<_, NovaError>(mask)
+        };
         if color.pattern.is_none() {
-            let mask = self.coverage(ctx, path, winding, &ctx.tiles.offsets)?;
-            return self.paint_mask(ctx, &mask, Point::new(0.0, 0.0), stroke);
+            let mask = coverage(self, &ctx.tiles.offsets)?;
+            return self.paint_mask(ctx, mask, Point::new(0.0, 0.0), stroke);
         }
         for offset in &*ctx.tiles.offsets {
-            let mask = self.coverage(ctx, path, winding, &[*offset])?;
-            self.paint_mask(ctx, &mask, *offset, stroke)?;
+            let mask = coverage(self, &[*offset])?;
+            self.paint_mask(ctx, mask, *offset, stroke)?;
         }
         Ok(())
     }
@@ -1072,7 +1393,7 @@ impl<'a> Renderer<'a> {
     fn paint_mask(
         &mut self,
         ctx: &Ctx,
-        mask: &CoverageMask,
+        mask: CoverageMask,
         offset: Point,
         stroke: bool,
     ) -> NovaResult<()> {
@@ -1084,10 +1405,17 @@ impl<'a> Renderer<'a> {
         if !color.marks || mask.rect.is_empty() {
             return Ok(());
         }
-        match &color.pattern {
-            Some(pattern) => self.paint_pattern(ctx, pattern, color, offset, mask, alpha),
-            None => self.composite(gs, Source::Solid(color.rgb), Some(mask), alpha),
+        if let Some(pattern) = &color.pattern {
+            return self.paint_pattern(ctx, pattern, color, offset, &mask, alpha);
         }
+        if gs.soft_mask.is_none()
+            && let window = gs.clip.bounds.intersect(self.layer.rect())
+            && let Some(batch) = self.layer.batch()
+        {
+            batch.mask(mask, &gs.clip, window, Self::plain_paint(ctx, stroke));
+            return self.paint_if_full();
+        }
+        self.composite(gs, Source::Solid(color.rgb), Some(&mask), alpha)
     }
 
     fn shade(&mut self, ctx: &Ctx, name: &[u8]) -> NovaResult<()> {
@@ -1110,7 +1438,10 @@ impl<'a> Renderer<'a> {
             if area.is_empty() {
                 continue;
             }
-            let canvas = render_shading(&shading, ctm, area, false, &self.budget, &self.work)?;
+            let clip = gs.clip.mask(&self.budget, &self.work)?;
+            let through: Vec<&CoverageMask> = clip.as_deref().into_iter().chain(&cell).collect();
+            let (budget, work) = (&self.budget, &self.work);
+            let canvas = render_shading(&shading, ctm, area, &through, false, budget, work)?;
             let source = Source::Raster(&canvas, AlphaMeaning::Shape);
             self.composite(gs, source, cell.as_ref(), gs.fill_alpha)?;
         }
@@ -1140,21 +1471,26 @@ impl<'a> Renderer<'a> {
         }
         match doc.dict_get(&stream.dict, "Subtype")?.as_name() {
             Some(b"Image") => {
-                let cached = key.and_then(|k| self.images.get(&k));
-                let image = match cached {
-                    Some(image) => image,
+                let known = key.and_then(|k| self.images.get(&k));
+                let known = known.filter(|k| {
+                    let resources = k.resources.as_ref();
+                    resources.is_none_or(|r| Rc::ptr_eq(r, &ctx.resources))
+                });
+                let mut image = match known {
+                    Some(known) => self.settled(known.image)?,
                     None => {
                         let data = ImageData::Stream(stream);
-                        let image = Image::load(&self.loader, data, Some(&ctx.resources))?;
-                        let image = Rc::new(image);
-                        if let Some(key) = key {
-                            let weight = image.byte_size();
-                            self.images.insert(key, Rc::clone(&image), weight);
-                        }
-                        image
+                        Rc::new(Image::load(&self.loader, data, Some(&ctx.resources))?)
                     }
                 };
-                self.draw_image(ctx, &image)
+                let result = self.draw_image(ctx, &mut image);
+                if let Some(key) = key {
+                    let weight = image.byte_size();
+                    let resources = image.needs_resources.then(|| Rc::clone(&ctx.resources));
+                    let known = KnownImage { image, resources };
+                    self.images.insert(key, known, weight);
+                }
+                result
             }
             Some(b"Form") | None => {
                 let form = self.form(key, stream)?;
@@ -1186,7 +1522,7 @@ impl<'a> Renderer<'a> {
             resources: resources
                 .as_dict()
                 .map(|r| Rc::new(Resources::new(r.clone()))),
-            content: doc.stream_decoded_bytes(stream)?,
+            content: self.loader.decode(stream)?,
         });
         if let Some(key) = key {
             let weight = form.content.len() + 1024;
@@ -1195,8 +1531,61 @@ impl<'a> Renderer<'a> {
         Ok(form)
     }
 
-    /// Paints a form with the current state of `ctx` (§8.10 and §11.6.6).
+    /// Paints a form with the current state of `ctx`, from memory if it was already painted in the
+    /// same circumstances. What it adds to the batch then is exactly what running it would.
     fn draw_form(&mut self, ctx: &Ctx, key: Option<ObjRef>, form: &Form) -> NovaResult<()> {
+        let Some(key) = key.filter(|_| {
+            form.group.is_none()
+                && form.content.len() >= MIN_REPLAY_CONTENT
+                && ctx.tiles.is_single()
+                && ctx.gs.soft_mask.is_none()
+                && ctx.gs.fill.pattern.is_none()
+                && ctx.gs.stroke.pattern.is_none()
+        }) else {
+            return self.run_form(ctx, key, form);
+        };
+        let before = (self.layer.changes(), self.problems);
+        let work = self.work.used();
+        let from = Invocation {
+            gs: ctx.gs.share(),
+            rect: self.layer.rect(),
+            color_locked: ctx.color_locked,
+            resources: form.resources.is_none().then(|| Rc::clone(&ctx.resources)),
+            active: self.active.clone(),
+            depth: self.depth,
+        };
+        let m = ctx.gs.ctm;
+        let place = (key, [m.a, m.b, m.c, m.d, m.e, m.f].map(f64::to_bits));
+        let Some(batch) = self.layer.batch() else {
+            return self.run_form(ctx, Some(key), form);
+        };
+        if let Some(known) = self.replays.get(&place)
+            && known.from.is_same(&from)
+        {
+            batch.repeat(&known.chunks);
+            self.work.charge(known.work)?;
+            return self.paint_if_full();
+        }
+        let mark = batch.mark();
+        self.run_form(ctx, Some(key), form)?;
+        // If something was painted, the batch does not hold everything. Problems are to be
+        // reported in every page.
+        if before == (self.layer.changes(), self.problems)
+            && let Some(batch) = self.layer.batch()
+        {
+            let replay = Replay {
+                from,
+                chunks: batch.since(mark),
+                work: self.work.used() - work,
+            };
+            let weight = replay.byte_size();
+            self.replays.insert(place, Rc::new(replay), weight);
+        }
+        Ok(())
+    }
+
+    /// Runs a form with the current state of `ctx` (§8.10 and §11.6.6).
+    fn run_form(&mut self, ctx: &Ctx, key: Option<ObjRef>, form: &Form) -> NovaResult<()> {
         let mut gs = (*ctx.gs).clone();
         gs.ctm = form.matrix.concat(gs.ctm);
         let mut inner = ctx.nested(gs, form.resources.as_ref());
@@ -1217,7 +1606,7 @@ impl<'a> Renderer<'a> {
             return self.run_nested(key, &mut inner, &form.content);
         }
         state.clip = Clip::rect(rect);
-        let layer = self.layer.nested(rect, kind, &self.budget)?;
+        let layer = self.nested_layer(rect, kind)?;
         let (canvas, shape) =
             self.in_layer(layer, |r| r.run_nested(key, &mut inner, &form.content))?;
         let meaning = shape
@@ -1233,7 +1622,20 @@ impl<'a> Renderer<'a> {
 
     // ---- Images -------------------------------------------------------------------------------
 
-    fn draw_image(&mut self, ctx: &Ctx, image: &Image) -> NovaResult<()> {
+    /// Image that is going to be drawn more than once, in memory if it fits there.
+    fn settled(&self, image: Rc<Image>) -> NovaResult<Rc<Image>> {
+        let limit = self.budget.max_stream_output_bytes.min(IMAGE_CACHE_BYTES);
+        match image.streamed_bytes() {
+            Some(bytes) if bytes <= limit => Ok(Rc::new(image.in_memory(self.loader.doc)?)),
+            _ => Ok(image),
+        }
+    }
+
+    /// Draws an image, which is replaced if it turns out to be better to have it in memory.
+    fn draw_image(&mut self, ctx: &Ctx, image: &mut Rc<Image>) -> NovaResult<()> {
+        if ctx.tiles.offsets.len() > 1 {
+            *image = self.settled(Rc::clone(image))?;
+        }
         let gs = &*ctx.gs;
         let bounds = gs.clip.bounds.intersect(self.layer.rect());
         let fits = ctx.tiles.holds(&unit_square(gs.ctm));
@@ -1248,12 +1650,17 @@ impl<'a> Renderer<'a> {
                 None => Ok(coverage),
             };
             if image.stencil {
-                let coverage = image.stencil_coverage(ctm, bounds, &self.budget, &self.work)?;
+                let coverage = self.with_image(image, |r, image| {
+                    image.stencil_coverage(ctm, bounds, r.loader.doc, &r.budget, &r.work)
+                })?;
                 let coverage = within(coverage)?;
-                self.paint_mask(ctx, &coverage, *offset, false)?;
+                self.paint_mask(ctx, coverage, *offset, false)?;
                 continue;
             }
-            let Some(drawn) = image.draw(ctm, bounds, &self.budget, &self.work)? else {
+            let drawn = self.with_image(image, |r, image| {
+                image.draw(ctm, bounds, r.loader.doc, &r.budget, &r.work)
+            })?;
+            let Some(drawn) = drawn else {
                 continue;
             };
             let coverage = within(drawn.coverage)?;
@@ -1270,17 +1677,73 @@ impl<'a> Renderer<'a> {
         Ok(())
     }
 
+    /// Runs `f`, once more with the image in memory if its data could not be decoded in pieces. The
+    /// general way decides what to do with damaged data.
+    fn with_image<T>(
+        &self,
+        image: &mut Rc<Image>,
+        f: impl Fn(&Self, &Image) -> NovaResult<T>,
+    ) -> NovaResult<T> {
+        let result = f(self, image);
+        match result {
+            Err(e) if !is_fatal(&e) => {
+                let settled = self.settled(Rc::clone(image))?;
+                if Rc::ptr_eq(&settled, image) {
+                    return Err(e);
+                }
+                *image = settled;
+                f(self, image)
+            }
+            other => other,
+        }
+    }
+
     /// `BI` … `ID` … `EI` (§8.9.7).
-    fn inline_image(&mut self, ctx: &Ctx, lexer: &mut Lexer<'_>) -> NovaResult<()> {
+    /// Draws an inline image whose `BI` has been read. With `more`, the content goes on after what
+    /// `lexer` sees, and the result is `false`, without drawing anything, if it matters.
+    fn inline_image(&mut self, ctx: &Ctx, lexer: &mut Lexer<'_>, more: bool) -> NovaResult<bool> {
+        let dict = self.inline_dict(lexer);
+        if more && lexer.rest().len() < 2 {
+            return Ok(false);
+        }
+        let dict = dict?;
+        // A single white-space character separates `ID` from the data; CR LF counts as one.
+        let start = lexer.pos();
+        let rest = lexer.rest();
+        let skip = match rest {
+            [b'\r', b'\n', ..] => 2,
+            [first, ..] if is_whitespace(*first) => 1,
+            _ => 0,
+        };
+        let rest = &rest[skip..];
+        let (length, end) = match self.inline_data_end(ctx, &dict, rest, more)? {
+            InlineEnd::Found(length, end) => (length, end),
+            InlineEnd::Unknown => return Ok(false),
+            InlineEnd::Missing => {
+                lexer.set_pos(start + skip + rest.len());
+                return Err(bad("inline image without EI"));
+            }
+        };
+        lexer.set_pos(start + skip + end);
+        if ctx.hidden == 0 {
+            let data = ImageData::Inline(&dict, &rest[..length]);
+            let image = Image::load(&self.loader, data, Some(&ctx.resources))?;
+            self.draw_image(ctx, &mut Rc::new(image))?;
+        }
+        Ok(true)
+    }
+
+    /// Dictionary of an inline image, up to its `ID`.
+    fn inline_dict(&self, lexer: &mut Lexer<'_>) -> NovaResult<PdfDict> {
         let mut dict = PdfDict::new();
         loop {
             match lexer.next_token()? {
-                Token::Keyword(b"ID") => break,
+                Token::Keyword(b"ID") => return Ok(dict),
                 Token::Eof => return Err(bad("inline image without data")),
                 Token::Name(key) => {
                     let key = full_key(&key).to_vec();
                     let value = match lexer.next_token()? {
-                        Token::Keyword(b"ID") => break,
+                        Token::Keyword(b"ID") => return Ok(dict),
                         Token::Keyword(b"true") => PdfObj::Bool(true),
                         Token::Keyword(b"false") => PdfObj::Bool(false),
                         Token::Keyword(_) => continue,
@@ -1291,38 +1754,20 @@ impl<'a> Renderer<'a> {
                 _ => {}
             }
         }
-        // A single white-space character separates `ID` from the data; CR LF counts as one.
-        let start = lexer.pos();
-        let rest = lexer.rest();
-        let skip = match rest {
-            [b'\r', b'\n', ..] => 2,
-            [first, ..] if is_whitespace(*first) => 1,
-            _ => 0,
-        };
-        let rest = &rest[skip..];
-        let Some((length, end)) = self.inline_data_end(ctx, &dict, rest)? else {
-            lexer.set_pos(start + skip + rest.len());
-            return Err(bad("inline image without EI"));
-        };
-        lexer.set_pos(start + skip + end);
-        if ctx.hidden > 0 {
-            return Ok(());
-        }
-        let data = ImageData::Inline(&dict, &rest[..length]);
-        let image = Image::load(&self.loader, data, Some(&ctx.resources))?;
-        self.draw_image(ctx, &image)
     }
 
     /// Length of the data of an inline image and position after its `EI`.
     ///
     /// The data may contain the bytes `EI`, so the candidates are checked against the length that
-    /// the dictionary implies, decoding the data when it is encoded.
+    /// the dictionary implies, decoding the data when it is encoded. With `more`, `data` is the
+    /// start of something longer.
     fn inline_data_end(
         &self,
         ctx: &Ctx,
         dict: &PdfDict,
         data: &[u8],
-    ) -> NovaResult<Option<(usize, usize)>> {
+        more: bool,
+    ) -> NovaResult<InlineEnd> {
         let is_end = |at: usize| {
             data[at..].starts_with(b"EI") && !data.get(at + 2).is_some_and(|b| is_regular(*b))
         };
@@ -1334,7 +1779,7 @@ impl<'a> Renderer<'a> {
                 .take(16)
                 .take_while(|b| is_whitespace(**b))
                 .count();
-            is_end(length + blank).then_some((length, length + blank + 2))
+            is_end(length + blank).then_some(InlineEnd::Found(length, length + blank + 2))
         };
         let expected = Image::expected_bytes(&self.loader, dict, Some(&ctx.resources));
         let encoded = dict
@@ -1347,19 +1792,28 @@ impl<'a> Renderer<'a> {
         } else {
             expected.or(declared)
         };
+        // White space, `EI` and the byte that shows where the operator ends.
+        if more && exact.is_some_and(|length| length.saturating_add(16 + 3) > data.len()) {
+            return Ok(InlineEnd::Unknown);
+        }
         if let Some(end) = exact.and_then(end_after) {
-            return Ok(Some(end));
+            return Ok(end);
         }
 
         let candidates = (0..data.len().saturating_sub(1))
             .filter(|&at| is_end(at) && (at == 0 || is_whitespace(data[at - 1])));
         let mut first = None;
+        let mut attempts = 0;
         for at in candidates.take(MAX_INLINE_ATTEMPTS) {
+            if more && at + 2 >= data.len() {
+                break;
+            }
+            attempts += 1;
             let length = at.saturating_sub(1);
-            let end = (length, at + 2);
+            let end = InlineEnd::Found(length, at + 2);
             if !encoded {
                 if expected.is_none_or(|e| length >= e) {
-                    return Ok(Some(end));
+                    return Ok(end);
                 }
                 first.get_or_insert(end);
                 continue;
@@ -1367,14 +1821,17 @@ impl<'a> Renderer<'a> {
             self.work.charge(length as u64 * 4)?;
             let source = ImageData::Inline(dict, &data[..length]);
             match source.decoded_len(&self.loader) {
-                Ok(n) if expected.is_none_or(|e| n >= e) => return Ok(Some(end)),
+                Ok(n) if expected.is_none_or(|e| n >= e) => return Ok(end),
                 Err(e) if is_fatal(&e) => return Err(e),
                 _ => {
                     first.get_or_insert(end);
                 }
             }
         }
-        Ok(first)
+        if more && attempts < MAX_INLINE_ATTEMPTS {
+            return Ok(InlineEnd::Unknown);
+        }
+        Ok(first.unwrap_or(InlineEnd::Missing))
     }
 
     // ---- Text ---------------------------------------------------------------------------------
@@ -1477,7 +1934,7 @@ impl<'a> Renderer<'a> {
                 (rect.x0..rect.x1).map(|x| (row * share(x, x0, x1)).clamp(0.0, 1.0) as f32),
             );
         }
-        self.paint_mask(ctx, &CoverageMask { rect, alpha }, *offset, false)?;
+        self.paint_mask(ctx, CoverageMask { rect, alpha }, *offset, false)?;
         Ok(true)
     }
 
@@ -1548,95 +2005,6 @@ fn advance_text(ctx: &mut Ctx, em: f64, extra: f64) {
         false => (distance * text.h_scale, 0.0),
     };
     text.tm = Matrix::new(1.0, 0.0, 0.0, 1.0, x, y).concat(text.tm);
-}
-
-/// Outline of a stroke in device space, as polygons whose union is the stroke. Dashes that cannot
-/// reach `visible`, in device space, may be missing.
-fn stroke_outline(
-    path: &Path,
-    style: &StrokeStyle,
-    ctm: Matrix,
-    visible: Rect,
-    budget: &Budget,
-) -> NovaResult<Path> {
-    let scale = ctm.a.hypot(ctm.b).max(ctm.c.hypot(ctm.d));
-    if scale <= 0.0 || !scale.is_finite() {
-        return Ok(Path::new());
-    }
-    // Lengths are measured in a uniformly scaled user space where one unit is about one pixel, so
-    // the precision of curves and joins does not depend on the magnitude of the coordinates.
-    let to_pixels = Matrix::new(scale, 0.0, 0.0, scale, 0.0, 0.0);
-    let to_device = Matrix {
-        a: ctm.a / scale,
-        b: ctm.b / scale,
-        c: ctm.c / scale,
-        d: ctm.d / scale,
-        ..ctm
-    };
-    // `expand_stroke` allows an error of a fifth of a unit of the space it is given.
-    let precision = |m: Matrix| Matrix::new(m.a * 6.0, m.b * 6.0, m.c * 6.0, m.d * 6.0, 0.0, 0.0);
-    let hairline = style.line_width <= 0.0;
-    let mut path = path.transform(to_pixels);
-    // An `m` without segments leaves no marks, unlike a closed point (§8.5.3.2).
-    let mut next = path.verbs.iter().skip(1);
-    let used = path.verbs.iter().map(|verb| match (verb, next.next()) {
-        (PathVerb::MoveTo(_), None | Some(PathVerb::MoveTo(_))) => None,
-        (verb, _) => Some(*verb),
-    });
-    path.verbs = used.flatten().collect();
-    let mut style = StrokeStyle {
-        // Zero stands for the thinnest line of the device: one pixel (§8.4.3.2).
-        line_width: if hairline {
-            1.0
-        } else {
-            style.line_width * scale
-        },
-        ..style.clone()
-    };
-    let array: Vec<f64> = style.dash_array.drain(..).map(|d| d * scale).collect();
-    if let Some(dashes) = Dashes::new(&array, style.dash_phase * scale) {
-        let Some(from_device) = to_device.invert() else {
-            return Ok(Path::new());
-        };
-        // Joins stick out up to the miter limit, caps and round joins half the width.
-        let margin = style.line_width * style.miter_limit.max(2.0) + 2.0;
-        let seen = extent(&corners(visible).map(|p| from_device.transform_point(p)));
-        let seen = Rect {
-            x0: seen.x0 - margin,
-            y0: seen.y0 - margin,
-            x1: seen.x1 + margin,
-            y1: seen.y1 + margin,
-        };
-        let lines = flatten_path(&path, FLATNESS, budget)?;
-        path = from_polylines(&dashes.apply(&lines, style.line_cap, seen, MAX_DASHES)?);
-    }
-    if hairline {
-        // One pixel wide in any direction, even if the matrix distorts.
-        return expand_stroke(
-            &path.transform(to_device),
-            &style,
-            precision(Matrix::IDENTITY),
-            budget,
-        );
-    }
-    Ok(expand_stroke(&path, &style, precision(to_device), budget)?.transform(to_device))
-}
-
-fn from_polylines(lines: &[Polyline]) -> Path {
-    let mut path = Path::new();
-    for line in lines {
-        for (i, p) in line.points.iter().enumerate() {
-            if i == 0 {
-                path.move_to(p.x, p.y);
-            } else {
-                path.line_to(p.x, p.y);
-            }
-        }
-        if line.closed {
-            path.close();
-        }
-    }
-    path
 }
 
 /// Full name of an abbreviated key of an inline image (Table 93).
@@ -1731,5 +2099,80 @@ mod tests {
             run(&doc, 1 << 30),
             Err(NovaError::LimitExceeded(_))
         ));
+    }
+
+    /// Pixels and warnings of a page whose content is `content`, read by windows of `window`
+    /// bytes, or whole if it is zero.
+    fn picture(content: &[u8], window: usize) -> (Vec<u8>, Vec<String>) {
+        let doc = document("", &chain(1, 1));
+        let mut renderer = Renderer::new(&doc, IRect::new(0, 0, 40, 40)).unwrap();
+        let resources = doc.page(0).unwrap().resources.clone();
+        let gs = GraphicsState::new(
+            Matrix::new(4.0, 0.0, 0.0, 4.0, 0.0, 0.0),
+            Clip::rect(renderer.device),
+        );
+        let mut ctx = Ctx::new(gs, Rc::new(Resources::new(resources)), Tiles::single());
+        match window {
+            0 => renderer.run_nested(None, &mut ctx, content),
+            _ => renderer.run_long(&mut ctx, &mut &content[..], window),
+        }
+        .unwrap();
+        let empty = Layer::isolated(IRect::EMPTY, &renderer.budget).unwrap();
+        let layer = std::mem::replace(&mut renderer.layer, empty);
+        let pixmap = layer.print(&renderer.budget, &renderer.work).unwrap();
+        (pixmap.rgb, renderer.warnings)
+    }
+
+    #[test]
+    fn content_can_be_cut_anywhere() {
+        let cases: [&[u8]; 10] = [
+            b"q 1 0 0 rg 0 0 5 5 re f Q % a comment ( with < things\n0 0 1 rg 5.25 5 +4 -.5 re\nf",
+            // Strings and arrays with every kind of delimiter and escape.
+            b"/Tag <</A [1 (a\\)(b\\051)) <41 4>] /B<<>>>> BDC 0 1 0 rg 1 1 3 3 re f* EMC\r",
+            b"[1 2]0 d 0 0 1 RG 2 w 1 1 m 9 8 l S [] 0 d [(x\\\r\n) -2.5(y)] TJ 4 4 2 2 re f",
+            // Data of an exact length that contain `EI`.
+            b"q 5 0 0 5 1 1 cm BI /W 3 /H 3 /BPC 8 /CS /G ID \x20 EI EI  \xa0 EI Q 7 7 2 2 re f",
+            b"q 5 0 0 5 1 1 cm BI/W 2/H 2/BPC 8/CS/RGB ID\r\nabcdefghijkl\nEI Q 7 7 2 2 re f",
+            // Encoded data without a length, and with a false end.
+            b"q 5 0 0 5 1 1 cm BI /W 2 /H 2 /BPC 8 /CS /G /F /AHx ID 10 40 80 c0> EI Q 7 7 2 2 re f",
+            b"q 5 0 0 5 1 1 cm BI /W 2 /H 2 /BPC 8 /CS /G /F /AHx ID 10 EI 80 c0 ff> EI Q 1 0 0 rg \
+              7 7 2 2 re f",
+            // Damage: stray delimiters, unknown operators, missing operands, unterminated things.
+            b"1 0 0 rg ) } 0 0 4 4 re f foo 1 2 m >> ] 5 /Name#20x gs 5 5 3 3 re f <</K [1 2} f (open",
+            b"0 1 1 rg 0 0 9 9 re f BI /W 2 /H 2 /BPC 8 /CS /G ID ab 1 0 0 rg 0 0 3 3 re f",
+            b"0 1 1 rg 0 0 9 9 re f BI /W 2 /H",
+        ];
+        for (i, content) in cases.iter().enumerate() {
+            let whole = picture(content, 0);
+            assert!(whole.0.iter().any(|v| *v != 255), "case {i}");
+            for window in 1..=content.len() + 1 {
+                let cut = picture(content, window);
+                assert_eq!(cut.1, whole.1, "warnings of case {i}, {window} bytes");
+                assert!(cut.0 == whole.0, "case {i}, {window} bytes");
+            }
+        }
+    }
+
+    #[test]
+    fn a_long_token_needs_a_window_that_fits_in_the_limit() {
+        let doc = document("", &chain(1, 1));
+        let mut renderer = Renderer::new(&doc, IRect::new(0, 0, 10, 10)).unwrap();
+        renderer.budget.max_stream_output_bytes = 1000;
+        let mut run = |content: &[u8]| {
+            let gs = GraphicsState::new(Matrix::IDENTITY, Clip::rect(renderer.device));
+            let mut ctx = Ctx::new(gs, Rc::new(Resources::default()), Tiles::single());
+            renderer.run_long(&mut ctx, &mut &content[..], 16)
+        };
+        let comment = |n: usize| {
+            ["%", &"x".repeat(n), "\n0 0 1 1 re f"]
+                .concat()
+                .into_bytes()
+        };
+        // Much longer than the limit, in short tokens.
+        run(&b"0 0 1 1 re f ".repeat(1000)).unwrap();
+        run(&[b' '; 5000]).unwrap();
+        run(&comment(500)).unwrap();
+        let error = run(&comment(5000)).unwrap_err();
+        assert!(matches!(error, NovaError::LimitExceeded(_)), "{error}");
     }
 }

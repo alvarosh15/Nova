@@ -45,6 +45,11 @@ impl Tiles {
         }
     }
 
+    /// Whether the content is painted once, where it is and whole.
+    pub(crate) fn is_single(&self) -> bool {
+        self.cell.is_none() && *self.offsets == [Point::new(0.0, 0.0)]
+    }
+
     /// Whether `points` lie inside the cell.
     pub(crate) fn holds(&self, points: &[Point]) -> bool {
         let Some(cell) = &self.cell else {
@@ -303,8 +308,11 @@ impl Renderer<'_> {
         let matrix = paint.matrix.concat(shift);
         match &*paint.pattern {
             Pattern::Shading(p) => {
-                let budget = &self.budget;
-                let canvas = render_shading(&p.shading, matrix, area, true, budget, &self.work)?;
+                let (budget, work) = (&self.budget, &self.work);
+                let clip = gs.clip.mask(budget, work)?;
+                let through: Vec<_> = clip.as_deref().into_iter().chain([mask]).collect();
+                let canvas =
+                    render_shading(&p.shading, matrix, area, &through, true, budget, work)?;
                 let source = Source::Raster(&canvas, AlphaMeaning::Shape);
                 let Some(params) = &p.ext_gstate else {
                     return self.composite(gs, source, Some(mask), alpha);
@@ -400,7 +408,7 @@ impl Renderer<'_> {
             isolated: t.resources.is_plain(),
             knockout: false,
         };
-        let layer = self.layer.nested(area, kind, &self.budget)?;
+        let layer = self.nested_layer(area, kind)?;
         self.in_layer(layer, |r| {
             for (_, offsets) in groups {
                 let tiles = Tiles {
@@ -418,7 +426,7 @@ impl Renderer<'_> {
         let content = match pattern.content.get() {
             Some(content) => content,
             None => {
-                let decoded = self.loader.doc.stream_decoded_bytes(&pattern.stream)?;
+                let decoded = self.loader.decode(&pattern.stream)?;
                 pattern.content.get_or_init(|| decoded)
             }
         };

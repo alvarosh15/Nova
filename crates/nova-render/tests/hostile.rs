@@ -177,6 +177,34 @@ fn absurd_geometry() {
 }
 
 #[test]
+fn endless_chains_of_clips() {
+    // Each clip is a little smaller than the previous one, and filled with a lighter colour.
+    const COUNT: u32 = 100_000;
+    let level = |i: u32| f64::from(i) / f64::from(COUNT);
+    let ring = |i: u32, shape: &str| format!("{shape} W* n {:.5} g 0 0 100 100 re f\n", level(i));
+    let boxes = |i: u32| {
+        let inset = 40.0 * level(i);
+        let side = 100.0 - 2.0 * inset;
+        ring(i, &format!("{inset:.4} {inset:.4} {side:.4} {side:.4} re"))
+    };
+    let picture = Doc::new().render((0..COUNT).map(boxes).collect::<String>());
+    picture.check((50, 50), [255; 3], 1);
+    for x in [5, 15, 25, 35] {
+        // The last clips that let see the whole pixel leave their colour in it.
+        let expected = level(COUNT / 40 * x) * 255.0;
+        picture.check((x, 50), [expected as u8; 3], 8);
+    }
+
+    // A chain that never gets smaller, with a hole in the middle of every clip, saved each time.
+    let holes = |i: u32| {
+        let shape = "0 0 100 100 re 30 30 40 40 re";
+        format!("q {} ", ring(i, shape))
+    };
+    let (page, _) = render(Doc::new().bytes((0..COUNT).map(holes).collect::<String>())).unwrap();
+    Picture(page).check((50, 50), WHITE, 0);
+}
+
+#[test]
 fn absurd_patterns_and_shadings() {
     let pattern = |entries: &str| {
         Doc::new().resources("/Pattern << /P 10 0 R >>").stream(

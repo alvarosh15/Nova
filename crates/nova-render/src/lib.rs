@@ -1,6 +1,7 @@
 //! PDF page renderer (ISO 32000-1).
 //!
-//! [`render_page`] interprets the content of one page of a [`PdfDoc`] and returns its pixels. The
+//! [`render_page`] interprets the content of one page of a [`PdfDoc`] and returns its pixels. To
+//! render several, a [`RenderSession`] keeps the fonts, images and forms that they share. The
 //! document must have been opened with [`CodecStreamDecoder`] so that its streams can be decoded.
 //!
 //! | Module | Contents |
@@ -16,16 +17,23 @@
 
 #![forbid(unsafe_code)]
 
+mod batch;
+mod clip;
 pub mod codec_bridge;
 mod dash;
 mod image;
 mod interpreter;
 pub mod ocg;
 mod pattern;
+mod pool;
 pub mod raster;
 pub mod resources;
+mod scan;
 pub mod shading;
+mod shape;
 pub mod state;
+mod stream;
+mod stroke;
 mod text;
 pub mod transparency;
 pub mod work;
@@ -37,6 +45,8 @@ use interpreter::Renderer;
 use nova_core::{Matrix, Rect, fit_dimensions};
 use nova_parse::{PageInfo, PdfDoc};
 use raster::IRect;
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use transparency::Layer;
 
 /// Nested forms, patterns and groups recurse, so pages are rendered with a stack of this size.
 const STACK_BYTES: usize = 64 << 20;
@@ -67,17 +77,83 @@ pub fn render_page_with_warnings(
     page_index_0_based: usize,
     max_side_px: u32,
 ) -> NovaResult<(RenderedPage, Vec<String>)> {
-    std::thread::scope(|scope| {
-        std::thread::Builder::new()
-            .name("nova-render".into())
-            .stack_size(STACK_BYTES)
-            .spawn_scoped(scope, || render(doc, page_index_0_based, max_side_px))?
-            .join()
-            .unwrap_or_else(|_| Err(NovaError::Render("internal error in the renderer".into())))
-    })
+    RenderSession::run(doc, |session| {
+        session.render_page(page_index_0_based, max_side_px)
+    })?
 }
 
-fn render(doc: &PdfDoc, index: usize, max_side_px: u32) -> NovaResult<(RenderedPage, Vec<String>)> {
+/// Renders pages of one document, reusing what they have in common.
+///
+/// A page comes out the same whether or not others were rendered before it.
+pub struct RenderSession<'a> {
+    doc: &'a PdfDoc,
+    /// `None` until the first page, and after an internal error.
+    renderer: Option<Renderer<'a>>,
+}
+
+impl<'a> RenderSession<'a> {
+    /// Calls `f` with a new session, in a thread with enough stack for any page. The thread ends
+    /// before this function returns.
+    pub fn run<T: Send>(
+        doc: &'a PdfDoc,
+        f: impl FnOnce(&mut RenderSession<'a>) -> T + Send,
+    ) -> NovaResult<T> {
+        std::thread::scope(|scope| {
+            std::thread::Builder::new()
+                .name("nova-render".into())
+                .stack_size(STACK_BYTES)
+                .spawn_scoped(scope, || {
+                    f(&mut RenderSession {
+                        doc,
+                        renderer: None,
+                    })
+                })?
+                .join()
+                .map_err(|_| internal_error())
+        })
+    }
+
+    /// Like [`render_page_with_warnings`].
+    pub fn render_page(
+        &mut self,
+        page_index_0_based: usize,
+        max_side_px: u32,
+    ) -> NovaResult<(RenderedPage, Vec<String>)> {
+        // The renderer only comes back if it is in good order.
+        let renderer = self.renderer.take();
+        let render = || render(self.doc, renderer, page_index_0_based, max_side_px);
+        let (renderer, result) = catch_unwind(AssertUnwindSafe(render))
+            .unwrap_or_else(|_| (None, Err(internal_error())));
+        self.renderer = renderer;
+        result
+    }
+}
+
+fn internal_error() -> NovaError {
+    NovaError::Render("internal error in the renderer".into())
+}
+
+/// Renders a page with the renderer of the previous one, if any, and gives it back.
+fn render<'a>(
+    doc: &'a PdfDoc,
+    mut renderer: Option<Renderer<'a>>,
+    index: usize,
+    max_side_px: u32,
+) -> (
+    Option<Renderer<'a>>,
+    NovaResult<(RenderedPage, Vec<String>)>,
+) {
+    let result = render_with(doc, &mut renderer, index, max_side_px);
+    // After an error it may still hold the surfaces of a page that needed too much of something.
+    (renderer.filter(|_| result.is_ok()), result)
+}
+
+fn render_with<'a>(
+    doc: &'a PdfDoc,
+    renderer: &mut Option<Renderer<'a>>,
+    index: usize,
+    max_side_px: u32,
+) -> NovaResult<(RenderedPage, Vec<String>)> {
     let page = doc.page(index)?;
     let (width, height) = rotated_size(&page);
     let (wpx, hpx) = fit_dimensions(width, height, max_side_px)?;
@@ -90,11 +166,19 @@ fn render(doc: &PdfDoc, index: usize, max_side_px: u32) -> NovaResult<(RenderedP
         f64::from(w),
         f64::from(h),
     );
-    let mut renderer = Renderer::new(doc, IRect::new(0, 0, w, h))?;
+    let device = IRect::new(0, 0, w, h);
+    let renderer = match renderer {
+        Some(renderer) => {
+            renderer.start_page(device)?;
+            renderer
+        }
+        None => renderer.insert(Renderer::new(doc, device)?),
+    };
     renderer.page(&page, ctm)?;
     let warnings = std::mem::take(&mut renderer.warnings);
-    let (canvas, _) = renderer.layer.finish();
-    let pixmap = canvas.to_pixmap(doc.budget().max_memory_bytes)?;
+    let empty = Layer::isolated(IRect::EMPTY, &renderer.budget)?;
+    let layer = std::mem::replace(&mut renderer.layer, empty);
+    let pixmap = layer.print(&renderer.budget, &renderer.work)?;
     let page = RenderedPage {
         pixmap,
         width_pt: width * page.user_unit,

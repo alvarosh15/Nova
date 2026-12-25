@@ -105,6 +105,7 @@ pub struct CffFont {
     data: Vec<u8>,
     pub font_name: String,
     pub font_matrix: Matrix,
+    has_explicit_top_matrix: bool,
     pub font_bbox: [f64; 4],
     pub is_cid: bool,
     global_subrs: CffIndex,
@@ -244,6 +245,7 @@ impl CffFont {
             font_matrix: top
                 .font_matrix
                 .unwrap_or_else(|| Matrix::new(0.001, 0.0, 0.0, 0.001, 0.0, 0.0)),
+            has_explicit_top_matrix: top.font_matrix.is_some(),
             font_bbox: top.font_bbox,
             is_cid: top.is_cid,
             global_subrs,
@@ -284,9 +286,14 @@ impl CffFont {
         self.encoding[code as usize]
     }
 
-    /// Resolves a CID to GID (CID-keyed CFF).
+    /// Resolves a CID to GID (CID-keyed CFF), falling back to identity GID == CID when
+    /// the font is non-CID or its charset is identity/absent.
     pub fn glyph_id_for_cid(&self, cid: u16) -> Option<u16> {
-        self.cid_to_gid.get(&cid).copied()
+        if self.is_cid && !self.cid_to_gid.is_empty() {
+            self.cid_to_gid.get(&cid).copied()
+        } else {
+            (usize::from(cid) < self.num_glyphs()).then_some(cid)
+        }
     }
 
     /// Returns the glyph name for a GID (non-CID CFF).
@@ -335,8 +342,12 @@ impl CffFont {
         }
 
         let advance_width = state.width.unwrap_or(priv_dict.default_width_x);
+        // Per CFF spec §18: concatenate FD FontMatrix with Top DICT FontMatrix only when
+        // Top DICT explicitly provided a FontMatrix; otherwise an FD FontMatrix (e.g. 0.001)
+        // is already the full matrix and must not be scaled a second time by the default 0.001.
         let effective_matrix = match fd_matrix {
-            Some(fm) => fm.concat(self.font_matrix),
+            Some(fm) if self.has_explicit_top_matrix => fm.concat(self.font_matrix),
+            Some(fm) => fm,
             None => self.font_matrix,
         };
         let units_per_em = {
@@ -357,12 +368,18 @@ impl CffFont {
     }
 
     fn private_for_gid(&self, gid: u16) -> (&PrivateDictData, Option<Matrix>) {
-        if self.is_cid
-            && let Some(ref sel) = self.fd_select
-            && let Some(fd_idx) = sel.fd_index(gid)
-            && let Some(fd) = self.fd_array.get(fd_idx)
-        {
-            return (&fd.private, fd.font_matrix);
+        if self.is_cid {
+            if let Some(ref sel) = self.fd_select
+                && let Some(fd_idx) = sel.fd_index(gid)
+                && let Some(fd) = self.fd_array.get(fd_idx)
+            {
+                return (&fd.private, fd.font_matrix);
+            }
+            if self.fd_select.is_none()
+                && let Some(fd) = self.fd_array.first()
+            {
+                return (&fd.private, fd.font_matrix);
+            }
         }
         (&self.private, None)
     }
@@ -532,6 +549,9 @@ fn parse_top_dict(dict: &[u8]) -> NovaResult<TopDictParsed> {
 }
 
 fn parse_private_dict(data: &[u8], offset: usize, size: usize) -> NovaResult<PrivateDictData> {
+    if size == 0 {
+        return Ok(PrivateDictData::default());
+    }
     let end = offset
         .checked_add(size)
         .ok_or_else(|| NovaError::Font("CFF Private DICT offset+size overflow".into()))?;
@@ -1232,11 +1252,12 @@ impl<'a> Type2State<'a> {
                         self.has_open_subpath = false;
                     }
                     if self.stack.len() >= 4 {
-                        // Deprecated seac-style endchar: adx ady bchar achar
-                        let adx = self.stack[0];
-                        let ady = self.stack[1];
-                        let bchar = self.stack[2] as u8;
-                        let achar = self.stack[3] as u8;
+                        // Deprecated seac-style endchar: [width] adx ady bchar achar
+                        let n = self.stack.len();
+                        let adx = self.stack[n - 4];
+                        let ady = self.stack[n - 3];
+                        let bchar = self.stack[n - 2] as u8;
+                        let achar = self.stack[n - 1] as u8;
                         self.stack.clear();
                         self.exec_seac(adx, ady, bchar, achar)?;
                     } else {
@@ -1591,10 +1612,18 @@ impl<'a> Type2State<'a> {
         let base_gid = self
             .font
             .glyph_id_for_name(base_name)
+            .or_else(|| {
+                let g = self.font.encoding[bchar as usize];
+                (g != 0).then_some(g)
+            })
             .ok_or_else(|| NovaError::Font(format!("CFF seac missing base glyph {base_name}")))?;
         let accent_gid = self
             .font
             .glyph_id_for_name(accent_name)
+            .or_else(|| {
+                let g = self.font.encoding[achar as usize];
+                (g != 0).then_some(g)
+            })
             .ok_or_else(|| {
                 NovaError::Font(format!("CFF seac missing accent glyph {accent_name}"))
             })?;
@@ -2026,5 +2055,189 @@ mod tests {
         let outline = font.glyph_outline(1, &Budget::default()).unwrap();
         assert!((outline.advance_width - 750.0).abs() < 1e-6);
         assert!(!outline.path.is_empty());
+    }
+
+    #[test]
+    fn cff_endchar_seac_4_and_5_operands_and_cycle_guard() {
+        // GID 0: .notdef
+        let g0 = vec![14u8];
+        // GID 1 ("A", SID 34, StandardEncoding 0x41): box 0..100 x 0..100
+        let mut g_base = Vec::new();
+        g_base.extend_from_slice(&encode_t2_int(0));
+        g_base.extend_from_slice(&encode_t2_int(0));
+        g_base.push(21); // rmoveto
+        g_base.extend_from_slice(&encode_t2_int(100));
+        g_base.extend_from_slice(&encode_t2_int(100));
+        g_base.extend_from_slice(&encode_t2_int(-100));
+        g_base.push(6); // hlineto
+        g_base.push(14); // endchar
+
+        // GID 2 ("acute", SID 122, StandardEncoding 0xC2): box 0..20 x 0..30
+        let mut g_accent = Vec::new();
+        g_accent.extend_from_slice(&encode_t2_int(0));
+        g_accent.extend_from_slice(&encode_t2_int(0));
+        g_accent.push(21);
+        g_accent.extend_from_slice(&encode_t2_int(20));
+        g_accent.extend_from_slice(&encode_t2_int(30));
+        g_accent.extend_from_slice(&encode_t2_int(-20));
+        g_accent.push(6);
+        g_accent.push(14);
+
+        // GID 3 ("Aacute", SID 170): 5-operand endchar: width_delta=+40 (640), adx=40, ady=120, bchar=0x41, achar=0xC2
+        let mut g_comp5 = Vec::new();
+        for &n in &[40, 40, 120, 0x41, 0xC2] {
+            g_comp5.extend_from_slice(&encode_t2_int(n));
+        }
+        g_comp5.push(14);
+
+        // GID 4 ("Agrave", SID 173): 4-operand endchar (no width -> defaultWidthX=500): adx=30, ady=110, bchar=0x41, achar=0xC2
+        let mut g_comp4 = Vec::new();
+        for &n in &[30, 110, 0x41, 0xC2] {
+            g_comp4.extend_from_slice(&encode_t2_int(n));
+        }
+        g_comp4.push(14);
+
+        // GID 5 ("B", SID 35, StandardEncoding 0x42): cyclic self-seac!
+        let mut g_cycle = Vec::new();
+        for &n in &[0, 0, 0x42, 0xC2] {
+            g_cycle.extend_from_slice(&encode_t2_int(n));
+        }
+        g_cycle.push(14);
+
+        let sid_of = |name: &str| {
+            CFF_STANDARD_STRINGS
+                .iter()
+                .position(|&s| s == name)
+                .unwrap() as u16
+        };
+        let cff_bytes = build_synthetic_cff(
+            &[&g0, &g_base, &g_accent, &g_comp5, &g_comp4, &g_cycle],
+            &[],
+            &[
+                sid_of("A"),
+                sid_of("acute"),
+                sid_of("Aacute"),
+                sid_of("Agrave"),
+                sid_of("B"),
+            ],
+        );
+        let font = CffFont::parse(&cff_bytes).unwrap();
+        let budget = Budget::default();
+
+        let o5 = font.glyph_outline(3, &budget).unwrap();
+        assert!((o5.advance_width - 640.0).abs() < 1e-6);
+        let b5 = o5.path.bounds().unwrap();
+        assert!((b5.x0 - 0.0).abs() < 1e-6);
+        assert!((b5.y1 - 150.0).abs() < 1e-6); // accent 0..30 shifted by ady=120 -> 150
+
+        let o4 = font.glyph_outline(4, &budget).unwrap();
+        assert!((o4.advance_width - 500.0).abs() < 1e-6);
+        let b4 = o4.path.bounds().unwrap();
+        assert!((b4.y1 - 140.0).abs() < 1e-6); // accent 0..30 shifted by ady=110 -> 140
+
+        // Cycle must return clean error, never stack overflow.
+        assert!(matches!(font.glyph_outline(5, &budget), Err(NovaError::Font(_))));
+    }
+
+    #[test]
+    fn cid_keyed_cff_identity_charset_and_fd_font_matrix() {
+        let header = [1u8, 0, 4, 1];
+        let name_idx = encode_index(&[b"TestCIDIdentity"]);
+        let str_idx = encode_index(&[b"Adobe", b"Identity"]);
+        let gsubr_idx = encode_index(&[]);
+        let g0 = vec![14u8];
+        let mut g1 = Vec::new();
+        g1.extend_from_slice(&encode_t2_int(0));
+        g1.extend_from_slice(&encode_t2_int(0));
+        g1.push(21);
+        g1.extend_from_slice(&encode_t2_int(500));
+        g1.extend_from_slice(&encode_t2_int(500));
+        g1.push(6);
+        g1.push(14);
+        let cs_idx = encode_index(&[&g0, &g1]);
+
+        let mut priv0 = Vec::new();
+        priv0.extend_from_slice(&encode_t2_int(1000));
+        priv0.push(20);
+
+        let push_i32 = |buf: &mut Vec<u8>, v: i32| {
+            buf.push(29);
+            buf.extend_from_slice(&v.to_be_bytes());
+        };
+        // FD 0 specifies FontMatrix [0.001 0 0 0.001 0 0] while Top DICT omits FontMatrix!
+        let make_fd = |priv_size: i32, priv_off: i32| {
+            let mut d = Vec::new();
+            // Real 0.001: nibbles 0, '.', 0, 0, 1, F -> 0x0A, 0x00, 0x1F
+            d.extend_from_slice(&[30, 0x0A, 0x00, 0x1F]);
+            d.extend_from_slice(&encode_t2_int(0));
+            d.extend_from_slice(&encode_t2_int(0));
+            d.extend_from_slice(&[30, 0x0A, 0x00, 0x1F]);
+            d.extend_from_slice(&encode_t2_int(0));
+            d.extend_from_slice(&encode_t2_int(0));
+            d.push(12);
+            d.push(7); // FontMatrix
+            push_i32(&mut d, priv_size);
+            push_i32(&mut d, priv_off);
+            d.push(18); // Private
+            d
+        };
+        // Top DICT omits charset (identity CID == GID) AND omits FDSelect (single FD 0)!
+        let make_top = |cs_off: i32, fd_arr_off: i32| {
+            let mut td = Vec::new();
+            push_i32(&mut td, 391);
+            push_i32(&mut td, 392);
+            push_i32(&mut td, 0);
+            td.push(12);
+            td.push(30); // ROS
+            push_i32(&mut td, cs_off);
+            td.push(17); // CharStrings
+            push_i32(&mut td, fd_arr_off);
+            td.push(12);
+            td.push(36); // FDArray
+            td
+        };
+
+        let dummy_td_idx = encode_index(&[&make_top(0, 0)]);
+        let dummy_fd_idx = encode_index(&[&make_fd(0, 0)]);
+        let cs_off = header.len() + name_idx.len() + dummy_td_idx.len() + str_idx.len() + gsubr_idx.len();
+        let fd_arr_off = cs_off + cs_idx.len();
+        let priv0_off = fd_arr_off + dummy_fd_idx.len();
+
+        let td_idx = encode_index(&[&make_top(cs_off as i32, fd_arr_off as i32)]);
+        let fd_idx = encode_index(&[&make_fd(priv0.len() as i32, priv0_off as i32)]);
+
+        let mut out = Vec::new();
+        out.extend_from_slice(&header);
+        out.extend_from_slice(&name_idx);
+        out.extend_from_slice(&td_idx);
+        out.extend_from_slice(&str_idx);
+        out.extend_from_slice(&gsubr_idx);
+        out.extend_from_slice(&cs_idx);
+        out.extend_from_slice(&fd_idx);
+        out.extend_from_slice(&priv0);
+
+        let font = CffFont::parse(&out).unwrap();
+        assert!(font.is_cid);
+        // Identity CID == GID when charset is omitted:
+        assert_eq!(font.glyph_id_for_cid(1), Some(1));
+        let outline = font.glyph_outline(1, &Budget::default()).unwrap();
+        // FontMatrix must be 0.001 (NOT 0.001 * 0.001 = 1e-6!)
+        assert!((outline.units_per_em - 1000.0).abs() < 1e-6);
+        assert!((outline.effective_matrix().a - 0.001).abs() < 1e-9);
+        assert!((outline.advance_width - 1000.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn cid_keyed_cff_charset_format1_and_format2() {
+        // Test parse_charset directly for CID Format 1 and Format 2 (non-zero offset into CFF buffer).
+        // Format 1: range (first=100, nLeft=2) -> CIDs 100, 101, 102 for GIDs 1, 2, 3
+        let fmt1 = [0u8, 1, 0, 100, 2];
+        let cs1 = parse_charset(&fmt1, 1, 4, true).unwrap();
+        assert_eq!(cs1, vec![0, 100, 101, 102]);
+
+        // Format 2: range (first=500, nLeft=2) -> CIDs 500, 501, 502 for GIDs 1, 2, 3
+        let fmt2 = [0u8, 2, 1, 244, 0, 2];
+        let cs2 = parse_charset(&fmt2, 1, 4, true).unwrap();
+        assert_eq!(cs2, vec![0, 500, 501, 502]);
     }
 }

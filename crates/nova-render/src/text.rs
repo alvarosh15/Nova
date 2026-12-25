@@ -3,18 +3,20 @@
 //! Every font other than Type 3 ends up as an [`OutlineFont`], which draws with the embedded font
 //! program or, without a usable one, with the substitution glyphs of `nova-font`.
 
+use crate::interpreter::is_fatal;
 use crate::raster::{IRect, Winding, orient_polygons, rasterize_mask};
 use crate::resources::{ResourceLoader, Resources, WeightedCache};
 use nova_core::path::{FillRule, Path};
 use nova_core::{Budget, Matrix, NovaError, NovaResult, Point, Rect};
 use nova_font::{
     CMap, CffFont, EmbeddedFont, Encoding, StandardEncodingKind, TrueTypeFont, Type1Font,
-    fallback_advance_width, fallback_glyph_outline, glyph_name_to_char,
+    fallback_advance_width, fallback_glyph_outline, glyph_name_to_char, resolve_system_font,
 };
 use nova_parse::{ObjRef, PdfDict, PdfObj};
 use std::cell::{OnceCell, RefCell};
 use std::collections::{BTreeMap, HashMap};
 use std::rc::Rc;
+use std::sync::Arc;
 
 /// Bytes of decoded glyph procedures that each Type 3 font keeps.
 const PROCEDURE_CACHE_BYTES: usize = 64 << 20;
@@ -64,6 +66,14 @@ impl Font {
 
     pub(crate) fn is_vertical(&self) -> bool {
         matches!(self, Self::Outline(f) if f.is_vertical())
+    }
+
+    /// Glyph outlines kept in memory.
+    pub(crate) fn known_glyphs(&self) -> usize {
+        match self {
+            Self::Type3(_) => 0,
+            Self::Outline(f) => f.outlines.borrow().len(),
+        }
     }
 
     /// Glyphs shown by a string.
@@ -206,7 +216,7 @@ impl Type3Font {
         let PdfObj::Stream(stream) = loader.doc.resolve(object)? else {
             return Err(bad("glyph procedure is not a stream"));
         };
-        let content = Rc::new(loader.doc.stream_decoded_bytes(&stream)?);
+        let content = Rc::new(loader.decode(&stream)?);
         let weight = content.len();
         let mut cache = self.decoded.borrow_mut();
         cache.insert(code, Rc::clone(&content), weight);
@@ -265,7 +275,11 @@ impl Outline {
 
 /// Simple or composite font drawn with outlines.
 pub(crate) struct OutlineFont {
-    program: Option<EmbeddedFont>,
+    program: Option<Arc<EmbeddedFont>>,
+    /// True when `program` comes from system font substitution rather than an embedded stream.
+    substituted: bool,
+    /// True when the PDF dictionary explicitly provided `/Widths` (used to fit substituted widths).
+    has_pdf_widths: bool,
     codes: Codes,
     outlines: RefCell<HashMap<u32, Option<Rc<Outline>>>>,
     /// Why the embedded font program is not used.
@@ -303,12 +317,21 @@ impl OutlineFont {
         let descriptor = loader.doc.dict_get(dict, "FontDescriptor")?;
         let empty = PdfDict::new();
         let descriptor = descriptor.as_dict().unwrap_or(&empty);
-        let (program, note) = embedded_program(loader, descriptor, false);
-        let is_truetype = matches!(program, Some(EmbeddedFont::TrueType(_)));
+        let (embedded, note) = embedded_program(loader, descriptor, false);
+        let has_embedded = embedded.is_some();
         let flags = loader.integer(descriptor, "Flags").unwrap_or(0);
         let (symbolic, nonsymbolic) = (flags & 4 != 0, flags & 32 != 0);
         let base_font = loader.doc.dict_get(dict, "BaseFont")?;
         let base_font = text_of(base_font.as_name().unwrap_or_default());
+
+        let (program, substituted) = match embedded {
+            Some(font) => (Some(Arc::new(font)), false),
+            None => match resolve_system_font(&base_font, symbolic && !nonsymbolic, flags as u32) {
+                Some(sys) => (Some(sys), true),
+                None => (None, false),
+            },
+        };
+        let is_truetype = matches!(program.as_deref(), Some(EmbeddedFont::TrueType(_)));
 
         let mut encoding = Encoding::default();
         let value = loader.doc.dict_get(dict, "Encoding")?;
@@ -321,8 +344,9 @@ impl OutlineFont {
         } else {
             encoding.base = standard_encoding(&value);
         }
-        // Embedded programs bring their own encoding (Table 114).
-        if encoding.base.is_none() && program.is_none() {
+        // Embedded programs bring their own encoding (Table 114); non-embedded fonts use
+        // Standard/WinAnsi/Symbol/ZapfDingbats depending on BaseFont and Subtype.
+        if encoding.base.is_none() && !has_embedded {
             let subtype = loader.doc.dict_get(dict, "Subtype")?;
             encoding.base = Some(if base_font.contains("Symbol") {
                 StandardEncodingKind::Symbol
@@ -336,17 +360,26 @@ impl OutlineFont {
         }
 
         let glyph_id = |code: u8| -> Option<u16> {
-            let program = program.as_ref()?;
-            if let EmbeddedFont::TrueType(f) = program {
+            let program = program.as_deref()?;
+            if !substituted
+                && let EmbeddedFont::TrueType(f) = program
+            {
                 let direct = truetype_glyph(f, code, &encoding, symbolic && !nonsymbolic);
                 if direct.is_some() {
                     return direct;
                 }
             }
-            program.glyph_id_for_code(code, Some(&encoding))
+            if let Some(gid) = program.glyph_id_for_code(code, Some(&encoding)) {
+                return Some(gid);
+            }
+            if substituted && let Some(ch) = encoding.to_char(code) {
+                return program.glyph_id_for_unicode(ch);
+            }
+            None
         };
         let missing = loader.number(descriptor, "MissingWidth").unwrap_or(0.0);
         let widths = read_widths(loader, dict, missing)?;
+        let has_pdf_widths = widths.is_some();
         let own_width = |gid: Option<u16>, unicode: Option<char>| match (&program, gid) {
             (Some(program), Some(gid)) => program
                 .glyph_outline(gid, &loader.budget)
@@ -370,6 +403,8 @@ impl OutlineFont {
             .collect();
         Ok(Self {
             program,
+            substituted,
+            has_pdf_widths,
             codes: Codes::Simple(chars),
             outlines: RefCell::default(),
             note,
@@ -388,7 +423,29 @@ impl OutlineFont {
         let descriptor = loader.doc.dict_get(descendant, "FontDescriptor")?;
         let empty = PdfDict::new();
         let descriptor = descriptor.as_dict().unwrap_or(&empty);
-        let (program, mut note) = embedded_program(loader, descriptor, true);
+        let (embedded, mut note) = embedded_program(loader, descriptor, true);
+        let flags = loader.integer(descriptor, "Flags").unwrap_or(0);
+        let base_font = loader
+            .doc
+            .dict_get(descendant, "BaseFont")
+            .ok()
+            .and_then(|v| v.as_name().map(text_of))
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| {
+                loader
+                    .doc
+                    .dict_get(dict, "BaseFont")
+                    .ok()
+                    .and_then(|v| v.as_name().map(text_of))
+                    .unwrap_or_default()
+            });
+        let (program, substituted) = match embedded {
+            Some(font) => (Some(Arc::new(font)), false),
+            None => match resolve_system_font(&base_font, true, flags as u32) {
+                Some(sys) => (Some(sys), true),
+                None => (None, false),
+            },
+        };
 
         let encoding = dict.get("Encoding").cloned().unwrap_or_default();
         let cmap = match read_cmap(loader, &encoding, 0) {
@@ -405,13 +462,15 @@ impl OutlineFont {
         let to_unicode = dict.get("ToUnicode");
         let to_unicode = to_unicode.and_then(|t| read_cmap(loader, t, 0).ok());
         let cid_to_gid = match loader.doc.dict_get(descendant, "CIDToGIDMap")? {
-            PdfObj::Stream(map) => Some(loader.doc.stream_decoded_bytes(&map)?),
+            PdfObj::Stream(map) => Some(loader.decode(&map)?),
             _ => None,
         };
         let default_vertical = loader.numbers(descendant, "DW2");
         let default_vertical = default_vertical.and_then(|v| v.try_into().ok());
         Ok(Self {
             program,
+            substituted,
+            has_pdf_widths: false,
             codes: Codes::Composite(Box::new(CompositeCodes {
                 cmap,
                 to_unicode,
@@ -436,8 +495,11 @@ impl OutlineFont {
             return Ok(known.clone());
         }
         let built = self.build_outline(glyph, budget);
-        let known = built.as_ref().ok().cloned().flatten();
-        self.outlines.borrow_mut().insert(glyph.id, known);
+        if !built.as_ref().is_err_and(is_fatal) {
+            // A damaged glyph is reported once and left empty from then on.
+            let known = built.as_ref().ok().cloned().flatten();
+            self.outlines.borrow_mut().insert(glyph.id, known);
+        }
         built
     }
 
@@ -447,20 +509,37 @@ impl OutlineFont {
                 let c = chars[glyph.id as usize & 0xFF];
                 (c.gid, c.unicode, c.width)
             }
-            Codes::Composite(c) => (
-                self.program.as_ref().and_then(|p| c.glyph_id(p, glyph.id)),
-                c.unicode(glyph),
-                c.width(glyph.id),
-            ),
+            Codes::Composite(c) => {
+                let u = c.unicode(glyph);
+                let g = self.program.as_deref().and_then(|p| {
+                    if self.substituted {
+                        // Substituted composite CJK/Unicode fonts map via Unicode first.
+                        u.and_then(|ch| p.glyph_id_for_unicode(ch))
+                            .or_else(|| char::from_u32(glyph.id).and_then(|ch| p.glyph_id_for_unicode(ch)))
+                            .or_else(|| c.glyph_id(p, glyph.id))
+                    } else {
+                        c.glyph_id(p, glyph.id)
+                    }
+                });
+                (g, u, c.width(glyph.id))
+            }
         };
         let path = match (&self.program, gid) {
             (Some(program), Some(gid)) => {
                 let outline = program.glyph_outline(gid, budget)?;
-                outline.path.transform(outline.effective_matrix())
+                let mut m = outline.effective_matrix();
+                if self.substituted && self.has_pdf_widths {
+                    let own = outline.advance_width / outline.units_per_em;
+                    if width > 0.0 && own > 0.0 {
+                        let fit = (width / own).clamp(0.5, 2.0);
+                        m = m.concat(Matrix::new(fit, 0.0, 0.0, 1.0, 0.0, 0.0));
+                    }
+                }
+                outline.path.transform(m)
             }
             // The font lacks this glyph. Often it is a space left out of a subset.
-            (Some(_), None) => return Ok(None),
-            (None, _) => {
+            (Some(_), None) if !self.substituted => return Ok(None),
+            _ => {
                 let Some(ch) = unicode.filter(|c| !c.is_whitespace() && !c.is_control()) else {
                     return Ok(None);
                 };
@@ -517,7 +596,7 @@ fn embedded_program(
             let PdfObj::Stream(stream) = loader.doc.dict_get(descriptor, key)? else {
                 return Err(bad("font program is not a stream"));
             };
-            let data = loader.doc.stream_decoded_bytes(&stream)?;
+            let data = loader.decode(&stream)?;
             // CIDs select glyphs through the charset of the `CFF ` table, not by glyph index.
             if composite
                 && let Some(cff) = sfnt_table(&data, b"CFF ")
@@ -574,7 +653,7 @@ fn read_cmap(loader: &ResourceLoader<'_>, obj: &PdfObj, depth: usize) -> NovaRes
             NovaError::Unsupported(format!("predefined CMap /{name}"))
         }),
         PdfObj::Stream(stream) => {
-            let data = loader.doc.stream_decoded_bytes(&stream)?;
+            let data = loader.decode(&stream)?;
             let mut cmap = CMap::parse(&data, &loader.budget)?;
             if let Some(mode) = loader.integer(&stream.dict, "WMode") {
                 cmap.wmode = u8::from(mode == 1);

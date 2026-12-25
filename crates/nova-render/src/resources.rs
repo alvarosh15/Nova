@@ -12,7 +12,7 @@ use nova_parse::{ObjRef, PdfDict, PdfDoc, PdfObj, PdfStream};
 use nova_ps::{
     ExponentialFunction, PdfFunction, PostScriptFunction, SampledFunction, StitchingFunction,
 };
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::hash::Hash;
 use std::rc::Rc;
@@ -62,6 +62,11 @@ impl Resources {
             dict,
             ..Self::default()
         }
+    }
+
+    /// Whether these are the resources that `dict` describes.
+    pub(crate) fn is_for(&self, dict: &PdfDict) -> bool {
+        self.dict == *dict
     }
 
     /// Entry `name` of a category such as `XObject`, without following references.
@@ -123,6 +128,10 @@ pub struct ResourceLoader<'a> {
     pub budget: Budget,
     functions: RefCell<HashMap<ObjRef, Arc<PdfFunction>>>,
     fonts: RefCell<HashMap<ObjRef, Rc<Font>>>,
+    /// Bytes of the streams decoded so far.
+    decoded: Cell<usize>,
+    /// Set when a colour space is looked up by its name in some resources.
+    pub(crate) names_used: Cell<bool>,
 }
 
 impl<'a> ResourceLoader<'a> {
@@ -132,7 +141,26 @@ impl<'a> ResourceLoader<'a> {
             budget,
             functions: RefCell::default(),
             fonts: RefCell::default(),
+            decoded: Cell::new(0),
+            names_used: Cell::new(false),
         }
+    }
+
+    /// Contents of a stream that something is going to be built from.
+    pub(crate) fn decode(&self, stream: &PdfStream) -> NovaResult<Vec<u8>> {
+        let data = self.doc.stream_decoded_bytes(stream)?;
+        self.decoded
+            .set(self.decoded.get().saturating_add(data.len()));
+        Ok(data)
+    }
+
+    /// Rough estimation, from above, of the bytes that the resources built so far come from.
+    pub(crate) fn retained(&self) -> usize {
+        /// Of the outline of a glyph.
+        const GLYPH: usize = 2048;
+        let fonts = self.fonts.borrow();
+        let glyphs: usize = fonts.values().map(|f| f.known_glyphs()).sum();
+        self.decoded.get().saturating_add(glyphs * GLYPH)
     }
 
     // ---- Basic values -------------------------------------------------------------------------
@@ -249,7 +277,7 @@ impl<'a> ResourceLoader<'a> {
         let range = self.pairs(dict, "Range");
         let data = || {
             let stream = object.as_stream().ok_or_else(|| invalid("not a stream"))?;
-            self.doc.stream_decoded_bytes(stream)
+            self.decode(stream)
         };
         match self.integer(dict, "FunctionType") {
             Some(0) => {
@@ -321,6 +349,7 @@ impl<'a> ResourceLoader<'a> {
         if let (PdfObj::Name(name), Some(resources)) = (obj, resources)
             && device_space(name).is_none()
         {
+            self.names_used.set(true);
             return resources.color_spaces.get_or(name, || {
                 Ok(Arc::new(self.space(obj, Some(resources), 0)?))
             });
@@ -345,6 +374,7 @@ impl<'a> ResourceLoader<'a> {
                 if let Some(device) = device_space(name) {
                     return Ok(device);
                 }
+                self.names_used.set(true);
                 let named = resources.map(|r| r.entry(self.doc, "ColorSpace", name));
                 if let Some(Ok(value)) = named {
                     return self.space(&value, resources, depth + 1);
@@ -388,7 +418,7 @@ impl<'a> ResourceLoader<'a> {
                 let hival = hival.clamp(0.0, 255.0) as u8;
                 let mut lookup = match self.doc.resolve(item(3)?)? {
                     PdfObj::String(bytes) => bytes,
-                    PdfObj::Stream(stream) => self.doc.stream_decoded_bytes(&stream)?,
+                    PdfObj::Stream(stream) => self.decode(&stream)?,
                     _ => return Err(invalid("invalid lookup table")),
                 };
                 // A short table leaves the last entries at the minimum of each component.
@@ -564,7 +594,7 @@ impl<'a> ResourceLoader<'a> {
         let data = || {
             let stream = object.as_stream();
             let stream = stream.ok_or_else(|| bad("mesh shading is not a stream"))?;
-            self.doc.stream_decoded_bytes(stream)
+            self.decode(stream)
         };
         let kind = match kind {
             1 => ShadingKind::FunctionBased {
@@ -842,31 +872,89 @@ fn abbreviated_space(name: &[u8]) -> Option<ColorSpace> {
     }
 }
 
-/// Cache with a limit on the total weight of its values. What does not fit is simply not kept.
+/// Cache with a limit on the total weight of its values. The ones used longest ago make room for the
+/// new ones.
 pub(crate) struct WeightedCache<K, V> {
-    entries: HashMap<K, V>,
+    entries: HashMap<K, Kept<V>>,
     weight: usize,
     limit: usize,
+    clock: Cell<u64>,
 }
 
-impl<K: Eq + Hash, V: Clone> WeightedCache<K, V> {
+struct Kept<V> {
+    value: V,
+    weight: usize,
+    last_use: Cell<u64>,
+}
+
+impl<K: Eq + Hash + Clone, V: Clone> WeightedCache<K, V> {
     pub(crate) fn new(limit: usize) -> Self {
         Self {
             entries: HashMap::new(),
             weight: 0,
             limit,
+            clock: Cell::new(0),
         }
     }
 
-    pub(crate) fn get(&self, key: &K) -> Option<V> {
-        self.entries.get(key).cloned()
+    fn tick(&self) -> u64 {
+        let now = self.clock.get() + 1;
+        self.clock.set(now);
+        now
     }
 
+    pub(crate) fn get(&self, key: &K) -> Option<V> {
+        let kept = self.entries.get(key)?;
+        kept.last_use.set(self.tick());
+        Some(kept.value.clone())
+    }
+
+    /// Values heavier than the limit are not kept.
     pub(crate) fn insert(&mut self, key: K, value: V, weight: usize) {
-        let total = self.weight.saturating_add(weight);
-        if total <= self.limit {
-            self.weight = total;
-            self.entries.insert(key, value);
+        if weight > self.limit {
+            return;
+        }
+        let kept = Kept {
+            value,
+            weight,
+            last_use: Cell::new(self.tick()),
+        };
+        self.weight += weight;
+        if let Some(old) = self.entries.insert(key, kept) {
+            self.weight -= old.weight;
+        }
+        self.trim();
+    }
+
+    /// Weighs the values again.
+    pub(crate) fn weigh(&mut self, weight: impl Fn(&V) -> usize) {
+        for kept in self.entries.values_mut() {
+            kept.weight = weight(&kept.value);
+        }
+        self.weight = self.entries.values().map(|k| k.weight).sum();
+        self.trim();
+    }
+
+    fn trim(&mut self) {
+        if self.weight <= self.limit {
+            return;
+        }
+        let mut by_age: Vec<(u64, K)> = Vec::with_capacity(self.entries.len());
+        by_age.extend(
+            self.entries
+                .iter()
+                .map(|(k, v)| (v.last_use.get(), k.clone())),
+        );
+        by_age.sort_unstable_by_key(|(last_use, _)| *last_use);
+        // Going down to half the limit makes this rare. The newest one always stays.
+        by_age.pop();
+        for (_, key) in by_age {
+            if self.weight <= self.limit / 2 {
+                break;
+            }
+            if let Some(old) = self.entries.remove(&key) {
+                self.weight -= old.weight;
+            }
         }
     }
 }

@@ -6,6 +6,7 @@ pub mod cff;
 pub mod cmap;
 pub mod encoding;
 pub mod fallback;
+pub mod system;
 pub mod truetype;
 pub mod type1;
 
@@ -17,7 +18,8 @@ pub use encoding::{
 };
 pub use fallback::{fallback_advance_width, fallback_glyph_outline};
 pub use nova_core::{Budget, Matrix, NovaError, NovaResult};
-pub use truetype::TrueTypeFont;
+pub use system::resolve_system_font;
+pub use truetype::{FontNames, TrueTypeFont};
 pub use type1::Type1Font;
 
 /// Extracted glyph outline in font coordinate space together with scaling metadata.

@@ -100,7 +100,20 @@ impl DocSecurity {
         let length_bits = get_i32(b"Length", Some(default_len), &mut steps)?;
         let length_bits = u32::try_from(length_bits)
             .map_err(|_| NovaError::Parse("negative /Encrypt /Length".into()))?;
-        let p = get_i32(b"P", None, &mut steps)?;
+        let p = match enc.get(b"P") {
+            Some(v) => {
+                let r_val = resolve_bounded(v, &mut steps)?;
+                let n = r_val
+                    .as_i64()
+                    .ok_or_else(|| NovaError::Parse("invalid /Encrypt /P".into()))?;
+                if n >= i64::from(i32::MIN) && n <= i64::from(u32::MAX) {
+                    n as i32
+                } else {
+                    return Err(NovaError::Parse("invalid /Encrypt /P".into()));
+                }
+            }
+            None => return Err(NovaError::Parse("missing /Encrypt /P".into())),
+        };
         let o = get_bytes(b"O", true, &mut steps)?.unwrap_or_default();
         let u = get_bytes(b"U", true, &mut steps)?.unwrap_or_default();
         let oe = get_bytes(b"OE", false, &mut steps)?;

@@ -1,0 +1,508 @@
+//! Streams that are used while they are decoded, without ever being whole in memory.
+//!
+//! [`read_ahead`] decompresses in a thread of its own. For images, [`RowReader`] undoes the
+//! prediction of the rows in order and [`in_order`] processes them by blocks in other threads. The
+//! results are combined in the order of the rows, so they are the same as those of an image that is
+//! in memory.
+
+use crate::image::Filters;
+use crate::interpreter::is_fatal;
+use crate::resources::ResourceLoader;
+use nova_codec::{FilterSpec, FlateDecoder, unfilter_png_row};
+use nova_core::{NovaError, NovaResult};
+use nova_parse::{PdfDoc, PdfStream};
+use std::collections::BTreeMap;
+use std::io::{self, Read};
+use std::sync::mpsc::{Receiver, Sender, channel, sync_channel};
+use std::sync::{Mutex, PoisonError};
+use std::thread::Scope;
+
+/// Bytes accepted after the last row, which some producers add.
+const MAX_EXCESS: usize = 1 << 16;
+/// Bytes decoded at once, and chunks decoded before anybody asks for them.
+const CHUNK_BYTES: usize = 1 << 20;
+const CHUNKS_AHEAD: usize = 4;
+
+/// Reader whose data are prepared in another thread.
+pub(crate) struct ReadAhead {
+    chunks: Receiver<io::Result<Vec<u8>>>,
+    give_back: Sender<Vec<u8>>,
+    current: Vec<u8>,
+    at: usize,
+}
+
+/// Starts to read `source` in a thread of `scope`, which ends when the reader is dropped.
+pub(crate) fn read_ahead<'s>(
+    scope: &'s Scope<'s, '_>,
+    mut source: impl Read + Send + 's,
+) -> ReadAhead {
+    let (give_back, unused) = channel::<Vec<u8>>();
+    let (send, chunks) = channel();
+    for _ in 0..CHUNKS_AHEAD {
+        let _ = give_back.send(Vec::new());
+    }
+    scope.spawn(move || {
+        while let Ok(mut chunk) = unused.recv() {
+            chunk.resize(CHUNK_BYTES, 0);
+            let mut filled = 0;
+            let result = loop {
+                match source.read(&mut chunk[filled..]) {
+                    Ok(0) => break Ok(()),
+                    Ok(n) => filled += n,
+                    Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                    Err(e) => break Err(e),
+                }
+            };
+            let is_last = filled < CHUNK_BYTES;
+            chunk.truncate(filled);
+            // The other side may have lost interest.
+            if filled > 0 && send.send(Ok(chunk)).is_err() {
+                return;
+            }
+            if let Err(e) = result {
+                let _ = send.send(Err(e));
+                return;
+            }
+            if is_last {
+                return;
+            }
+        }
+    });
+    ReadAhead {
+        chunks,
+        give_back,
+        current: Vec::new(),
+        at: 0,
+    }
+}
+
+impl Read for ReadAhead {
+    fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+        if self.at == self.current.len() {
+            let Ok(next) = self.chunks.recv() else {
+                return Ok(0);
+            };
+            let used = std::mem::replace(&mut self.current, next?);
+            self.at = 0;
+            let _ = self.give_back.send(used);
+        }
+        let n = out.len().min(self.current.len() - self.at);
+        out[..n].copy_from_slice(&self.current[self.at..self.at + n]);
+        self.at += n;
+        Ok(n)
+    }
+}
+
+/// A content stream of a page and how to read it.
+pub(crate) struct ContentPart {
+    stream: PdfStream,
+    kind: PartKind,
+}
+
+enum PartKind {
+    Stored,
+    Flate,
+    /// Decoded in memory before reading it.
+    Other,
+}
+
+impl ContentPart {
+    pub(crate) fn new(loader: &ResourceLoader<'_>, stream: &PdfStream) -> Self {
+        let kind = if loader.doc.is_encrypted() || stream.dict.contains_key("F") {
+            PartKind::Other
+        } else {
+            match Filters::read(loader, &stream.dict).map(|f| f.single()) {
+                Ok(Some(None)) => PartKind::Stored,
+                Ok(Some(Some(FilterSpec::Flate(params))))
+                    if params.predictor.as_ref().is_none_or(|p| p.predictor == 1) =>
+                {
+                    PartKind::Flate
+                }
+                _ => PartKind::Other,
+            }
+        };
+        Self {
+            stream: stream.clone(),
+            kind,
+        }
+    }
+
+    fn open<'a>(&self, doc: &'a PdfDoc) -> NovaResult<Box<dyn Read + Send + 'a>> {
+        let stored = || doc.stream_raw_reader(&self.stream);
+        Ok(match self.kind {
+            PartKind::Stored => Box::new(stored()),
+            // Who runs the content charges every byte, so its length needs no other limit.
+            PartKind::Flate => Box::new(FlateDecoder::new(stored(), usize::MAX)),
+            PartKind::Other => Box::new(io::Cursor::new(doc.stream_decoded_bytes(&self.stream)?)),
+        })
+    }
+}
+
+/// What happened while reading the content of a page.
+#[derive(Default)]
+pub(crate) struct ContentOutcome {
+    pub(crate) errors: Vec<NovaError>,
+    /// Whether some stream could be read, at least in part.
+    pub(crate) decoded_any: bool,
+}
+
+/// Content streams of a page one after another, with white space after each one. Each is read up
+/// to its first damage.
+pub(crate) struct ContentReader<'a> {
+    doc: &'a PdfDoc,
+    parts: std::vec::IntoIter<ContentPart>,
+    current: Option<Box<dyn Read + Send + 'a>>,
+    decoded_any: bool,
+    outcome: &'a Mutex<ContentOutcome>,
+}
+
+impl<'a> ContentReader<'a> {
+    pub(crate) fn new(
+        doc: &'a PdfDoc,
+        parts: Vec<ContentPart>,
+        outcome: &'a Mutex<ContentOutcome>,
+    ) -> Self {
+        Self {
+            doc,
+            parts: parts.into_iter(),
+            current: None,
+            decoded_any: false,
+            outcome,
+        }
+    }
+
+    fn note(&self, f: impl FnOnce(&mut ContentOutcome)) {
+        f(&mut self.outcome.lock().unwrap_or_else(PoisonError::into_inner));
+    }
+}
+
+impl Read for ContentReader<'_> {
+    fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+        if out.is_empty() {
+            return Ok(0);
+        }
+        loop {
+            if let Some(current) = &mut self.current {
+                let result = current.read(out);
+                if result.is_ok() && !self.decoded_any {
+                    self.decoded_any = true;
+                    self.note(|o| o.decoded_any = true);
+                }
+                match result {
+                    Ok(0) => {}
+                    Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                    Err(e) => self.note(|o| o.errors.push(damaged(e))),
+                    Ok(n) => return Ok(n),
+                }
+                self.current = None;
+                out[0] = b' ';
+                return Ok(1);
+            }
+            let Some(part) = self.parts.next() else {
+                return Ok(0);
+            };
+            match part.open(self.doc) {
+                Ok(reader) => self.current = Some(reader),
+                Err(e) => {
+                    if is_fatal(&e) {
+                        self.parts = Vec::new().into_iter();
+                    }
+                    self.note(|o| o.errors.push(e));
+                }
+            }
+        }
+    }
+}
+
+/// What has to be undone in each row after decompressing it.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Prediction {
+    None,
+    /// Differences with the pixel on the left (TIFF predictor 2, 8 bits per component).
+    Left,
+    /// Each row starts with its PNG filter.
+    Png,
+}
+
+/// Samples stored in a stream that can be decoded in pieces.
+#[derive(Debug, Clone)]
+pub(crate) struct StreamedRows {
+    stream: PdfStream,
+    compressed: bool,
+    prediction: Prediction,
+    row_bytes: usize,
+    /// Bytes per pixel, one at least.
+    pixel_bytes: usize,
+    rows: usize,
+}
+
+impl StreamedRows {
+    /// `None` unless the stream only has a Flate filter, or none at all, and its predictor works on
+    /// the same rows as the image. `filter` is `None` when there are no filters.
+    pub(crate) fn new(
+        doc: &PdfDoc,
+        stream: &PdfStream,
+        filter: Option<&FilterSpec>,
+        row_bytes: usize,
+        rows: usize,
+    ) -> Option<Self> {
+        if doc.is_encrypted() || stream.dict.contains_key("F") {
+            return None;
+        }
+        let (compressed, predictor) = match filter {
+            None => (false, None),
+            Some(FilterSpec::Flate(params)) => (true, params.predictor),
+            Some(_) => return None,
+        };
+        let (prediction, pixel_bytes) = match predictor.filter(|p| p.predictor != 1) {
+            None => (Prediction::None, 1),
+            Some(p) => {
+                let pixel_bits = (p.colors as usize).checked_mul(p.bits_per_component as usize)?;
+                let bits = pixel_bits.checked_mul(p.columns as usize)?;
+                if bits.div_ceil(8) != row_bytes || pixel_bits == 0 {
+                    return None;
+                }
+                let prediction = match p.predictor {
+                    2 if p.bits_per_component == 8 => Prediction::Left,
+                    10..=15 if matches!(p.bits_per_component, 1 | 2 | 4 | 8 | 16) => {
+                        Prediction::Png
+                    }
+                    _ => return None,
+                };
+                (prediction, pixel_bits.div_ceil(8))
+            }
+        };
+        Some(Self {
+            stream: stream.clone(),
+            compressed,
+            prediction,
+            row_bytes,
+            pixel_bytes,
+            rows,
+        })
+    }
+
+    pub(crate) fn stream(&self) -> &PdfStream {
+        &self.stream
+    }
+
+    /// Size of the samples once decoded.
+    pub(crate) fn len(&self) -> usize {
+        self.row_bytes.saturating_mul(self.rows)
+    }
+
+    /// Starts to decode the rows in a thread of `scope`.
+    pub(crate) fn open<'s>(&self, doc: &'s PdfDoc, scope: &'s Scope<'s, '_>) -> RowReader {
+        let stored = doc.stream_raw_reader(&self.stream);
+        let tag = usize::from(self.prediction == Prediction::Png);
+        let total = (self.row_bytes + tag).saturating_mul(self.rows);
+        let input = match self.compressed {
+            true => {
+                let max = total.saturating_add(MAX_EXCESS);
+                read_ahead(scope, FlateDecoder::new(stored, max))
+            }
+            false => read_ahead(scope, stored),
+        };
+        RowReader {
+            input,
+            prediction: self.prediction,
+            row_bytes: self.row_bytes,
+            pixel_bytes: self.pixel_bytes,
+            left: self.rows,
+            previous: Vec::new(),
+        }
+    }
+}
+
+/// Decodes rows from first to last.
+pub(crate) struct RowReader {
+    input: ReadAhead,
+    prediction: Prediction,
+    row_bytes: usize,
+    pixel_bytes: usize,
+    /// Rows that have not been read.
+    left: usize,
+    previous: Vec<u8>,
+}
+
+fn damaged(e: io::Error) -> NovaError {
+    match e.kind() {
+        io::ErrorKind::InvalidData | io::ErrorKind::UnexpectedEof => {
+            NovaError::Codec(e.to_string())
+        }
+        _ => NovaError::Io(e),
+    }
+}
+
+impl RowReader {
+    /// Replaces `out` by the next `count` rows. There must be that many left.
+    pub(crate) fn read(&mut self, count: usize, out: &mut Vec<u8>) -> NovaResult<()> {
+        self.left = self.left.saturating_sub(count);
+        out.resize(count * self.row_bytes, 0);
+        if self.prediction != Prediction::Png {
+            self.input.read_exact(out).map_err(damaged)?;
+            if self.prediction == Prediction::Left {
+                for row in out.chunks_exact_mut(self.row_bytes) {
+                    // The PNG filter 1 is the same operation.
+                    unfilter_png_row(1, row, &[], self.pixel_bytes)?;
+                }
+            }
+            return Ok(());
+        }
+        let mut previous = &self.previous[..];
+        for row in out.chunks_exact_mut(self.row_bytes) {
+            let mut filter = [0];
+            self.input.read_exact(&mut filter).map_err(damaged)?;
+            self.input.read_exact(row).map_err(damaged)?;
+            unfilter_png_row(filter[0], row, previous, self.pixel_bytes)?;
+            previous = row;
+        }
+        self.previous = previous.to_vec();
+        Ok(())
+    }
+
+    /// Reads and forgets `count` rows.
+    pub(crate) fn skip(&mut self, count: usize) -> NovaResult<()> {
+        let at_once = (CHUNK_BYTES / self.row_bytes.max(1)).max(1);
+        let mut scratch = Vec::new();
+        let mut rest = count;
+        while rest > 0 {
+            let n = rest.min(at_once);
+            self.read(n, &mut scratch)?;
+            rest -= n;
+        }
+        Ok(())
+    }
+
+    /// Checks that the rows not read are in good order, and that little follows them.
+    pub(crate) fn finish(mut self) -> NovaResult<()> {
+        self.skip(self.left)?;
+        let mut rest = self.input.take(MAX_EXCESS as u64);
+        let mut buffer = [0u8; 4096];
+        while rest.read(&mut buffer).map_err(damaged)? > 0 {}
+        Ok(())
+    }
+}
+
+/// Produces blocks one after another, processes them in parallel, and combines the results in the
+/// order in which they were produced.
+///
+/// `produce` runs in this thread. It fills the block it is given, which may have been used before,
+/// and returns `false` when there are no more. Memory is bounded because there is a fixed number
+/// of blocks, which are reused after combining their results. Every thread ends before returning.
+pub(crate) fn in_order<B: Default + Send, T: Send>(
+    threads: usize,
+    mut produce: impl FnMut(&mut B) -> NovaResult<bool>,
+    process: impl Fn(&B) -> T + Sync,
+    mut combine: impl FnMut(&B, T) + Send,
+) -> NovaResult<()> {
+    let workers = threads.saturating_sub(1);
+    if workers == 0 {
+        let mut block = B::default();
+        while produce(&mut block)? {
+            let result = process(&block);
+            combine(&block, result);
+        }
+        return Ok(());
+    }
+
+    struct Results<B, T, C> {
+        next: usize,
+        /// Those that arrived before their turn.
+        early: BTreeMap<usize, (B, T)>,
+        combine: C,
+    }
+    let count = workers * 2 + 1;
+    let (give_back, unused) = channel::<B>();
+    let (jobs, queue) = sync_channel::<(usize, B)>(count);
+    let queue = Mutex::new(queue);
+    let results = Mutex::new(Results {
+        next: 0,
+        early: BTreeMap::new(),
+        combine: &mut combine,
+    });
+    for _ in 0..count {
+        let _ = give_back.send(B::default());
+    }
+    std::thread::scope(|scope| {
+        for _ in 0..workers {
+            let give_back = give_back.clone();
+            let (queue, results, process) = (&queue, &results, &process);
+            scope.spawn(move || {
+                loop {
+                    let job = queue.lock().unwrap_or_else(PoisonError::into_inner).recv();
+                    let Ok((position, block)) = job else {
+                        return;
+                    };
+                    let result = process(&block);
+                    let mut results = results.lock().unwrap_or_else(PoisonError::into_inner);
+                    let results = &mut *results;
+                    results.early.insert(position, (block, result));
+                    while let Some((block, result)) = results.early.remove(&results.next) {
+                        (results.combine)(&block, result);
+                        results.next += 1;
+                        let _ = give_back.send(block);
+                    }
+                }
+            });
+        }
+        // Without this one, waiting for a block ends if all the threads fail.
+        drop(give_back);
+        let mut position = 0;
+        while let Ok(mut block) = unused.recv() {
+            if !produce(&mut block)? || jobs.send((position, block)).is_err() {
+                break;
+            }
+            position += 1;
+        }
+        // The threads finish what is left and end, also when `produce` fails.
+        drop(jobs);
+        Ok(())
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn results_are_combined_in_order() {
+        for threads in [1, 2, 8] {
+            let mut next = 0u64;
+            let mut seen = Vec::new();
+            let produce = |block: &mut u64| {
+                *block = next;
+                next += 1;
+                Ok(next <= 500)
+            };
+            let process = |block: &u64| {
+                // Uneven work, so that results arrive out of order.
+                (0..(block * 7919) % 5000).fold(*block, |a, b| a ^ std::hint::black_box(b) ^ b)
+            };
+            in_order(threads, produce, process, |block, result| {
+                assert_eq!(*block, result);
+                seen.push(*block);
+            })
+            .unwrap();
+            assert_eq!(seen, (0..500).collect::<Vec<u64>>());
+        }
+    }
+
+    #[test]
+    fn errors_stop_the_production() {
+        for threads in [1, 4] {
+            let mut left = 10;
+            let produce = |_: &mut ()| {
+                left -= 1;
+                match left {
+                    0 => Err(NovaError::Codec("broken".into())),
+                    _ => Ok(true),
+                }
+            };
+            let mut combined = 0;
+            let result = in_order(threads, produce, |()| (), |(), ()| combined += 1);
+            assert!(matches!(result, Err(NovaError::Codec(_))));
+            assert_eq!(combined, 9);
+        }
+    }
+}

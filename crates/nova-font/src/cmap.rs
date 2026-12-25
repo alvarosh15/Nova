@@ -61,6 +61,22 @@ struct CidRange {
     start_cid: u32,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+enum BuiltinMapping {
+    #[default]
+    None,
+    /// 2-byte big-endian identity (`Identity-H` / `Identity-V`).
+    Identity,
+    /// 2-byte big-endian UCS-2 (`Uni*-UCS2-H/V`).
+    Ucs2,
+    /// UTF-16BE (`Uni*-UTF16-H/V`, 2-byte BMP and 4-byte surrogate pairs).
+    Utf16,
+    /// UTF-8 (`Uni*-UTF8-H/V`, 1- to 4-byte sequences).
+    Utf8,
+    /// 4-byte big-endian UTF-32 (`Uni*-UTF32-H/V`).
+    Utf32,
+}
+
 /// Parsed or predefined PDF CMap (both character-code-to-CID and `/ToUnicode`).
 #[derive(Debug, Clone, Default)]
 pub struct CMap {
@@ -69,8 +85,8 @@ pub struct CMap {
     pub wmode: u8,
     pub base_cmap_name: Option<String>,
     pub codespace_ranges: Vec<CodeSpaceRange>,
-    /// Fast flag for built-in Identity-H / Identity-V (2-byte big-endian identity).
-    is_identity: bool,
+    /// Built-in mapping mode for predefined CMaps (`Identity-H/V`, `Uni*-UTF16/UCS2/UTF8/UTF32-H/V`).
+    builtin: BuiltinMapping,
     bf_chars: HashMap<(u8, u32), String>,
     bf_ranges: Vec<BfRange>,
     bf_prefix_max_end: Vec<u32>,
@@ -86,7 +102,7 @@ impl CMap {
         Self {
             name: Some("Identity-H".to_string()),
             wmode: 0,
-            is_identity: true,
+            builtin: BuiltinMapping::Identity,
             codespace_ranges: vec![CodeSpaceRange {
                 low_bytes: [0x00, 0x00, 0, 0],
                 high_bytes: [0xFF, 0xFF, 0, 0],
@@ -101,7 +117,7 @@ impl CMap {
         Self {
             name: Some("Identity-V".to_string()),
             wmode: 1,
-            is_identity: true,
+            builtin: BuiltinMapping::Identity,
             codespace_ranges: vec![CodeSpaceRange {
                 low_bytes: [0x00, 0x00, 0, 0],
                 high_bytes: [0xFF, 0xFF, 0, 0],
@@ -111,14 +127,164 @@ impl CMap {
         }
     }
 
-    /// Resolves a predefined PDF CMap name (`Identity-H`, `Identity-V`).
+    fn unicode_ucs2(name: &str, wmode: u8) -> Self {
+        Self {
+            name: Some(name.to_string()),
+            wmode,
+            builtin: BuiltinMapping::Ucs2,
+            codespace_ranges: vec![CodeSpaceRange {
+                low_bytes: [0x00, 0x00, 0, 0],
+                high_bytes: [0xFF, 0xFF, 0, 0],
+                byte_len: 2,
+            }],
+            ..Self::default()
+        }
+    }
+
+    fn unicode_utf16(name: &str, wmode: u8) -> Self {
+        Self {
+            name: Some(name.to_string()),
+            wmode,
+            builtin: BuiltinMapping::Utf16,
+            codespace_ranges: vec![
+                // 2-byte BMP excluding surrogate code units
+                CodeSpaceRange {
+                    low_bytes: [0x00, 0x00, 0, 0],
+                    high_bytes: [0xD7, 0xFF, 0, 0],
+                    byte_len: 2,
+                },
+                CodeSpaceRange {
+                    low_bytes: [0xE0, 0x00, 0, 0],
+                    high_bytes: [0xFF, 0xFF, 0, 0],
+                    byte_len: 2,
+                },
+                // 4-byte UTF-16BE surrogate pairs (U+10000..=U+10FFFF)
+                CodeSpaceRange {
+                    low_bytes: [0xD8, 0x00, 0xDC, 0x00],
+                    high_bytes: [0xDB, 0xFF, 0xDF, 0xFF],
+                    byte_len: 4,
+                },
+            ],
+            ..Self::default()
+        }
+    }
+
+    fn unicode_utf8(name: &str, wmode: u8) -> Self {
+        Self {
+            name: Some(name.to_string()),
+            wmode,
+            builtin: BuiltinMapping::Utf8,
+            codespace_ranges: vec![
+                // 1-byte ASCII
+                CodeSpaceRange {
+                    low_bytes: [0x00, 0, 0, 0],
+                    high_bytes: [0x7F, 0, 0, 0],
+                    byte_len: 1,
+                },
+                // 2-byte UTF-8
+                CodeSpaceRange {
+                    low_bytes: [0xC2, 0x80, 0, 0],
+                    high_bytes: [0xDF, 0xBF, 0, 0],
+                    byte_len: 2,
+                },
+                // 3-byte UTF-8
+                CodeSpaceRange {
+                    low_bytes: [0xE0, 0xA0, 0x80, 0],
+                    high_bytes: [0xE0, 0xBF, 0xBF, 0],
+                    byte_len: 3,
+                },
+                CodeSpaceRange {
+                    low_bytes: [0xE1, 0x80, 0x80, 0],
+                    high_bytes: [0xEC, 0xBF, 0xBF, 0],
+                    byte_len: 3,
+                },
+                CodeSpaceRange {
+                    low_bytes: [0xED, 0x80, 0x80, 0],
+                    high_bytes: [0xED, 0x9F, 0xBF, 0],
+                    byte_len: 3,
+                },
+                CodeSpaceRange {
+                    low_bytes: [0xEE, 0x80, 0x80, 0],
+                    high_bytes: [0xEF, 0xBF, 0xBF, 0],
+                    byte_len: 3,
+                },
+                // 4-byte UTF-8
+                CodeSpaceRange {
+                    low_bytes: [0xF0, 0x90, 0x80, 0x80],
+                    high_bytes: [0xF0, 0xBF, 0xBF, 0xBF],
+                    byte_len: 4,
+                },
+                CodeSpaceRange {
+                    low_bytes: [0xF1, 0x80, 0x80, 0x80],
+                    high_bytes: [0xF3, 0xBF, 0xBF, 0xBF],
+                    byte_len: 4,
+                },
+                CodeSpaceRange {
+                    low_bytes: [0xF4, 0x80, 0x80, 0x80],
+                    high_bytes: [0xF4, 0x8F, 0xBF, 0xBF],
+                    byte_len: 4,
+                },
+            ],
+            ..Self::default()
+        }
+    }
+
+    fn unicode_utf32(name: &str, wmode: u8) -> Self {
+        Self {
+            name: Some(name.to_string()),
+            wmode,
+            builtin: BuiltinMapping::Utf32,
+            codespace_ranges: vec![CodeSpaceRange {
+                low_bytes: [0x00, 0x00, 0x00, 0x00],
+                high_bytes: [0x00, 0x10, 0xFF, 0xFF],
+                byte_len: 4,
+            }],
+            ..Self::default()
+        }
+    }
+
+    /// Resolves a predefined PDF CMap name (`Identity-H/V`, `UniJIS/UniGB/UniCNS/UniKS-UTF16/UCS2/UTF8/UTF32-H/V`).
     pub fn from_predefined(name: &str) -> Option<Self> {
         let clean = name.strip_prefix('/').unwrap_or(name);
         match clean {
-            "Identity-H" => Some(Self::identity_h()),
-            "Identity-V" => Some(Self::identity_v()),
-            _ => None,
+            "Identity-H" => return Some(Self::identity_h()),
+            "Identity-V" => return Some(Self::identity_v()),
+            _ => {}
         }
+
+        // Predefined Unicode CJK CMaps (ISO 32000-1 Table 118 & Adobe CMap registry).
+        let (stem, wmode) = if let Some(s) = clean.strip_suffix("-H") {
+            (s, 0u8)
+        } else if let Some(s) = clean.strip_suffix("-V") {
+            (s, 1u8)
+        } else {
+            return None;
+        };
+
+        let is_known_uni_prefix = stem.starts_with("UniJIS")
+            || stem.starts_with("UniGB")
+            || stem.starts_with("UniCNS")
+            || stem.starts_with("UniKS");
+        if !is_known_uni_prefix {
+            return None;
+        }
+
+        if stem.ends_with("-UTF16") {
+            Some(Self::unicode_utf16(clean, wmode))
+        } else if stem.ends_with("-UCS2") || stem.ends_with("-UCS2-HW") {
+            Some(Self::unicode_ucs2(clean, wmode))
+        } else if stem.ends_with("-UTF8") {
+            Some(Self::unicode_utf8(clean, wmode))
+        } else if stem.ends_with("-UTF32") {
+            Some(Self::unicode_utf32(clean, wmode))
+        } else {
+            None
+        }
+    }
+
+    /// Convenience byte-slice wrapper for [`Self::from_predefined`].
+    pub fn from_predefined_bytes(name: &[u8]) -> Option<Self> {
+        std::str::from_utf8(name).ok().and_then(Self::from_predefined)
     }
 
     /// Attaches a fallback base CMap (for `usecmap` resolution).
@@ -249,8 +415,17 @@ impl CMap {
 
     /// Looks up a CID for a `(code, byte_len)` character code.
     pub fn lookup_cid(&self, code: u32, byte_len: u8) -> Option<u32> {
-        if self.is_identity {
-            return Some(code);
+        match self.builtin {
+            BuiltinMapping::Identity | BuiltinMapping::Ucs2 | BuiltinMapping::Utf32 => {
+                return Some(code);
+            }
+            BuiltinMapping::Utf16 => {
+                return Some(decode_utf16_code(code, byte_len).unwrap_or(code));
+            }
+            BuiltinMapping::Utf8 => {
+                return decode_utf8_code(code, byte_len).or(Some(code));
+            }
+            BuiltinMapping::None => {}
         }
         if let Some(&cid) = self.cid_chars.get(&(byte_len, code)) {
             return Some(cid);
@@ -290,6 +465,22 @@ impl CMap {
         }
         if let Some(s) = self.lookup_bf_range(code, byte_len) {
             return Some(s);
+        }
+        match self.builtin {
+            BuiltinMapping::Ucs2 | BuiltinMapping::Utf32 => {
+                return char::from_u32(code).map(|c| c.to_string());
+            }
+            BuiltinMapping::Utf16 => {
+                return decode_utf16_code(code, byte_len)
+                    .and_then(char::from_u32)
+                    .map(|c| c.to_string());
+            }
+            BuiltinMapping::Utf8 => {
+                return decode_utf8_code(code, byte_len)
+                    .and_then(char::from_u32)
+                    .map(|c| c.to_string());
+            }
+            BuiltinMapping::None | BuiltinMapping::Identity => {}
         }
         if let Some(ref base) = self.base_cmap {
             return base.lookup_unicode(code, byte_len);
@@ -345,7 +536,10 @@ impl CMap {
             return Some((bytes_to_u32(&bytes[..min_len]), min_len as u8));
         }
 
-        if self.is_identity {
+        if matches!(
+            self.builtin,
+            BuiltinMapping::Identity | BuiltinMapping::Ucs2 | BuiltinMapping::Utf16
+        ) {
             if bytes.len() >= 2 {
                 return Some((u32::from(u16::from_be_bytes([bytes[0], bytes[1]])), 2));
             }
@@ -655,6 +849,37 @@ fn bytes_to_u32(bytes: &[u8]) -> u32 {
         v = (v << 8) | u32::from(b);
     }
     v
+}
+
+/// Decodes a 2-byte BMP or 4-byte surrogate-pair UTF-16BE code into a Unicode scalar value.
+fn decode_utf16_code(code: u32, byte_len: u8) -> Option<u32> {
+    if byte_len == 4 {
+        let hi = (code >> 16) & 0xFFFF;
+        let lo = code & 0xFFFF;
+        if (0xD800..=0xDBFF).contains(&hi) && (0xDC00..=0xDFFF).contains(&lo) {
+            return Some(0x10000 + ((hi - 0xD800) << 10) + (lo - 0xDC00));
+        }
+        return None;
+    }
+    if (0xD800..=0xDFFF).contains(&code) {
+        None
+    } else {
+        Some(code)
+    }
+}
+
+/// Decodes a big-endian packed 1..=4 byte UTF-8 code into a Unicode scalar value.
+fn decode_utf8_code(code: u32, byte_len: u8) -> Option<u32> {
+    let bytes = code.to_be_bytes();
+    let len = usize::from(byte_len);
+    if len == 0 || len > 4 {
+        return None;
+    }
+    let slice = &bytes[4 - len..];
+    std::str::from_utf8(slice)
+        .ok()
+        .and_then(|s| s.chars().next())
+        .map(|c| c as u32)
 }
 
 /// Decodes a big-endian UTF-16 byte slice into a Rust `String`.
@@ -1009,5 +1234,50 @@ endcmap
         assert_eq!(cmap.lookup_unicode(0x0000_0000, 4).as_deref(), Some(" "));
         assert_eq!(cmap.lookup_unicode(0x0000_0021, 4).as_deref(), Some("A"));
         assert_eq!(cmap.lookup_cid(0xABCD_1234, 4), Some(0xABCD_1234));
+    }
+
+    #[test]
+    fn predefined_unicode_cjk_cmaps_utf16_ucs2_and_utf8() {
+        for base in [
+            "UniJIS-UTF16",
+            "UniGB-UTF16",
+            "UniCNS-UTF16",
+            "UniKS-UTF16",
+            "UniJIS-UCS2",
+            "UniGB-UCS2",
+            "UniCNS-UCS2",
+            "UniKS-UCS2",
+        ] {
+            let h = CMap::from_predefined(&format!("{base}-H")).unwrap();
+            let v = CMap::from_predefined(&format!("{base}-V")).unwrap();
+            assert_eq!(h.wmode, 0);
+            assert!(!h.is_vertical());
+            assert_eq!(v.wmode, 1);
+            assert!(v.is_vertical());
+            // BMP CJK char '中' (U+4E2D) + ASCII 'A' (U+0041)
+            let bytes = [0x4E, 0x2D, 0x00, 0x41];
+            assert_eq!(h.decode_cids(&bytes), vec![0x4E2D, 0x0041]);
+            assert_eq!(h.decode_unicode(&bytes), "中A");
+        }
+
+        // UTF-16 surrogate pair (U+20000 = D840 DC00)
+        let utf16 = CMap::from_predefined("/UniJIS-UTF16-H").unwrap();
+        let surr = [0xD8, 0x40, 0xDC, 0x00, 0x30, 0x42]; // U+20000 + 'あ' (U+3042)
+        assert_eq!(utf16.decode_cids(&surr), vec![0x20000, 0x3042]);
+        assert_eq!(utf16.decode_unicode(&surr), "\u{20000}あ");
+
+        // UTF-8 predefined CJK CMaps (1-, 2-, 3-, and 4-byte UTF-8)
+        for base in ["UniJIS-UTF8", "UniGB-UTF8", "UniCNS-UTF8", "UniKS-UTF8"] {
+            let h = CMap::from_predefined_bytes(format!("{base}-H").as_bytes()).unwrap();
+            let v = CMap::from_predefined(&format!("{base}-V")).unwrap();
+            assert_eq!(h.wmode, 0);
+            assert_eq!(v.wmode, 1);
+            let sample = "Aé中😀";
+            assert_eq!(h.decode_unicode(sample.as_bytes()), sample);
+            assert_eq!(
+                h.decode_cids(sample.as_bytes()),
+                vec!['A' as u32, 'é' as u32, '中' as u32, '😀' as u32]
+            );
+        }
     }
 }

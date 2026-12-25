@@ -48,13 +48,56 @@ impl Type1Font {
             return Err(NovaError::Font("empty Type 1 font stream".into()));
         }
 
-        let (ascii_header, eexec_bytes, is_raw_binary_eexec) = if data[0] == 0x80 {
-            unpack_pfb(data)?
-        } else {
-            split_pfa_or_pdf(data)?
-        };
+        if data[0] == 0x80 {
+            if let Ok((ascii_header, eexec_bytes, is_raw_binary_eexec)) = unpack_pfb(data)
+                && let Ok(font) = Self::parse_parts(&ascii_header, &eexec_bytes, is_raw_binary_eexec)
+            {
+                return Ok(font);
+            }
+            // Fallback for real-world PDFs with corrupt/missing PFB segment markers:
+            // if the stream still contains `%!PS`, `%!FontType`, `/CharStrings`, or `eexec`,
+            // attempt PFA / raw Type 1 parsing.
+            if let Some(font) = Self::parse_pfa_or_raw_fallback(data) {
+                return Ok(font);
+            }
+            return Err(NovaError::Font("invalid or truncated PFB Type 1 font".into()));
+        }
 
-        Self::parse_parts(&ascii_header, &eexec_bytes, is_raw_binary_eexec)
+        match split_pfa_or_pdf(data) {
+            Ok((ascii_header, eexec_bytes, is_raw_binary_eexec)) => {
+                Self::parse_parts(&ascii_header, &eexec_bytes, is_raw_binary_eexec)
+            }
+            Err(err) => {
+                if let Some(font) = Self::parse_unencrypted_fallback(data) {
+                    Ok(font)
+                } else {
+                    Err(err)
+                }
+            }
+        }
+    }
+
+    fn parse_pfa_or_raw_fallback(data: &[u8]) -> Option<Self> {
+        let start = find_subslice(data, b"%!PS")
+            .or_else(|| find_subslice(data, b"%!FontType"))
+            .unwrap_or(0);
+        let slice = &data[start..];
+        if let Ok((ascii_header, eexec_bytes, is_raw_binary_eexec)) = split_pfa_or_pdf(slice)
+            && let Ok(font) = Self::parse_parts(&ascii_header, &eexec_bytes, is_raw_binary_eexec)
+        {
+            return Some(font);
+        }
+        Self::parse_unencrypted_fallback(slice)
+    }
+
+    fn parse_unencrypted_fallback(data: &[u8]) -> Option<Self> {
+        let cs_pos = find_subslice(data, b"/CharStrings")?;
+        let header_info = parse_ascii_header(&data[..cs_pos]);
+        let (len_iv, subrs, charstrings) = parse_private_section(data).ok()?;
+        if charstrings.is_empty() {
+            return None;
+        }
+        Some(Self::from_parsed(header_info, len_iv, subrs, charstrings))
     }
 
     /// Parses a PDF `/FontFile` stream with explicit `/Length1`, `/Length2`, `/Length3` values.
@@ -119,6 +162,15 @@ impl Type1Font {
             ));
         }
 
+        Ok(Self::from_parsed(header_info, len_iv, subrs, charstrings))
+    }
+
+    fn from_parsed(
+        header_info: HeaderInfo,
+        len_iv: usize,
+        subrs: Vec<Option<Vec<u8>>>,
+        charstrings: HashMap<String, Vec<u8>>,
+    ) -> Self {
         // Build deterministic glyph ordering (`.notdef` at GID 0 if present).
         let mut names: Vec<String> = charstrings.keys().cloned().collect();
         names.sort();
@@ -133,7 +185,7 @@ impl Type1Font {
             }
         }
 
-        Ok(Self {
+        Self {
             font_name: header_info.font_name,
             font_matrix: header_info
                 .font_matrix
@@ -145,7 +197,7 @@ impl Type1Font {
             charstrings,
             glyph_order: names,
             name_to_gid,
-        })
+        }
     }
 
     /// Number of glyphs in `/CharStrings`.
@@ -243,9 +295,19 @@ fn unpack_pfb(data: &[u8]) -> NovaResult<(Vec<u8>, Vec<u8>, bool)> {
 
     while pos < data.len() {
         if data[pos] != 0x80 {
+            if !ascii.is_empty() && !binary.is_empty() {
+                break;
+            }
+            if !ascii.is_empty() && binary.is_empty() && find_keyword(&ascii, b"eexec").is_some() {
+                binary.extend_from_slice(&data[pos..]);
+                break;
+            }
             return Err(NovaError::Font("invalid PFB segment marker".into()));
         }
         if pos + 2 > data.len() {
+            if !ascii.is_empty() && !binary.is_empty() {
+                break;
+            }
             return Err(NovaError::Font("truncated PFB segment header".into()));
         }
         let seg_type = data[pos + 1];
@@ -253,20 +315,18 @@ fn unpack_pfb(data: &[u8]) -> NovaResult<(Vec<u8>, Vec<u8>, bool)> {
             break; // EOF segment
         }
         if pos + 6 > data.len() {
+            if !ascii.is_empty() && !binary.is_empty() {
+                break;
+            }
             return Err(NovaError::Font("truncated PFB segment length".into()));
         }
         let len = u32::from_le_bytes([data[pos + 2], data[pos + 3], data[pos + 4], data[pos + 5]])
             as usize;
         pos += 6;
-        let end = pos
-            .checked_add(len)
-            .ok_or_else(|| NovaError::Font("PFB segment length overflow".into()))?;
-        if end > data.len() {
-            return Err(NovaError::Font(format!(
-                "truncated PFB segment: need {len} bytes, have {}",
-                data.len() - pos
-            )));
-        }
+        // Clamp declared segment length to remaining bytes so truncated PFB segments
+        // recover safely without infinite loops or OOM.
+        let clamped_len = len.min(data.len() - pos);
+        let end = pos + clamped_len;
         match seg_type {
             1 => {
                 if binary.is_empty() {
@@ -275,6 +335,9 @@ fn unpack_pfb(data: &[u8]) -> NovaResult<(Vec<u8>, Vec<u8>, bool)> {
             }
             2 => binary.extend_from_slice(&data[pos..end]),
             _ => {
+                if !ascii.is_empty() && !binary.is_empty() {
+                    break;
+                }
                 return Err(NovaError::Font(format!("unknown PFB segment type {seg_type}")));
             }
         }
@@ -286,6 +349,13 @@ fn unpack_pfb(data: &[u8]) -> NovaResult<(Vec<u8>, Vec<u8>, bool)> {
         return split_pfa_or_pdf(&ascii);
     }
     Ok((ascii, binary, true))
+}
+
+fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    if needle.is_empty() || haystack.len() < needle.len() {
+        return None;
+    }
+    haystack.windows(needle.len()).position(|w| w == needle)
 }
 
 fn split_pfa_or_pdf(data: &[u8]) -> NovaResult<(Vec<u8>, Vec<u8>, bool)> {
@@ -863,7 +933,7 @@ impl<'a> Type1State<'a> {
                 }
                 247..=250 => {
                     if pos >= code.len() {
-                        return Err(NovaError::Font("truncated Type 1 positive operand".into()));
+                        break;
                     }
                     let b1 = code[pos];
                     pos += 1;
@@ -871,7 +941,7 @@ impl<'a> Type1State<'a> {
                 }
                 251..=254 => {
                     if pos >= code.len() {
-                        return Err(NovaError::Font("truncated Type 1 negative operand".into()));
+                        break;
                     }
                     let b1 = code[pos];
                     pos += 1;
@@ -880,8 +950,9 @@ impl<'a> Type1State<'a> {
                     ))?;
                 }
                 255 => {
+                    // Tolerate truncated 32-bit operand at EOF by finishing charstring cleanly.
                     if pos + 4 > code.len() {
-                        return Err(NovaError::Font("truncated Type 1 32-bit operand".into()));
+                        break;
                     }
                     let raw =
                         i32::from_be_bytes([code[pos], code[pos + 1], code[pos + 2], code[pos + 3]]);
@@ -958,17 +1029,15 @@ impl<'a> Type1State<'a> {
                             "Type 1 subr recursion depth exceeded".into(),
                         ));
                     }
-                    if subr_idx < 0 {
-                        return Err(NovaError::Font("negative Type 1 subr index".into()));
-                    }
-                    let subr = self
-                        .font
-                        .subrs
-                        .get(subr_idx as usize)
+                    // Real-world subsetted Type 1 fonts occasionally call an absent subr index;
+                    // treat a missing subr as a no-op (`return`) instead of aborting the text run.
+                    let Some(subr) = usize::try_from(subr_idx)
+                        .ok()
+                        .and_then(|i| self.font.subrs.get(i))
                         .and_then(Option::as_deref)
-                        .ok_or_else(|| {
-                            NovaError::Font(format!("Type 1 subr {subr_idx} not found"))
-                        })?;
+                    else {
+                        continue;
+                    };
                     self.subr_depth += 1;
                     let ended = self.exec_charstring(subr)?;
                     self.subr_depth -= 1;
@@ -985,7 +1054,7 @@ impl<'a> Type1State<'a> {
                 // escape (12 xx)
                 12 => {
                     if pos >= code.len() {
-                        return Err(NovaError::Font("truncated Type 1 escape operator".into()));
+                        break;
                     }
                     let b1 = code[pos];
                     pos += 1;
@@ -1476,5 +1545,59 @@ currentfile eexec\n";
             font.glyph_outline_by_name("A", &Budget::default()),
             Err(NovaError::Font(_))
         ));
+    }
+
+    #[test]
+    fn tolerates_truncated_pfb_corrupt_markers_missing_subr_and_truncated_32bit_operand() {
+        // Glyph "A": hsbw(0, 500), call missing subr 99 (no-op), rmoveto(0,0), hlineto(200),
+        // vlineto(300), truncated 32-bit operand `255 0x00 0x01` at EOF!
+        let mut cs_a = Vec::new();
+        cs_a.extend_from_slice(&t1_int(0));
+        cs_a.extend_from_slice(&t1_int(500));
+        cs_a.push(13); // hsbw
+        cs_a.extend_from_slice(&t1_int(99));
+        cs_a.push(10); // callsubr 99 (missing!)
+        cs_a.extend_from_slice(&t1_int(0));
+        cs_a.extend_from_slice(&t1_int(0));
+        cs_a.push(21); // rmoveto
+        cs_a.extend_from_slice(&t1_int(200));
+        cs_a.push(6); // hlineto
+        cs_a.extend_from_slice(&t1_int(300));
+        cs_a.push(7); // vlineto
+        cs_a.extend_from_slice(&[255, 0x00, 0x01]); // truncated 32-bit operand at EOF!
+
+        let header = b"%!PS-AdobeFont-1.0: TolerantT1\n/Encoding StandardEncoding def\ncurrentfile eexec\n";
+        let mut priv_plain = vec![0x01, 0x02, 0x03, 0x04];
+        priv_plain.extend_from_slice(b"/CharStrings 1 dict dup begin\n");
+        let enc = enc_cs(&cs_a);
+        priv_plain.extend_from_slice(format!("/A {} RD ", enc.len()).as_bytes());
+        priv_plain.extend_from_slice(&enc);
+        priv_plain.extend_from_slice(b" ND\nend\n");
+        let eexec_bin = encrypt_type1(&priv_plain, EEXEC_KEY);
+
+        // 1. PFB with declared binary segment length larger than remaining bytes (clamped cleanly)
+        let mut trunc_pfb = Vec::new();
+        trunc_pfb.extend_from_slice(&[0x80, 0x01]);
+        trunc_pfb.extend_from_slice(&(header.len() as u32).to_le_bytes());
+        trunc_pfb.extend_from_slice(header);
+        trunc_pfb.extend_from_slice(&[0x80, 0x02]);
+        trunc_pfb.extend_from_slice(&((eexec_bin.len() + 500) as u32).to_le_bytes());
+        trunc_pfb.extend_from_slice(&eexec_bin);
+
+        let font1 = Type1Font::parse(&trunc_pfb).unwrap();
+        let o1 = font1.glyph_outline_by_name("A", &Budget::default()).unwrap();
+        assert!((o1.advance_width - 500.0).abs() < 1e-6);
+        assert!(!o1.path.is_empty());
+
+        // 2. PFB with corrupt/missing second 0x80 marker (falls back cleanly to PFA/raw)
+        let mut bad_marker_pfb = Vec::new();
+        bad_marker_pfb.extend_from_slice(&[0x80, 0x01]);
+        bad_marker_pfb.extend_from_slice(&(header.len() as u32).to_le_bytes());
+        bad_marker_pfb.extend_from_slice(header);
+        bad_marker_pfb.extend_from_slice(&eexec_bin); // missing 0x80 0x02 header!
+
+        let font2 = Type1Font::parse(&bad_marker_pfb).unwrap();
+        let o2 = font2.glyph_outline_by_name("A", &Budget::default()).unwrap();
+        assert!(!o2.path.is_empty());
     }
 }

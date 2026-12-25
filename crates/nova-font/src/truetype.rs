@@ -130,6 +130,19 @@ pub struct Os2Metrics {
     pub win_descent: u16,
 }
 
+/// Naming metadata extracted from the OpenType `name` table.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct FontNames {
+    /// Font Family name (`nameID = 1` or preferred `nameID = 16`).
+    pub family: Option<String>,
+    /// Font Subfamily name (`nameID = 2` or preferred `nameID = 17`), e.g. `Regular`, `Bold`, `Oblique`.
+    pub subfamily: Option<String>,
+    /// Full human-readable font name (`nameID = 4`).
+    pub full_name: Option<String>,
+    /// PostScript name (`nameID = 6`), e.g. `Helvetica-Bold`.
+    pub postscript_name: Option<String>,
+}
+
 /// Parsed TrueType / OpenType SFNT font.
 #[derive(Debug, Clone)]
 pub struct TrueTypeFont {
@@ -142,6 +155,7 @@ pub struct TrueTypeFont {
     pub descender: i16,
     pub line_gap: i16,
     pub os2: Option<Os2Metrics>,
+    names: FontNames,
     advance_widths: Vec<u16>,
     loca_range: Option<TableRange>,
     glyf_range: Option<TableRange>,
@@ -162,6 +176,73 @@ impl TrueTypeFont {
     /// Parses a TrueType (`.ttf`), OpenType (`.otf`), or TrueType Collection (`.ttc`, font 0).
     pub fn parse(data: &[u8]) -> NovaResult<Self> {
         Self::parse_collection_index(data, 0)
+    }
+
+    /// Parses a specific face (`face_index`) from a TrueType Collection (`.ttc`) or standalone SFNT.
+    pub fn parse_ttc_face(data: &[u8], face_index: usize) -> NovaResult<Self> {
+        Self::parse_collection_index(data, face_index)
+    }
+
+    /// Returns the number of font faces in a `.ttc` collection (or `1` for a standalone SFNT, `0` if invalid).
+    pub fn ttc_face_count(data: &[u8]) -> usize {
+        if data.len() < 12 {
+            return 0;
+        }
+        if &data[0..4] == b"ttcf" {
+            let count = u32::from_be_bytes([data[8], data[9], data[10], data[11]]) as usize;
+            let max_possible = (data.len().saturating_sub(12)) / 4;
+            count.min(max_possible).min(1024)
+        } else {
+            let magic = &data[0..4];
+            let valid = magic == [0x00, 0x01, 0x00, 0x00]
+                || magic == b"true"
+                || magic == b"typ1"
+                || magic == b"OTTO";
+            usize::from(valid)
+        }
+    }
+
+    /// Lightweightly extracts the `name` table metadata of every face in a `.ttc` or standalone SFNT
+    /// without parsing `glyf`, `cmap`, `hmtx`, or `CFF `.
+    pub fn read_ttc_face_names(data: &[u8]) -> Vec<FontNames> {
+        let count = Self::ttc_face_count(data);
+        if count == 0 {
+            return Vec::new();
+        }
+        let mut out = Vec::with_capacity(count);
+        for face_idx in 0..count {
+            let sfnt_offset = if &data[0..4] == b"ttcf" {
+                let Some(off) = read_u32(data, 12 + face_idx * 4).ok() else {
+                    out.push(FontNames::default());
+                    continue;
+                };
+                off as usize
+            } else {
+                0
+            };
+            out.push(read_sfnt_name_table_at(data, sfnt_offset).unwrap_or_default());
+        }
+        out
+    }
+
+    /// Parses a face from a `.ttc` collection (or standalone SFNT) matching `target_name`
+    /// against PostScript name, full name, or family+subfamily name (falling back to face 0).
+    pub fn parse_ttc_by_name(data: &[u8], target_name: &str) -> NovaResult<Self> {
+        let faces = Self::read_ttc_face_names(data);
+        if faces.len() <= 1 {
+            return Self::parse_collection_index(data, 0);
+        }
+        let norm_target = normalize_font_key(target_name);
+        let mut best_idx = 0usize;
+        let mut best_score = 0u32;
+        for (idx, names) in faces.iter().enumerate() {
+            let score = score_face_name_match(names, &norm_target);
+            if score > best_score {
+                best_score = score;
+                best_idx = idx;
+            }
+        }
+        Self::parse_collection_index(data, best_idx)
     }
 
     /// Parses a font at `ttc_index` from a TrueType Collection or standalone SFNT buffer.
@@ -218,15 +299,13 @@ impl TrueTypeFont {
             let tag = [data[rec], data[rec + 1], data[rec + 2], data[rec + 3]];
             let offset = read_u32(data, rec + 8)? as usize;
             let length = read_u32(data, rec + 12)? as usize;
-            let end = offset
-                .checked_add(length)
-                .ok_or_else(|| NovaError::Font("SFNT table offset+length overflow".into()))?;
+            // Real-world PDFs occasionally include a single bogus/out-of-bounds optional table.
+            // Ignore invalid table entries here and validate required tables explicitly below.
+            let Some(end) = offset.checked_add(length) else {
+                continue;
+            };
             if end > data.len() {
-                return Err(NovaError::Font(format!(
-                    "SFNT table {:?} out of bounds ({offset}..{end} > {})",
-                    String::from_utf8_lossy(&tag),
-                    data.len()
-                )));
+                continue;
             }
             tables.insert(tag, TableRange { offset, length });
         }
@@ -242,17 +321,19 @@ impl TrueTypeFont {
         if head.len() < 54 {
             return Err(NovaError::Font("truncated `head` table".into()));
         }
-        let units_per_em = read_u16(head, 18)?;
-        if units_per_em == 0 {
-            return Err(NovaError::Font("`head` unitsPerEm is zero".into()));
-        }
+        let raw_units_per_em = read_u16(head, 18)?;
+        let units_per_em = if raw_units_per_em == 0 {
+            1000
+        } else {
+            raw_units_per_em
+        };
         let bbox = [
             read_i16(head, 36)?,
             read_i16(head, 38)?,
             read_i16(head, 40)?,
             read_i16(head, 42)?,
         ];
-        let index_to_loc_format = read_i16(head, 50)?;
+        let mut index_to_loc_format = read_i16(head, 50)?;
 
         // 2. `maxp` (required, >= 6 bytes)
         let maxp = slice_of(b"maxp")
@@ -300,7 +381,7 @@ impl TrueTypeFont {
             advance_widths.resize(usize::from(num_glyphs), units_per_em / 2);
         }
 
-        // 4. Optional `OS/2`
+        // 4. Optional `OS/2` and `name`
         let os2 = if let Some(os2_bytes) = slice_of(b"OS/2")
             && os2_bytes.len() >= 78
         {
@@ -313,6 +394,9 @@ impl TrueTypeFont {
         } else {
             None
         };
+        let names = slice_of(b"name")
+            .map(parse_name_table)
+            .unwrap_or_default();
 
         // 5. `cmap`
         let (unicode_cmap, symbol_cmap, mac_roman_cmap) = if let Some(cmap_bytes) = slice_of(b"cmap")
@@ -349,6 +433,16 @@ impl TrueTypeFont {
             ));
         }
 
+        // Real-world PDFs occasionally have endian-corrupted `head.indexToLocFormat` (e.g. 256).
+        // Infer short (0) vs long (1) directly from `loca` byte length vs `(num_glyphs + 1) * 2/4`.
+        if index_to_loc_format != 0
+            && index_to_loc_format != 1
+            && let Some(loca_r) = loca_range
+        {
+            let long_need = (usize::from(num_glyphs) + 1) * 4;
+            index_to_loc_format = if loca_r.length >= long_need { 1 } else { 0 };
+        }
+
         Ok(Self {
             data: data.to_vec(),
             units_per_em,
@@ -359,6 +453,7 @@ impl TrueTypeFont {
             descender,
             line_gap,
             os2,
+            names,
             advance_widths,
             loca_range,
             glyf_range,
@@ -369,6 +464,31 @@ impl TrueTypeFont {
             post_names,
             name_to_gid,
         })
+    }
+
+    /// Returns parsed OpenType `name` table metadata.
+    pub fn names(&self) -> &FontNames {
+        &self.names
+    }
+
+    /// Returns the PostScript font name from `name` table (`nameID = 6`), if present.
+    pub fn postscript_name(&self) -> Option<&str> {
+        self.names.postscript_name.as_deref()
+    }
+
+    /// Returns the font family name from `name` table (`nameID = 1` / `16`), if present.
+    pub fn family_name(&self) -> Option<&str> {
+        self.names.family.as_deref()
+    }
+
+    /// Returns the font subfamily name from `name` table (`nameID = 2` / `17`), if present.
+    pub fn subfamily_name(&self) -> Option<&str> {
+        self.names.subfamily.as_deref()
+    }
+
+    /// Returns the full font name from `name` table (`nameID = 4`), if present.
+    pub fn full_name(&self) -> Option<&str> {
+        self.names.full_name.as_deref()
     }
 
     /// Returns `true` if outlines are stored in an embedded OpenType `CFF ` table.
@@ -498,7 +618,7 @@ impl TrueTypeFont {
                 let p0 = g * 2;
                 let p1 = p0 + 2;
                 if p1 + 2 > loca.len() {
-                    return Err(NovaError::Font("`loca` short offset out of bounds".into()));
+                    return Ok(&[]);
                 }
                 let s = usize::from(read_u16(loca, p0)?) * 2;
                 let e = usize::from(read_u16(loca, p1)?) * 2;
@@ -508,27 +628,40 @@ impl TrueTypeFont {
                 let p0 = g * 4;
                 let p1 = p0 + 4;
                 if p1 + 4 > loca.len() {
-                    return Err(NovaError::Font("`loca` long offset out of bounds".into()));
+                    return Ok(&[]);
                 }
                 let s = read_u32(loca, p0)? as usize;
                 let e = read_u32(loca, p1)? as usize;
                 (s, e)
             }
-            fmt => {
-                return Err(NovaError::Font(format!(
-                    "invalid `head` indexToLocFormat {fmt}"
-                )));
+            _ => {
+                let long_need = (usize::from(self.num_glyphs) + 1) * 4;
+                if loca.len() >= long_need {
+                    let p0 = g * 4;
+                    let p1 = p0 + 4;
+                    if p1 + 4 > loca.len() {
+                        return Ok(&[]);
+                    }
+                    let s = read_u32(loca, p0)? as usize;
+                    let e = read_u32(loca, p1)? as usize;
+                    (s, e)
+                } else {
+                    let p0 = g * 2;
+                    let p1 = p0 + 2;
+                    if p1 + 2 > loca.len() {
+                        return Ok(&[]);
+                    }
+                    let s = usize::from(read_u16(loca, p0)?) * 2;
+                    let e = usize::from(read_u16(loca, p1)?) * 2;
+                    (s, e)
+                }
             }
         };
 
-        if start == end {
+        // Tolerate reversed (`start > end`) or out-of-bounds `loca` ranges on a single glyph
+        // by treating that glyph as empty instead of aborting the whole text run.
+        if start >= end || end > glyf.len() {
             return Ok(&[]);
-        }
-        if start > end || end > glyf.len() {
-            return Err(NovaError::Font(format!(
-                "invalid `loca` range {start}..{end} for glyph {gid} (glyf len {})",
-                glyf.len()
-            )));
         }
         Ok(&glyf[start..end])
     }
@@ -958,7 +1091,7 @@ fn parse_cmap_table(
     }
     let num_tables = usize::from(read_u16(cmap, 2)?);
     if 4 + num_tables * 8 > cmap.len() {
-        return Err(NovaError::Font("truncated TrueType `cmap` header".into()));
+        return Ok((None, None, None));
     }
 
     let mut best_unicode: Option<(u8, CmapSubtable)> = None;
@@ -1211,6 +1344,197 @@ fn parse_post_table(post: &[u8], maxp_num_glyphs: u16) -> (Vec<String>, HashMap<
     }
 
     (names, map)
+}
+
+// ============================================================================
+// `name` Table Parser (OpenType Spec — Naming Table)
+// ============================================================================
+
+fn read_sfnt_name_table_at(data: &[u8], sfnt_offset: usize) -> Option<FontNames> {
+    if sfnt_offset + 12 > data.len() {
+        return None;
+    }
+    let sfnt_version = &data[sfnt_offset..sfnt_offset + 4];
+    let valid_magic = sfnt_version == [0x00, 0x01, 0x00, 0x00]
+        || sfnt_version == b"true"
+        || sfnt_version == b"typ1"
+        || sfnt_version == b"OTTO";
+    if !valid_magic {
+        return None;
+    }
+    let num_tables = usize::from(read_u16(data, sfnt_offset + 4).ok()?);
+    let dir_start = sfnt_offset + 12;
+    let dir_bytes = num_tables.checked_mul(16)?;
+    if dir_start.checked_add(dir_bytes)? > data.len() {
+        return None;
+    }
+    for i in 0..num_tables {
+        let rec = dir_start + i * 16;
+        if &data[rec..rec + 4] == b"name" {
+            let offset = read_u32(data, rec + 8).ok()? as usize;
+            let length = read_u32(data, rec + 12).ok()? as usize;
+            let end = offset.checked_add(length)?;
+            let slice = data.get(offset..end)?;
+            return Some(parse_name_table(slice));
+        }
+    }
+    None
+}
+
+fn parse_name_table(name: &[u8]) -> FontNames {
+    if name.len() < 6 {
+        return FontNames::default();
+    }
+    let count = usize::from(u16::from_be_bytes([name[2], name[3]]));
+    let storage_offset = usize::from(u16::from_be_bytes([name[4], name[5]]));
+    if storage_offset > name.len() {
+        return FontNames::default();
+    }
+
+    let mut best_family: Option<(u8, String)> = None;
+    let mut best_subfamily: Option<(u8, String)> = None;
+    let mut best_full: Option<(u8, String)> = None;
+    let mut best_ps: Option<(u8, String)> = None;
+
+    for i in 0..count {
+        let rec = 6 + i * 12;
+        if rec + 12 > name.len() {
+            break;
+        }
+        let platform_id = u16::from_be_bytes([name[rec], name[rec + 1]]);
+        let encoding_id = u16::from_be_bytes([name[rec + 2], name[rec + 3]]);
+        let language_id = u16::from_be_bytes([name[rec + 4], name[rec + 5]]);
+        let name_id = u16::from_be_bytes([name[rec + 6], name[rec + 7]]);
+        let length = usize::from(u16::from_be_bytes([name[rec + 8], name[rec + 9]]));
+        let str_off = usize::from(u16::from_be_bytes([name[rec + 10], name[rec + 11]]));
+
+        if !matches!(name_id, 1 | 2 | 4 | 6 | 16 | 17) || length == 0 {
+            continue;
+        }
+        let Some(start) = storage_offset.checked_add(str_off) else {
+            continue;
+        };
+        let Some(end) = start.checked_add(length) else {
+            continue;
+        };
+        let Some(raw) = name.get(start..end) else {
+            continue;
+        };
+
+        let (decoded, base_rank) = match (platform_id, encoding_id) {
+            (3, 1 | 10) => {
+                let rank = if language_id == 0x0409 { 4u8 } else { 2u8 };
+                (decode_name_utf16be(raw), rank)
+            }
+            (0, _) => (decode_name_utf16be(raw), 3u8),
+            (1, 0) => {
+                let rank = if language_id == 0 { 2u8 } else { 1u8 };
+                (decode_name_mac_roman(raw), rank)
+            }
+            _ => continue,
+        };
+
+        let Some(text) = decoded else {
+            continue;
+        };
+        let trimmed = text.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+
+        // Typographic family/subfamily (16/17) get a small bonus over legacy (1/2).
+        let rank = if name_id == 16 || name_id == 17 {
+            base_rank.saturating_add(1)
+        } else {
+            base_rank
+        };
+        let slot = match name_id {
+            1 | 16 => &mut best_family,
+            2 | 17 => &mut best_subfamily,
+            4 => &mut best_full,
+            6 => &mut best_ps,
+            _ => continue,
+        };
+        if slot.as_ref().is_none_or(|(r, _)| rank > *r) {
+            *slot = Some((rank, trimmed.to_string()));
+        }
+    }
+
+    FontNames {
+        family: best_family.map(|(_, s)| s),
+        subfamily: best_subfamily.map(|(_, s)| s),
+        full_name: best_full.map(|(_, s)| s),
+        postscript_name: best_ps.map(|(_, s)| s),
+    }
+}
+
+fn decode_name_utf16be(raw: &[u8]) -> Option<String> {
+    if raw.len() < 2 {
+        return None;
+    }
+    let mut units = Vec::with_capacity(raw.len() / 2);
+    for pair in raw.chunks_exact(2) {
+        units.push(u16::from_be_bytes([pair[0], pair[1]]));
+    }
+    let s: String = std::char::decode_utf16(units)
+        .filter_map(|r| r.ok())
+        .collect();
+    if s.is_empty() { None } else { Some(s) }
+}
+
+fn decode_name_mac_roman(raw: &[u8]) -> Option<String> {
+    let mut s = String::with_capacity(raw.len());
+    for &b in raw {
+        if (0x20..=0x7E).contains(&b) {
+            s.push(b as char);
+        } else if b >= 0x80 {
+            s.push(char::from(b));
+        }
+    }
+    if s.is_empty() { None } else { Some(s) }
+}
+
+fn normalize_font_key(s: &str) -> String {
+    s.chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .map(|c| c.to_ascii_lowercase())
+        .collect()
+}
+
+fn score_face_name_match(names: &FontNames, norm_target: &str) -> u32 {
+    if norm_target.is_empty() {
+        return 0;
+    }
+    if let Some(ref ps) = names.postscript_name
+        && normalize_font_key(ps) == norm_target
+    {
+        return 100;
+    }
+    if let Some(ref full) = names.full_name
+        && normalize_font_key(full) == norm_target
+    {
+        return 90;
+    }
+    if let (Some(fam), Some(sub)) = (&names.family, &names.subfamily) {
+        let combined = format!("{fam}{sub}");
+        if normalize_font_key(&combined) == norm_target {
+            return 85;
+        }
+        if normalize_font_key(fam) == norm_target
+            && matches!(
+                normalize_font_key(sub).as_str(),
+                "regular" | "roman" | "book" | "plain" | "normal" | "medium"
+            )
+        {
+            return 80;
+        }
+    }
+    if let Some(ref fam) = names.family
+        && normalize_font_key(fam) == norm_target
+    {
+        return 70;
+    }
+    0
 }
 
 #[inline]
@@ -1542,5 +1866,214 @@ mod tests {
 
         let cycle_err = font.glyph_outline(2, &Budget::default());
         assert!(matches!(cycle_err, Err(NovaError::Font(_))));
+    }
+
+    fn build_name_table(family: &str, subfamily: &str, ps_name: &str) -> Vec<u8> {
+        let entries: [(u16, &str); 4] = [
+            (1, family),
+            (2, subfamily),
+            (4, &format!("{family} {subfamily}")),
+            (6, ps_name),
+        ];
+        let mut storage = Vec::new();
+        let mut records = Vec::new();
+        for (name_id, text) in entries {
+            let off = storage.len() as u16;
+            for cu in text.encode_utf16() {
+                storage.extend_from_slice(&cu.to_be_bytes());
+            }
+            let len = (storage.len() - usize::from(off)) as u16;
+            records.extend_from_slice(&3u16.to_be_bytes()); // platform Windows
+            records.extend_from_slice(&1u16.to_be_bytes()); // encoding Unicode BMP
+            records.extend_from_slice(&0x0409u16.to_be_bytes()); // en-US
+            records.extend_from_slice(&name_id.to_be_bytes());
+            records.extend_from_slice(&len.to_be_bytes());
+            records.extend_from_slice(&off.to_be_bytes());
+        }
+        let mut table = Vec::new();
+        table.extend_from_slice(&0u16.to_be_bytes()); // format 0
+        table.extend_from_slice(&(entries.len() as u16).to_be_bytes());
+        let storage_offset = (6 + records.len()) as u16;
+        table.extend_from_slice(&storage_offset.to_be_bytes());
+        table.extend_from_slice(&records);
+        table.extend_from_slice(&storage);
+        table
+    }
+
+    #[test]
+    fn tolerates_zero_upem_bad_loca_format_bogus_optional_table_and_bad_glyph_loca() {
+        let g0 = Vec::new();
+        let g1 = make_simple_glyph(&[(0, 0, true), (500, 0, true), (250, 500, true)]);
+
+        // Build head with unitsPerEm=0 and endian-corrupted indexToLocFormat=256 (0x0100)
+        let mut head = vec![0u8; 54];
+        head[18..20].copy_from_slice(&0u16.to_be_bytes()); // unitsPerEm = 0 -> default 1000
+        head[50..52].copy_from_slice(&256i16.to_be_bytes()); // corrupt indexToLocFormat
+
+        let mut maxp = vec![0u8; 6];
+        maxp[0..4].copy_from_slice(&0x0000_5000u32.to_be_bytes());
+        maxp[4..6].copy_from_slice(&4u16.to_be_bytes()); // 4 glyphs
+
+        let mut glyf = Vec::new();
+        glyf.extend_from_slice(&g0);
+        let g1_start = glyf.len() as u32;
+        glyf.extend_from_slice(&g1);
+        let g1_end = glyf.len() as u32;
+
+        // Long loca (5 * 4 = 20 bytes):
+        // GID 0: empty (0..0)
+        // GID 1: valid (g1_start..g1_end)
+        // GID 2: reversed (g1_end..g1_start) -> empty outline
+        // GID 3: past glyf.len() (g1_start..99999) -> empty outline
+        let mut loca = Vec::new();
+        loca.extend_from_slice(&0u32.to_be_bytes());
+        loca.extend_from_slice(&g1_start.to_be_bytes());
+        loca.extend_from_slice(&g1_end.to_be_bytes());
+        loca.extend_from_slice(&g1_start.to_be_bytes());
+        loca.extend_from_slice(&99_999u32.to_be_bytes());
+
+        // Manually build SFNT with an extra bogus out-of-bounds optional table `DSIG`
+        let tables = [
+            (*b"head", head),
+            (*b"maxp", maxp),
+            (*b"loca", loca),
+            (*b"glyf", glyf),
+        ];
+        let num_tables = (tables.len() + 1) as u16;
+        let mut out = Vec::new();
+        out.extend_from_slice(&[0x00, 0x01, 0x00, 0x00]);
+        out.extend_from_slice(&num_tables.to_be_bytes());
+        out.extend_from_slice(&[0u8; 6]);
+
+        let mut offset = 12 + usize::from(num_tables) * 16;
+        for (tag, data) in &tables {
+            out.extend_from_slice(tag);
+            out.extend_from_slice(&0u32.to_be_bytes());
+            out.extend_from_slice(&(offset as u32).to_be_bytes());
+            out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+            offset += (data.len() + 3) & !3;
+        }
+        // Bogus optional table pointing way past EOF
+        out.extend_from_slice(b"DSIG");
+        out.extend_from_slice(&0u32.to_be_bytes());
+        out.extend_from_slice(&0x00FF_0000u32.to_be_bytes());
+        out.extend_from_slice(&128u32.to_be_bytes());
+
+        for (_, data) in &tables {
+            out.extend_from_slice(data);
+            while out.len() % 4 != 0 {
+                out.push(0);
+            }
+        }
+
+        let font = TrueTypeFont::parse(&out).unwrap();
+        assert_eq!(font.units_per_em, 1000);
+        assert_eq!(font.index_to_loc_format, 1);
+
+        let budget = Budget::default();
+        let o1 = font.glyph_outline(1, &budget).unwrap();
+        assert!(!o1.path.is_empty());
+
+        // Reversed and past-EOF loca entries produce clean empty outlines instead of Err.
+        let o2 = font.glyph_outline(2, &budget).unwrap();
+        assert!(o2.path.is_empty());
+        let o3 = font.glyph_outline(3, &budget).unwrap();
+        assert!(o3.path.is_empty());
+
+        // Also verify short-loca inference when indexToLocFormat is corrupt (e.g. -5).
+        let mut head_short = vec![0u8; 54];
+        head_short[18..20].copy_from_slice(&1000u16.to_be_bytes());
+        head_short[50..52].copy_from_slice(&(-5i16).to_be_bytes());
+        let mut maxp_short = vec![0u8; 6];
+        maxp_short[0..4].copy_from_slice(&0x0000_5000u32.to_be_bytes());
+        maxp_short[4..6].copy_from_slice(&2u16.to_be_bytes());
+        let mut loca_short = Vec::new();
+        loca_short.extend_from_slice(&0u16.to_be_bytes());
+        loca_short.extend_from_slice(&0u16.to_be_bytes());
+        loca_short.extend_from_slice(&((g1.len() / 2) as u16).to_be_bytes());
+        let short_sfnt = build_sfnt(&[
+            (*b"head", head_short),
+            (*b"maxp", maxp_short),
+            (*b"loca", loca_short),
+            (*b"glyf", g1),
+        ]);
+        let font_short = TrueTypeFont::parse(&short_sfnt).unwrap();
+        assert_eq!(font_short.index_to_loc_format, 0);
+        assert!(!font_short.glyph_outline(1, &budget).unwrap().path.is_empty());
+    }
+
+    #[test]
+    fn parses_ttc_name_tables_and_selects_face_by_name() {
+        let g1 = make_simple_glyph(&[(0, 0, true), (500, 0, true), (250, 500, true)]);
+        let make_face_tables = |family: &str, sub: &str, ps: &str| {
+            let mut head = vec![0u8; 54];
+            head[18..20].copy_from_slice(&1000u16.to_be_bytes());
+            head[50..52].copy_from_slice(&1i16.to_be_bytes());
+            let mut maxp = vec![0u8; 6];
+            maxp[0..4].copy_from_slice(&0x0000_5000u32.to_be_bytes());
+            maxp[4..6].copy_from_slice(&2u16.to_be_bytes());
+            let mut loca = Vec::new();
+            loca.extend_from_slice(&0u32.to_be_bytes());
+            loca.extend_from_slice(&0u32.to_be_bytes());
+            loca.extend_from_slice(&(g1.len() as u32).to_be_bytes());
+            let name = build_name_table(family, sub, ps);
+            vec![
+                (*b"head", head),
+                (*b"maxp", maxp),
+                (*b"loca", loca),
+                (*b"glyf", g1.clone()),
+                (*b"name", name),
+            ]
+        };
+
+        let f0_tables = make_face_tables("TestSans", "Regular", "TestSans-Regular");
+        let f1_tables = make_face_tables("TestSans", "Bold", "TestSans-Bold");
+
+        // Assemble a 2-face TTC:
+        // Header: 12 + 2*4 = 20 bytes
+        let f0_off = 20usize;
+        let f0_dir_len = 12 + f0_tables.len() * 16;
+        let f1_off = f0_off + f0_dir_len;
+        let f1_dir_len = 12 + f1_tables.len() * 16;
+        let mut data_cursor = f1_off + f1_dir_len;
+
+        let mut ttc = Vec::new();
+        ttc.extend_from_slice(b"ttcf");
+        ttc.extend_from_slice(&0x0001_0000u32.to_be_bytes());
+        ttc.extend_from_slice(&2u32.to_be_bytes());
+        ttc.extend_from_slice(&(f0_off as u32).to_be_bytes());
+        ttc.extend_from_slice(&(f1_off as u32).to_be_bytes());
+
+        let mut payloads = Vec::new();
+        for face_tables in [&f0_tables, &f1_tables] {
+            ttc.extend_from_slice(&[0x00, 0x01, 0x00, 0x00]);
+            ttc.extend_from_slice(&(face_tables.len() as u16).to_be_bytes());
+            ttc.extend_from_slice(&[0u8; 6]);
+            for (tag, bytes) in face_tables {
+                ttc.extend_from_slice(tag);
+                ttc.extend_from_slice(&0u32.to_be_bytes());
+                ttc.extend_from_slice(&(data_cursor as u32).to_be_bytes());
+                ttc.extend_from_slice(&(bytes.len() as u32).to_be_bytes());
+                let padded = (bytes.len() + 3) & !3;
+                data_cursor += padded;
+                payloads.push(bytes.as_slice());
+            }
+        }
+        for bytes in payloads {
+            ttc.extend_from_slice(bytes);
+            while ttc.len() % 4 != 0 {
+                ttc.push(0);
+            }
+        }
+
+        assert_eq!(TrueTypeFont::ttc_face_count(&ttc), 2);
+        let names = TrueTypeFont::read_ttc_face_names(&ttc);
+        assert_eq!(names.len(), 2);
+        assert_eq!(names[0].postscript_name.as_deref(), Some("TestSans-Regular"));
+        assert_eq!(names[1].postscript_name.as_deref(), Some("TestSans-Bold"));
+
+        let bold_face = TrueTypeFont::parse_ttc_by_name(&ttc, "TestSans-Bold").unwrap();
+        assert_eq!(bold_face.postscript_name(), Some("TestSans-Bold"));
+        assert_eq!(bold_face.subfamily_name(), Some("Bold"));
     }
 }

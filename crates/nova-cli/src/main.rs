@@ -10,7 +10,7 @@
 
 use nova_core::{Budget, NovaResult};
 use nova_parse::PdfDoc;
-use nova_render::{CodecStreamDecoder, RenderedPage, render_page_with_warnings};
+use nova_render::{CodecStreamDecoder, RenderSession, RenderedPage};
 use std::io::{self, Write};
 use std::path::Path;
 use std::process::ExitCode;
@@ -75,9 +75,14 @@ fn page_error_line(n: usize, message: &str) -> String {
 }
 
 /// Renders page `n`, counting from 1, and returns its line. The time covers the rendering only.
-fn render(doc: &PdfDoc, n: usize, side: u32, prefix: &str) -> NovaResult<String> {
+fn render(
+    session: &mut RenderSession<'_>,
+    n: usize,
+    side: u32,
+    prefix: &str,
+) -> NovaResult<String> {
     let start = Instant::now();
-    let (page, warnings) = render_page_with_warnings(doc, n - 1, side)?;
+    let (page, warnings) = session.render_page(n - 1, side)?;
     let seconds = start.elapsed().as_secs_f64();
     for warning in warnings {
         eprintln!("page {n}: {warning}");
@@ -117,21 +122,32 @@ fn main() -> ExitCode {
     let count = doc.page_count();
     emit(&open_line(start.elapsed().as_secs_f64(), count));
 
-    let mut status = ExitCode::SUCCESS;
-    for argument in pages {
-        let line = match argument.parse::<usize>() {
-            Ok(n) if (1..=count).contains(&n) => {
-                render(&doc, n, side, prefix).map_err(|e| page_error_line(n, &e.to_string()))
-            }
-            Ok(n) => Err(page_error_line(n, "page out of range")),
-            Err(_) => Err(page_error_line(0, "invalid page number")),
-        };
-        emit(&line.unwrap_or_else(|error| {
-            status = ExitCode::FAILURE;
-            error
-        }));
+    // All the pages in the same session, which remembers what they share.
+    let complete = RenderSession::run(&doc, |session| {
+        let mut complete = true;
+        for argument in pages {
+            let line = match argument.parse::<usize>() {
+                Ok(n) if (1..=count).contains(&n) => {
+                    render(session, n, side, prefix).map_err(|e| page_error_line(n, &e.to_string()))
+                }
+                Ok(n) => Err(page_error_line(n, "page out of range")),
+                Err(_) => Err(page_error_line(0, "invalid page number")),
+            };
+            emit(&line.unwrap_or_else(|error| {
+                complete = false;
+                error
+            }));
+        }
+        complete
+    });
+    match complete {
+        Ok(true) => ExitCode::SUCCESS,
+        Ok(false) => ExitCode::FAILURE,
+        Err(e) => {
+            emit(&page_error_line(0, &e.to_string()));
+            ExitCode::FAILURE
+        }
     }
-    status
 }
 
 #[cfg(test)]

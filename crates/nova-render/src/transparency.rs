@@ -2,16 +2,18 @@
 //!
 //! A [`Layer`] holds the results accumulated by one group. Everything painted goes through
 //! [`Layer::paint`], which composites shape and opacity separately because knockout groups need
-//! them apart (§11.4.6).
+//! them apart (§11.4.6), or through [`Layer::batch`], where plain colours wait to be painted
+//! together.
 
+use crate::batch::{Batch, Target};
 use crate::raster::{Canvas, CoverageMask, IRect, threads_for};
-use crate::state::Clip;
+use crate::work::WorkMeter;
 use nova_color::{
     BlendMode, KnockoutState, composite_knockout_step, composite_src_over, lum,
     remove_group_backdrop,
 };
 use nova_core::pool::par_chunks_mut;
-use nova_core::{Budget, NovaError, NovaResult};
+use nova_core::{Budget, NovaError, NovaResult, Pixmap};
 use nova_ps::PdfFunction;
 
 const BAND_ROWS: usize = 16;
@@ -103,7 +105,9 @@ pub enum AlphaMeaning<'a> {
 pub struct Compositing<'a> {
     /// Shape of the painted object. `None` stands for the area of the source or the clip.
     pub coverage: Option<&'a CoverageMask>,
-    pub clip: &'a Clip,
+    /// Bounds of the clip, and its coverage there unless it is complete.
+    pub bounds: IRect,
+    pub clip: Option<&'a CoverageMask>,
     /// Constant alpha.
     pub alpha: f64,
     pub soft_mask: Option<&'a SoftMaskValues>,
@@ -121,8 +125,13 @@ pub struct GroupKind {
 
 /// Accumulated results of a transparency group over a rectangle of device space.
 pub struct Layer {
-    /// Accumulated colour and alpha. In non-isolated groups they include the backdrop.
+    /// Accumulated colour and alpha. In non-isolated groups they include the backdrop. Its pixels
+    /// do not exist until something is painted on them.
     canvas: Canvas,
+    /// Objects painted after what the other fields contain.
+    batch: Batch,
+    /// Times that `canvas` has changed.
+    changes: u64,
     /// Initial backdrop of a non-isolated group.
     backdrop: Option<Canvas>,
     /// Alpha accumulated by the elements of a non-isolated group, without its backdrop.
@@ -143,7 +152,9 @@ impl Layer {
     /// Isolated group that no knockout group encloses, such as the page itself (§11.4.7).
     pub fn isolated(rect: IRect, budget: &Budget) -> NovaResult<Self> {
         Ok(Self {
-            canvas: Canvas::transparent(rect, budget.max_memory_bytes)?,
+            canvas: Canvas::unpainted(rect, budget.max_memory_bytes)?,
+            batch: Batch::default(),
+            changes: 0,
             backdrop: None,
             group_alpha: Vec::new(),
             shape: None,
@@ -151,20 +162,63 @@ impl Layer {
         })
     }
 
-    /// Group nested in `self`, limited to `rect`.
+    /// Objects that can be painted later, in order. `None` if every object has to be painted at
+    /// once because its shape must be known.
+    pub(crate) fn batch(&mut self) -> Option<&mut Batch> {
+        (!self.needs_shape()).then_some(&mut self.batch)
+    }
+
+    /// Paints the objects that are waiting.
+    pub(crate) fn flush(&mut self, budget: &Budget, work: &WorkMeter) -> NovaResult<()> {
+        if self.batch.is_empty() {
+            return Ok(());
+        }
+        self.changes += 1;
+        self.canvas.create();
+        let target = Target::Canvas {
+            colors: &mut self.canvas.data,
+            group_alpha: &mut self.group_alpha,
+        };
+        self.batch.paint(self.canvas.rect, target, budget, work)
+    }
+
+    /// Number that changes when something is painted that did not wait in the batch, or when the
+    /// batch is painted.
+    pub(crate) fn changes(&self) -> u64 {
+        self.changes
+    }
+
+    /// Result of the page over white paper.
+    pub(crate) fn print(mut self, budget: &Budget, work: &WorkMeter) -> NovaResult<Pixmap> {
+        if !self.canvas.data.is_empty() {
+            self.flush(budget, work)?;
+            return self.finish().0.to_pixmap(budget.max_memory_bytes);
+        }
+        let rect = self.canvas.rect;
+        let mut pixmap = blank(rect, budget.max_memory_bytes)?;
+        let target = Target::Paper(&mut pixmap.rgb);
+        self.batch.paint(rect, target, budget, work)?;
+        Ok(pixmap)
+    }
+
+    /// Group nested in `self`, limited to `rect`. Nothing may be waiting in `self` unless the group
+    /// is isolated.
     pub fn nested(&self, rect: IRect, kind: GroupKind, budget: &Budget) -> NovaResult<Self> {
         let max = budget.max_memory_bytes;
         let rect = rect.intersect(self.canvas.rect);
         let mut layer = Self::isolated(rect, budget)?;
         layer.knockout = kind.knockout;
         if !kind.isolated && !rect.is_empty() {
+            debug_assert!(self.batch.is_empty());
             // Inside a knockout group every element, groups included, sees the initial backdrop.
             let below = match (self.knockout, &self.backdrop) {
                 (false, _) => Some(&self.canvas),
                 (true, backdrop) => backdrop.as_ref(),
             };
+            let below = below.filter(|below| !below.data.is_empty());
             // Over nothing, a non-isolated group is the same as an isolated one.
             if let Some(below) = below {
+                layer.canvas.create();
                 let rows = layer.canvas.data.chunks_exact_mut(rect.width() * 4);
                 for (y, row) in (rect.y0..rect.y1).zip(rows) {
                     row.copy_from_slice(below.row(y, rect.x0, rect.x1));
@@ -185,7 +239,7 @@ impl Layer {
 
     pub fn byte_size(&self) -> usize {
         let masks = self.group_alpha.len() + self.shape.as_ref().map_or(0, |s| s.alpha.len());
-        self.canvas.byte_size()
+        self.canvas.rect.area() * 4 * size_of::<f32>()
             + self.backdrop.as_ref().map_or(0, Canvas::byte_size)
             + masks * size_of::<f32>()
     }
@@ -200,9 +254,11 @@ impl Layer {
     }
 
     /// Result of the group: its colour with the backdrop removed (§11.4.3), its alpha and, if an
-    /// enclosing group needs it, its shape.
+    /// enclosing group needs it, its shape. Nothing may be waiting.
     pub fn finish(self) -> (Canvas, Option<CoverageMask>) {
+        debug_assert!(self.batch.is_empty());
         let mut canvas = self.canvas;
+        canvas.create();
         if let Some(backdrop) = &self.backdrop {
             let group_alpha = &self.group_alpha;
             let chunk = canvas.rect.width().max(1) * BAND_ROWS;
@@ -222,9 +278,11 @@ impl Layer {
         (canvas, self.shape)
     }
 
-    /// Composites `source` as the next element of the group.
+    /// Composites `source` as the next element of the group. Nothing may be waiting.
     pub fn paint(&mut self, source: Source<'_>, with: &Compositing<'_>) {
-        let mut area = self.canvas.rect.intersect(with.clip.bounds);
+        debug_assert!(self.batch.is_empty());
+        self.changes += 1;
+        let mut area = self.canvas.rect.intersect(with.bounds);
         if let Some(c) = with.coverage {
             area = area.intersect(c.rect);
         }
@@ -234,6 +292,7 @@ impl Layer {
         if area.is_empty() || (with.alpha <= 0.0 && !self.needs_shape()) {
             return;
         }
+        self.canvas.create();
         let rect = self.canvas.rect;
         let width = rect.width();
         let skip = (area.y0 - rect.y0) as usize * width;
@@ -273,6 +332,20 @@ impl Layer {
     }
 }
 
+/// Pixmap whose contents do not matter yet.
+fn blank(rect: IRect, max_bytes: usize) -> NovaResult<Pixmap> {
+    let bytes = rect.area().saturating_mul(3);
+    if bytes > max_bytes {
+        return Err(NovaError::LimitExceeded("page image too large".into()));
+    }
+    Ok(Pixmap {
+        width: rect.width() as u32,
+        height: rect.height() as u32,
+        // Zeroed memory is only touched when it is written, which the bands do in parallel.
+        rgb: vec![0; bytes],
+    })
+}
+
 fn split_optional(slice: &mut [f32], at: usize) -> (&mut [f32], &mut [f32]) {
     let at = at.min(slice.len());
     slice.split_at_mut(at)
@@ -309,7 +382,7 @@ fn paint_band(
             Some(c) => shape.copy_from_slice(c.row(y, area.x0, area.x1)),
             None => shape.fill(1.0),
         }
-        if let Some(mask) = &with.clip.mask {
+        if let Some(mask) = with.clip {
             multiply(&mut shape, mask.row(y, area.x0, area.x1));
         }
         opacity.fill(1.0);
@@ -475,12 +548,12 @@ mod tests {
     use super::*;
 
     const PX: IRect = IRect::new(0, 0, 1, 1);
-    static CLIP: Clip = Clip::rect(PX);
 
     fn with(alpha: f64, mode: BlendMode) -> Compositing<'static> {
         Compositing {
             coverage: None,
-            clip: &CLIP,
+            bounds: PX,
+            clip: None,
             alpha,
             soft_mask: None,
             alpha_is_shape: false,
