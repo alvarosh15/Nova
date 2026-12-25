@@ -8,6 +8,7 @@ fn whitespace(byte: u8) -> bool {
 pub fn decode_ascii_hex(input: &[u8], max_output: usize) -> NovaResult<Vec<u8>> {
     let mut out = Vec::new();
     let mut high = None;
+    let mut junk = false;
     for &byte in input {
         let digit = match byte {
             b'0'..=b'9' => byte - b'0',
@@ -15,7 +16,12 @@ pub fn decode_ascii_hex(input: &[u8], max_output: usize) -> NovaResult<Vec<u8>> 
             b'A'..=b'F' => byte - b'A' + 10,
             b'>' => break,
             b if whitespace(b) => continue,
-            _ => return Err(invalid("invalid ASCIIHex digit")),
+            // Ignore stray bytes in damaged streams without consuming
+            // a nibble. A nonempty stream of pure garbage is still invalid.
+            _ => {
+                junk = true;
+                continue;
+            }
         };
         if let Some(first) = high.take() {
             append(&mut out, &[first | digit], max_output)?;
@@ -25,6 +31,9 @@ pub fn decode_ascii_hex(input: &[u8], max_output: usize) -> NovaResult<Vec<u8>> 
     }
     if let Some(first) = high {
         append(&mut out, &[first], max_output)?;
+    }
+    if junk && out.is_empty() {
+        return Err(invalid("invalid ASCIIHex digit"));
     }
     Ok(out)
 }

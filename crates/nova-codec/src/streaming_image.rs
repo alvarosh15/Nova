@@ -198,7 +198,7 @@ fn accumulate<R: Read>(
         }
         std::mem::swap(&mut prev, &mut curr);
     }
-    // Force EOB and trailer validation and reject even a single excess byte.
+    // Drain the decoder to surface late errors and reject even one excess byte.
     decoder.read_chunk(&mut [0])?;
     Ok(())
 }

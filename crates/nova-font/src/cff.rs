@@ -225,7 +225,8 @@ impl CffFont {
             }
         } else {
             for (gid, &sid) in charset.iter().enumerate() {
-                if let (Ok(g16), Some(name)) = (u16::try_from(gid), sid_to_string(data, &strings, sid))
+                if let (Ok(g16), Some(name)) =
+                    (u16::try_from(gid), sid_to_string(data, &strings, sid))
                 {
                     name_to_gid.entry(name.into_owned()).or_insert(g16);
                 }
@@ -234,7 +235,13 @@ impl CffFont {
 
         // Parse Encoding (for non-CID fonts)
         let encoding = if !top.is_cid {
-            parse_encoding(data, top.encoding_offset, &name_to_gid, &strings)?
+            parse_encoding(
+                data,
+                top.encoding_offset,
+                num_glyphs,
+                &name_to_gid,
+                &strings,
+            )?
         } else {
             Box::new([0u16; 256])
         };
@@ -493,7 +500,9 @@ fn parse_top_dict(dict: &[u8]) -> NovaResult<TopDictParsed> {
             pos += 1;
             let op = if b0 == 12 {
                 if pos >= dict.len() {
-                    return Err(NovaError::Font("truncated two-byte CFF DICT operator".into()));
+                    return Err(NovaError::Font(
+                        "truncated two-byte CFF DICT operator".into(),
+                    ));
                 }
                 let b1 = dict[pos];
                 pos += 1;
@@ -635,7 +644,8 @@ fn read_dict_number(data: &[u8], pos: &mut usize) -> NovaResult<f64> {
             if *pos + 4 > data.len() {
                 return Err(NovaError::Font("truncated CFF 32-bit DICT integer".into()));
             }
-            let v = i32::from_be_bytes([data[*pos], data[*pos + 1], data[*pos + 2], data[*pos + 3]]);
+            let v =
+                i32::from_be_bytes([data[*pos], data[*pos + 1], data[*pos + 2], data[*pos + 3]]);
             *pos += 4;
             Ok(f64::from(v))
         }
@@ -643,7 +653,9 @@ fn read_dict_number(data: &[u8], pos: &mut usize) -> NovaResult<f64> {
         32..=246 => Ok(f64::from(i32::from(b0) - 139)),
         247..=250 => {
             if *pos >= data.len() {
-                return Err(NovaError::Font("truncated CFF positive DICT integer".into()));
+                return Err(NovaError::Font(
+                    "truncated CFF positive DICT integer".into(),
+                ));
             }
             let b1 = data[*pos];
             *pos += 1;
@@ -651,7 +663,9 @@ fn read_dict_number(data: &[u8], pos: &mut usize) -> NovaResult<f64> {
         }
         251..=254 => {
             if *pos >= data.len() {
-                return Err(NovaError::Font("truncated CFF negative DICT integer".into()));
+                return Err(NovaError::Font(
+                    "truncated CFF negative DICT integer".into(),
+                ));
             }
             let b1 = data[*pos];
             *pos += 1;
@@ -672,24 +686,54 @@ fn read_cff_real(data: &[u8], pos: &mut usize) -> NovaResult<f64> {
         }
         let byte = data[*pos];
         *pos += 1;
-        for nib in [byte >> 4, byte & 0x0F] {
-            nibble_count += 1;
+        // Per Adobe TN #5176 §4 Table 5, an even-nibble real always terminates with `0xFF`
+        // (high nibble `0xF` padded with low nibble `0xF`), and an odd-nibble real terminates
+        // with low nibble `0xF`. Real-world PDFs produced in comma-decimal locales can emit
+        // `0xFC` (`(hi << 4) | (',' - '0')`) inside a real operand; treat `0xFC` as `.` and
+        // ignore unexpected high-nibble `0xF` when `lo != 0xF` so the DICT stream stays synced.
+        if byte == 0xFF {
+            return Ok(s.parse::<f64>().unwrap_or(0.0));
+        }
+        let hi = byte >> 4;
+        let lo = byte & 0x0F;
+        if hi == 0xF {
+            nibble_count += 2;
             if nibble_count > MAX_REAL_NIBBLES {
                 return Err(NovaError::Font("CFF real operand too long".into()));
             }
-            match nib {
-                0..=9 => s.push((b'0' + nib) as char),
-                0xA => s.push('.'),
-                0xB => s.push('E'),
-                0xC => s.push_str("E-"),
-                0xD => {}
-                0xE => s.push('-'),
-                0xF => {
-                    return Ok(s.parse::<f64>().unwrap_or(0.0));
-                }
-                _ => unreachable!(),
+            if byte == 0xFC {
+                s.push('.');
+            } else {
+                push_cff_real_nibble(&mut s, lo);
             }
+            continue;
         }
+        nibble_count += 1;
+        if nibble_count > MAX_REAL_NIBBLES {
+            return Err(NovaError::Font("CFF real operand too long".into()));
+        }
+        push_cff_real_nibble(&mut s, hi);
+        if lo == 0xF {
+            return Ok(s.parse::<f64>().unwrap_or(0.0));
+        }
+        nibble_count += 1;
+        if nibble_count > MAX_REAL_NIBBLES {
+            return Err(NovaError::Font("CFF real operand too long".into()));
+        }
+        push_cff_real_nibble(&mut s, lo);
+    }
+}
+
+#[inline]
+fn push_cff_real_nibble(s: &mut String, nib: u8) {
+    match nib {
+        0..=9 => s.push((b'0' + nib) as char),
+        0xA => s.push('.'),
+        0xB => s.push('E'),
+        0xC => s.push_str("E-"),
+        0xD => {}
+        0xE => s.push('-'),
+        _ => {}
     }
 }
 
@@ -795,6 +839,7 @@ fn parse_charset(
 fn parse_encoding(
     data: &[u8],
     offset: usize,
+    num_glyphs: usize,
     name_to_gid: &HashMap<String, u16>,
     strings: &CffIndex,
 ) -> NovaResult<Box<[u16; 256]>> {
@@ -838,8 +883,11 @@ fn parse_encoding(
             if pos >= data.len() {
                 return Err(NovaError::Font("truncated CFF Format 0 encoding".into()));
             }
-            let n_codes = usize::from(data[pos]);
+            // Some subsetters mistakenly write `nCodes = numGlyphs` instead of `numGlyphs - 1`,
+            // placing CharStrings immediately after the `numGlyphs - 1` actual code bytes.
+            let raw_n_codes = usize::from(data[pos]);
             pos += 1;
+            let n_codes = raw_n_codes.min(num_glyphs.saturating_sub(1));
             if pos + n_codes > data.len() {
                 return Err(NovaError::Font(
                     "truncated CFF Format 0 encoding codes".into(),
@@ -869,7 +917,7 @@ fn parse_encoding(
                 pos += 2;
                 for j in 0..=n_left {
                     let code = first + j;
-                    if code < 256 {
+                    if code < 256 && usize::from(gid) < num_glyphs {
                         enc[code] = gid;
                     }
                     gid = gid.saturating_add(1);
@@ -1119,8 +1167,12 @@ impl<'a> Type2State<'a> {
                     if pos + 4 > code.len() {
                         return Err(NovaError::Font("truncated Type 2 fixed operand".into()));
                     }
-                    let raw =
-                        i32::from_be_bytes([code[pos], code[pos + 1], code[pos + 2], code[pos + 3]]);
+                    let raw = i32::from_be_bytes([
+                        code[pos],
+                        code[pos + 1],
+                        code[pos + 2],
+                        code[pos + 3],
+                    ]);
                     pos += 4;
                     self.push(f64::from(raw) / 65536.0)?;
                 }
@@ -1708,58 +1760,397 @@ const EXPERT_SUBSET_CHARSET: &[u16] = &[
 ];
 
 const CFF_STANDARD_STRINGS: [&str; 391] = [
-    ".notdef", "space", "exclam", "quotedbl", "numbersign", "dollar", "percent", "ampersand",
-    "quoteright", "parenleft", "parenright", "asterisk", "plus", "comma", "hyphen", "period",
-    "slash", "zero", "one", "two", "three", "four", "five", "six", "seven", "eight", "nine",
-    "colon", "semicolon", "less", "equal", "greater", "question", "at", "A", "B", "C", "D", "E",
-    "F", "G", "H", "I", "J", "K", "L", "M", "N", "O", "P", "Q", "R", "S", "T", "U", "V", "W", "X",
-    "Y", "Z", "bracketleft", "backslash", "bracketright", "asciicircum", "underscore",
-    "quoteleft", "a", "b", "c", "d", "e", "f", "g", "h", "i", "j", "k", "l", "m", "n", "o", "p",
-    "q", "r", "s", "t", "u", "v", "w", "x", "y", "z", "braceleft", "bar", "braceright",
-    "asciitilde", "exclamdown", "cent", "sterling", "fraction", "yen", "florin", "section",
-    "currency", "quotesingle", "quotedblleft", "guillemotleft", "guilsinglleft", "guilsinglright",
-    "fi", "fl", "endash", "dagger", "daggerdbl", "periodcentered", "paragraph", "bullet",
-    "quotesinglbase", "quotedblbase", "quotedblright", "guillemotright", "ellipsis",
-    "perthousand", "questiondown", "grave", "acute", "circumflex", "tilde", "macron", "breve",
-    "dotaccent", "dieresis", "ring", "cedilla", "hungarumlaut", "ogonek", "caron", "emdash", "AE",
-    "ordfeminine", "Lslash", "Oslash", "OE", "ordmasculine", "ae", "dotlessi", "lslash", "oslash",
-    "oe", "germandbls", "onesuperior", "logicalnot", "mu", "trademark", "Eth", "onehalf",
-    "plusminus", "Thorn", "onequarter", "divide", "brokenbar", "degree", "thorn", "threequarters",
-    "twosuperior", "registered", "minus", "eth", "multiply", "threesuperior", "copyright",
-    "Aacute", "Acircumflex", "Adieresis", "Agrave", "Aring", "Atilde", "Ccedilla", "Eacute",
-    "Ecircumflex", "Edieresis", "Egrave", "Iacute", "Icircumflex", "Idieresis", "Igrave", "Ntilde",
-    "Oacute", "Ocircumflex", "Odieresis", "Ograve", "Otilde", "Scaron", "Uacute", "Ucircumflex",
-    "Udieresis", "Ugrave", "Yacute", "Ydieresis", "Zcaron", "aacute", "acircumflex", "adieresis",
-    "agrave", "aring", "atilde", "ccedilla", "eacute", "ecircumflex", "edieresis", "egrave",
-    "iacute", "icircumflex", "idieresis", "igrave", "ntilde", "oacute", "ocircumflex", "odieresis",
-    "ograve", "otilde", "scaron", "uacute", "ucircumflex", "udieresis", "ugrave", "yacute",
-    "ydieresis", "zcaron", "exclamsmall", "Hungarumlautsmall", "dollaroldstyle", "dollarsuperior",
-    "ampersandsmall", "Acutesmall", "parenleftsuperior", "parenrightsuperior", "twodotenleader",
-    "onedotenleader", "zerooldstyle", "oneoldstyle", "twooldstyle", "threeoldstyle",
-    "fouroldstyle", "fiveoldstyle", "sixoldstyle", "sevenoldstyle", "eightoldstyle",
-    "nineoldstyle", "commasuperior", "threequartersemdash", "periodsuperior", "questionsmall",
-    "asuperior", "bsuperior", "centsuperior", "dsuperior", "esuperior", "isuperior", "lsuperior",
-    "msuperior", "nsuperior", "osuperior", "rsuperior", "ssuperior", "tsuperior", "ff", "ffi",
-    "ffl", "parenleftinferior", "parenrightinferior", "Circumflexsmall", "hyphensuperior",
-    "Gravesmall", "Asmall", "Bsmall", "Csmall", "Dsmall", "Esmall", "Fsmall", "Gsmall", "Hsmall",
-    "Ismall", "Jsmall", "Ksmall", "Lsmall", "Msmall", "Nsmall", "Osmall", "Psmall", "Qsmall",
-    "Rsmall", "Ssmall", "Tsmall", "Usmall", "Vsmall", "Wsmall", "Xsmall", "Ysmall", "Zsmall",
-    "colonmonetary", "onefitted", "rupiah", "Tildesmall", "exclamdownsmall", "centoldstyle",
-    "Lslashsmall", "Scaronsmall", "Zcaronsmall", "Dieresissmall", "Brevesmall", "Caronsmall",
-    "Dotaccentsmall", "Macronsmall", "figuredash", "hypheninferior", "Ogoneksmall", "Ringsmall",
-    "Cedillasmall", "questiondownsmall", "oneeighth", "threeeighths", "fiveeighths",
-    "seveneighths", "onethird", "twothirds", "zerosuperior", "foursuperior", "fivesuperior",
-    "sixsuperior", "sevensuperior", "eightsuperior", "ninesuperior", "zeroinferior", "oneinferior",
-    "twoinferior", "threeinferior", "fourinferior", "fiveinferior", "sixinferior", "seveninferior",
-    "eightinferior", "nineinferior", "centinferior", "dollarinferior", "periodinferior",
-    "commainferior", "Agravesmall", "Aacutesmall", "Acircumflexsmall", "Atildesmall",
-    "Adieresissmall", "Aringsmall", "AEsmall", "Ccedillasmall", "Egravesmall", "Eacutesmall",
-    "Ecircumflexsmall", "Edieresissmall", "Igravesmall", "Iacutesmall", "Icircumflexsmall",
-    "Idieresissmall", "Ethsmall", "Ntildesmall", "Ogravesmall", "Oacutesmall", "Ocircumflexsmall",
-    "Otildesmall", "Odieresissmall", "OEsmall", "Oslashsmall", "Ugravesmall", "Uacutesmall",
-    "Ucircumflexsmall", "Udieresissmall", "Yacutesmall", "Thornsmall", "Ydieresissmall",
-    "001.000", "001.001", "001.002", "001.003", "Black", "Bold", "Book", "Light", "Medium",
-    "Regular", "Roman", "Semibold",
+    ".notdef",
+    "space",
+    "exclam",
+    "quotedbl",
+    "numbersign",
+    "dollar",
+    "percent",
+    "ampersand",
+    "quoteright",
+    "parenleft",
+    "parenright",
+    "asterisk",
+    "plus",
+    "comma",
+    "hyphen",
+    "period",
+    "slash",
+    "zero",
+    "one",
+    "two",
+    "three",
+    "four",
+    "five",
+    "six",
+    "seven",
+    "eight",
+    "nine",
+    "colon",
+    "semicolon",
+    "less",
+    "equal",
+    "greater",
+    "question",
+    "at",
+    "A",
+    "B",
+    "C",
+    "D",
+    "E",
+    "F",
+    "G",
+    "H",
+    "I",
+    "J",
+    "K",
+    "L",
+    "M",
+    "N",
+    "O",
+    "P",
+    "Q",
+    "R",
+    "S",
+    "T",
+    "U",
+    "V",
+    "W",
+    "X",
+    "Y",
+    "Z",
+    "bracketleft",
+    "backslash",
+    "bracketright",
+    "asciicircum",
+    "underscore",
+    "quoteleft",
+    "a",
+    "b",
+    "c",
+    "d",
+    "e",
+    "f",
+    "g",
+    "h",
+    "i",
+    "j",
+    "k",
+    "l",
+    "m",
+    "n",
+    "o",
+    "p",
+    "q",
+    "r",
+    "s",
+    "t",
+    "u",
+    "v",
+    "w",
+    "x",
+    "y",
+    "z",
+    "braceleft",
+    "bar",
+    "braceright",
+    "asciitilde",
+    "exclamdown",
+    "cent",
+    "sterling",
+    "fraction",
+    "yen",
+    "florin",
+    "section",
+    "currency",
+    "quotesingle",
+    "quotedblleft",
+    "guillemotleft",
+    "guilsinglleft",
+    "guilsinglright",
+    "fi",
+    "fl",
+    "endash",
+    "dagger",
+    "daggerdbl",
+    "periodcentered",
+    "paragraph",
+    "bullet",
+    "quotesinglbase",
+    "quotedblbase",
+    "quotedblright",
+    "guillemotright",
+    "ellipsis",
+    "perthousand",
+    "questiondown",
+    "grave",
+    "acute",
+    "circumflex",
+    "tilde",
+    "macron",
+    "breve",
+    "dotaccent",
+    "dieresis",
+    "ring",
+    "cedilla",
+    "hungarumlaut",
+    "ogonek",
+    "caron",
+    "emdash",
+    "AE",
+    "ordfeminine",
+    "Lslash",
+    "Oslash",
+    "OE",
+    "ordmasculine",
+    "ae",
+    "dotlessi",
+    "lslash",
+    "oslash",
+    "oe",
+    "germandbls",
+    "onesuperior",
+    "logicalnot",
+    "mu",
+    "trademark",
+    "Eth",
+    "onehalf",
+    "plusminus",
+    "Thorn",
+    "onequarter",
+    "divide",
+    "brokenbar",
+    "degree",
+    "thorn",
+    "threequarters",
+    "twosuperior",
+    "registered",
+    "minus",
+    "eth",
+    "multiply",
+    "threesuperior",
+    "copyright",
+    "Aacute",
+    "Acircumflex",
+    "Adieresis",
+    "Agrave",
+    "Aring",
+    "Atilde",
+    "Ccedilla",
+    "Eacute",
+    "Ecircumflex",
+    "Edieresis",
+    "Egrave",
+    "Iacute",
+    "Icircumflex",
+    "Idieresis",
+    "Igrave",
+    "Ntilde",
+    "Oacute",
+    "Ocircumflex",
+    "Odieresis",
+    "Ograve",
+    "Otilde",
+    "Scaron",
+    "Uacute",
+    "Ucircumflex",
+    "Udieresis",
+    "Ugrave",
+    "Yacute",
+    "Ydieresis",
+    "Zcaron",
+    "aacute",
+    "acircumflex",
+    "adieresis",
+    "agrave",
+    "aring",
+    "atilde",
+    "ccedilla",
+    "eacute",
+    "ecircumflex",
+    "edieresis",
+    "egrave",
+    "iacute",
+    "icircumflex",
+    "idieresis",
+    "igrave",
+    "ntilde",
+    "oacute",
+    "ocircumflex",
+    "odieresis",
+    "ograve",
+    "otilde",
+    "scaron",
+    "uacute",
+    "ucircumflex",
+    "udieresis",
+    "ugrave",
+    "yacute",
+    "ydieresis",
+    "zcaron",
+    "exclamsmall",
+    "Hungarumlautsmall",
+    "dollaroldstyle",
+    "dollarsuperior",
+    "ampersandsmall",
+    "Acutesmall",
+    "parenleftsuperior",
+    "parenrightsuperior",
+    "twodotenleader",
+    "onedotenleader",
+    "zerooldstyle",
+    "oneoldstyle",
+    "twooldstyle",
+    "threeoldstyle",
+    "fouroldstyle",
+    "fiveoldstyle",
+    "sixoldstyle",
+    "sevenoldstyle",
+    "eightoldstyle",
+    "nineoldstyle",
+    "commasuperior",
+    "threequartersemdash",
+    "periodsuperior",
+    "questionsmall",
+    "asuperior",
+    "bsuperior",
+    "centsuperior",
+    "dsuperior",
+    "esuperior",
+    "isuperior",
+    "lsuperior",
+    "msuperior",
+    "nsuperior",
+    "osuperior",
+    "rsuperior",
+    "ssuperior",
+    "tsuperior",
+    "ff",
+    "ffi",
+    "ffl",
+    "parenleftinferior",
+    "parenrightinferior",
+    "Circumflexsmall",
+    "hyphensuperior",
+    "Gravesmall",
+    "Asmall",
+    "Bsmall",
+    "Csmall",
+    "Dsmall",
+    "Esmall",
+    "Fsmall",
+    "Gsmall",
+    "Hsmall",
+    "Ismall",
+    "Jsmall",
+    "Ksmall",
+    "Lsmall",
+    "Msmall",
+    "Nsmall",
+    "Osmall",
+    "Psmall",
+    "Qsmall",
+    "Rsmall",
+    "Ssmall",
+    "Tsmall",
+    "Usmall",
+    "Vsmall",
+    "Wsmall",
+    "Xsmall",
+    "Ysmall",
+    "Zsmall",
+    "colonmonetary",
+    "onefitted",
+    "rupiah",
+    "Tildesmall",
+    "exclamdownsmall",
+    "centoldstyle",
+    "Lslashsmall",
+    "Scaronsmall",
+    "Zcaronsmall",
+    "Dieresissmall",
+    "Brevesmall",
+    "Caronsmall",
+    "Dotaccentsmall",
+    "Macronsmall",
+    "figuredash",
+    "hypheninferior",
+    "Ogoneksmall",
+    "Ringsmall",
+    "Cedillasmall",
+    "questiondownsmall",
+    "oneeighth",
+    "threeeighths",
+    "fiveeighths",
+    "seveneighths",
+    "onethird",
+    "twothirds",
+    "zerosuperior",
+    "foursuperior",
+    "fivesuperior",
+    "sixsuperior",
+    "sevensuperior",
+    "eightsuperior",
+    "ninesuperior",
+    "zeroinferior",
+    "oneinferior",
+    "twoinferior",
+    "threeinferior",
+    "fourinferior",
+    "fiveinferior",
+    "sixinferior",
+    "seveninferior",
+    "eightinferior",
+    "nineinferior",
+    "centinferior",
+    "dollarinferior",
+    "periodinferior",
+    "commainferior",
+    "Agravesmall",
+    "Aacutesmall",
+    "Acircumflexsmall",
+    "Atildesmall",
+    "Adieresissmall",
+    "Aringsmall",
+    "AEsmall",
+    "Ccedillasmall",
+    "Egravesmall",
+    "Eacutesmall",
+    "Ecircumflexsmall",
+    "Edieresissmall",
+    "Igravesmall",
+    "Iacutesmall",
+    "Icircumflexsmall",
+    "Idieresissmall",
+    "Ethsmall",
+    "Ntildesmall",
+    "Ogravesmall",
+    "Oacutesmall",
+    "Ocircumflexsmall",
+    "Otildesmall",
+    "Odieresissmall",
+    "OEsmall",
+    "Oslashsmall",
+    "Ugravesmall",
+    "Uacutesmall",
+    "Ucircumflexsmall",
+    "Udieresissmall",
+    "Yacutesmall",
+    "Thornsmall",
+    "Ydieresissmall",
+    "001.000",
+    "001.001",
+    "001.002",
+    "001.003",
+    "Black",
+    "Bold",
+    "Book",
+    "Light",
+    "Medium",
+    "Regular",
+    "Roman",
+    "Semibold",
 ];
 
 #[cfg(test)]
@@ -1811,7 +2202,11 @@ mod tests {
         }
     }
 
-    fn build_synthetic_cff(charstrings: &[&[u8]], gsubrs: &[&[u8]], charset_sids: &[u16]) -> Vec<u8> {
+    fn build_synthetic_cff(
+        charstrings: &[&[u8]],
+        gsubrs: &[&[u8]],
+        charset_sids: &[u16],
+    ) -> Vec<u8> {
         let header = [1u8, 0, 4, 1];
         let name_idx = encode_index(&[b"TestCFF"]);
         let str_idx = encode_index(&[]);
@@ -1850,7 +2245,8 @@ mod tests {
 
         let dummy_td = make_top_dict(0, 0, 0, 0);
         let dummy_td_idx = encode_index(&[&dummy_td]);
-        let cs_off = header.len() + name_idx.len() + dummy_td_idx.len() + str_idx.len() + gsubr_idx.len();
+        let cs_off =
+            header.len() + name_idx.len() + dummy_td_idx.len() + str_idx.len() + gsubr_idx.len();
         let charset_off = cs_off + cs_idx.len();
         let priv_off = charset_off + charset_bytes.len();
         let real_td = make_top_dict(
@@ -2023,7 +2419,8 @@ mod tests {
 
         let dummy_td_idx = encode_index(&[&make_top(0, 0, 0, 0)]);
         let dummy_fd_idx = encode_index(&[&make_fd(0, 0)]);
-        let cs_off = header.len() + name_idx.len() + dummy_td_idx.len() + str_idx.len() + gsubr_idx.len();
+        let cs_off =
+            header.len() + name_idx.len() + dummy_td_idx.len() + str_idx.len() + gsubr_idx.len();
         let charset_off = cs_off + cs_idx.len();
         let fd_arr_off = charset_off + charset_bytes.len();
         let fd_sel_off = fd_arr_off + dummy_fd_idx.len();
@@ -2136,7 +2533,10 @@ mod tests {
         assert!((b4.y1 - 140.0).abs() < 1e-6); // accent 0..30 shifted by ady=110 -> 140
 
         // Cycle must return clean error, never stack overflow.
-        assert!(matches!(font.glyph_outline(5, &budget), Err(NovaError::Font(_))));
+        assert!(matches!(
+            font.glyph_outline(5, &budget),
+            Err(NovaError::Font(_))
+        ));
     }
 
     #[test]
@@ -2199,7 +2599,8 @@ mod tests {
 
         let dummy_td_idx = encode_index(&[&make_top(0, 0)]);
         let dummy_fd_idx = encode_index(&[&make_fd(0, 0)]);
-        let cs_off = header.len() + name_idx.len() + dummy_td_idx.len() + str_idx.len() + gsubr_idx.len();
+        let cs_off =
+            header.len() + name_idx.len() + dummy_td_idx.len() + str_idx.len() + gsubr_idx.len();
         let fd_arr_off = cs_off + cs_idx.len();
         let priv0_off = fd_arr_off + dummy_fd_idx.len();
 
@@ -2239,5 +2640,40 @@ mod tests {
         let fmt2 = [0u8, 2, 1, 244, 0, 2];
         let cs2 = parse_charset(&fmt2, 1, 4, true).unwrap();
         assert_eq!(cs2, vec![0, 500, 501, 502]);
+    }
+
+    #[test]
+    fn cff_private_dict_recovers_comma_locale_real_bytes() {
+        // Real-world Private DICT with European comma-decimal bug (`0xFC` inside real operands),
+        // followed by `defaultWidthX = 251` and `nominalWidthX = 223`.
+        let priv_bytes: &[u8] = &[
+            0x1e, 0xe4, 0xc0, 0x34, 0x99, 0x98, 0xff, // -4,0349998
+            0x1e, 0xfc, 0x03, 0x49, 0x99, 0x8f, // 4,0349998 with 0xFC
+            0x1e, 0x42, 0xfc, 0x39, 0x49, 0x9f, // 42x,39499 with 0xFC
+            0x1e, 0xfc, 0x88, 0x20, 0x19, 0xff, // x,882019 with 0xFC
+            0x06, // BlueValues
+            0x1e, 0xc0, 0x45, 0x45, 0x45, 0x47, 0xff, 0x0c, 0x09, // BlueScale
+            0xf7, 0x8f, 0x14, // defaultWidthX = 251
+            0xf7, 0x73, 0x15, // nominalWidthX = 223
+        ];
+        let priv_dict = parse_private_dict(priv_bytes, 0, priv_bytes.len()).unwrap();
+        assert!((priv_dict.default_width_x - 251.0).abs() < 1e-6);
+        assert!((priv_dict.nominal_width_x - 223.0).abs() < 1e-6);
+
+        // Also check `0xFC` recovery in a FontMatrix-style `0,001` real -> `.001` = 0.001
+        let mut p = 0usize;
+        let v = read_cff_real(&[0xfc, 0x00, 0x1f], &mut p).unwrap();
+        assert_eq!(p, 3);
+        assert!((v - 0.001).abs() < 1e-9);
+    }
+
+    #[test]
+    fn cff_encoding_format0_clamps_ncodes_to_num_glyphs() {
+        // Format 0 encoding at offset 2 (0/1 are predefined Standard/Expert) claiming nCodes = 2
+        // for a 2-glyph font (only 1 non-.notdef glyph), followed by 0x99 belonging to next table.
+        let buf = [0x00u8, 0x00, 0x00, 0x02, 0x41, 0x99];
+        let enc = parse_encoding(&buf, 2, 2, &HashMap::new(), &CffIndex::default()).unwrap();
+        assert_eq!(enc[0x41], 1);
+        assert_eq!(enc[0x99], 0);
     }
 }

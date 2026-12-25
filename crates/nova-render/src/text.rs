@@ -13,7 +13,7 @@ use nova_font::{
     fallback_advance_width, fallback_glyph_outline, glyph_name_to_char, resolve_system_font,
 };
 use nova_parse::{ObjRef, PdfDict, PdfObj};
-use std::cell::{OnceCell, RefCell};
+use std::cell::{OnceCell, Ref, RefCell};
 use std::collections::{BTreeMap, HashMap};
 use std::rc::Rc;
 use std::sync::Arc;
@@ -72,27 +72,32 @@ impl Font {
     pub(crate) fn known_glyphs(&self) -> usize {
         match self {
             Self::Type3(_) => 0,
-            Self::Outline(f) => f.outlines.borrow().len(),
+            Self::Outline(f) => f.outlines.borrow().count,
         }
     }
 
     /// Glyphs shown by a string.
-    pub(crate) fn decode(&self, bytes: &[u8]) -> Vec<Glyph> {
-        let simple = |width: &dyn Fn(u8) -> f64| {
-            let glyph = |&b: &u8| Glyph {
-                id: u32::from(b),
-                code: (u32::from(b), 1),
-                advance: width(b),
-                origin: Point::new(0.0, 0.0),
-                is_space: b == b' ',
-            };
-            bytes.iter().map(glyph).collect()
+    pub(crate) fn decode(&self, bytes: &[u8], out: &mut Vec<Glyph>) {
+        let glyph = |b: u8, advance: f64| Glyph {
+            id: u32::from(b),
+            code: (u32::from(b), 1),
+            advance,
+            origin: Point::new(0.0, 0.0),
+            is_space: b == b' ',
         };
         match self {
-            Self::Type3(f) => simple(&|b| f.widths[usize::from(b)]),
+            Self::Type3(f) => {
+                out.extend(bytes.iter().map(|b| glyph(*b, f.widths[usize::from(*b)])));
+            }
             Self::Outline(f) => match &f.codes {
-                Codes::Simple(chars) => simple(&|b| chars[usize::from(b)].width),
-                Codes::Composite(c) => c.decode(bytes),
+                Codes::Simple(chars) => {
+                    out.extend(
+                        bytes
+                            .iter()
+                            .map(|b| glyph(*b, chars[usize::from(*b)].width)),
+                    );
+                }
+                Codes::Composite(c) => c.decode(bytes, out),
             },
         }
     }
@@ -281,9 +286,42 @@ pub(crate) struct OutlineFont {
     /// True when the PDF dictionary explicitly provided `/Widths` (used to fit substituted widths).
     has_pdf_widths: bool,
     codes: Codes,
-    outlines: RefCell<HashMap<u32, Option<Rc<Outline>>>>,
+    outlines: RefCell<KnownOutlines>,
     /// Why the embedded font program is not used.
     pub(crate) note: Option<String>,
+}
+
+/// Outlines built so far. The ones without area are `None`.
+#[derive(Default)]
+pub(crate) struct KnownOutlines {
+    /// The first ones, by their number: many fonts have no more.
+    first: Vec<Option<Option<Rc<Outline>>>>,
+    others: HashMap<u32, Option<Rc<Outline>>>,
+    count: usize,
+}
+
+impl KnownOutlines {
+    const FIRST: usize = 256;
+
+    pub(crate) fn get(&self, glyph: Glyph) -> Option<&Option<Rc<Outline>>> {
+        match self.first.get(glyph.id as usize) {
+            Some(known) => known.as_ref(),
+            None => self.others.get(&glyph.id),
+        }
+    }
+
+    fn insert(&mut self, glyph: Glyph, outline: Option<Rc<Outline>>) {
+        self.count += 1;
+        let id = glyph.id as usize;
+        if id >= Self::FIRST {
+            self.others.insert(glyph.id, outline);
+            return;
+        }
+        if self.first.is_empty() {
+            self.first.resize(Self::FIRST, None);
+        }
+        self.first[id] = Some(outline);
+    }
 }
 
 enum Codes {
@@ -361,9 +399,7 @@ impl OutlineFont {
 
         let glyph_id = |code: u8| -> Option<u16> {
             let program = program.as_deref()?;
-            if !substituted
-                && let EmbeddedFont::TrueType(f) = program
-            {
+            if !substituted && let EmbeddedFont::TrueType(f) = program {
                 let direct = truetype_glyph(f, code, &encoding, symbolic && !nonsymbolic);
                 if direct.is_some() {
                     return direct;
@@ -485,20 +521,25 @@ impl OutlineFont {
         })
     }
 
-    fn is_vertical(&self) -> bool {
+    pub(crate) fn is_vertical(&self) -> bool {
         matches!(&self.codes, Codes::Composite(c) if c.cmap.is_vertical())
     }
 
     /// `None` for glyphs without marks.
+    /// Outlines that have been asked for before.
+    pub(crate) fn known_outlines(&self) -> Ref<'_, KnownOutlines> {
+        self.outlines.borrow()
+    }
+
     pub(crate) fn outline(&self, glyph: Glyph, budget: &Budget) -> NovaResult<Option<Rc<Outline>>> {
-        if let Some(known) = self.outlines.borrow().get(&glyph.id) {
+        if let Some(known) = self.outlines.borrow().get(glyph) {
             return Ok(known.clone());
         }
         let built = self.build_outline(glyph, budget);
         if !built.as_ref().is_err_and(is_fatal) {
             // A damaged glyph is reported once and left empty from then on.
             let known = built.as_ref().ok().cloned().flatten();
-            self.outlines.borrow_mut().insert(glyph.id, known);
+            self.outlines.borrow_mut().insert(glyph, known);
         }
         built
     }
@@ -515,7 +556,9 @@ impl OutlineFont {
                     if self.substituted {
                         // Substituted composite CJK/Unicode fonts map via Unicode first.
                         u.and_then(|ch| p.glyph_id_for_unicode(ch))
-                            .or_else(|| char::from_u32(glyph.id).and_then(|ch| p.glyph_id_for_unicode(ch)))
+                            .or_else(|| {
+                                char::from_u32(glyph.id).and_then(|ch| p.glyph_id_for_unicode(ch))
+                            })
                             .or_else(|| c.glyph_id(p, glyph.id))
                     } else {
                         c.glyph_id(p, glyph.id)
@@ -668,8 +711,7 @@ fn read_cmap(loader: &ResourceLoader<'_>, obj: &PdfObj, depth: usize) -> NovaRes
 }
 
 impl CompositeCodes {
-    fn decode(&self, mut bytes: &[u8]) -> Vec<Glyph> {
-        let mut glyphs = Vec::with_capacity(bytes.len() / 2);
+    fn decode(&self, mut bytes: &[u8], glyphs: &mut Vec<Glyph>) {
         while let Some((code, length)) = self.cmap.next_code(bytes) {
             bytes = bytes.get(usize::from(length.max(1))..).unwrap_or_default();
             let cid = self.cmap.lookup_cid(code, length).unwrap_or(0);
@@ -692,7 +734,6 @@ impl CompositeCodes {
                 is_space: (code, length) == (32, 1),
             });
         }
-        glyphs
     }
 
     fn width(&self, cid: u32) -> f64 {

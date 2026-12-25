@@ -208,12 +208,57 @@ impl PageTree {
         let PdfObj::Dict(dict) = doc.resolve(pages)? else {
             return Err(parse_error("page tree root is not a dictionary"));
         };
-        if !dict.contains_key(b"Kids") {
+        let root = if dict.contains_key(b"Kids") {
+            match pages {
+                PdfObj::Ref(r) => NodeId::Ref(*r),
+                _ => NodeId::Direct(dict),
+            }
+        } else if doc
+            .dict_get(&dict, b"Type")
+            .ok()
+            .and_then(|t| t.as_name().map(<[u8]>::to_vec))
+            .as_deref()
+            == Some(b"Page")
+        {
+            // Some damaged PDFs point `/Catalog /Pages` directly at a `/Type /Page` leaf.
+            // Prefer walking `/Parent` up to a real `/Pages` root if one exists; otherwise
+            // wrap the single page in a synthetic direct root.
+            let max_up = doc.budget().max_recursion_depth.min(64);
+            let mut visited = HashSet::new();
+            if let PdfObj::Ref(r) = pages {
+                visited.insert(*r);
+            }
+            let mut best: Option<NodeId> = None;
+            let mut cur = dict;
+            for _ in 0..max_up {
+                let Some(parent) = cur.get(b"Parent") else {
+                    break;
+                };
+                if let PdfObj::Ref(pr) = parent
+                    && !visited.insert(*pr)
+                {
+                    break;
+                }
+                let Ok(PdfObj::Dict(pdict)) = doc.resolve(parent) else {
+                    break;
+                };
+                if pdict.contains_key(b"Kids") {
+                    best = Some(match parent {
+                        PdfObj::Ref(pr) => NodeId::Ref(*pr),
+                        _ => NodeId::Direct(pdict.clone()),
+                    });
+                }
+                cur = pdict;
+            }
+            best.unwrap_or_else(|| {
+                let mut synthetic = PdfDict::new();
+                synthetic.insert(b"Type", PdfObj::Name(b"Pages".to_vec()));
+                synthetic.insert(b"Kids", PdfObj::Array(vec![pages.clone()]));
+                synthetic.insert(b"Count", PdfObj::Int(1));
+                NodeId::Direct(synthetic)
+            })
+        } else {
             return Err(parse_error("page tree root without /Kids"));
-        }
-        let root = match pages {
-            PdfObj::Ref(r) => NodeId::Ref(*r),
-            _ => NodeId::Direct(dict),
         };
         Ok(Self {
             root: Some(root),
@@ -221,11 +266,13 @@ impl PageTree {
         })
     }
 
-    fn put_back(&mut self, id: &NodeId, node: Node) {
-        let NodeId::Ref(r) = id else { return };
+    fn put_back(&mut self, id: &NodeId, node: Node) -> Option<Node> {
+        let NodeId::Ref(r) = id else {
+            return Some(node);
+        };
         let kids = node.kids.len();
         if kids < WIDE_NODE {
-            return;
+            return Some(node);
         }
         if self.wide_kids.saturating_add(kids) > MAX_WIDE_KIDS {
             self.wide.clear();
@@ -233,6 +280,7 @@ impl PageTree {
         }
         self.wide_kids += kids;
         self.wide.insert(*r, node);
+        None
     }
 }
 
@@ -345,53 +393,60 @@ impl PdfDoc {
         // Brent's cycle detection. It is enough because the page range can only shrink: coming
         // back to a node with the same /Count means that nothing was skipped in between.
         let (mut mark, mut since_mark, mut power) = (cursor.id.key(), 0usize, 1usize);
+        let mut prefetched: Option<(ObjRef, Node)> = None;
+        let mut kids_scratch: Vec<Kid> = Vec::new();
         loop {
             nodes += 1;
             if nodes > max_steps {
                 return Err(too_many_steps().into());
             }
             tree.checkpoints.record(&mut cursor);
-            let mut node = self.take_node(tree, &cursor.id)?;
+            let mut node = match prefetched.take() {
+                Some((r, node)) if matches!(cursor.id, NodeId::Ref(cur) if cur == r) => node,
+                _ => self.take_node(tree, &cursor.id)?,
+            };
             let picked = self.pick_kid(
                 tree,
                 &cursor,
                 &mut node,
                 target - cursor.start,
                 &mut examined,
+                &mut kids_scratch,
             );
-            let next = picked.map(|(i, is_leaf)| {
-                let first = i.checked_sub(1).map_or(0, |before| node.ends[before]);
-                let inherited = self.inherit(&cursor.inherited, node.own.as_deref());
-                (
-                    node.kids[i].clone(),
-                    is_leaf,
-                    first,
-                    node.ends[i],
-                    inherited,
-                )
+            let next = picked.map(|(i, is_leaf, first, end, next_node)| {
+                if let Some(own) = node.own.as_deref() {
+                    cursor.inherited = self.inherit(&cursor.inherited, Some(own));
+                }
+                (node.kids[i].clone(), is_leaf, first, end, next_node)
             });
-            tree.put_back(&cursor.id, node);
-            let (kid, is_leaf, first, end, inherited) = next?;
+            if let Some(mut discarded) = tree.put_back(&cursor.id, node)
+                && kids_scratch.capacity() < discarded.kids.capacity()
+            {
+                discarded.kids.clear();
+                kids_scratch = discarded.kids;
+            }
+            let (kid, is_leaf, first, end, next_node) = next?;
             if is_leaf {
-                return Ok((kid, inherited));
+                return Ok((kid, cursor.inherited));
             }
             if end > cursor.count {
                 return Err(Walk::Inconsistent(
                     "children have more pages than their parent",
                 ));
             }
-            cursor = Cursor {
-                id: match kid {
-                    Kid::Ref(r) => NodeId::Ref(r),
-                    Kid::Direct(dict) => NodeId::Direct(dict),
-                    Kid::Broken => return Err(Walk::Inconsistent("broken intermediate node")),
-                },
-                start: cursor.start + first,
-                count: end - first,
-                depth: cursor.depth + 1,
-                inherited,
-                checkpoint: cursor.checkpoint,
+            cursor.id = match kid {
+                Kid::Ref(r) => {
+                    if let Some(n) = next_node {
+                        prefetched = Some((r, n));
+                    }
+                    NodeId::Ref(r)
+                }
+                Kid::Direct(dict) => NodeId::Direct(dict),
+                Kid::Broken => return Err(Walk::Inconsistent("broken intermediate node")),
             };
+            cursor.start += first;
+            cursor.count = end - first;
+            cursor.depth += 1;
             if let NodeId::Ref(r) = cursor.id {
                 since_mark += 1;
                 if r == mark {
@@ -405,7 +460,8 @@ impl PdfDoc {
     }
 
     /// Child of `node` containing its page `relative`, and whether it is a leaf. Extends
-    /// `node.ends` as needed.
+    /// `node.ends` for wide nodes, and opportunistically returns the chosen child's parsed `Node`
+    /// to avoid reading the same intermediate node twice.
     fn pick_kid(
         &self,
         tree: &PageTree,
@@ -413,31 +469,81 @@ impl PdfDoc {
         node: &mut Node,
         relative: u32,
         examined: &mut usize,
-    ) -> Result<(usize, bool), Walk> {
+        kids_scratch: &mut Vec<Kid>,
+    ) -> Result<(usize, bool, u32, u32, Option<Node>), Walk> {
         let missing = Walk::Inconsistent("intermediate node without a valid /Count");
         let known = node.ends.partition_point(|end| *end <= relative);
         if known < node.ends.len() {
             let summary = self.kid_summary(tree, cursor, known, &node.kids[known]);
-            return Ok((known, matches!(summary, Summary::Leaf)));
+            let first = known.checked_sub(1).map_or(0, |before| node.ends[before]);
+            return Ok((
+                known,
+                matches!(summary, Summary::Leaf),
+                first,
+                node.ends[known],
+                None,
+            ));
         }
+        let keep_ends = node.kids.len() >= WIDE_NODE;
+        let mut prev_end = node.ends.last().copied().unwrap_or(0);
         for i in known..node.kids.len() {
             *examined += 1;
             // Intermediate nodes that get visited are accounted for by the caller.
             if *examined > self.budget().max_page_tree_steps.saturating_mul(2) {
                 return Err(too_many_steps().into());
             }
-            let (count, is_leaf) = match self.kid_summary(tree, cursor, i, &node.kids[i]) {
+            let remaining = relative.saturating_sub(prev_end);
+            let (summary, prefetched) = if tree.exact.is_none()
+                && let Kid::Ref(r) = node.kids[i]
+                && !tree.wide.contains_key(&r)
+            {
+                self.summarize_or_prefetch(r, remaining, kids_scratch)
+            } else {
+                (self.kid_summary(tree, cursor, i, &node.kids[i]), None)
+            };
+            let (count, is_leaf) = match summary {
                 Summary::Leaf => (1, true),
                 Summary::Node(Some(count)) => (count, false),
                 Summary::Node(None) => return Err(missing),
             };
-            let end = node.ends.last().copied().unwrap_or(0).saturating_add(count);
-            node.ends.push(end);
-            if relative < end {
-                return Ok((i, is_leaf));
+            let end = prev_end.saturating_add(count);
+            if keep_ends {
+                node.ends.push(end);
             }
+            if relative < end {
+                return Ok((i, is_leaf, prev_end, end, prefetched));
+            }
+            prev_end = end;
         }
         Err(Walk::Inconsistent("fewer pages than announced by /Count"))
+    }
+
+    /// Summarizes child `r` and, if it is a small intermediate node without inheritable
+    /// attributes that we will descend into (`remaining < count`), also captures its `/Kids`
+    /// in the same pass so `descend` does not look up and lex it a second time.
+    fn summarize_or_prefetch(
+        &self,
+        r: ObjRef,
+        remaining: u32,
+        kids_scratch: &mut Vec<Kid>,
+    ) -> (Summary, Option<Node>) {
+        match self.with_object(r, &mut |lx| {
+            skim_summary_and_kids(lx, remaining, kids_scratch)
+        }) {
+            Ok(Some(Some((summary, has_kids)))) => (
+                summary,
+                has_kids.then(|| Node {
+                    kids: std::mem::take(kids_scratch),
+                    own: None,
+                    ends: Vec::new(),
+                }),
+            ),
+            Ok(Some(None)) => match self.load_node_dict(r) {
+                Ok(dict) => (self.summarize_dict(&dict), None),
+                Err(_) => (Summary::Leaf, None),
+            },
+            Ok(None) | Err(_) => (Summary::Leaf, None),
+        }
     }
 
     fn kid_summary(&self, tree: &PageTree, parent: &Cursor, index: usize, kid: &Kid) -> Summary {
@@ -794,6 +900,114 @@ impl Walk {
             Self::Failed(e) => e,
         }
     }
+}
+
+/// Reads `/Type`, `/Count`, and (for small intermediate nodes without inheritable attributes
+/// that cover `remaining`) `/Kids` in a single pass, storing prefetched kids in `kids_scratch`.
+/// `Ok(None)` falls back to a full parse.
+fn skim_summary_and_kids(
+    lexer: &mut Lexer<'_>,
+    remaining: u32,
+    kids_scratch: &mut Vec<Kid>,
+) -> NovaResult<Option<(Summary, bool)>> {
+    const MAX_PREFETCH_KIDS: usize = 8;
+    kids_scratch.clear();
+    if lexer.next_token()? != Token::DictStart {
+        return Ok(None);
+    }
+    let (mut is_pages, mut has_kids, mut has_inheritable) = (false, false, false);
+    let mut count: Option<i64> = None;
+    let mut got_kids = false;
+    loop {
+        let key = match lexer.next_token()? {
+            Token::Name(key) => key,
+            Token::DictEnd => break,
+            _ => return Ok(None),
+        };
+        let value = lexer.next_token()?;
+        match (&*key, &value) {
+            (b"Type", Token::Name(name)) => match &**name {
+                b"Page" => return Ok(Some((Summary::Leaf, false))),
+                b"Pages" => is_pages = true,
+                _ => {}
+            },
+            (b"Count", Token::Int(n)) if lexer.try_reference_tail().is_none() => count = Some(*n),
+            (b"Type" | b"Count", _) => return Ok(None),
+            (b"Kids", Token::Keyword(_)) => return Ok(None),
+            (b"Kids", Token::ArrayStart) => {
+                let duplicate = has_kids;
+                has_kids = true;
+                if duplicate {
+                    got_kids = false;
+                    kids_scratch.clear();
+                }
+                let want_kids = !duplicate
+                    && !has_inheritable
+                    && count.is_none_or(|c| c >= 0 && u64::from(remaining) < c as u64);
+                if want_kids {
+                    kids_scratch.clear();
+                    let mut clean = true;
+                    loop {
+                        let tok = lexer.next_token()?;
+                        if tok == Token::ArrayEnd {
+                            break;
+                        }
+                        if clean {
+                            if kids_scratch.len() < MAX_PREFETCH_KIDS
+                                && let Token::Int(num) = tok
+                                && let (Ok(num), Some(gen_num)) =
+                                    (u32::try_from(num), lexer.try_reference_tail())
+                            {
+                                kids_scratch.push(Kid::Ref(ObjRef::new(num, gen_num)));
+                                continue;
+                            }
+                            clean = false;
+                            kids_scratch.clear();
+                        }
+                        if !skip_value(lexer, tok)? {
+                            return Ok(None);
+                        }
+                    }
+                    got_kids = clean;
+                } else if !skip_value(lexer, value)? {
+                    return Ok(None);
+                }
+            }
+            (key, _) => {
+                if key == b"Kids" {
+                    has_kids = true;
+                    got_kids = false;
+                    kids_scratch.clear();
+                }
+                if INHERITABLE.iter().any(|name| name.as_bytes() == key) {
+                    has_inheritable = true;
+                    got_kids = false;
+                    kids_scratch.clear();
+                }
+                if !skip_value(lexer, value)? {
+                    return Ok(None);
+                }
+            }
+        }
+        // Stop early once we have `/Type /Pages` and `/Count` if we will not prefetch `/Kids`.
+        if is_pages
+            && let Some(c) = count
+            && (has_inheritable || c < 0 || u64::from(remaining) >= c as u64)
+        {
+            got_kids = false;
+            kids_scratch.clear();
+            break;
+        }
+    }
+    if !is_pages && !has_kids {
+        return Ok(Some((Summary::Leaf, false)));
+    }
+    let count_u32 = count.and_then(|n| u32::try_from(n).ok());
+    let prefetched = got_kids && !has_inheritable && count_u32.is_some_and(|c| remaining < c);
+    if !prefetched {
+        kids_scratch.clear();
+    }
+    Ok(Some((Summary::Node(count_u32), prefetched)))
 }
 
 /// Reads `/Type` and `/Count` from a node without building objects. `Ok(None)` means that it

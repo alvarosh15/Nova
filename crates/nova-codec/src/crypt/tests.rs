@@ -169,7 +169,8 @@ fn r4_aes_empty_password_and_mixed_filters() {
     let mut bad = encrypt_aes(&digest, b"short");
     bad[15] ^= 1;
     assert!(handler.decrypt_stream(2, 1, &bad).is_err());
-    for bytes in [&[][..], &[0; 16], &[0; 31]] {
+    assert_eq!(handler.decrypt_stream(2, 1, &[0; 16]).unwrap(), b"");
+    for bytes in [&[][..], &[0; 15], &[0; 17], &[0; 31]] {
         assert!(handler.decrypt_stream(2, 1, bytes).is_err());
     }
     p.encrypt_metadata = true;
@@ -210,6 +211,10 @@ fn aes256_passwords_permissions_and_roundtrip() {
         let data = encrypt_aes(&key, b"modern PDF string or stream");
         for pw in [password, "dueño".as_bytes()] {
             let h = SecurityHandler::authenticate(&p, pw).unwrap();
+            let iv = &data[..16];
+            assert_eq!(h.decrypt_stream(99, 0, iv).unwrap(), b"");
+            assert!(h.decrypt_string(99, 0, iv).is_err());
+            assert!(h.decrypt_stream(99, 0, &data[..17]).is_err());
             assert_eq!(
                 h.decrypt_string(1, 2, &data).unwrap(),
                 b"modern PDF string or stream"
@@ -220,6 +225,15 @@ fn aes256_passwords_permissions_and_roundtrip() {
             );
         }
         assert!(SecurityHandler::authenticate(&p, b"wrong").is_err());
+        // Identity defaults for an EFOpen document apply to page data.
+        // Explicit authentication must still validate the password.
+        let mut defaults = p.clone();
+        defaults.stream_method = CryptMethod::None;
+        defaults.string_method = CryptMethod::None;
+        assert!(SecurityHandler::authenticate(&defaults, b"wrong").is_err());
+        let identity = SecurityHandler::authenticate(&defaults, password).unwrap();
+        assert_eq!(identity.decrypt_stream(5, 0, b"BT ET").unwrap(), b"BT ET");
+        assert_eq!(identity.decrypt_string(5, 0, &[7; 16]).unwrap(), [7; 16]);
         p.p ^= 4;
         assert!(SecurityHandler::authenticate(&p, password).is_err());
     }

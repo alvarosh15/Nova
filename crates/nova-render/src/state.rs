@@ -120,6 +120,24 @@ impl Color {
         })
     }
 
+    /// Changes to a colour of a device space, reusing memory if the space is the same.
+    pub(crate) fn set_device(
+        &mut self,
+        space: ColorSpace,
+        components: &[f64],
+        budget: &Budget,
+    ) -> NovaResult<()> {
+        if self.pattern.is_some() || *self.space != space {
+            *self = Self::new(Arc::new(space), components.to_vec(), budget)?;
+            return Ok(());
+        }
+        self.rgb = space.to_rgb(components, budget)?.map(|c| c as f32);
+        self.marks = true;
+        self.components.clear();
+        self.components.extend_from_slice(components);
+        Ok(())
+    }
+
     fn is_same(&self, other: &Self) -> bool {
         let Self {
             space,
@@ -296,6 +314,18 @@ impl GraphicsState {
             && *stroke_style == other.stroke_style
             && text.is_same(&other.text)
             && clip.is_same(&other.clip)
+    }
+
+    /// Whether an isolated group whose content starts with either state is the same, apart from where
+    /// it is and what is outside its clip.
+    pub(crate) fn leads_to_same_group(&self, other: &Self) -> bool {
+        let mut other = other.clone();
+        other.ctm = self.ctm;
+        other.clip = self.clip.clone();
+        let mut this = self.clone();
+        this.reset_transparency();
+        other.reset_transparency();
+        this.is_same(&other)
     }
 
     /// Whether painting only replaces the backdrop in proportion to coverage.

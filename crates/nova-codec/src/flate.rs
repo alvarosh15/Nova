@@ -1,5 +1,6 @@
 //! Streaming RFC 1950/1951 decoder. PDF compatibility permits raw DEFLATE
-//! and a mismatched (but complete) Adler-32 trailer.
+//! and missing or mismatched zlib checksums. Wrapped streams can also
+//! end between complete compressed symbols or blocks after emitting data.
 use std::io::{self, BufRead, BufReader, Read};
 use std::sync::OnceLock;
 
@@ -80,7 +81,7 @@ impl<R: Read> Bits<R> {
             .wrapping_sub(usize::from(self.count))
     }
 
-    fn header(&mut self) -> NovaResult<Option<usize>> {
+    fn header(&mut self) -> NovaResult<bool> {
         self.refill(16)?;
         if self.count < 16 {
             return Err(invalid("truncated Flate stream"));
@@ -88,20 +89,24 @@ impl<R: Read> Bits<R> {
         let header = self.pending as u16;
         let [cmf, flags] = header.to_le_bytes();
         if cmf & 15 != 8 || cmf >> 4 > 7 || !header.swap_bytes().is_multiple_of(31) {
-            return Ok(None);
+            return Ok(false);
         }
         if flags & 32 != 0 {
             return Err(NovaError::Unsupported("zlib preset dictionary".into()));
         }
         self.skip(16)?;
-        Ok(Some(1 << (8 + (cmf >> 4))))
+        Ok(true)
     }
 
-    fn trailer(&mut self) -> NovaResult<u32> {
+    fn trailer(&mut self) -> NovaResult<Option<u32>> {
         self.align();
-        let hi = self.take(16)?;
-        let lo = self.take(16)?;
-        Ok((lo << 16 | hi).swap_bytes())
+        self.refill(32)?;
+        if self.count < 32 {
+            return Ok(None);
+        }
+        let value = (self.pending as u32).swap_bytes();
+        self.skip(32)?;
+        Ok(Some(value))
     }
 }
 
@@ -333,6 +338,7 @@ pub(crate) struct Deflate<R> {
     bits: Bits<R>,
     block: Block,
     last: bool,
+    wrapped: bool,
     distance: usize,
     remaining: usize,
     stop_bit: usize,
@@ -341,7 +347,7 @@ pub(crate) struct Deflate<R> {
 }
 
 impl<'a> Deflate<&'a [u8]> {
-    pub(crate) fn wrapper(input: &'a [u8]) -> NovaResult<Option<usize>> {
+    pub(crate) fn wrapper(input: &'a [u8]) -> NovaResult<bool> {
         Bits::new(input).header()
     }
 
@@ -373,7 +379,7 @@ impl<'a> Deflate<&'a [u8]> {
         (self.bits.position(), self.last, self.required_history)
     }
 
-    pub(crate) fn trailer(&mut self) -> NovaResult<u32> {
+    pub(crate) fn trailer(&mut self) -> NovaResult<Option<u32>> {
         self.bits.trailer()
     }
 }
@@ -384,6 +390,7 @@ impl<R: Read> Deflate<R> {
             bits: Bits::new(source),
             block: Block::Header,
             last: false,
+            wrapped: false,
             distance: 0,
             remaining: 0,
             stop_bit: usize::MAX,
@@ -433,6 +440,22 @@ impl<R: Read> Deflate<R> {
                 *written += n;
                 self.remaining -= n;
                 continue;
+            }
+            // Some PDF writers stop at a sync flush or omit the end code.
+            // Only recover at an exact byte boundary between symbols. Never
+            // accept a short stored payload, partial match or malformed tree.
+            if self.bits.count == 0
+                && self.wrapped
+                && (produced != 0 || *written != 0)
+                && self.bits.source.buffer().is_empty()
+                && matches!(self.block, Block::Fixed | Block::Dynamic(_) | Block::Header)
+            {
+                self.bits.refill(1)?;
+                if self.bits.count == 0 {
+                    self.block = Block::Done;
+                    self.wrapped = false; // no trailer
+                    break;
+                }
             }
             let trees = match &mut self.block {
                 Block::Done => break,
@@ -601,14 +624,13 @@ impl Adler {
     }
 }
 
-/// A bounded streaming decoder. Read through EOF to validate the final block
-/// and consume the zlib trailer. The decoder buffers compressed input.
+/// A bounded streaming decoder. Read through EOF to check for errors
+/// and consume any zlib trailer. The decoder buffers compressed input.
 pub struct FlateDecoder<R: Read> {
     decoder: Deflate<R>,
     window: Vec<u8>,
     produced: usize,
     max_output: usize,
-    wrapped: bool,
     adler: Adler,
     checksum: Option<bool>,
     error: Option<NovaError>,
@@ -621,30 +643,30 @@ impl<R: Read> FlateDecoder<R> {
             window: Vec::new(),
             produced: 0,
             max_output,
-            wrapped: false,
             adler: Adler::new(),
             checksum: None,
             error: None,
         }
     }
 
-    /// None for raw DEFLATE or before the trailer has been consumed.
+    /// None for raw DEFLATE or when no complete trailer has been read.
     pub fn checksum_valid(&self) -> Option<bool> {
         self.checksum
     }
 
     fn advance(&mut self, buf: &mut [u8], written: &mut usize) -> NovaResult<()> {
         if self.window.is_empty() {
-            let size = self.decoder.bits.header()?;
-            self.wrapped = size.is_some();
-            self.window.resize(size.unwrap_or(WINDOW), 0);
+            self.decoder.wrapped = self.decoder.bits.header()?;
+            // Some encoders understate CINFO. Keep the RFC 1951 maximum,
+            // still rejecting any match before the start of actual output.
+            self.window.resize(WINDOW, 0);
         }
         let n = buf.len().min(self.max_output - self.produced);
         self.decoder
             .pump(&mut buf[..n], &self.window, self.produced, written)?;
         self.produced += *written;
         remember(&mut self.window, &buf[..*written], self.produced);
-        if self.wrapped {
+        if self.decoder.wrapped {
             self.adler.update(&buf[..*written]);
         }
         if n == 0 {
@@ -656,8 +678,12 @@ impl<R: Read> FlateDecoder<R> {
                 return Err(limit());
             }
         }
-        if self.decoder.done() && self.wrapped {
-            self.checksum = Some(self.decoder.bits.trailer()? == self.adler.value());
+        if self.decoder.done() && self.decoder.wrapped {
+            self.checksum = self
+                .decoder
+                .bits
+                .trailer()?
+                .map(|value| value == self.adler.value());
         }
         Ok(())
     }

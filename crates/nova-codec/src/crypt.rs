@@ -100,6 +100,12 @@ impl SecurityHandler {
         self.decrypt(self.string, obj_num, gen_num, data)
     }
     pub fn decrypt_stream(&self, obj_num: u32, gen_num: u16, data: &[u8]) -> NovaResult<Vec<u8>> {
+        // Some producers serialize an empty AES stream as the IV alone,
+        // omitting the padding block. This exception is stream-only. Any
+        // ciphertext must still pass the full length and padding checks.
+        if matches!(self.stream, CryptMethod::AesV2 | CryptMethod::AesV3) && data.len() == 16 {
+            return Ok(Vec::new());
+        }
         self.decrypt(self.stream, obj_num, gen_num, data)
     }
     fn decrypt(

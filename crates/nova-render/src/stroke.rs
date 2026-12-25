@@ -7,6 +7,7 @@
 use crate::dash::{Dashes, Vertex};
 use crate::pattern::{corners, extent};
 use crate::shape::Polygons;
+use crate::tally::Strips;
 use nova_core::path::{LineCap, LineJoin, PathVerb, StrokeStyle, flatten_cubic};
 use nova_core::{Budget, Matrix, NovaError, NovaResult, Point, Rect};
 use std::f64::consts::{FRAC_PI_4, PI, TAU};
@@ -34,7 +35,9 @@ pub(crate) struct Scratch {
 /// Adds to `out` the device-space polygons of a stroke, all with the same orientation. Returns the
 /// fraction of that area that is painted, which is 1 except for extremely fine dash patterns.
 ///
-/// Dashes that cannot reach `visible`, in device space, may be missing.
+/// Dashes that cannot reach `visible`, in device space, may be missing. `apart` receives boxes such
+/// that, if they do not overlap, no point is inside more than one polygon, nor twice in the same.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn stroke(
     verbs: &[PathVerb],
     style: &StrokeStyle,
@@ -43,6 +46,7 @@ pub(crate) fn stroke(
     budget: &Budget,
     scratch: &mut Scratch,
     out: &mut impl Polygons,
+    apart: Option<&mut Strips>,
 ) -> NovaResult<f64> {
     let scale = ctm.a.hypot(ctm.b).max(ctm.c.hypot(ctm.d));
     if scale <= 0.0 || !scale.is_finite() {
@@ -118,6 +122,7 @@ pub(crate) fn stroke(
         points,
         ribbon,
         device,
+        apart,
     };
     let max_points = budget.max_memory_bytes / 256;
     let mut left = MAX_DASHES;
@@ -244,6 +249,16 @@ struct Ribbon {
     used: Setback,
 }
 
+impl Ribbon {
+    /// Gets ready for the first segment of another polygon.
+    fn clear(&mut self) {
+        self.left.clear();
+        self.right.clear();
+        self.segments = 1;
+        self.used = Setback::default();
+    }
+}
+
 /// Lengths taken from the left and right sides of a segment by the joint at one of its ends.
 #[derive(Default, Clone, Copy)]
 struct Setback {
@@ -263,10 +278,19 @@ struct Stroker<'a, P: Polygons> {
     points: &'a mut Vec<Vertex>,
     ribbon: &'a mut Ribbon,
     device: &'a mut Vec<Point>,
+    apart: Option<&'a mut Strips>,
 }
 
 impl<P: Polygons> Stroker<'_, P> {
-    fn emit(&mut self, points: &[Point]) -> NovaResult<()> {
+    /// `is_simple` tells that no point is twice inside of the polygon.
+    fn emit(&mut self, points: &[Point], is_simple: bool) -> NovaResult<()> {
+        if let Some(apart) = &mut self.apart {
+            if is_simple {
+                apart.add(extent(points));
+            } else {
+                apart.give_up();
+            }
+        }
         self.device.clear();
         let after = self.after;
         self.device
@@ -313,12 +337,67 @@ impl<P: Polygons> Stroker<'_, P> {
             let (sin, cos) = (step * i as f64).sin_cos();
             along(center, Point::new(cos, sin), radius)
         }));
-        let result = self.emit(&points);
+        let result = self.emit(&points, true);
         self.ribbon.right = points;
         result
     }
 
+    /// Strokes a closed line with a single polygon: its outer side and, joined to it by a cut
+    /// without area, its inner side. Returns false, without having painted anything, if some
+    /// vertex needs a polygon of its own.
+    fn ring(&mut self, points: &[Vertex]) -> NovaResult<bool> {
+        let n = points.len();
+        if !(3..=MAX_RIBBON).contains(&n) {
+            return Ok(false);
+        }
+        let segment = |i: usize| {
+            let (a, b) = (points[i % n].at, points[(i + 1) % n].at);
+            let (dx, dy) = (b.x - a.x, b.y - a.y);
+            let length = dx.hypot(dy);
+            (Point::new(dx / length, dy / length), length)
+        };
+        self.ribbon.clear();
+        let last = segment(n - 1);
+        let mut before = last;
+        let mut first = Setback::default();
+        // The line is convex if it always turns to the same side and goes around once, that is, if
+        // its direction starts to go up only once.
+        let (mut left, mut right, mut rises) = (false, false, 0);
+        for (i, &Vertex { at, smooth }) in points.iter().enumerate() {
+            let next = segment(i);
+            let kind = if smooth { LineJoin::Round } else { self.join };
+            if !self.bend(at, before, next, kind) {
+                return Ok(false);
+            }
+            if i == 0 {
+                first = self.ribbon.used;
+            }
+            let turn = cross(before.0, next.0);
+            left |= turn > 0.0;
+            right |= turn < 0.0;
+            rises += usize::from(before.0.y < 0.0 && next.0.y >= 0.0);
+            before = next;
+        }
+        // The joints at both ends of the last segment, the first and last ones, have to fit too.
+        let used = self.ribbon.used;
+        let fits = |a: f64, b: f64| a == 0.0 || a + b <= last.1;
+        if !fits(first.left, used.left) || !fits(first.right, used.right) {
+            return Ok(false);
+        }
+        let mut ribbon = std::mem::take(self.ribbon);
+        let start = ribbon.right[0];
+        ribbon.right.push(start);
+        ribbon.right.push(ribbon.left[0]);
+        ribbon.right.extend(ribbon.left.drain(..).rev());
+        let result = self.emit(&ribbon.right, left != right && rises == 1);
+        *self.ribbon = ribbon;
+        result.map(|()| true)
+    }
+
     fn segments(&mut self, points: &[Vertex], closed: bool) -> NovaResult<()> {
+        if closed && self.ring(points)? {
+            return Ok(());
+        }
         let n = points.len();
         let count = if closed { n } else { n - 1 };
         let segment = |i: usize| {
@@ -329,6 +408,10 @@ impl<P: Polygons> Stroker<'_, P> {
         };
         let first = segment(0);
         let (mut d, mut length) = first;
+        if n > 2 || closed {
+            // Several polygons, or one that may cross itself.
+            self.apart.iter_mut().for_each(|a| a.give_up());
+        }
         self.start(points[0].at, d, !closed);
         for i in 0..count {
             let Vertex { at: end, smooth } = points[(i + 1) % n];
@@ -358,10 +441,7 @@ impl<P: Polygons> Stroker<'_, P> {
         let half = self.half;
         let n = normal(d);
         let ribbon = &mut *self.ribbon;
-        ribbon.left.clear();
-        ribbon.right.clear();
-        ribbon.segments = 1;
-        ribbon.used = Setback::default();
+        ribbon.clear();
         let mut back = 0.0;
         if with_cap && self.cap == LineCap::Square {
             back = -half;
@@ -391,7 +471,7 @@ impl<P: Polygons> Stroker<'_, P> {
         }
         ribbon.right.push(along(p, n, half));
         ribbon.right.extend(ribbon.left.drain(..).rev());
-        let result = self.emit(&ribbon.right);
+        let result = self.emit(&ribbon.right, true);
         *self.ribbon = ribbon;
         result
     }
@@ -502,7 +582,7 @@ impl<P: Polygons> Stroker<'_, P> {
         if side > 0.0 {
             points.reverse();
         }
-        let result = self.emit(&points);
+        let result = self.emit(&points, true);
         self.ribbon.right = points;
         result
     }
@@ -556,7 +636,17 @@ mod tests {
         let area = Rect::new(0.0, 0.0, f64::from(SIZE), f64::from(SIZE));
         let budget = Budget::default();
         let scratch = &mut Scratch::default();
-        let painted = stroke(&path.verbs, style, ctm, area, &budget, scratch, &mut out).unwrap();
+        let painted = stroke(
+            &path.verbs,
+            style,
+            ctm,
+            area,
+            &budget,
+            scratch,
+            &mut out,
+            None,
+        )
+        .unwrap();
         (out, painted)
     }
 
@@ -728,5 +818,68 @@ mod tests {
         assert!(!outline(&path, &style, Matrix::IDENTITY).0.is_empty());
         let singular = Matrix::new(0.0, 0.0, 0.0, 0.0, 1.0, 1.0);
         assert!(outline(&path, &style, singular).0.is_empty());
+    }
+
+    #[test]
+    fn closed_lines_are_a_single_polygon_when_they_can() {
+        let polygon = |points: &[(f64, f64)]| {
+            let mut path = Path::new();
+            path.move_to(points[0].0, points[0].1);
+            points[1..].iter().for_each(|p| path.line_to(p.0, p.1));
+            path.close();
+            path
+        };
+        let hexagon: Vec<(f64, f64)> = (0..6)
+            .map(|i| (f64::from(i) * PI / 3.0 + 0.1).sin_cos())
+            .map(|(y, x)| (32.0 + 20.0 * x, 32.0 + 20.0 * y))
+            .collect();
+        // It crosses itself, and turns by 90 degrees or so at every vertex.
+        let bow = [
+            (10.0, 10.0),
+            (30.0, 28.0),
+            (50.0, 10.0),
+            (50.0, 40.0),
+            (30.0, 22.0),
+            (10.0, 40.0),
+        ];
+        let sharp = [(10.0, 10.0), (50.0, 12.0), (10.0, 14.0)];
+        let count = |points: &[(f64, f64)], line_width: f64| {
+            let style = StrokeStyle {
+                line_width,
+                ..StrokeStyle::default()
+            };
+            let path = polygon(points);
+            let (max, _) = difference(&path, &style, Matrix::IDENTITY);
+            assert!(max < 1e-4, "{points:?}: {max}");
+            let mut strips = Strips::default();
+            let (budget, scratch) = (Budget::default(), &mut Scratch::default());
+            let (m, area) = (Matrix::IDENTITY, Rect::new(0.0, 0.0, 64.0, 64.0));
+            let mut out = Path::new();
+            let apart = Some(&mut strips);
+            stroke(
+                &path.verbs,
+                &style,
+                m,
+                area,
+                &budget,
+                scratch,
+                &mut out,
+                apart,
+            )
+            .unwrap();
+            let moves = out
+                .verbs
+                .iter()
+                .filter(|v| matches!(v, PathVerb::MoveTo(_)));
+            (moves.count(), strips.are_apart())
+        };
+        // Whether no point is twice inside is only known if it is convex.
+        assert_eq!(count(&hexagon, 3.0), (1, true));
+        let backwards: Vec<_> = hexagon.iter().rev().copied().collect();
+        assert_eq!(count(&backwards, 3.0), (1, true));
+        assert!(!count(&bow, 1.0).1);
+        assert!(!count(&sharp, 3.0).1);
+        // The inner sides do not reach each other.
+        assert!(count(&hexagon, 38.0).0 >= 1);
     }
 }

@@ -145,6 +145,51 @@ fn dashes() {
 }
 
 #[test]
+fn lines_side_by_side() {
+    // From 10.5 to 13.5, in any order.
+    let lines = "1 w 10 11 m 90 11 l S 90 13 m 10 13 l S 10 12 m 90 12 l S";
+    let picture = Doc::new().render(lines);
+    picture.check((50, 11), BLACK, 0);
+    picture.check((50, 12), BLACK, 0);
+    picture.check((50, 10), [128; 3], 1);
+    picture.check((50, 13), [128; 3], 1);
+
+    // With dashes too fine to be seen, half and a quarter of the line.
+    let dashed = "1 w [1e-5 1e-5] 0 d 10 11 m 90 11 l S 10 12 m 90 12 l S \
+                  [1e-5 3e-5] 0 d 10 13 m 90 13 l S";
+    let dashed = dashed.replace("1e-5", "0.00001").replace("3e-5", "0.00003");
+    let picture = Doc::new().render(dashed);
+    picture.check((50, 11), [128; 3], 1);
+    picture.check((50, 12), [159; 3], 1);
+
+    // Together they hide as much as one, also in groups and through a clip.
+    let doc = Doc::new()
+        .resources("/ExtGState << /Half << /CA 0.5 >> >> /XObject << /F 10 0 R >>")
+        .stream(
+            10,
+            "/Subtype /Form /BBox [0 0 100 100] /Group << /S /Transparency >>",
+            lines,
+        );
+    let picture = doc.render(format!("0 0 1 rg 0 0 100 100 re f /Half gs {lines}"));
+    picture.check((50, 11), [0, 0, 128], 1);
+    let picture = doc.render("0 0 1 rg 0 0 100 100 re f /F Do");
+    picture.check((50, 11), BLACK, 0);
+    picture.check((50, 10), [0, 0, 128], 1);
+    let picture = doc.render(format!("20 0 40.5 100 re W n {lines}"));
+    picture.check((60, 11), [128; 3], 1);
+    picture.check((50, 11), BLACK, 0);
+
+    // Not if they overlap, nor if there is something else in between or the colour changes.
+    for content in [
+        "1 w 10 11 m 90 11 l S 10 11 m 90 11 l S",
+        "1 w 10 10 m 90 10 l S 0 0 1 1 re f 10 11 m 90 11 l S",
+        "1 w 10 10 m 90 10 l S 0.001 G 10 11 m 90 11 l S",
+    ] {
+        Doc::new().render(content).check((50, 10), [64; 3], 1);
+    }
+}
+
+#[test]
 fn thinnest_line_measures_one_pixel() {
     let ink = Doc::new().render("0 w 10 50.5 m 90 50.5 l S").ink();
     assert!((ink - 80.0).abs() < 0.5, "{ink}");
@@ -263,8 +308,8 @@ fn content_split_in_several_streams() {
     Picture(page).check((50, 50), RED, 0);
 }
 
-/// More content than what is decoded before running it.
-fn long_content() -> String {
+/// Content of `count` squares.
+fn squares(count: u32) -> String {
     let square = |i: u32| {
         let (x, y, shade) = (i * 7 % 97, i * 13 % 89, f64::from(i % 1000) / 1000.0);
         format!(
@@ -272,7 +317,12 @@ fn long_content() -> String {
             1.0 - shade
         )
     };
-    (0..12_000).map(square).collect()
+    (0..count).map(square).collect()
+}
+
+/// More content than what is decoded before running it, even in the file.
+fn long_content() -> String {
+    squares(12_000)
 }
 
 #[test]
@@ -303,6 +353,27 @@ fn long_content_runs_while_it_is_decoded() {
     let (page, warnings) = render(doc.with_content(b"[5 0 R 6 0 R 7 0 R]".to_vec())).unwrap();
     assert_eq!(warnings, Vec::<String>::new());
     assert!(page.pixmap.rgb == expected.rgb);
+}
+
+#[test]
+fn content_is_the_same_whatever_its_length() {
+    // Around the sizes from which it is decoded while it runs.
+    for count in [150, 250, 1000, 6000, 9000] {
+        let content = squares(count);
+        let form = Doc::new().resources("/XObject << /F 10 0 R >>").stream(
+            10,
+            "/Subtype /Form /BBox [0 0 100 100]",
+            &content,
+        );
+        let expected = form.render("/F Do").0.pixmap;
+        let found = Doc::new().render(&content).0.pixmap;
+        assert!(found.rgb == expected.rgb, "{count} squares");
+        // A token longer than what is examined at once.
+        let comment = "x".repeat(50_000);
+        let content = format!("%{comment}\n{content} ({comment}) pop");
+        let (page, _) = render(Doc::new().bytes(&content)).unwrap();
+        assert!(page.pixmap.rgb == expected.rgb, "{count} squares");
+    }
 }
 
 #[test]

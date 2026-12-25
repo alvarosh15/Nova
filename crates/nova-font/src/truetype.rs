@@ -119,6 +119,49 @@ impl CmapSubtable {
             }
         }
     }
+
+    /// Returns `true` when `code` is explicitly mapped to GID 0 (not via a Format 0 zero entry,
+    /// a Format 4 `glyphIdArray` missing-glyph hole, or the `0xFFFF` Format 4 sentinel).
+    fn lookup_explicit_zero(&self, code: u32) -> bool {
+        match self {
+            Self::Format0(_) => false,
+            Self::Format4 { segments, .. } => {
+                if code >= 0xFFFF {
+                    return false;
+                }
+                let c = code as u16;
+                let idx = segments.partition_point(|seg| seg.end_code < c);
+                let Some(seg) = segments.get(idx) else {
+                    return false;
+                };
+                c >= seg.start_code
+                    && c <= seg.end_code
+                    && seg.range_index.is_none()
+                    && c.wrapping_add(seg.id_delta as u16) == 0
+            }
+            Self::Format6 {
+                first_code,
+                glyph_ids,
+            } => {
+                if code > 0xFFFF {
+                    return false;
+                }
+                let c = code as u16;
+                c.checked_sub(*first_code)
+                    .and_then(|i| glyph_ids.get(usize::from(i)))
+                    .is_some_and(|&g| g == 0)
+            }
+            Self::Format12 { groups } => {
+                let idx = groups.partition_point(|g| g.end_char < code);
+                let Some(g) = groups.get(idx) else {
+                    return false;
+                };
+                code >= g.start_char
+                    && code <= g.end_char
+                    && g.start_gid.checked_add(code - g.start_char) == Some(0)
+            }
+        }
+    }
 }
 
 /// Optional vertical/typographic metrics from `OS/2`.
@@ -159,6 +202,9 @@ pub struct TrueTypeFont {
     advance_widths: Vec<u16>,
     loca_range: Option<TableRange>,
     glyf_range: Option<TableRange>,
+    /// Populated only when `loca` offsets are non-monotonic (e.g. FOP subsetted TrueType):
+    /// sorted unique valid offsets in `0..=glyf.len()` used to resolve each glyph's end offset.
+    sorted_loca_offsets: Vec<usize>,
     /// Embedded CFF table for OpenType CFF (`OTTO`) fonts.
     cff: Option<Box<CffFont>>,
     /// Preferred Unicode cmap subtable (3/10, 3/1, or 0/*).
@@ -394,17 +440,15 @@ impl TrueTypeFont {
         } else {
             None
         };
-        let names = slice_of(b"name")
-            .map(parse_name_table)
-            .unwrap_or_default();
+        let names = slice_of(b"name").map(parse_name_table).unwrap_or_default();
 
         // 5. `cmap`
-        let (unicode_cmap, symbol_cmap, mac_roman_cmap) = if let Some(cmap_bytes) = slice_of(b"cmap")
-        {
-            parse_cmap_table(cmap_bytes)?
-        } else {
-            (None, None, None)
-        };
+        let (unicode_cmap, symbol_cmap, mac_roman_cmap) =
+            if let Some(cmap_bytes) = slice_of(b"cmap") {
+                parse_cmap_table(cmap_bytes)?
+            } else {
+                (None, None, None)
+            };
 
         // 6. `post`
         let (post_names, name_to_gid) = if let Some(post_bytes) = slice_of(b"post") {
@@ -443,6 +487,52 @@ impl TrueTypeFont {
             index_to_loc_format = if loca_r.length >= long_need { 1 } else { 0 };
         }
 
+        // Some PDF subsetters (e.g. Apache FOP) emit valid `loca` offsets out of order in `glyf`.
+        // Detect non-monotonic in-bounds `loca` tables once at parse time and build a sorted
+        // offset index so each glyph's `[start..next_offset]` slice can be recovered in O(log N).
+        let sorted_loca_offsets = if let (Some(loca_r), Some(glyf_r)) = (loca_range, glyf_range) {
+            let loca = &data[loca_r.offset..loca_r.offset + loca_r.length];
+            let entries = usize::from(num_glyphs) + 1;
+            let mut prev: Option<usize> = None;
+            let mut non_monotonic = false;
+            let mut all_in_bounds = true;
+            let mut offsets = Vec::new();
+            for i in 0..entries {
+                let off = if index_to_loc_format == 0 {
+                    if i * 2 + 2 > loca.len() {
+                        break;
+                    }
+                    usize::from(read_u16(loca, i * 2)?) * 2
+                } else {
+                    if i * 4 + 4 > loca.len() {
+                        break;
+                    }
+                    read_u32(loca, i * 4)? as usize
+                };
+                if off > glyf_r.length {
+                    all_in_bounds = false;
+                    break;
+                }
+                if let Some(p) = prev
+                    && off < p
+                {
+                    non_monotonic = true;
+                }
+                prev = Some(off);
+                offsets.push(off);
+            }
+            if non_monotonic && all_in_bounds {
+                offsets.push(glyf_r.length);
+                offsets.sort_unstable();
+                offsets.dedup();
+                offsets
+            } else {
+                Vec::new()
+            }
+        } else {
+            Vec::new()
+        };
+
         Ok(Self {
             data: data.to_vec(),
             units_per_em,
@@ -457,6 +547,7 @@ impl TrueTypeFont {
             advance_widths,
             loca_range,
             glyf_range,
+            sorted_loca_offsets,
             cff,
             unicode_cmap,
             symbol_cmap,
@@ -542,9 +633,20 @@ impl TrueTypeFont {
     /// Looks up GID for a Windows Symbol 8-bit code (platform 3, encoding 0, checking `0xF000|code` & `code`).
     pub fn glyph_id_for_symbol_code(&self, code: u8) -> Option<u16> {
         let sym = self.symbol_cmap.as_ref()?;
-        sym.lookup(0xF000 | u32::from(code))
-            .filter(|&g| g != 0)
-            .or_else(|| sym.lookup(u32::from(code)).filter(|&g| g != 0))
+        let sym_code = 0xF000 | u32::from(code);
+        let raw_code = u32::from(code);
+        if let Some(gid) = sym.lookup(sym_code).filter(|&g| g != 0) {
+            return Some(gid);
+        }
+        if let Some(gid) = sym.lookup(raw_code).filter(|&g| g != 0) {
+            return Some(gid);
+        }
+        // Some subsetted TrueType fonts place a real glyph at GID 0 and map a character code
+        // explicitly to GID 0 via a direct cmap segment.
+        if sym.lookup_explicit_zero(sym_code) || sym.lookup_explicit_zero(raw_code) {
+            return Some(0);
+        }
+        None
     }
 
     /// Looks up GID by glyph name from the `post` table (or embedded `CFF ` charset).
@@ -658,6 +760,23 @@ impl TrueTypeFont {
             }
         };
 
+        if !self.sorted_loca_offsets.is_empty() {
+            if start == end || start >= glyf.len() {
+                return Ok(&[]);
+            }
+            let next_idx = self.sorted_loca_offsets.partition_point(|&o| o <= start);
+            let resolved_end = self
+                .sorted_loca_offsets
+                .get(next_idx)
+                .copied()
+                .unwrap_or(glyf.len())
+                .min(glyf.len());
+            if start >= resolved_end {
+                return Ok(&[]);
+            }
+            return Ok(&glyf[start..resolved_end]);
+        }
+
         // Tolerate reversed (`start > end`) or out-of-bounds `loca` ranges on a single glyph
         // by treating that glyph as empty instead of aborting the whole text run.
         if start >= end || end > glyf.len() {
@@ -726,7 +845,9 @@ impl TrueTypeFont {
 
         let mut pos = 10usize;
         if pos + num_contours * 2 + 2 > glyph.len() {
-            return Err(NovaError::Font("truncated TrueType endPtsOfContours".into()));
+            return Err(NovaError::Font(
+                "truncated TrueType endPtsOfContours".into(),
+            ));
         }
 
         let mut end_pts = Vec::with_capacity(num_contours);
@@ -855,7 +976,8 @@ impl TrueTypeFont {
             let count = ep - contour_start + 1;
             let pts: Vec<(Point, bool)> = (contour_start..=ep)
                 .map(|i| {
-                    let p = transform.transform_point(Point::new(f64::from(xs[i]), f64::from(ys[i])));
+                    let p =
+                        transform.transform_point(Point::new(f64::from(xs[i]), f64::from(ys[i])));
                     let on_curve = (flags[i] & 0x01) != 0;
                     (p, on_curve)
                 })
@@ -931,9 +1053,7 @@ impl TrueTypeFont {
 
             let (a, b, c, d) = if (flags & WE_HAVE_A_SCALE) != 0 {
                 if pos + 2 > glyph.len() {
-                    return Err(NovaError::Font(
-                        "truncated TrueType composite scale".into(),
-                    ));
+                    return Err(NovaError::Font("truncated TrueType composite scale".into()));
                 }
                 let s = f2dot14(read_i16(glyph, pos)?);
                 pos += 2;
@@ -1568,35 +1688,264 @@ fn read_u32(data: &[u8], pos: usize) -> NovaResult<u32> {
 
 /// 258 Standard Macintosh TrueType `post` glyph names (Apple TrueType Reference Manual).
 const MAC_STANDARD_NAMES: [&str; 258] = [
-    ".notdef", ".null", "nonmarkingreturn", "space", "exclam", "quotedbl", "numbersign", "dollar",
-    "percent", "ampersand", "quotesingle", "parenleft", "parenright", "asterisk", "plus", "comma",
-    "hyphen", "period", "slash", "zero", "one", "two", "three", "four", "five", "six", "seven",
-    "eight", "nine", "colon", "semicolon", "less", "equal", "greater", "question", "at", "A", "B",
-    "C", "D", "E", "F", "G", "H", "I", "J", "K", "L", "M", "N", "O", "P", "Q", "R", "S", "T", "U",
-    "V", "W", "X", "Y", "Z", "bracketleft", "backslash", "bracketright", "asciicircum",
-    "underscore", "grave", "a", "b", "c", "d", "e", "f", "g", "h", "i", "j", "k", "l", "m", "n",
-    "o", "p", "q", "r", "s", "t", "u", "v", "w", "x", "y", "z", "braceleft", "bar", "braceright",
-    "asciitilde", "Adieresis", "Aring", "Ccedilla", "Eacute", "Ntilde", "Odieresis", "Udieresis",
-    "aacute", "agrave", "acircumflex", "adieresis", "atilde", "aring", "ccedilla", "eacute",
-    "egrave", "ecircumflex", "edieresis", "iacute", "igrave", "icircumflex", "idieresis", "ntilde",
-    "oacute", "ograve", "ocircumflex", "odieresis", "otilde", "uacute", "ugrave", "ucircumflex",
-    "udieresis", "dagger", "degree", "cent", "sterling", "section", "bullet", "paragraph",
-    "germandbls", "registered", "copyright", "trademark", "acute", "dieresis", "notequal", "AE",
-    "Oslash", "infinity", "plusminus", "lessequal", "greaterequal", "yen", "mu", "partialdiff",
-    "summation", "product", "pi", "integral", "ordfeminine", "ordmasculine", "Omega", "ae",
-    "oslash", "questiondown", "exclamdown", "logicalnot", "radical", "florin", "approxequal",
-    "Delta", "guillemotleft", "guillemotright", "ellipsis", "nonbreakingspace", "Agrave",
-    "Atilde", "Otilde", "OE", "oe", "endash", "emdash", "quotedblleft", "quotedblright",
-    "quoteleft", "quoteright", "divide", "lozenge", "ydieresis", "Ydieresis", "fraction",
-    "currency", "guilsinglleft", "guilsinglright", "fi", "fl", "daggerdbl", "periodcentered",
-    "quotesinglbase", "quotedblbase", "perthousand", "Acircumflex", "Ecircumflex", "Aacute",
-    "Edieresis", "Egrave", "Iacute", "Icircumflex", "Idieresis", "Igrave", "Oacute",
-    "Ocircumflex", "apple", "Ograve", "Uacute", "Ucircumflex", "Ugrave", "dotlessi", "circumflex",
-    "tilde", "macron", "breve", "dotaccent", "ring", "cedilla", "hungarumlaut", "ogonek", "caron",
-    "Lslash", "lslash", "Scaron", "scaron", "Zcaron", "zcaron", "brokenbar", "Eth", "eth",
-    "Yacute", "yacute", "Thorn", "thorn", "minus", "multiply", "onesuperior", "twosuperior",
-    "threesuperior", "onehalf", "onequarter", "threequarters", "franc", "Gbreve", "gbreve",
-    "Idotaccent", "Scedilla", "scedilla", "Cacute", "cacute", "Ccaron", "ccaron", "dcroat",
+    ".notdef",
+    ".null",
+    "nonmarkingreturn",
+    "space",
+    "exclam",
+    "quotedbl",
+    "numbersign",
+    "dollar",
+    "percent",
+    "ampersand",
+    "quotesingle",
+    "parenleft",
+    "parenright",
+    "asterisk",
+    "plus",
+    "comma",
+    "hyphen",
+    "period",
+    "slash",
+    "zero",
+    "one",
+    "two",
+    "three",
+    "four",
+    "five",
+    "six",
+    "seven",
+    "eight",
+    "nine",
+    "colon",
+    "semicolon",
+    "less",
+    "equal",
+    "greater",
+    "question",
+    "at",
+    "A",
+    "B",
+    "C",
+    "D",
+    "E",
+    "F",
+    "G",
+    "H",
+    "I",
+    "J",
+    "K",
+    "L",
+    "M",
+    "N",
+    "O",
+    "P",
+    "Q",
+    "R",
+    "S",
+    "T",
+    "U",
+    "V",
+    "W",
+    "X",
+    "Y",
+    "Z",
+    "bracketleft",
+    "backslash",
+    "bracketright",
+    "asciicircum",
+    "underscore",
+    "grave",
+    "a",
+    "b",
+    "c",
+    "d",
+    "e",
+    "f",
+    "g",
+    "h",
+    "i",
+    "j",
+    "k",
+    "l",
+    "m",
+    "n",
+    "o",
+    "p",
+    "q",
+    "r",
+    "s",
+    "t",
+    "u",
+    "v",
+    "w",
+    "x",
+    "y",
+    "z",
+    "braceleft",
+    "bar",
+    "braceright",
+    "asciitilde",
+    "Adieresis",
+    "Aring",
+    "Ccedilla",
+    "Eacute",
+    "Ntilde",
+    "Odieresis",
+    "Udieresis",
+    "aacute",
+    "agrave",
+    "acircumflex",
+    "adieresis",
+    "atilde",
+    "aring",
+    "ccedilla",
+    "eacute",
+    "egrave",
+    "ecircumflex",
+    "edieresis",
+    "iacute",
+    "igrave",
+    "icircumflex",
+    "idieresis",
+    "ntilde",
+    "oacute",
+    "ograve",
+    "ocircumflex",
+    "odieresis",
+    "otilde",
+    "uacute",
+    "ugrave",
+    "ucircumflex",
+    "udieresis",
+    "dagger",
+    "degree",
+    "cent",
+    "sterling",
+    "section",
+    "bullet",
+    "paragraph",
+    "germandbls",
+    "registered",
+    "copyright",
+    "trademark",
+    "acute",
+    "dieresis",
+    "notequal",
+    "AE",
+    "Oslash",
+    "infinity",
+    "plusminus",
+    "lessequal",
+    "greaterequal",
+    "yen",
+    "mu",
+    "partialdiff",
+    "summation",
+    "product",
+    "pi",
+    "integral",
+    "ordfeminine",
+    "ordmasculine",
+    "Omega",
+    "ae",
+    "oslash",
+    "questiondown",
+    "exclamdown",
+    "logicalnot",
+    "radical",
+    "florin",
+    "approxequal",
+    "Delta",
+    "guillemotleft",
+    "guillemotright",
+    "ellipsis",
+    "nonbreakingspace",
+    "Agrave",
+    "Atilde",
+    "Otilde",
+    "OE",
+    "oe",
+    "endash",
+    "emdash",
+    "quotedblleft",
+    "quotedblright",
+    "quoteleft",
+    "quoteright",
+    "divide",
+    "lozenge",
+    "ydieresis",
+    "Ydieresis",
+    "fraction",
+    "currency",
+    "guilsinglleft",
+    "guilsinglright",
+    "fi",
+    "fl",
+    "daggerdbl",
+    "periodcentered",
+    "quotesinglbase",
+    "quotedblbase",
+    "perthousand",
+    "Acircumflex",
+    "Ecircumflex",
+    "Aacute",
+    "Edieresis",
+    "Egrave",
+    "Iacute",
+    "Icircumflex",
+    "Idieresis",
+    "Igrave",
+    "Oacute",
+    "Ocircumflex",
+    "apple",
+    "Ograve",
+    "Uacute",
+    "Ucircumflex",
+    "Ugrave",
+    "dotlessi",
+    "circumflex",
+    "tilde",
+    "macron",
+    "breve",
+    "dotaccent",
+    "ring",
+    "cedilla",
+    "hungarumlaut",
+    "ogonek",
+    "caron",
+    "Lslash",
+    "lslash",
+    "Scaron",
+    "scaron",
+    "Zcaron",
+    "zcaron",
+    "brokenbar",
+    "Eth",
+    "eth",
+    "Yacute",
+    "yacute",
+    "Thorn",
+    "thorn",
+    "minus",
+    "multiply",
+    "onesuperior",
+    "twosuperior",
+    "threesuperior",
+    "onehalf",
+    "onequarter",
+    "threequarters",
+    "franc",
+    "Gbreve",
+    "gbreve",
+    "Idotaccent",
+    "Scedilla",
+    "scedilla",
+    "Cacute",
+    "cacute",
+    "Ccaron",
+    "ccaron",
+    "dcroat",
 ];
 
 #[cfg(test)]
@@ -1782,11 +2131,7 @@ mod tests {
         // GID 0: empty
         let g0 = Vec::new();
         // GID 1: quadratic curve contour starting off-curve with consecutive off-curve points
-        let g1 = make_simple_glyph(&[
-            (0, 0, true),
-            (500, 1000, false),
-            (1000, 0, true),
-        ]);
+        let g1 = make_simple_glyph(&[(0, 0, true), (500, 1000, false), (1000, 0, true)]);
         // GID 2: composite referencing GID 1 twice (shifted by 100, 50)
         let g2 = make_composite_glyph(&[(1, 0, 0), (1, 100, 50)]);
 
@@ -1999,7 +2344,13 @@ mod tests {
         ]);
         let font_short = TrueTypeFont::parse(&short_sfnt).unwrap();
         assert_eq!(font_short.index_to_loc_format, 0);
-        assert!(!font_short.glyph_outline(1, &budget).unwrap().path.is_empty());
+        assert!(
+            !font_short
+                .glyph_outline(1, &budget)
+                .unwrap()
+                .path
+                .is_empty()
+        );
     }
 
     #[test]
@@ -2069,11 +2420,117 @@ mod tests {
         assert_eq!(TrueTypeFont::ttc_face_count(&ttc), 2);
         let names = TrueTypeFont::read_ttc_face_names(&ttc);
         assert_eq!(names.len(), 2);
-        assert_eq!(names[0].postscript_name.as_deref(), Some("TestSans-Regular"));
+        assert_eq!(
+            names[0].postscript_name.as_deref(),
+            Some("TestSans-Regular")
+        );
         assert_eq!(names[1].postscript_name.as_deref(), Some("TestSans-Bold"));
 
         let bold_face = TrueTypeFont::parse_ttc_by_name(&ttc, "TestSans-Bold").unwrap();
         assert_eq!(bold_face.postscript_name(), Some("TestSans-Bold"));
         assert_eq!(bold_face.subfamily_name(), Some("Bold"));
+    }
+
+    #[test]
+    fn truetype_non_monotonic_loca_extracts_all_glyphs() {
+        let tri = [(0, 0, true), (500, 0, true), (250, 700, true)];
+        let g1 = make_simple_glyph(&tri);
+        let g2 = make_simple_glyph(&tri);
+        // Put g2 first at offset 0 and g1 second at offset g2.len(), then store loca out of order:
+        // gid 0 -> empty (end, end), gid 1 -> g2.len(), gid 2 -> 0, sentinel -> total_len.
+        let mut glyf = Vec::new();
+        glyf.extend_from_slice(&g2);
+        let off_g1 = glyf.len() as u32;
+        glyf.extend_from_slice(&g1);
+        let total = glyf.len() as u32;
+
+        let mut head = vec![0u8; 54];
+        head[18..20].copy_from_slice(&1000u16.to_be_bytes());
+        head[50..52].copy_from_slice(&1i16.to_be_bytes()); // long loca
+
+        let mut maxp = vec![0u8; 6];
+        maxp[0..4].copy_from_slice(&0x0000_5000u32.to_be_bytes());
+        maxp[4..6].copy_from_slice(&3u16.to_be_bytes());
+
+        let mut loca = Vec::new();
+        loca.extend_from_slice(&total.to_be_bytes()); // gid 0 (empty: total..total)
+        loca.extend_from_slice(&off_g1.to_be_bytes()); // gid 1 (starts after gid 2!)
+        loca.extend_from_slice(&0u32.to_be_bytes()); // gid 2 (starts at 0!)
+        loca.extend_from_slice(&total.to_be_bytes()); // sentinel
+
+        let sfnt = build_sfnt(&[
+            (*b"head", head),
+            (*b"maxp", maxp),
+            (*b"loca", loca),
+            (*b"glyf", glyf),
+        ]);
+        let font = TrueTypeFont::parse(&sfnt).unwrap();
+        let budget = Budget::default();
+        // Both gid 1 (where loca[2] < loca[1]) and gid 2 must extract full outlines!
+        assert!(!font.glyph_outline(1, &budget).unwrap().path.is_empty());
+        assert!(!font.glyph_outline(2, &budget).unwrap().path.is_empty());
+    }
+
+    #[test]
+    fn truetype_symbol_cmap_explicit_gid_zero() {
+        // Real glyph placed at GID 0, mapped by Windows Symbol (3, 0) Format 4 cmap:
+        // 0xF020 + 0x0FE0 = 0x10000 -> 0 mod 65536 (GID 0).
+        let g0 = make_simple_glyph(&[(0, 0, true), (500, 0, true), (250, 700, true)]);
+        let mut head = vec![0u8; 54];
+        head[18..20].copy_from_slice(&1000u16.to_be_bytes());
+        head[50..52].copy_from_slice(&1i16.to_be_bytes());
+
+        let mut maxp = vec![0u8; 6];
+        maxp[0..4].copy_from_slice(&0x0000_5000u32.to_be_bytes());
+        maxp[4..6].copy_from_slice(&1u16.to_be_bytes());
+
+        let mut loca = Vec::new();
+        loca.extend_from_slice(&0u32.to_be_bytes());
+        loca.extend_from_slice(&(g0.len() as u32).to_be_bytes());
+
+        // Build Format 4 subtable with 2 segments: [0xF020..0xF020, delta=0x0FE0], [0xFFFF..0xFFFF, delta=1]
+        let mut sub = Vec::new();
+        sub.extend_from_slice(&4u16.to_be_bytes()); // format
+        sub.extend_from_slice(&32u16.to_be_bytes()); // length
+        sub.extend_from_slice(&0u16.to_be_bytes()); // language
+        sub.extend_from_slice(&4u16.to_be_bytes()); // segCountX2 = 2 * 2
+        sub.extend_from_slice(&4u16.to_be_bytes()); // searchRange
+        sub.extend_from_slice(&1u16.to_be_bytes()); // entrySelector
+        sub.extend_from_slice(&0u16.to_be_bytes()); // rangeShift
+        sub.extend_from_slice(&0xF020u16.to_be_bytes()); // endCode[0]
+        sub.extend_from_slice(&0xFFFFu16.to_be_bytes()); // endCode[1]
+        sub.extend_from_slice(&0u16.to_be_bytes()); // reservedPad
+        sub.extend_from_slice(&0xF020u16.to_be_bytes()); // startCode[0]
+        sub.extend_from_slice(&0xFFFFu16.to_be_bytes()); // startCode[1]
+        sub.extend_from_slice(&0x0FE0i16.to_be_bytes()); // idDelta[0]
+        sub.extend_from_slice(&1i16.to_be_bytes()); // idDelta[1]
+        sub.extend_from_slice(&0u16.to_be_bytes()); // idRangeOffset[0]
+        sub.extend_from_slice(&0u16.to_be_bytes()); // idRangeOffset[1]
+
+        let mut cmap = Vec::new();
+        cmap.extend_from_slice(&0u16.to_be_bytes()); // version
+        cmap.extend_from_slice(&1u16.to_be_bytes()); // numTables
+        cmap.extend_from_slice(&3u16.to_be_bytes()); // platformID = Windows
+        cmap.extend_from_slice(&0u16.to_be_bytes()); // encodingID = Symbol
+        cmap.extend_from_slice(&12u32.to_be_bytes()); // offset
+        cmap.extend_from_slice(&sub);
+
+        let sfnt = build_sfnt(&[
+            (*b"head", head),
+            (*b"maxp", maxp),
+            (*b"loca", loca),
+            (*b"glyf", g0),
+            (*b"cmap", cmap),
+        ]);
+        let font = TrueTypeFont::parse(&sfnt).unwrap();
+        assert_eq!(font.glyph_id_for_symbol_code(0x20), Some(0));
+        assert_eq!(font.glyph_id_for_symbol_code(0x21), None);
+        assert!(
+            !font
+                .glyph_outline(0, &Budget::default())
+                .unwrap()
+                .path
+                .is_empty()
+        );
     }
 }

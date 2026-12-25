@@ -17,9 +17,12 @@
 
 #![forbid(unsafe_code)]
 
+mod apart;
+mod background;
 mod batch;
 mod clip;
 pub mod codec_bridge;
+mod content;
 mod dash;
 mod image;
 mod interpreter;
@@ -28,13 +31,16 @@ mod pattern;
 mod pool;
 pub mod raster;
 pub mod resources;
+mod reuse;
 mod scan;
 pub mod shading;
 mod shape;
 pub mod state;
 mod stream;
 mod stroke;
+mod tally;
 mod text;
+mod texture;
 pub mod transparency;
 pub mod work;
 
@@ -174,7 +180,9 @@ fn render_with<'a>(
         }
         None => renderer.insert(Renderer::new(doc, device)?),
     };
-    renderer.page(&page, ctm)?;
+    let result = renderer.page(&page, ctm);
+    // Which error is reported does not depend on how fast each thread is.
+    renderer.layer.settle().and(result)?;
     let warnings = std::mem::take(&mut renderer.warnings);
     let empty = Layer::isolated(IRect::EMPTY, &renderer.budget)?;
     let layer = std::mem::replace(&mut renderer.layer, empty);

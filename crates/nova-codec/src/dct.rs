@@ -260,6 +260,16 @@ pub(super) fn decode(
                     .ok_or_else(|| invalid("JPEG scan without frame"))?;
                 let header = r.segment()?;
                 f.scan(header, &mut r, &tables)?;
+                // A sequential frame is complete once every component has
+                // supplied its full scan. Some cameras append metadata in
+                // place of EOI. Keep marker and restart checks inside scans
+                // strict, and never infer the last progressive refinement.
+                if !f.progressive
+                    && f.planes.iter().all(|p| p.low[0].is_some())
+                    && r.0.first() != Some(&0xff)
+                {
+                    break;
+                }
             }
             0xe0..=0xef | 0xfe => {
                 let app = r.segment()?.0;
@@ -267,14 +277,13 @@ pub(super) fn decode(
                     adobe = Some(app[11]);
                 }
             }
-            0xd9 => {
-                return frame
-                    .ok_or_else(|| invalid("missing JPEG frame"))?
-                    .render(params, adobe);
-            }
+            0xd9 => break,
             _ => return Err(invalid("unexpected or unsupported JPEG marker")),
         }
     }
+    frame
+        .ok_or_else(|| invalid("missing JPEG frame"))?
+        .render(params, adobe)
 }
 
 #[cfg(test)]

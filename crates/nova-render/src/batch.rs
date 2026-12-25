@@ -13,26 +13,39 @@
 //! - Sealed chunks are immutable and can be painted again, in another page if necessary, without
 //!   computing their outlines twice.
 
+use crate::apart::{Row, Step, Sums, hull};
+use crate::background::Outliner;
 use crate::clip::{ClipNode, ClipRows};
-use crate::pool::{bands, par_jobs, take};
+use crate::pool::{bands, par_phases, take};
 use crate::raster::{CoverageMask, IRect, threads_for};
 use crate::scan::{BAND_ROWS, BandIndex, Edge, Run, Scanner, band_of, intersect_runs};
 use crate::shape::{EdgeSink, covers};
 use crate::state::Clip;
 use crate::stroke::{Scratch, stroke};
+use crate::tally::{Specks, stroke_apart};
 use crate::work::WorkMeter;
 use nova_color::{BlendMode, composite_src_over};
 use nova_core::path::{FillRule, PathVerb, StrokeStyle};
 use nova_core::{Budget, Matrix, NovaError, NovaResult, Point};
+use std::borrow::Cow;
 use std::cmp::Reverse;
 use std::collections::HashMap;
 use std::ops::Range;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 /// Segments and items that a chunk takes before another one is started. Chunks are the unit of
-/// parallel work of the first phase.
+/// parallel work of the first phase. A curve counts as several segments.
 const CHUNK_VERBS: usize = 512;
+const CURVE: usize = 8;
 const CHUNK_ITEMS: usize = 1024;
+/// Chunks of a batch whose outlines are computed while the rest are being filled. In larger batches
+/// it does not matter, since there is work for all the threads afterwards.
+const CHUNKS_AHEAD: usize = 32;
+/// Rows and runs kept of the coverage of a chunk that is repeated: some, plus those for each edge.
+/// They take about the same memory as the edges.
+const MIN_TRACE: usize = 1024;
+const TRACE_PER_EDGE: usize = 4;
 /// Size from which a batch is painted without waiting for more items.
 const MAX_VERBS: usize = 1 << 20;
 const MAX_ITEMS: usize = 1 << 18;
@@ -92,6 +105,14 @@ struct Draft {
     items: Vec<Item>,
 }
 
+/// Items of a chunk that do not overlap each other, one after another.
+#[derive(Default)]
+struct Rowed {
+    ranges: Vec<Range<u32>>,
+    /// The first range belongs with the last one of the previous chunk.
+    continues: bool,
+}
+
 /// Area of an item ready to be painted.
 enum Area {
     Edges {
@@ -129,6 +150,7 @@ impl Ready {
         let mut edges = Vec::new();
         let mut parts = Vec::with_capacity(draft.items.len());
         let mut scratch = Scratch::default();
+        let mut specks = Specks::default();
         let mut points: Vec<Point> = Vec::new();
         for (position, item) in draft.items.iter().enumerate() {
             let mut paint = item.paint;
@@ -148,24 +170,37 @@ impl Ready {
                     matrix,
                     rule,
                 } => {
-                    outline(&mut |sink| sink.path(&draft.verbs[verbs.clone()], *matrix))?;
-                    Err(*rule)
+                    let verbs = &draft.verbs[verbs.clone()];
+                    if let Some((pixels, alpha)) = specks.fill(verbs, *matrix, item.window) {
+                        rect = pixels;
+                        Ok(Area::Pixels(alpha))
+                    } else {
+                        outline(&mut |sink| sink.path(verbs, *matrix))?;
+                        Err(*rule)
+                    }
                 }
                 Outline::Stroke {
                     verbs,
                     matrix,
                     style,
                 } => {
-                    let style = &draft.styles[*style];
-                    let seen = item.window.to_rect();
-                    outline(&mut |sink| {
-                        let verbs = &draft.verbs[verbs.clone()];
-                        let scratch = &mut scratch;
-                        let painted = stroke(verbs, style, *matrix, seen, budget, scratch, sink)?;
+                    let (verbs, style) = (&draft.verbs[verbs.clone()], &draft.styles[*style]);
+                    let apart = stroke_apart(verbs, style, *matrix, item.window, budget);
+                    if let Some((mask, painted)) = apart {
+                        rect = mask.rect;
                         paint.alpha *= painted as f32;
-                        Ok(())
-                    })?;
-                    Err(FillRule::NonZero)
+                        Ok(Area::Mask(Arc::new(mask)))
+                    } else {
+                        let seen = item.window.to_rect();
+                        outline(&mut |sink| {
+                            let scratch = &mut scratch;
+                            let painted =
+                                stroke(verbs, style, *matrix, seen, budget, scratch, sink, None)?;
+                            paint.alpha *= painted as f32;
+                            Ok(())
+                        })?;
+                        Err(FillRule::NonZero)
+                    }
                 }
                 Outline::Pixels(alpha) => Ok(Area::Pixels(*alpha)),
                 Outline::Mask(mask) => Ok(Area::Mask(Arc::clone(mask))),
@@ -255,6 +290,59 @@ impl Ready {
     }
 }
 
+/// Coverage of an item, kept to paint it more times.
+struct Traced {
+    rect: IRect,
+    /// Where each row starts in `runs`, plus the end of the last one.
+    starts: Vec<u32>,
+    runs: Vec<Run>,
+    /// What it takes to find out the coverage.
+    work: u64,
+}
+
+impl Traced {
+    /// `room` is the amount of rows and runs that may be kept, and it is `None` if they do not fit.
+    fn new(edges: &[Edge], part: &Part, scanner: &mut Scanner, room: &mut usize) -> Option<Self> {
+        let Area::Edges { range, index, rule } = &part.area else {
+            return None;
+        };
+        let (rect, before) = (part.rect, scanner.work);
+        let most = room.checked_sub(rect.height() + 1)?;
+        let mut starts = Vec::with_capacity(rect.height() + 1);
+        let mut runs = Vec::new();
+        for band in bands(rect) {
+            if runs.len() > most {
+                return None;
+            }
+            scanner.scan(
+                &edges[range.clone()],
+                index.as_ref(),
+                *rule,
+                band,
+                |y, found| {
+                    // The rows skipped are empty.
+                    starts.resize((y - rect.y0) as usize + 1, runs.len() as u32);
+                    runs.extend_from_slice(found);
+                },
+            );
+        }
+        *room = most.checked_sub(runs.len())?;
+        starts.resize(rect.height() + 1, runs.len() as u32);
+        runs.shrink_to_fit();
+        Some(Self {
+            rect,
+            starts,
+            runs,
+            work: scanner.work - before,
+        })
+    }
+
+    fn row(&self, y: i32) -> &[Run] {
+        let row = (y - self.rect.y0) as usize;
+        &self.runs[self.starts[row] as usize..self.starts[row + 1] as usize]
+    }
+}
+
 /// Clip used by the items of a chunk, with the position of the last one.
 struct UsedClip {
     node: Arc<ClipNode>,
@@ -267,7 +355,12 @@ pub(crate) struct Chunk {
     draft: Mutex<Draft>,
     draft_bytes: usize,
     ready: OnceLock<Result<Ready, String>>,
+    /// Whether it has been added to a batch again after painting it.
+    is_repeated: AtomicBool,
+    /// Coverage of its items, only if it is.
+    traced: OnceLock<Vec<Option<Traced>>>,
     clips: Vec<UsedClip>,
+    rowed: Rowed,
     count: u32,
     /// Estimation of the work it takes, in pixels.
     cost: usize,
@@ -286,14 +379,57 @@ impl Chunk {
         })
     }
 
+    /// Computes everything that painting it needs.
+    fn prepare(&self, budget: &Budget) {
+        if self.ready(budget).is_ok() && self.is_repeated.load(Ordering::Relaxed) {
+            self.trace(budget, || false);
+        }
+    }
+
+    /// Computes the coverage of its items, unless `is_late` says that nobody waits for it.
+    pub(crate) fn trace(&self, budget: &Budget, is_late: impl Fn() -> bool) {
+        let Ok(ready) = self.ready(budget) else {
+            return; // reported when it is painted
+        };
+        if self.traced.get().is_some() {
+            return;
+        }
+        let mut scanner = Scanner::default();
+        let mut room = MIN_TRACE + ready.edges.len() * TRACE_PER_EDGE;
+        let mut traced = Vec::with_capacity(ready.parts.len());
+        for part in &ready.parts {
+            if is_late() {
+                return;
+            }
+            traced.push(Traced::new(&ready.edges, part, &mut scanner, &mut room));
+        }
+        // Another thread may have been faster, with the same result.
+        let _ = self.traced.set(traced);
+    }
+
+    fn is_prepared(&self) -> bool {
+        let is_traced = !self.is_repeated.load(Ordering::Relaxed) || self.traced.get().is_some();
+        self.ready.get().is_some() && is_traced
+    }
+
     pub(crate) fn byte_size(&self) -> usize {
+        let traced = |t: &Traced| {
+            t.runs.len() * size_of::<Run>()
+                + t.starts.len() * size_of::<u32>()
+                + size_of::<Traced>()
+        };
+        let traced: usize = self
+            .traced
+            .get()
+            .map_or(0, |all| all.iter().flatten().map(traced).sum());
         let contents = match self.ready.get() {
             Some(Ok(ready)) => ready.byte_size(),
             // The edges take more than the curves they come from.
             _ => self.draft_bytes.saturating_mul(4),
         };
         let clips: usize = self.clips.iter().map(|c| c.node.byte_size()).sum();
-        size_of::<Self>() + contents + clips
+        let rowed = self.rowed.ranges.len() * size_of::<Range<u32>>();
+        size_of::<Self>() + contents + traced + clips + rowed
     }
 }
 
@@ -302,12 +438,21 @@ impl Chunk {
 pub(crate) struct Batch {
     chunks: Vec<Arc<Chunk>>,
     draft: Draft,
+    /// Segments in the draft, or as many as its curves are worth.
+    segments: usize,
     clips: Vec<UsedClip>,
+    rowed: Rowed,
+    /// The last strokes, while they do not overlap.
+    row: Row,
     cost: usize,
     /// Totals of the whole batch.
     verbs: usize,
     items: usize,
     mask_bytes: usize,
+    /// Computes the outlines of the first chunks before they are needed.
+    outliner: Option<Outliner>,
+    /// Chunks that it knows about.
+    sent: usize,
 }
 
 /// Where a batch is painted.
@@ -329,6 +474,26 @@ impl Batch {
     /// Whether it is time to paint it.
     pub(crate) fn is_full(&self) -> bool {
         self.verbs >= MAX_VERBS || self.items >= MAX_ITEMS || self.mask_bytes >= MAX_MASK_BYTES
+    }
+
+    /// Starts to compute the outlines of the chunks that are complete, if they are among the first
+    /// ones. The result is the same whether it is called or not.
+    pub(crate) fn prepare_ahead(&mut self, budget: &Budget) {
+        while self.sent < self.chunks.len().min(CHUNKS_AHEAD) {
+            if self.chunks[self.sent].is_prepared() {
+                self.sent += 1;
+                continue;
+            }
+            if self.outliner.is_none() {
+                self.outliner = Outliner::start(*budget);
+            }
+            let Some(outliner) = &self.outliner else {
+                self.sent = CHUNKS_AHEAD;
+                return;
+            };
+            outliner.send(&self.chunks[self.sent]);
+            self.sent += 1;
+        }
     }
 
     fn push(&mut self, outline: Outline, clip: &Clip, window: IRect, paint: Paint, cost: usize) {
@@ -355,22 +520,37 @@ impl Batch {
         });
         self.items += 1;
         self.cost += cost + 256;
-        if self.draft.items.len() >= CHUNK_ITEMS || self.draft.verbs.len() >= CHUNK_VERBS {
+        if self.draft.items.len() >= CHUNK_ITEMS || self.segments >= CHUNK_VERBS {
             self.seal();
         }
     }
 
-    fn copy(&mut self, verbs: &[PathVerb]) -> Range<usize> {
-        let from = self.draft.verbs.len();
-        self.draft.verbs.extend_from_slice(verbs);
+    fn copy(&mut self, verbs: Cow<'_, [PathVerb]>) -> Range<usize> {
+        let is_curve = |v: &&PathVerb| matches!(v, PathVerb::CubicTo(..));
         self.verbs += verbs.len();
-        from..self.draft.verbs.len()
+        self.segments += verbs.len() + verbs.iter().filter(is_curve).count() * (CURVE - 1);
+        if let Cow::Owned(verbs) = verbs {
+            // It gets a chunk for itself.
+            let segments = self.segments;
+            self.seal();
+            self.segments = segments;
+            self.draft.verbs = verbs;
+            return 0..self.draft.verbs.len();
+        }
+        let draft = &mut self.draft;
+        if draft.verbs.is_empty() && !self.chunks.is_empty() {
+            // In crowded pages it will be filled.
+            draft.verbs.reserve(CHUNK_VERBS + verbs.len());
+        }
+        let from = draft.verbs.len();
+        draft.verbs.extend_from_slice(&verbs);
+        from..draft.verbs.len()
     }
 
     /// Fills a path transformed by `matrix`.
     pub(crate) fn fill(
         &mut self,
-        verbs: &[PathVerb],
+        verbs: Cow<'_, [PathVerb]>,
         matrix: Matrix,
         rule: FillRule,
         clip: &Clip,
@@ -383,13 +563,14 @@ impl Batch {
             matrix,
             rule,
         };
+        self.row.close();
         self.push(outline, clip, window, paint, cost);
     }
 
     /// Strokes a path given in the user space of `matrix`.
     pub(crate) fn stroke(
         &mut self,
-        verbs: &[PathVerb],
+        verbs: Cow<'_, [PathVerb]>,
         matrix: Matrix,
         style: &StrokeStyle,
         clip: &Clip,
@@ -397,14 +578,34 @@ impl Batch {
         paint: Paint,
     ) {
         let cost = verbs.len() * 256;
+        let hull = match paint.mode {
+            BlendMode::Normal => hull(&verbs, style, matrix),
+            _ => None,
+        };
+        let verbs = self.copy(verbs);
         if self.draft.styles.last() != Some(style) {
             self.draft.styles.push(style.clone());
         }
         let outline = Outline::Stroke {
-            verbs: self.copy(verbs),
+            verbs,
             matrix,
             style: self.draft.styles.len() - 1,
         };
+        match hull.and_then(|hull| self.row.add(hull, paint.rgb)) {
+            None => self.row.close(),
+            Some(step) => {
+                let at = self.draft.items.len() as u32;
+                let rowed = &mut self.rowed;
+                match rowed.ranges.last_mut() {
+                    Some(last) if step == Step::Next => last.end = at + 1,
+                    last => {
+                        // It is the first item of its chunk if the row comes from the last one.
+                        rowed.continues |= last.is_none() && step == Step::Next;
+                        rowed.ranges.push(at..at + 1);
+                    }
+                }
+            }
+        }
         self.push(outline, clip, window, paint, cost);
     }
 
@@ -414,6 +615,7 @@ impl Batch {
         if rect.is_empty() {
             return;
         }
+        self.row.close();
         let cost = rect.area();
         let outline = if mask.alpha.len() <= 4 && rect == mask.rect {
             let mut alpha = [0.0; 4];
@@ -426,12 +628,26 @@ impl Batch {
         self.push(outline, clip, rect, paint, cost);
     }
 
+    /// Paints a single pixel, which lies inside the clip bounds.
+    pub(crate) fn pixel(&mut self, x: i32, y: i32, cover: f32, clip: &Clip, paint: Paint) {
+        let rect = IRect::new(x, y, x + 1, y + 1);
+        self.row.close();
+        self.push(
+            Outline::Pixels([cover, 0.0, 0.0, 0.0]),
+            clip,
+            rect,
+            paint,
+            1,
+        );
+    }
+
     /// Closes the current chunk.
     fn seal(&mut self) {
         if self.draft.items.is_empty() {
             return;
         }
         let draft = std::mem::take(&mut self.draft);
+        self.segments = 0;
         let draft_bytes = draft.verbs.capacity() * size_of::<PathVerb>()
             + draft.items.capacity() * size_of::<Item>();
         self.chunks.push(Arc::new(Chunk {
@@ -439,28 +655,41 @@ impl Batch {
             draft: Mutex::new(draft),
             draft_bytes,
             ready: OnceLock::new(),
+            is_repeated: AtomicBool::new(false),
+            traced: OnceLock::new(),
             clips: std::mem::take(&mut self.clips),
+            rowed: std::mem::take(&mut self.rowed),
             cost: std::mem::take(&mut self.cost),
         }));
     }
 
+    /// Closes the current chunk so that it has nothing in common with the next one.
+    fn close(&mut self) {
+        self.seal();
+        self.row.close();
+    }
+
     /// Position from which [`Batch::since`] returns what is added next.
     pub(crate) fn mark(&mut self) -> usize {
-        self.seal();
+        self.close();
         self.chunks.len()
     }
 
     /// Everything added since `mark` returned that position, provided that nothing has been
     /// painted.
     pub(crate) fn since(&mut self, mark: usize) -> Vec<Arc<Chunk>> {
-        self.seal();
+        self.close();
         self.chunks[mark..].to_vec()
     }
 
     /// Adds again items that were added before.
     pub(crate) fn repeat(&mut self, chunks: &[Arc<Chunk>]) {
-        self.seal();
+        self.close();
         self.items += chunks.iter().map(|c| c.count as usize).sum::<usize>();
+        for chunk in chunks {
+            // Its coverage is worth keeping.
+            chunk.is_repeated.store(true, Ordering::Relaxed);
+        }
         self.chunks.extend_from_slice(chunks);
     }
 
@@ -473,7 +702,10 @@ impl Batch {
         work: &WorkMeter,
     ) -> NovaResult<()> {
         self.seal();
-        let batch = std::mem::take(self);
+        let mut batch = std::mem::take(self);
+        if let Some(outliner) = &mut batch.outliner {
+            outliner.close();
+        }
         let clips = Clips::new(&batch.chunks);
         let mut cost: usize = batch.chunks.iter().map(|c| c.cost).sum();
         if matches!(target, Target::Paper(_)) {
@@ -493,54 +725,49 @@ impl Batch {
         };
 
         let threads = threads_for(cost);
-        let new = batch.chunks.iter().filter(|c| c.ready.get().is_none());
-        let new: Vec<&Arc<Chunk>> = new.collect();
-        par_jobs(
-            new,
-            threads,
-            || (),
-            |(), chunk| {
-                let _ = chunk.ready(budget);
-            },
-        );
-        // Which limit is reported does not depend on the order in which threads run.
-        for chunk in &batch.chunks {
-            if let Some(Err(message)) = chunk.ready.get() {
-                return Err(NovaError::LimitExceeded(message.clone()));
-            }
-        }
-
-        let mut jobs: Vec<(IRect, Target<'_>, &mut [f32])> = Vec::new();
-        let mut target = target;
-        let mut summary_rows = summary.as_mut().map_or(&mut [][..], |s| &mut s.alpha[..]);
-        let areas = plan(&batch.chunks, rect, threads);
-        for &(area, _) in &areas {
-            let part = match &mut target {
-                Target::Canvas {
-                    colors,
-                    group_alpha,
-                } => Target::Canvas {
-                    colors: take(colors, area.area() * 4),
-                    group_alpha: take(group_alpha, area.area()),
-                },
-                Target::Paper(rgb) => Target::Paper(take(rgb, area.area() * 3)),
-            };
-            let rows = deep.map_or(0, |node| area.intersect(node.bounds).area());
-            jobs.push((area, part, take(&mut summary_rows, rows)));
-        }
-        // The longest jobs go first, so that no thread is left alone with one at the end.
-        let mut jobs: Vec<_> = jobs.into_iter().zip(areas.iter().map(|a| a.1)).collect();
-        jobs.sort_by_key(|(_, cost)| Reverse(*cost));
-
+        let new = batch.chunks.iter().filter(|c| !c.is_prepared());
         let failure: Mutex<Option<NovaError>> = Mutex::new(None);
         let fail = |e: NovaError| {
             let mut failure = failure.lock().unwrap_or_else(PoisonError::into_inner);
             failure.get_or_insert(e);
         };
-        par_jobs(
-            jobs,
+        let areas = || {
+            // Which limit is reported does not depend on the order in which threads run.
+            for chunk in &batch.chunks {
+                if let Some(Err(message)) = chunk.ready.get() {
+                    fail(NovaError::LimitExceeded(message.clone()));
+                    return Vec::new();
+                }
+            }
+            let mut jobs: Vec<(IRect, Target<'_>, &mut [f32])> = Vec::new();
+            let mut target = target;
+            let mut summary_rows = summary.as_mut().map_or(&mut [][..], |s| &mut s.alpha[..]);
+            let areas = plan(&batch.chunks, rect, threads);
+            for &(area, _) in &areas {
+                let part = match &mut target {
+                    Target::Canvas {
+                        colors,
+                        group_alpha,
+                    } => Target::Canvas {
+                        colors: take(colors, area.area() * 4),
+                        group_alpha: take(group_alpha, area.area()),
+                    },
+                    Target::Paper(rgb) => Target::Paper(take(rgb, area.area() * 3)),
+                };
+                let rows = deep.map_or(0, |node| area.intersect(node.bounds).area());
+                jobs.push((area, part, take(&mut summary_rows, rows)));
+            }
+            // The longest jobs go first, so that no thread is left alone with one at the end.
+            let mut jobs: Vec<_> = jobs.into_iter().zip(areas.iter().map(|a| a.1)).collect();
+            jobs.sort_by_key(|(_, cost)| Reverse(*cost));
+            jobs
+        };
+        par_phases(
+            new.collect(),
             threads,
-            || Painter::new(&clips, deep.map_or(NONE, |node| node.id)),
+            |chunk: &Arc<Chunk>| chunk.prepare(budget),
+            areas,
+            || Painter::new(&clips, rect, deep.map_or(NONE, |node| node.id)),
             |painter, ((area, target, summary), _)| {
                 let result = painter.band(&batch.chunks, area, target, budget, work);
                 let result = result.and_then(|()| {
@@ -621,6 +848,8 @@ struct Clips<'a> {
     by_chunk: Vec<Vec<u32>>,
     /// Position of the first item of each chunk.
     first_item: Vec<u32>,
+    /// Number of the first row of each chunk.
+    first_row: Vec<u32>,
 }
 
 struct Used<'a> {
@@ -646,8 +875,10 @@ impl<'a> Clips<'a> {
             nodes: Vec::new(),
             by_chunk: Vec::with_capacity(chunks.len()),
             first_item: Vec::with_capacity(chunks.len()),
+            first_row: Vec::with_capacity(chunks.len()),
         };
         let mut position = 0u32;
+        let mut row = 0u32;
         let mut path: Vec<&ClipNode> = Vec::new();
         for chunk in chunks {
             let mut ids = Vec::with_capacity(chunk.clips.len());
@@ -687,6 +918,9 @@ impl<'a> Clips<'a> {
             clips.by_chunk.push(ids);
             clips.first_item.push(position);
             position += chunk.count;
+            row -= u32::from(chunk.rowed.continues && row > 0);
+            clips.first_row.push(row);
+            row += chunk.rowed.ranges.len() as u32;
         }
         clips
     }
@@ -720,6 +954,8 @@ struct Rows<'t> {
     /// Range of the pixels written in each row.
     written: &'t mut [(i32, i32)],
     kept: &'t mut Vec<Span>,
+    /// What the current row of strokes has painted.
+    sums: &'t mut Sums,
     work: u64,
 }
 
@@ -836,8 +1072,39 @@ impl Rows<'_> {
         }
     }
 
-    /// Paints a row of coverage through a clip.
-    fn blend_runs(&mut self, y: i32, runs: &[Run], clip: Option<&ClipRows>, paint: &Paint) {
+    /// Paints some pixels with an object that does not overlap the previous ones of its row.
+    fn blend_apart(&mut self, y: i32, run: Run, paint: &Paint) {
+        if run.cover >= 1.0 {
+            // There is no room for others.
+            return self.blend(y, run, paint, false);
+        }
+        let start = (y - self.area.y0) as usize * self.area.width();
+        for x in run.x0..run.x1 {
+            let pixel = start + (x - self.area.x0) as usize;
+            let cover = self.sums.add(pixel, run.cover, paint.alpha);
+            let x1 = x + 1;
+            self.blend(y, Run { x0: x, x1, cover }, paint, false);
+        }
+    }
+
+    /// Paints a row of coverage through a clip. `is_rowed` tells that it does not overlap the
+    /// previous objects of its row.
+    fn blend_runs(
+        &mut self,
+        y: i32,
+        runs: &[Run],
+        clip: Option<&ClipRows>,
+        paint: &Paint,
+        is_rowed: bool,
+    ) {
+        if is_rowed {
+            return match clip {
+                Some(clip) => {
+                    intersect_runs(runs, clip.row(y), |run| self.blend_apart(y, run, paint));
+                }
+                None => runs.iter().for_each(|r| self.blend_apart(y, *r, paint)),
+            };
+        }
         if let Some(clip) = clip {
             return intersect_runs(runs, clip.row(y), |run| self.blend(y, run, paint, false));
         }
@@ -868,6 +1135,8 @@ impl Rows<'_> {
 /// State of a thread while it paints bands.
 struct Painter<'c> {
     clips: &'c Clips<'c>,
+    /// Everything that is painted, in this band and the rest.
+    rect: IRect,
     /// Clip whose rows are needed after the last item.
     last_clip: u32,
     scanner: Scanner,
@@ -884,6 +1153,7 @@ struct Painter<'c> {
     spans: Vec<Vec<Span>>,
     written: Vec<(i32, i32)>,
     kept: Vec<Span>,
+    sums: Sums,
     /// Pixels of a band when the target does not have them.
     colors: Vec<f32>,
     row: Vec<Run>,
@@ -891,10 +1161,11 @@ struct Painter<'c> {
 }
 
 impl<'c> Painter<'c> {
-    fn new(clips: &'c Clips<'c>, last_clip: u32) -> Self {
+    fn new(clips: &'c Clips<'c>, rect: IRect, last_clip: u32) -> Self {
         let rows = BAND_ROWS as usize;
         Self {
             clips,
+            rect,
             last_clip,
             scanner: Scanner::default(),
             slots: Vec::new(),
@@ -907,6 +1178,7 @@ impl<'c> Painter<'c> {
             spans: vec![Vec::new(); rows],
             written: vec![(i32::MAX, i32::MIN); rows],
             kept: Vec::new(),
+            sums: Sums::default(),
             colors: Vec::new(),
             row: Vec::new(),
             work: 0,
@@ -932,6 +1204,7 @@ impl<'c> Painter<'c> {
         let mut spans = std::mem::take(&mut self.spans);
         let mut written = std::mem::take(&mut self.written);
         let mut kept = std::mem::take(&mut self.kept);
+        let mut sums = std::mem::take(&mut self.sums);
         let (colors, group_alpha, paper) = match target {
             Target::Canvas {
                 colors,
@@ -949,6 +1222,7 @@ impl<'c> Painter<'c> {
             spans: &mut spans,
             written: &mut written,
             kept: &mut kept,
+            sums: &mut sums,
             work: 0,
         };
         let result = self.items(chunks, &mut rows, budget, work);
@@ -960,6 +1234,7 @@ impl<'c> Painter<'c> {
         self.spans = spans;
         self.written = written;
         self.kept = kept;
+        self.sums = sums;
         result
     }
 
@@ -971,11 +1246,22 @@ impl<'c> Painter<'c> {
         work: &WorkMeter,
     ) -> NovaResult<()> {
         let band = band_of(rows.area.y0);
+        let mut row = NONE;
         for (c, chunk) in chunks.iter().enumerate() {
             let Ok(ready) = chunk.ready(budget) else {
                 return Ok(()); // reported by the caller
             };
             let clips = self.clips;
+            let mut ranges = chunk
+                .rowed
+                .ranges
+                .iter()
+                .zip(clips.first_row[c]..)
+                .peekable();
+            // Strokes that are alone need no care.
+            let previous = chunk.rowed.continues.then_some(clips.first_row[c]);
+            let next = chunks.get(c + 1).filter(|c| c.rowed.continues);
+            let next = next.map(|_| clips.first_row[c + 1]);
             for &i in ready.band(band) {
                 let part = &ready.parts[i as usize];
                 let area = part.rect.intersect(rows.area);
@@ -983,6 +1269,18 @@ impl<'c> Painter<'c> {
                     continue;
                 }
                 let position = clips.first_item[c] + part.item;
+                while ranges.next_if(|(r, _)| r.end <= part.item).is_some() {}
+                let found = ranges.peek().filter(|(r, id)| {
+                    let is_alone = r.len() == 1 && previous != Some(*id) && next != Some(*id);
+                    r.start <= part.item && !is_alone
+                });
+                let is_rowed = found.is_some();
+                if let Some((_, id)) = found
+                    && *id != row
+                {
+                    row = *id;
+                    rows.sums.reset(rows.area.width() * BAND_ROWS as usize);
+                }
                 let id = match part.clip {
                     NONE => NONE,
                     clip => clips.by_chunk[c][clip as usize],
@@ -991,7 +1289,8 @@ impl<'c> Painter<'c> {
                     NONE => None,
                     id => Some(self.clip(id, position, rows.area)?),
                 };
-                self.part(ready, part, area, clip, rows);
+                let traced = chunk.traced.get().and_then(|t| t[i as usize].as_ref());
+                self.part(ready, part, traced, area, clip, is_rowed, rows);
                 if id != NONE {
                     self.release(id, position);
                 }
@@ -1004,22 +1303,41 @@ impl<'c> Painter<'c> {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn part(
         &mut self,
         ready: &Ready,
         part: &Part,
+        traced: Option<&Traced>,
         area: IRect,
         clip: Option<usize>,
+        is_rowed: bool,
         rows: &mut Rows<'_>,
     ) {
         let clip = clip.map(|at| &self.live[at]);
         let paint = &part.paint;
+        // The work must be the same as when scanning, down to the last unit, so that limits do not
+        // depend on what there was time to trace. It is known for the whole item.
+        if let Some(traced) = traced
+            && self.rect.contains(traced.rect)
+        {
+            for y in area.y0..area.y1 {
+                let runs = traced.row(y);
+                if !runs.is_empty() {
+                    rows.blend_runs(y, runs, clip, paint, is_rowed);
+                }
+            }
+            if area.y0 == traced.rect.y0 {
+                self.work += traced.work;
+            }
+            return;
+        }
         match &part.area {
             Area::Edges { range, index, rule } => {
                 let edges = &ready.edges[range.clone()];
                 self.scanner
                     .scan(edges, index.as_ref(), *rule, area, |y, runs| {
-                        rows.blend_runs(y, runs, clip, paint);
+                        rows.blend_runs(y, runs, clip, paint, is_rowed);
                     });
             }
             Area::Full => {
@@ -1029,7 +1347,7 @@ impl<'c> Painter<'c> {
                     cover: 1.0,
                 }];
                 for y in area.y0..area.y1 {
-                    rows.blend_runs(y, &all, clip, paint);
+                    rows.blend_runs(y, &all, clip, paint, is_rowed);
                 }
             }
             Area::Pixels(_) | Area::Mask(_) => {
@@ -1055,7 +1373,7 @@ impl<'c> Painter<'c> {
                             }
                         }
                     }
-                    rows.blend_runs(y, &self.row, clip, paint);
+                    rows.blend_runs(y, &self.row, clip, paint, is_rowed);
                 }
             }
         }
@@ -1313,7 +1631,14 @@ mod tests {
                         line_join: LineJoin::Bevel,
                         ..StrokeStyle::default()
                     };
-                    batch.stroke(&path.verbs, Matrix::IDENTITY, &style, &clip, window, paint);
+                    batch.stroke(
+                        Cow::Borrowed(&path.verbs),
+                        Matrix::IDENTITY,
+                        &style,
+                        &clip,
+                        window,
+                        paint,
+                    );
                     let mut outline = Path::new();
                     let painted = stroke(
                         &path.verbs,
@@ -1323,6 +1648,7 @@ mod tests {
                         &budget,
                         &mut Scratch::default(),
                         &mut outline,
+                        None,
                     )
                     .unwrap();
                     let mut mask = mask(&outline, Winding::Union);
@@ -1337,7 +1663,14 @@ mod tests {
                 }
                 _ => {
                     let rule = FillRule::NonZero;
-                    batch.fill(&path.verbs, Matrix::IDENTITY, rule, &clip, window, paint);
+                    batch.fill(
+                        Cow::Borrowed(&path.verbs),
+                        Matrix::IDENTITY,
+                        rule,
+                        &clip,
+                        window,
+                        paint,
+                    );
                     mask(&path, Winding::Fill(rule))
                 }
             };
@@ -1417,7 +1750,14 @@ mod tests {
                 for layer in &mut layers {
                     let batch = layer.batch().unwrap();
                     let rule = FillRule::EvenOdd;
-                    batch.fill(&path.verbs, Matrix::IDENTITY, rule, &clip, RECT, paint);
+                    batch.fill(
+                        Cow::Borrowed(&path.verbs),
+                        Matrix::IDENTITY,
+                        rule,
+                        &clip,
+                        RECT,
+                        paint,
+                    );
                 }
             }
             let [direct, mut painted] = layers;
@@ -1435,5 +1775,163 @@ mod tests {
             // Rounding to levels may fall on the other side.
             assert!(most.unwrap() <= 1, "scene {scene}: {most:?}");
         }
+    }
+
+    /// Many items, some of them lines side by side. Large enough to be painted by many threads.
+    fn crowd(random: &mut Random, batch: &mut Batch) {
+        let clip = Clip::rect(RECT);
+        for i in 0..400 {
+            let (path, paint) = (random.path(), random.paint());
+            let (rule, m) = (FillRule::NonZero, Matrix::IDENTITY);
+            let verbs = match i % 7 {
+                0 => Cow::Owned(path.verbs),
+                _ => Cow::Borrowed(&path.verbs[..]),
+            };
+            batch.fill(verbs, m, rule, &clip, RECT, paint);
+            if i % 50 == 0 {
+                lines(
+                    batch,
+                    60,
+                    Matrix::new(0.8, 0.6, -0.6, 0.8, 5.3, 1.1),
+                    paint.rgb,
+                );
+            }
+        }
+    }
+
+    /// Lines side by side, 0.7 wide, from the origin upwards. Even ones go first.
+    fn lines(batch: &mut Batch, count: usize, matrix: Matrix, rgb: [f32; 3]) {
+        let style = StrokeStyle {
+            line_width: 0.7,
+            ..StrokeStyle::default()
+        };
+        let paint = Paint {
+            rgb,
+            alpha: 1.0,
+            mode: BlendMode::Normal,
+        };
+        for i in (0..count).step_by(2).chain((1..count).step_by(2)) {
+            let mut path = Path::new();
+            let y = (i as f64 + 0.5) * 0.7;
+            path.move_to(0.0, y);
+            path.line_to(50.0, y);
+            let (verbs, clip) = (Cow::Borrowed(&path.verbs[..]), Clip::rect(RECT));
+            batch.stroke(verbs, matrix, &style, &clip, RECT, paint);
+        }
+    }
+
+    #[test]
+    fn keeping_the_coverage_changes_neither_the_result_nor_the_work() {
+        let budget = Budget::default();
+        for scene in 1..=12u64 {
+            let paint = |prepare: &dyn Fn(&mut Batch)| {
+                let work = WorkMeter::default();
+                let mut layer = Layer::isolated(RECT, &budget).unwrap();
+                let batch = layer.batch().unwrap();
+                crowd(&mut Random(scene * 0x9E37_79B9), batch);
+                batch.close();
+                prepare(batch);
+                layer.flush(&budget, &work).unwrap();
+                (layer.finish().0.data, work.used())
+            };
+            let plain = paint(&|_| ());
+            // All of them, only some, and by other threads while the first ones are painted.
+            let some = |n: usize| {
+                paint(&move |batch: &mut Batch| {
+                    let chunks = batch.chunks.iter().step_by(n);
+                    chunks.for_each(|c| c.trace(&Budget::default(), || false));
+                })
+            };
+            assert!(plain == some(1) && plain == some(3), "scene {scene}");
+            assert!(plain == paint(&|b| b.prepare_ahead(&Budget::default())));
+            // Nobody waits for them any more.
+            let late = |b: &mut Batch| b.chunks[0].trace(&Budget::default(), || true);
+            assert!(plain == paint(&late));
+
+            // Painting the same chunks again, in another place.
+            let mut chunks = Vec::new();
+            let mut first = Batch::default();
+            crowd(&mut Random(scene * 0x9E37_79B9), &mut first);
+            let mark = first.mark();
+            crowd(&mut Random(scene * 0x9E37_79B9), &mut first);
+            chunks.extend(first.since(mark));
+            let mut layer = Layer::isolated(RECT, &budget).unwrap();
+            for _ in 0..2 {
+                let work = WorkMeter::default();
+                layer = Layer::isolated(RECT, &budget).unwrap();
+                layer.batch().unwrap().repeat(&chunks);
+                layer.flush(&budget, &work).unwrap();
+                assert_eq!(work.used(), plain.1);
+            }
+            assert!(chunks.iter().all(|c| c.traced.get().is_some()));
+            assert!(layer.finish().0.data == plain.0, "scene {scene}");
+        }
+    }
+
+    #[test]
+    fn little_coverage_is_kept() {
+        // Two edges, but many rows.
+        let mut batch = Batch::default();
+        let tall = IRect::new(0, 0, 10, 100_000);
+        let paint = Random(1).paint();
+        let mut path = Path::new();
+        path.push_rect(0.5, 0.5, 4.0, 99_000.0);
+        let clip = Clip::rect(tall);
+        for _ in 0..3 {
+            let verbs = Cow::Borrowed(&path.verbs[..]);
+            let (rule, m) = (FillRule::NonZero, Matrix::IDENTITY);
+            batch.fill(verbs, m, rule, &clip, tall, paint);
+        }
+        let chunk = &batch.since(0)[0];
+        let before = chunk.ready(&Budget::default()).is_ok();
+        let bytes = chunk.byte_size();
+        chunk.trace(&Budget::default(), || false);
+        assert!(before && chunk.traced.get().unwrap().iter().all(Option::is_none));
+        assert!(chunk.byte_size() < bytes + 1000);
+    }
+
+    #[test]
+    fn lines_side_by_side_leave_no_seams() {
+        let budget = Budget::default();
+        let turned = Matrix::new(0.8, 0.6, -0.6, 0.8, 30.3, 5.1);
+        let render = |add: &dyn Fn(&mut Batch)| {
+            let mut layer = Layer::isolated(RECT, &budget).unwrap();
+            add(layer.batch().unwrap());
+            layer.flush(&budget, &WorkMeter::default()).unwrap();
+            layer.finish().0.data
+        };
+        let rgb = [0.2, 0.4, 0.6];
+        // More than what fits in a chunk.
+        let count = 60;
+        let rows = render(&|batch| {
+            let far = Matrix::new(1.0, 0.0, 0.0, 1.0, 0.0, 1000.0);
+            lines(batch, CHUNK_VERBS / 2 - 20, far, [0.0; 3]);
+            lines(batch, count, turned, rgb);
+            assert!(!batch.chunks.is_empty());
+        });
+        let whole = render(&|batch| {
+            let mut path = Path::new();
+            path.push_rect(0.0, 0.0, 50.0, count as f64 * 0.7);
+            let paint = Paint {
+                rgb,
+                alpha: 1.0,
+                mode: BlendMode::Normal,
+            };
+            let (rule, clip) = (FillRule::NonZero, Clip::rect(RECT));
+            batch.fill(path.verbs.into(), turned, rule, &clip, RECT, paint);
+        });
+        let alphas = |data: &[f32]| data.iter().skip(3).step_by(4).copied().collect::<Vec<_>>();
+        for (i, (a, b)) in alphas(&rows).into_iter().zip(alphas(&whole)).enumerate() {
+            assert!((a - b).abs() < 1e-3, "pixel {i}: {a} instead of {b}");
+        }
+
+        // The same line twice does overlap.
+        let twice = render(&|batch| {
+            for _ in 0..2 {
+                lines(batch, 1, Matrix::new(1.0, 0.0, 0.0, 1.0, 5.0, 10.0), rgb);
+            }
+        });
+        let most = alphas(&twice).into_iter().fold(0.0, f32::max);
+        assert!((most - (1.0 - 0.3 * 0.3)).abs() < 1e-3, "{most}");
     }
 }

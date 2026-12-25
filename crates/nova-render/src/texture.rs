@@ -1,0 +1,515 @@
+//! Content drawn once on a surface of its own, and copied from there wherever it appears smaller.
+//!
+//! A [`Texture`] always has several texels per pixel of the copies, each one with the average of its
+//! area, so the copies are as sharp as drawing the content at their size.
+
+use crate::raster::{Canvas, CoverageMask, IRect, threads_for};
+use crate::work::WorkMeter;
+use nova_core::pool::par_chunks_mut;
+use nova_core::{Matrix, NovaResult, Point, Rect};
+use std::cell::RefCell;
+use std::rc::Rc;
+
+/// Units per side of a texture, for the coordinates of textures that do not repeat.
+const UNIT_BITS: u32 = 40;
+/// Texels for each pixel of the page, per side. As many points are examined in each pixel.
+const TEXELS: f64 = 8.0;
+/// Limits of the size of a texture: per side, and logarithm of the total.
+const MIN_SIDE: usize = 64;
+const MAX_BITS: u32 = 20;
+/// Values that the detail of a texture may take between two powers of two. Copies of similar size
+/// share the texture that way.
+const DETAIL_STEPS: f64 = 4.0;
+/// Contents smaller than this on both sides, in pixels, are seen as their average colour.
+const FLAT: f64 = 0.5;
+/// Coordinates further than this many textures away are not told apart.
+const FAR: f64 = (1u64 << 22) as f64;
+
+/// Texels of some size, with their colours multiplied by their alpha.
+pub(crate) struct Level {
+    /// Logarithms in base two of the number of columns and rows.
+    columns: u32,
+    rows: u32,
+    texels: Vec<[f32; 4]>,
+}
+
+pub(crate) struct Texture {
+    finest: Rc<Level>,
+    /// The same with larger texels, made when they are needed.
+    coarser: RefCell<Vec<Rc<Level>>>,
+    /// Average colour, not multiplied by its alpha, and alpha.
+    pub(crate) average: [f32; 4],
+}
+
+/// Where a texture goes.
+pub(crate) struct Placement {
+    /// From device space to a space where the texture takes the unit square.
+    pub(crate) from_device: Matrix,
+    /// Whether the texture fills the plane with copies of itself.
+    pub(crate) repeats: bool,
+    pub(crate) resolution: Resolution,
+}
+
+/// Resolution of the texture that suits copies of some size.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct Resolution {
+    /// Texels that the copies need, powers of two.
+    pub(crate) columns: usize,
+    pub(crate) rows: usize,
+    /// Size of the texture, which may be larger so that what is inside is not too small either.
+    pub(crate) width: usize,
+    pub(crate) height: usize,
+    /// Texels for each pixel of the page, rounded. Infinity when only the average colour matters.
+    pub(crate) detail: f64,
+    /// Points to examine in each pixel of the copies, per side.
+    pub(crate) grid: usize,
+}
+
+impl Resolution {
+    /// For copies of `size` pixels on a device that has `detail` pixels for each one of the page.
+    pub(crate) fn new(size: (f64, f64), detail: f64) -> Self {
+        let flat = is_flat(size, detail);
+        // Halving the size has to halve the number of texels, whatever the rounding errors.
+        let side = |size: f64| {
+            let bits = (size / detail * TEXELS).log2() - 0.25;
+            1usize << bits.ceil().clamp(0.0, f64::from(MAX_BITS)) as u32
+        };
+        let (mut columns, mut rows) = match flat {
+            true => (1, 1),
+            false => (side(size.0), side(size.1)),
+        };
+        while columns.max(MIN_SIDE) * rows.max(MIN_SIDE) > 1 << MAX_BITS {
+            match columns >= rows {
+                true => columns /= 2,
+                false => rows /= 2,
+            }
+        }
+        let (width, height) = (columns.max(MIN_SIDE), rows.max(MIN_SIDE));
+        let detail_inside = match flat {
+            true => f64::INFINITY,
+            false => {
+                let across = width as f64 * detail / size.0;
+                let along = height as f64 * detail / size.1;
+                let steps = (across.min(along).log2() * DETAIL_STEPS).round();
+                (steps / DETAIL_STEPS).exp2().max(1.0)
+            }
+        };
+        // Two points per texel weigh well the ones that a pixel only takes in part.
+        let texels = (columns as f64 / size.0).max(rows as f64 / size.1);
+        let grid = (TEXELS / detail).min(2.0 * texels);
+        Self {
+            columns,
+            rows,
+            width,
+            height,
+            detail: detail_inside,
+            grid: grid.ceil().clamp(2.0, TEXELS) as usize,
+        }
+    }
+
+    /// Work units that it takes to copy the texture on `area`.
+    pub(crate) fn work(&self, area: IRect) -> u64 {
+        (area.area() as u64).saturating_mul((self.grid * self.grid) as u64)
+    }
+
+    /// Surface where the texture is drawn.
+    pub(crate) fn surface(&self) -> IRect {
+        IRect::new(0, 0, self.width as i32, self.height as i32)
+    }
+}
+
+/// Whether contents of `size` pixels are too small to be told apart on the page, when the device
+/// has `detail` pixels for each one of it.
+pub(crate) fn is_flat(size: (f64, f64), detail: f64) -> bool {
+    size.0.max(size.1) < FLAT * detail
+}
+
+/// Size in pixels of the image of a rectangle of `size` by `m`.
+pub(crate) fn size_on_device(m: Matrix, size: (f64, f64)) -> (f64, f64) {
+    (size.0 * m.a.hypot(m.b), size.1 * m.c.hypot(m.d))
+}
+
+/// From device space to a space where the image of `area` by `m` takes the unit square, however
+/// large or small `m` is. `None` if that image has no area.
+pub(crate) fn to_unit(m: Matrix, area: Rect) -> Option<Matrix> {
+    let (width, height) = (area.width(), area.height());
+    let (across, along) = size_on_device(m, (width, height));
+    if ![across, along].iter().all(|v| v.is_normal()) {
+        return None;
+    }
+    // Directions of the sides.
+    let (a, b) = (m.a * width / across, m.b * width / across);
+    let (c, d) = (m.c * height / along, m.d * height / along);
+    let sine = a * d - b * c;
+    if sine.abs() <= 1e-12 {
+        return None;
+    }
+    let (x, y) = (sine * across, sine * along);
+    let (a, b, c, d) = (d / x, -b / y, -c / x, a / y);
+    let e = -(m.e * a + m.f * c) - area.x0 / width;
+    let f = -(m.e * b + m.f * d) - area.y0 / height;
+    let finite = [a, b, c, d, e, f].iter().all(|v| v.is_finite());
+    finite.then(|| Matrix::new(a, b, c, d, e, f))
+}
+
+impl Level {
+    /// Averages of the texels in groups, down to the given logarithms of columns and rows.
+    fn reduced(&self, columns: u32, rows: u32) -> Self {
+        let (columns, rows) = (columns.min(self.columns), rows.min(self.rows));
+        let (dx, dy) = (self.columns - columns, self.rows - rows);
+        let share = 1.0 / (1u64 << (dx + dy)) as f32;
+        let mut texels = vec![[0.0f32; 4]; 1 << (columns + rows)];
+        for (y, row) in self.texels.chunks_exact(1 << self.columns).enumerate() {
+            let out = &mut texels[(y >> dy) << columns..][..1 << columns];
+            for (group, out) in row.chunks_exact(1 << dx).zip(out) {
+                for texel in group {
+                    for (o, c) in out.iter_mut().zip(texel) {
+                        *o += c;
+                    }
+                }
+            }
+        }
+        for texel in &mut texels {
+            texel.iter_mut().for_each(|c| *c *= share);
+        }
+        Self {
+            columns,
+            rows,
+            texels,
+        }
+    }
+}
+
+/// Colour and alpha of the sum of `count` texels.
+fn settle(sum: [f32; 4], count: f32) -> [f32; 4] {
+    if sum[3] <= 0.0 {
+        return [0.0; 4];
+    }
+    let [r, g, b, a] = sum;
+    let color = |c: f32| (c / a).min(1.0);
+    [color(r), color(g), color(b), (a / count).min(1.0)]
+}
+
+impl Texture {
+    /// The contents of `canvas`, whose sides must be powers of two.
+    pub(crate) fn new(canvas: Canvas) -> Self {
+        let (width, height) = (canvas.rect.width(), canvas.rect.height());
+        debug_assert!(width.is_power_of_two() && height.is_power_of_two());
+        let mut sum = [0.0f64; 4];
+        let mut multiplied = |px: &[f32]| {
+            let texel = [px[0] * px[3], px[1] * px[3], px[2] * px[3], px[3]];
+            for (s, c) in sum.iter_mut().zip(texel) {
+                *s += f64::from(c);
+            }
+            texel
+        };
+        let texels = canvas.data.chunks_exact(4).map(&mut multiplied).collect();
+        let count = (width * height) as f64;
+        Self {
+            average: settle(sum.map(|s| (s / count) as f32), 1.0),
+            finest: Rc::new(Level {
+                columns: width.ilog2(),
+                rows: height.ilog2(),
+                texels,
+            }),
+            coarser: RefCell::default(),
+        }
+    }
+
+    pub(crate) fn byte_size(&self) -> usize {
+        // The coarser levels take less than the finest one, all together, when both sides halve.
+        size_of_val(&self.finest.texels[..]) * 2
+    }
+
+    /// The level with the given number of columns and rows, powers of two, or the nearest one.
+    pub(crate) fn level(&self, columns: usize, rows: usize) -> Rc<Level> {
+        let finest = &self.finest;
+        let columns = columns.max(1).ilog2().min(finest.columns);
+        let rows = rows.max(1).ilog2().min(finest.rows);
+        if (columns, rows) == (finest.columns, finest.rows) {
+            return Rc::clone(finest);
+        }
+        let mut coarser = self.coarser.borrow_mut();
+        if let Some(known) = coarser
+            .iter()
+            .find(|l| (l.columns, l.rows) == (columns, rows))
+        {
+            return Rc::clone(known);
+        }
+        let level = Rc::new(finest.reduced(columns, rows));
+        coarser.push(Rc::clone(&level));
+        level
+    }
+}
+
+/// Copies `texture` on the pixels of `area`, except on those that `through` leaves out.
+pub(crate) fn draw(
+    texture: &Texture,
+    place: &Placement,
+    area: IRect,
+    through: Option<&CoverageMask>,
+    max_bytes: usize,
+    work: &WorkMeter,
+) -> NovaResult<Canvas> {
+    let mut canvas = Canvas::transparent(area, max_bytes)?;
+    if area.is_empty() {
+        return Ok(canvas);
+    }
+    let resolution = &place.resolution;
+    work.charge(resolution.work(area))?;
+    let level = &*texture.level(resolution.columns, resolution.rows);
+    let Level { columns, rows, .. } = *level;
+    if place.repeats {
+        // A copy takes 2^64 units, so arithmetic wraps around where the next one starts.
+        let units = |v: f64| ((v - v.floor()) * 18_446_744_073_709_551_616.0) as u64;
+        let texel = |v: u64, bits: u32| (v >> 1 >> (63 - bits)) as usize;
+        let find = |u, v| Some((texel(v, rows) << columns) | texel(u, columns));
+        copy(level, place, area, through, &mut canvas, units, find);
+    } else {
+        let one = (1u64 << UNIT_BITS) as f64;
+        // Negative coordinates become very large ones.
+        let units = |v: f64| ((v.clamp(-FAR, FAR) * one).floor() as i64) as u64;
+        let texel = |v: u64, bits: u32| (v >> (UNIT_BITS - bits)) as usize;
+        let find = |u: u64, v: u64| {
+            ((u | v) >> UNIT_BITS == 0).then(|| (texel(v, rows) << columns) | texel(u, columns))
+        };
+        copy(level, place, area, through, &mut canvas, units, find);
+    }
+    Ok(canvas)
+}
+
+/// Averages at every pixel the texels that `find` gives for the coordinates of its points, which
+/// `units` turns into integers.
+fn copy(
+    level: &Level,
+    place: &Placement,
+    area: IRect,
+    through: Option<&CoverageMask>,
+    canvas: &mut Canvas,
+    units: impl Fn(f64) -> u64 + Sync,
+    find: impl Fn(u64, u64) -> Option<usize> + Sync,
+) {
+    let m = place.from_device;
+    let grid = place.resolution.grid.max(1);
+    let count = grid * grid;
+    let at = |k: usize| (k as f64 + 0.5) / grid as f64;
+    // Displacement of each point from the corner of its pixel.
+    let points: Vec<(u64, u64)> = (0..count)
+        .map(|i| {
+            let (x, y) = (at(i % grid), at(i / grid));
+            (units(x * m.a + y * m.c), units(x * m.b + y * m.d))
+        })
+        .collect();
+    let threads = threads_for(area.area().saturating_mul(count) / 8);
+    par_chunks_mut(&mut canvas.data, area.width() * 4, threads, |row, out| {
+        let y = area.y0 + row as i32;
+        let covered = through.map(|mask| mask.row(y, area.x0, area.x1));
+        for (column, px) in out.chunks_exact_mut(4).enumerate() {
+            if covered.is_some_and(|c| c[column] <= 0.0) {
+                continue;
+            }
+            let corner = Point::new(f64::from(area.x0) + column as f64, f64::from(y));
+            let corner = m.transform_point(corner);
+            let (u, v) = (units(corner.x), units(corner.y));
+            let mut sum = [0.0f32; 4];
+            for (du, dv) in &points {
+                let Some(at) = find(u.wrapping_add(*du), v.wrapping_add(*dv)) else {
+                    continue;
+                };
+                if let Some(texel) = level.texels.get(at) {
+                    for (s, c) in sum.iter_mut().zip(texel) {
+                        *s += c;
+                    }
+                }
+            }
+            px.copy_from_slice(&settle(sum, count as f32));
+        }
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn copies_are_never_enlarged() {
+        for detail in [1.0, 2.0, 8.0, 64.0] {
+            for (w, h) in [
+                (0.6, 0.1),
+                (3.0, 7.0),
+                (32.0, 32.0),
+                (500.0, 511.0),
+                (9000.0, 0.3),
+            ] {
+                let r = Resolution::new((w * detail, h * detail), detail);
+                assert!(r.width.is_power_of_two() && r.height.is_power_of_two());
+                assert!(r.columns <= r.width && r.rows <= r.height);
+                assert!(r.width * r.height <= 1 << MAX_BITS);
+                let texels = (r.columns as f64 / w).min(r.rows as f64 / h);
+                assert!(
+                    texels >= if w < 1000.0 { 2.0 } else { 1.0 },
+                    "{w} {h} {r:?}"
+                );
+                // What is inside has at least the detail that it is drawn with.
+                let real = (r.width as f64 / w).min(r.height as f64 / h).max(1.0);
+                assert!((0.9..1.1).contains(&(r.detail / real)), "{w} {h} {r:?}");
+            }
+        }
+        let flat = Resolution::new((0.4, 0.3), 1.0);
+        assert_eq!(
+            (flat.columns, flat.width, flat.detail),
+            (1, MIN_SIDE, f64::INFINITY)
+        );
+        // Nothing can be seen inside something that is flat.
+        assert!(is_flat((1e30, 1e30), flat.detail));
+        assert_eq!(
+            Resolution::new((64.0, 64.0), flat.detail),
+            Resolution { grid: 2, ..flat }
+        );
+    }
+
+    #[test]
+    fn matrices_of_any_scale_can_be_inverted() {
+        for scale in [1e-40, 1e-16, 1.0, 1e19, 1e40] {
+            let m = Matrix::new(
+                0.6 * scale,
+                0.8 * scale,
+                -0.8 * scale,
+                0.6 * scale,
+                3.0,
+                4.0,
+            );
+            let area = Rect::new(-10.0, 5.0, 90.0, 25.0);
+            let unit = to_unit(m, area).unwrap();
+            for (p, expected) in [
+                (Point::new(-10.0, 5.0), (0.0, 0.0)),
+                (Point::new(90.0, 5.0), (1.0, 0.0)),
+                (Point::new(-10.0, 25.0), (0.0, 1.0)),
+            ] {
+                let q = unit.transform_point(m.transform_point(p));
+                // The translation hides the smallest scales.
+                if scale >= 1.0 {
+                    assert!(
+                        (q.x - expected.0).hypot(q.y - expected.1) < 1e-9,
+                        "{scale} {q:?}"
+                    );
+                }
+            }
+        }
+        let none = |a, b, c, d| {
+            to_unit(
+                Matrix::new(a, b, c, d, 0.0, 0.0),
+                Rect::new(0.0, 0.0, 1.0, 1.0),
+            )
+        };
+        assert!(none(1.0, 2.0, 2.0, 4.0).is_none());
+        assert!(none(0.0, 0.0, 0.0, 1.0).is_none());
+        assert!(none(f64::NAN, 0.0, 0.0, 1.0).is_none());
+        assert!(none(f64::INFINITY, 0.0, 0.0, 1.0).is_none());
+    }
+
+    /// Texture of 4 x 2 texels: a red and transparent chequered board.
+    fn board() -> Texture {
+        let mut canvas = Canvas::transparent(IRect::new(0, 0, 4, 2), 1 << 20).unwrap();
+        for (i, px) in canvas.data.chunks_exact_mut(4).enumerate() {
+            if (i / 4 + i % 4) % 2 == 0 {
+                px.copy_from_slice(&[1.0, 0.0, 0.0, 1.0]);
+            }
+        }
+        Texture::new(canvas)
+    }
+
+    /// Copies `columns` x `rows` texels of the board, examining `grid` x `grid` points per pixel.
+    fn copies(
+        m: Matrix,
+        repeats: bool,
+        (columns, rows, grid): (usize, usize, usize),
+        area: IRect,
+        through: Option<&CoverageMask>,
+    ) -> Canvas {
+        let place = Placement {
+            from_device: m,
+            repeats,
+            resolution: Resolution {
+                columns,
+                rows,
+                grid,
+                ..Resolution::new((1.0, 1.0), 1.0)
+            },
+        };
+        draw(
+            &board(),
+            &place,
+            area,
+            through,
+            1 << 20,
+            &WorkMeter::default(),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn levels_keep_the_average() {
+        let texture = board();
+        assert_eq!(texture.average, [1.0, 0.0, 0.0, 0.5]);
+        for (columns, rows) in [(4, 1), (2, 2), (2, 1), (1, 1)] {
+            let level = texture.level(columns, rows);
+            assert_eq!(level.texels.len(), columns * rows);
+            assert!(level.texels.iter().all(|t| *t == [0.5, 0.0, 0.0, 0.5]));
+            assert!(Rc::ptr_eq(&level, &texture.level(columns, rows)));
+        }
+        // More texels than there are.
+        assert!(Rc::ptr_eq(&texture.level(64, 64), &texture.finest));
+    }
+
+    #[test]
+    fn repeated_textures_fill_the_plane() {
+        // A texel per pixel, displaced by whole textures and mirrored.
+        let area = IRect::new(-9, -5, 9, 5);
+        for (sign, shift) in [(1.0, 0.0), (1.0, 7.0), (-1.0, -3.0)] {
+            let m = Matrix::new(sign / 4.0, 0.0, 0.0, 0.5, shift, 2.0);
+            let canvas = copies(m, true, (4, 2, 1), area, None);
+            for y in area.y0..area.y1 {
+                for x in area.x0..area.x1 {
+                    let column = if sign > 0.0 { x } else { -1 - x };
+                    let red = (column + y).rem_euclid(2) == 0;
+                    let expected = if red { [1.0, 0.0, 0.0, 1.0] } else { [0.0; 4] };
+                    assert_eq!(canvas.pixel(x, y), expected, "{x} {y} {sign}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn single_textures_end_at_their_edges() {
+        let mask = CoverageMask::filled(IRect::new(-2, -2, 1, 5), 1.0, 1 << 20).unwrap();
+        // The texture takes from (0.5, 0) to (2.5, 2).
+        let m = Matrix::new(0.5, 0.0, 0.0, 0.5, -0.25, 0.0);
+        let canvas = copies(m, false, (1, 1, 4), IRect::new(-2, -2, 5, 5), None);
+        assert_eq!(canvas.pixel(0, 0), [1.0, 0.0, 0.0, 0.25]);
+        assert_eq!(canvas.pixel(1, 1), [1.0, 0.0, 0.0, 0.5]);
+        assert_eq!(canvas.pixel(2, 0), [1.0, 0.0, 0.0, 0.25]);
+        for (x, y) in [(-1, 0), (3, 0), (0, -1), (1, 2), (4, 4)] {
+            assert_eq!(canvas.pixel(x, y), [0.0; 4], "{x} {y}");
+        }
+        // Pixels outside the mask are not even looked at.
+        let area = IRect::new(-2, -2, 1, 5);
+        let masked = copies(m, false, (1, 1, 4), area, Some(&mask));
+        assert_eq!(masked.pixel(0, 0), [1.0, 0.0, 0.0, 0.25]);
+        let none = CoverageMask::filled(area, 0.0, 1 << 20).unwrap();
+        let masked = copies(m, false, (1, 1, 4), area, Some(&none));
+        assert!(masked.data.iter().all(|c| *c == 0.0));
+    }
+
+    #[test]
+    fn extreme_placements_do_not_overflow() {
+        let area = IRect::new(0, 0, 3, 3);
+        for scale in [0.0, 1e-300, 1e18, 1e300, f64::INFINITY, f64::NAN] {
+            for repeats in [true, false] {
+                let m = Matrix::new(scale, 0.0, 0.0, -scale, scale, 0.0);
+                let canvas = copies(m, repeats, (4, 2, 3), area, None);
+                assert!(canvas.data.iter().all(|c| (0.0..=1.0).contains(c)));
+            }
+        }
+    }
+}

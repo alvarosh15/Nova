@@ -17,6 +17,17 @@ fn ascii_hex_whitespace_padding_and_limits() {
 }
 
 #[test]
+fn ascii_hex_skips_junk_without_losing_nibble_alignment() {
+    for input in [b"\x1a4!1]4\xff2?C>".as_slice(), b"4!14*2C", b"4142C>FF"] {
+        assert_eq!(decode_ascii_hex(input, 3).unwrap(), [65, 66, 0xc0]);
+        assert!(matches!(
+            decode_ascii_hex(input, 2),
+            Err(NovaError::LimitExceeded(_))
+        ));
+    }
+}
+
+#[test]
 fn ascii85_tuples_and_partial_tails() {
     assert_eq!(decode_ascii85(b"87c UR\nDZ~>tail", 5).unwrap(), b"Hello");
     assert_eq!(decode_ascii85(b"z\0z~>", 8).unwrap(), [0; 8]);
@@ -299,13 +310,109 @@ fn flate_stored_fixed_and_zlib_trailers() {
         assert_eq!(decode_flate(&wrapped, 5).unwrap(), b"hello");
         wrapped[12] ^= 1;
     }
-    for end in 0..wrapped.len() {
+    for end in 0..9 {
         assert!(decode_flate(&wrapped[..end], 100).is_err());
+    }
+    for end in 9..wrapped.len() {
+        check_unfinished_zlib(&wrapped[..end], b"hello");
     }
     assert!(matches!(
         decode_flate(&[0x78, 0x20], 100),
         Err(NovaError::Unsupported(_))
     ));
+}
+
+fn check_unfinished_zlib(input: &[u8], expected: &[u8]) {
+    let cap = expected.len();
+    let mut reader = FlateDecoder::new(OneByte(input), cap);
+    let mut out = Vec::new();
+    reader.read_to_end(&mut out).unwrap();
+    assert_eq!(out, expected);
+    assert_eq!(reader.checksum_valid(), None);
+    assert_eq!(decode_flate_parallel(input, cap).unwrap(), expected);
+    let filters = [FilterSpec::Flate(FlateParams::default())];
+    let budget = Budget {
+        max_stream_output_bytes: cap,
+        ..Default::default()
+    };
+    assert_eq!(
+        decode_filter_chain(input, &filters, &budget).unwrap(),
+        expected
+    );
+    assert!(matches!(
+        decode_flate(input, cap - 1),
+        Err(NovaError::LimitExceeded(_))
+    ));
+}
+
+#[test]
+fn flate_wrapped_eof_after_sync_flush_or_complete_symbol() {
+    let mut sync = vec![0x78, 0x9c];
+    sync.extend(stored(b"prefix", false));
+    sync.extend(stored(b"", false));
+    check_unfinished_zlib(&sync, b"prefix");
+    assert!(decode_flate(&sync[2..], 6).is_err());
+    // If more input follows the flush, it must be decoded and validated.
+    sync.extend(stored(b"tail", true));
+    check_unfinished_zlib(&sync, b"prefixtail");
+    sync.pop();
+    assert!(decode_flate(&sync, 10).is_err()); // short stored payload
+
+    let mut w = Writer::default();
+    w.field(3, 3);
+    for _ in 0..5 {
+        w.huffman(400, 9); // literal 144, exactly 48 bits including header
+    }
+    let mut wrapped = vec![0x78, 0x9c];
+    wrapped.extend(&w.bytes);
+    check_unfinished_zlib(&wrapped, &[144; 5]);
+    assert!(decode_flate(&w.bytes, 5).is_err());
+    wrapped.pop();
+    assert!(decode_flate(&wrapped, 5).is_err()); // partial Huffman code
+}
+
+#[test]
+fn flate_boundary_recovery_does_not_mask_io_or_block_errors() {
+    struct Fault;
+    impl Read for Fault {
+        fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+            Err(io::Error::other("source failed"))
+        }
+    }
+    let mut input = vec![0x78, 0x9c];
+    input.extend(stored(b"prefix", false));
+    let mut reader = FlateDecoder::new(input.as_slice().chain(Fault), 6);
+    let mut out = Vec::new();
+    let err = reader.read_to_end(&mut out).unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::Other);
+    assert_eq!(out, b"prefix");
+    input.push(7); // reserved block type
+    assert!(matches!(decode_flate(&input, 6), Err(NovaError::Codec(_))));
+}
+
+#[test]
+fn flate_understated_window_still_requires_real_history() {
+    let mut w = Writer::default();
+    w.field(3, 3);
+    w.huffman(1, 7); // length 3
+    w.huffman(24, 5); // distance 4097
+    w.field(0, 11);
+    w.huffman(0, 7);
+    for n in [4096, 4097] {
+        let mut encoded = vec![0x48, 0x89]; // CINFO advertises 4096
+        let mut plain = vec![0; n];
+        plain[..3].copy_from_slice(b"ABC");
+        encoded.extend(stored(&plain, false));
+        encoded.extend(&w.bytes);
+        if n == 4096 {
+            assert!(
+                matches!(decode_flate(&encoded, 4100), Err(NovaError::Codec(msg)) if msg.contains("back-reference"))
+            );
+        } else {
+            plain.extend(b"ABC");
+            check_unfinished_zlib(&encoded, &plain);
+        }
+    }
 }
 
 #[test]

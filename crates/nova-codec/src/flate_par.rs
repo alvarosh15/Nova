@@ -94,12 +94,11 @@ fn measure(
     input: &[u8],
     start: usize,
     stop: usize,
-    window: usize,
     wrapped: bool,
     remaining: &AtomicUsize,
 ) -> Option<Segment> {
-    let mut decoder = Deflate::segment(input, start, stop, window).ok()?;
-    let mut tail: Vec<u16> = (0..window).map(|i| 256 + i as u16).collect();
+    let mut decoder = Deflate::segment(input, start, stop, WINDOW).ok()?;
+    let mut tail: Vec<u16> = (0..WINDOW).map(|i| 256 + i as u16).collect();
     let mut scratch = vec![0u16; WINDOW];
     let mut len = 0;
     while !decoder.done() {
@@ -116,11 +115,13 @@ fn measure(
         return None;
     }
     let checksum = if last && wrapped {
-        Some(decoder.trailer().ok()?)
+        // Require a complete checksum here. Incomplete streams take
+        // the same recovery path as streaming reads.
+        Some(decoder.trailer().ok().flatten()?)
     } else {
         None
     };
-    tail.rotate_left(len % window);
+    tail.rotate_left(len % WINDOW);
     Some(Segment {
         start,
         end,
@@ -156,13 +157,12 @@ pub(crate) fn speculate(input: &[u8], max: usize, workers: usize) -> Option<Vec<
     if workers < 2 || max / workers < WINDOW || input.len().checked_mul(8).is_none() {
         return None;
     }
-    let wrapper = Deflate::wrapper(input).ok()?;
-    let window = wrapper.unwrap_or(WINDOW);
+    let wrapped = Deflate::wrapper(input).ok()?;
     let stride = input.len() / workers;
     let remaining = AtomicUsize::new(max);
     let segments = scoped_map(0..workers, |i| {
         let start = if i == 0 {
-            if wrapper.is_some() { 16 } else { 0 }
+            if wrapped { 16 } else { 0 }
         } else {
             discover(input, i * stride)?
         };
@@ -174,7 +174,7 @@ pub(crate) fn speculate(input: &[u8], max: usize, workers: usize) -> Option<Vec<
         if start >= stop {
             return None;
         }
-        measure(input, start, stop, window, wrapper.is_some(), &remaining)
+        measure(input, start, stop, wrapped, &remaining)
     })?;
     if segments.windows(2).any(|s| s[0].end != s[1].start) {
         return None;
@@ -198,7 +198,7 @@ pub(crate) fn speculate(input: &[u8], max: usize, workers: usize) -> Option<Vec<
     output.resize(total, 0);
     let mut rest = output.as_mut_slice();
     let mut jobs = Vec::with_capacity(workers);
-    let mut history = vec![0; window];
+    let mut history = vec![0; WINDOW];
     for segment in segments {
         // Only a window per boundary needs sequential resolution, even
         // for transitive matches that span many blocks or entire chunks.
@@ -213,7 +213,7 @@ pub(crate) fn speculate(input: &[u8], max: usize, workers: usize) -> Option<Vec<
                 }
             })
             .collect();
-        let available = (total - rest.len()).min(window);
+        let available = (total - rest.len()).min(WINDOW);
         let (dst, suffix) = rest.split_at_mut(segment.len);
         jobs.push((segment.start, history, available, dst));
         rest = suffix;

@@ -284,7 +284,9 @@ impl CMap {
 
     /// Convenience byte-slice wrapper for [`Self::from_predefined`].
     pub fn from_predefined_bytes(name: &[u8]) -> Option<Self> {
-        std::str::from_utf8(name).ok().and_then(Self::from_predefined)
+        std::str::from_utf8(name)
+            .ok()
+            .and_then(Self::from_predefined)
     }
 
     /// Attaches a fallback base CMap (for `usecmap` resolution).
@@ -1203,7 +1205,10 @@ endcmap
         assert!(!h.is_vertical());
         assert_eq!(v.wmode, 1);
         assert!(v.is_vertical());
-        assert_eq!(h.decode_cids(&[0x00, 0x41, 0x12, 0x34]), vec![0x0041, 0x1234]);
+        assert_eq!(
+            h.decode_cids(&[0x00, 0x41, 0x12, 0x34]),
+            vec![0x0041, 0x1234]
+        );
         assert_eq!(v.decode_cids(&[0x00, 0x42]), vec![0x0042]);
     }
 

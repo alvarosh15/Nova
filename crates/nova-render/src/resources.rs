@@ -12,14 +12,16 @@ use nova_parse::{ObjRef, PdfDict, PdfDoc, PdfObj, PdfStream};
 use nova_ps::{
     ExponentialFunction, PdfFunction, PostScriptFunction, SampledFunction, StitchingFunction,
 };
-use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
+use std::cell::{Cell, OnceCell, RefCell};
+use std::collections::{HashMap, HashSet};
 use std::hash::Hash;
 use std::rc::Rc;
 use std::sync::Arc;
 
 /// Nesting limit of colour spaces. Legitimate ones stop at three or four levels.
 const MAX_COLOR_SPACE_DEPTH: usize = 12;
+/// Resources examined to find out what some content may do.
+const MAX_REACHED: usize = 1 << 14;
 
 fn bad(message: impl Into<String>) -> NovaError {
     NovaError::Render(message.into())
@@ -54,6 +56,8 @@ pub struct Resources {
     shadings: ByName<Rc<Shading>>,
     patterns: ByName<Rc<Pattern>>,
     fonts: ByName<Rc<Font>>,
+    may_blend: OnceCell<bool>,
+    has_tiles: OnceCell<bool>,
 }
 
 impl Resources {
@@ -81,14 +85,6 @@ impl Resources {
                     String::from_utf8_lossy(name)
                 ))
             })
-    }
-
-    /// Whether nothing reachable from here can select a blend mode, so that content using these
-    /// resources gives the same result over any backdrop. Conservative.
-    pub(crate) fn is_plain(&self) -> bool {
-        ["ExtGState", "XObject", "Pattern", "Font"]
-            .iter()
-            .all(|category| !self.dict.contains_key(category))
     }
 }
 
@@ -128,6 +124,9 @@ pub struct ResourceLoader<'a> {
     pub budget: Budget,
     functions: RefCell<HashMap<ObjRef, Arc<PdfFunction>>>,
     fonts: RefCell<HashMap<ObjRef, Rc<Font>>>,
+    tilings: RefCell<HashMap<ObjRef, Rc<Pattern>>>,
+    /// Entries of each resource category from which no blend mode can be reached.
+    unblended: RefCell<HashSet<(&'static str, ObjRef)>>,
     /// Bytes of the streams decoded so far.
     decoded: Cell<usize>,
     /// Set when a colour space is looked up by its name in some resources.
@@ -141,6 +140,8 @@ impl<'a> ResourceLoader<'a> {
             budget,
             functions: RefCell::default(),
             fonts: RefCell::default(),
+            tilings: RefCell::default(),
+            unblended: RefCell::default(),
             decoded: Cell::new(0),
             names_used: Cell::new(false),
         }
@@ -680,7 +681,16 @@ impl<'a> ResourceLoader<'a> {
     ) -> NovaResult<Rc<Pattern>> {
         resources.patterns.get_or(name, || {
             let obj = resources.entry(self.doc, "Pattern", name)?;
-            Ok(Rc::new(Pattern::load(self, &obj, resources)?))
+            // The meaning of a tiling pattern does not depend on the resources that name it.
+            let key = obj.as_ref();
+            if let Some(known) = key.and_then(|k| self.tilings.borrow().get(&k).cloned()) {
+                return Ok(known);
+            }
+            let pattern = Rc::new(Pattern::load(self, &obj, resources)?);
+            if let (Some(key), Pattern::Tiling(_)) = (key, &*pattern) {
+                self.tilings.borrow_mut().insert(key, Rc::clone(&pattern));
+            }
+            Ok(pattern)
         })
     }
 
@@ -701,6 +711,111 @@ impl<'a> ResourceLoader<'a> {
             self.fonts.borrow_mut().insert(key, Rc::clone(&font));
         }
         Ok(font)
+    }
+
+    // ---- What some content may do ----------------------------------------------------------------
+
+    /// Whether content using `resources` can select a blend mode, directly or through what it
+    /// invokes. Otherwise it gives the same result over any backdrop. Conservative.
+    pub(crate) fn may_blend(&self, resources: &Resources) -> bool {
+        *resources.may_blend.get_or_init(|| {
+            let mut seen = HashSet::new();
+            let known = self.unblended.borrow();
+            let found = self.reaches(&resources.dict, &known, &mut seen, |category, entry| {
+                let dict = entry.as_dict();
+                let params = match category {
+                    "ExtGState" => dict.cloned(),
+                    "Pattern" => dict.and_then(|d| {
+                        let params = self.doc.dict_get(d, "ExtGState").ok()?;
+                        params.as_dict().cloned()
+                    }),
+                    _ => None,
+                };
+                params.is_some_and(|params| {
+                    // Its font may be of type 3, with resources of its own.
+                    let mode = self.doc.dict_get(&params, "BM");
+                    let mode = mode.map_or(Some(BlendMode::Multiply), |m| self.blend_mode(&m));
+                    params.contains_key("Font") || mode.is_some_and(|m| m != BlendMode::Normal)
+                })
+            });
+            drop(known);
+            if !found {
+                self.unblended.borrow_mut().extend(seen);
+            }
+            found
+        })
+    }
+
+    /// Whether content using `resources` can paint with tiling patterns, directly or through the
+    /// forms and glyphs that it invokes. Conservative.
+    pub(crate) fn has_tiles(&self, resources: &Resources) -> bool {
+        *resources.has_tiles.get_or_init(|| {
+            let (known, mut seen) = (HashSet::new(), HashSet::new());
+            self.reaches(&resources.dict, &known, &mut seen, |category, entry| {
+                category == "Pattern"
+                    && entry
+                        .as_dict()
+                        .is_some_and(|d| self.integer(d, "PatternType") != Some(2))
+            })
+        })
+    }
+
+    /// Whether `wanted` accepts an entry of a resource category, in `dict` or in the resources of
+    /// what can be invoked from there. `true` if there are too many or some cannot be read.
+    ///
+    /// Leaves out those in `known`, and adds to `seen` the entries examined. Soft masks are not: they
+    /// are drawn on their own.
+    fn reaches(
+        &self,
+        dict: &PdfDict,
+        known: &HashSet<(&'static str, ObjRef)>,
+        seen: &mut HashSet<(&'static str, ObjRef)>,
+        wanted: impl Fn(&str, &PdfObj) -> bool,
+    ) -> bool {
+        let mut pending = vec![dict.clone()];
+        let mut left = MAX_REACHED;
+        while let Some(dict) = pending.pop() {
+            for category in ["Pattern", "ExtGState", "XObject", "Font"] {
+                let Ok(entries) = self.doc.dict_get(&dict, category) else {
+                    return true;
+                };
+                let Some(entries) = entries.as_dict() else {
+                    continue;
+                };
+                for (_, entry) in entries.iter() {
+                    if let Some(key) = entry.as_ref().map(|r| (category, r))
+                        && (known.contains(&key) || !seen.insert(key))
+                    {
+                        continue;
+                    }
+                    if left == 0 {
+                        return true;
+                    }
+                    left -= 1;
+                    // What does not exist cannot be used either.
+                    let Ok(object) = self.doc.resolve(entry) else {
+                        continue;
+                    };
+                    if wanted(category, &object) {
+                        return true;
+                    }
+                    if category == "ExtGState" {
+                        continue;
+                    }
+                    // Without resources of its own, it uses those of its invoker.
+                    let own = object.as_dict().and_then(|d| d.get("Resources"));
+                    let Some(own) = own else {
+                        continue;
+                    };
+                    match self.doc.resolve(own) {
+                        Ok(PdfObj::Dict(own)) => pending.push(own),
+                        Ok(_) => {}
+                        Err(_) => return true,
+                    }
+                }
+            }
+        }
+        false
     }
 
     // ---- Graphics state parameter dictionaries --------------------------------------------------

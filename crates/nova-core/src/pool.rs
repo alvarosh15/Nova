@@ -68,12 +68,14 @@ where
         for _ in 0..threads {
             let next_ref = &next;
             let f_ref = &f;
-            scope.spawn(move || loop {
-                let idx = next_ref.fetch_add(1, Ordering::Relaxed);
-                if idx >= count {
-                    break;
+            scope.spawn(move || {
+                loop {
+                    let idx = next_ref.fetch_add(1, Ordering::Relaxed);
+                    if idx >= count {
+                        break;
+                    }
+                    f_ref(idx);
                 }
-                f_ref(idx);
             });
         }
     });

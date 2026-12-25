@@ -19,9 +19,11 @@ use std::thread::Scope;
 
 /// Bytes accepted after the last row, which some producers add.
 const MAX_EXCESS: usize = 1 << 16;
-/// Bytes decoded at once, and chunks decoded before anybody asks for them.
+/// Bytes of an image decoded at once, and chunks decoded before anybody asks for them. The time
+/// that content takes varies a lot from one place to another, so more of it is kept waiting.
 const CHUNK_BYTES: usize = 1 << 20;
 const CHUNKS_AHEAD: usize = 4;
+pub(crate) const CONTENT_AHEAD: usize = 64;
 
 /// Reader whose data are prepared in another thread.
 pub(crate) struct ReadAhead {
@@ -31,19 +33,22 @@ pub(crate) struct ReadAhead {
     at: usize,
 }
 
-/// Starts to read `source` in a thread of `scope`, which ends when the reader is dropped.
+/// Starts to read `source` in a thread of `scope`, which ends when the reader is dropped. It gets
+/// ahead by some `chunks` at most, of the given size.
 pub(crate) fn read_ahead<'s>(
     scope: &'s Scope<'s, '_>,
     mut source: impl Read + Send + 's,
+    chunk_bytes: usize,
+    chunks: usize,
 ) -> ReadAhead {
     let (give_back, unused) = channel::<Vec<u8>>();
-    let (send, chunks) = channel();
-    for _ in 0..CHUNKS_AHEAD {
+    let (send, received) = channel();
+    for _ in 0..chunks {
         let _ = give_back.send(Vec::new());
     }
     scope.spawn(move || {
         while let Ok(mut chunk) = unused.recv() {
-            chunk.resize(CHUNK_BYTES, 0);
+            chunk.resize(chunk_bytes, 0);
             let mut filled = 0;
             let result = loop {
                 match source.read(&mut chunk[filled..]) {
@@ -53,7 +58,7 @@ pub(crate) fn read_ahead<'s>(
                     Err(e) => break Err(e),
                 }
             };
-            let is_last = filled < CHUNK_BYTES;
+            let is_last = filled < chunk_bytes;
             chunk.truncate(filled);
             // The other side may have lost interest.
             if filled > 0 && send.send(Ok(chunk)).is_err() {
@@ -69,7 +74,7 @@ pub(crate) fn read_ahead<'s>(
         }
     });
     ReadAhead {
-        chunks,
+        chunks: received,
         give_back,
         current: Vec::new(),
         at: 0,
@@ -299,9 +304,14 @@ impl StreamedRows {
         let input = match self.compressed {
             true => {
                 let max = total.saturating_add(MAX_EXCESS);
-                read_ahead(scope, FlateDecoder::new(stored, max))
+                read_ahead(
+                    scope,
+                    FlateDecoder::new(stored, max),
+                    CHUNK_BYTES,
+                    CHUNKS_AHEAD,
+                )
             }
-            false => read_ahead(scope, stored),
+            false => read_ahead(scope, stored, CHUNK_BYTES, CHUNKS_AHEAD),
         };
         RowReader {
             input,

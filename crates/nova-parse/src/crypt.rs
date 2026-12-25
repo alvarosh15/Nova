@@ -60,34 +60,43 @@ impl DocSecurity {
                     let r = resolve_bounded(v, steps)?;
                     r.as_i64()
                         .and_then(|n| i32::try_from(n).ok())
-                        .ok_or_else(|| NovaError::Parse(format!("invalid /Encrypt /{}", String::from_utf8_lossy(key))))
+                        .ok_or_else(|| {
+                            NovaError::Parse(format!(
+                                "invalid /Encrypt /{}",
+                                String::from_utf8_lossy(key)
+                            ))
+                        })
                 }
                 None => default.ok_or_else(|| {
-                    NovaError::Parse(format!("missing /Encrypt /{}", String::from_utf8_lossy(key)))
+                    NovaError::Parse(format!(
+                        "missing /Encrypt /{}",
+                        String::from_utf8_lossy(key)
+                    ))
                 }),
             }
         };
 
-        let get_bytes = |key: &[u8], required: bool, steps: &mut usize| -> NovaResult<Option<Vec<u8>>> {
-            match enc.get(key) {
-                Some(v) => {
-                    let r = resolve_bounded(v, steps)?;
-                    match r.as_str_bytes() {
-                        Some(b) => Ok(Some(b.to_vec())),
-                        None if !required => Ok(None),
-                        None => Err(NovaError::Parse(format!(
-                            "invalid /Encrypt /{} string",
-                            String::from_utf8_lossy(key)
-                        ))),
+        let get_bytes =
+            |key: &[u8], required: bool, steps: &mut usize| -> NovaResult<Option<Vec<u8>>> {
+                match enc.get(key) {
+                    Some(v) => {
+                        let r = resolve_bounded(v, steps)?;
+                        match r.as_str_bytes() {
+                            Some(b) => Ok(Some(b.to_vec())),
+                            None if !required => Ok(None),
+                            None => Err(NovaError::Parse(format!(
+                                "invalid /Encrypt /{} string",
+                                String::from_utf8_lossy(key)
+                            ))),
+                        }
                     }
+                    None if !required => Ok(None),
+                    None => Err(NovaError::Parse(format!(
+                        "missing /Encrypt /{}",
+                        String::from_utf8_lossy(key)
+                    ))),
                 }
-                None if !required => Ok(None),
-                None => Err(NovaError::Parse(format!(
-                    "missing /Encrypt /{}",
-                    String::from_utf8_lossy(key)
-                ))),
-            }
-        };
+            };
 
         let v = get_i32(b"V", Some(0), &mut steps)?;
         let r = get_i32(b"R", None, &mut steps)?;
@@ -222,7 +231,17 @@ impl DocSecurity {
             string_method,
         };
 
-        let handler = SecurityHandler::authenticate(&params, b"")?;
+        // Per ISO 32000-1 §7.6.5, when both /StmF and /StrF are /Identity (CryptMethod::None),
+        // no document strings or streams are encrypted (e.g. only embedded files via /EFF are
+        // encrypted), so opening the document does not require user password authentication.
+        let handler = if stream_method == CryptMethod::None && string_method == CryptMethod::None {
+            match SecurityHandler::authenticate(&params, b"") {
+                Ok(h) => h,
+                Err(_) => return Ok(None),
+            }
+        } else {
+            SecurityHandler::authenticate(&params, b"")?
+        };
         Ok(Some(Self {
             handler,
             encrypt_ref,

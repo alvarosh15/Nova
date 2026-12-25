@@ -321,7 +321,7 @@ pub(crate) struct Scanner {
     pending: Vec<(f64, f64)>,
     crossings: Vec<u64>,
     runs: Vec<Run>,
-    /// Work done, in pieces and runs.
+    /// Work done, in edges and pieces of each row.
     pub(crate) work: u64,
 }
 
@@ -342,6 +342,9 @@ impl Scanner {
         self.edges.clear();
         self.active.clear();
         let (top, bottom) = (f64::from(area.y0), f64::from(area.y1));
+        // The order of the edges in a row, and so its result to the last bit, must not depend on
+        // where the area starts in the band.
+        let first = band_of(area.y0) * BAND_ROWS;
         let prepared = &mut self.edges;
         let mut add = |e: &Edge| {
             if e.y1 <= top || e.y0 >= bottom {
@@ -357,7 +360,7 @@ impl Scanner {
                 min: e.x0.min(e.x1),
                 max: e.x0.max(e.x1),
                 dir: e.dir,
-                first_row: (e.y0 as i32).max(area.y0),
+                first_row: (e.y0 as i32).max(first),
             });
         };
         match index {
@@ -371,14 +374,13 @@ impl Scanner {
         // Coordinates may be negative, where the cast above rounds up.
         for e in &mut self.edges {
             if e.y0 < 0.0 {
-                e.first_row = (e.y0.floor() as i32).max(area.y0);
+                e.first_row = (e.y0.floor() as i32).max(first);
             }
         }
-        self.work += self.edges.len() as u64;
         // By first row, and otherwise as they come: neighbours in a contour stay together.
         let mut starts = [0usize; BAND_ROWS as usize + 1];
         for e in &self.edges {
-            starts[(e.first_row - area.y0) as usize + 1] += 1;
+            starts[(e.first_row - first) as usize + 1] += 1;
         }
         for i in 1..starts.len() {
             starts[i] += starts[i - 1];
@@ -386,7 +388,7 @@ impl Scanner {
         self.order.clear();
         self.order.resize(self.edges.len(), 0);
         for (i, e) in self.edges.iter().enumerate() {
-            let at = &mut starts[(e.first_row - area.y0) as usize];
+            let at = &mut starts[(e.first_row - first) as usize];
             self.order[*at] = i as u32;
             *at += 1;
         }
@@ -415,7 +417,9 @@ impl Scanner {
                 }
                 continue;
             }
+            let before = self.work;
             self.row(top, bottom, rule, area);
+            let work = self.work - before;
             // Rows crossed by the same vertical edges from side to side are all equal.
             let mut same = y + 1;
             let active = self.active.iter().map(|i| &self.edges[*i as usize]);
@@ -424,6 +428,8 @@ impl Scanner {
                 let next = upcoming.unwrap_or(area.y1);
                 same = same.max((end as i32).min(next).min(area.y1));
             }
+            // All of them count, wherever the area is cut.
+            self.work += work * (same - y - 1) as u64;
             if !self.runs.is_empty() {
                 for row in y..same {
                     emit(row, &self.runs);
@@ -437,7 +443,7 @@ impl Scanner {
     fn row(&mut self, top: f64, bottom: f64, rule: FillRule, area: IRect) {
         self.runs.clear();
         self.cut_edges(top, bottom, area);
-        self.work += self.pieces.len() as u64;
+        self.work += (self.active.len() + self.pieces.len()) as u64;
         self.sort_pieces(area);
         let columns = area.width();
         if self.pieces.len() > DENSE_ROW * columns && self.has_many_heights(top, bottom) {
@@ -1090,5 +1096,49 @@ mod tests {
             run(11, 12, 1.0),
         ];
         assert_eq!(out, expected);
+    }
+
+    #[test]
+    fn rows_are_the_same_wherever_the_area_is_cut() {
+        let mut seed = 77u64;
+        let mut unit = || {
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (seed >> 40) as f64 / (1u64 << 24) as f64
+        };
+        for case in 0..60 {
+            let n = [3, 12, 60, 400][case % 4];
+            let (from, spread) = ([-16.0, 0.0][case / 4 % 2], [30.0, 6.0][case / 8 % 2]);
+            let mut points: Vec<_> = (0..n)
+                .map(|_| (unit() * spread, from + unit() * spread))
+                .collect();
+            if case % 5 == 0 {
+                // With vertical sides, whose rows are repeated.
+                points.extend([
+                    (3.5, from),
+                    (3.5, from + 20.0),
+                    (9.5, from + 20.0),
+                    (9.5, from),
+                ]);
+            }
+            let edges = contour(&points);
+            let y0 = from as i32;
+            let scan = |cuts: &[i32]| {
+                let mut scanner = Scanner::default();
+                let mut rows = Vec::new();
+                for cut in cuts.windows(2) {
+                    let area = IRect::new(0, y0 + cut[0], 16, y0 + cut[1]);
+                    let rule = FillRule::NonZero;
+                    scanner.scan(&edges, None, rule, area, |y, runs| {
+                        rows.push((y, runs.to_vec()))
+                    });
+                }
+                (rows, scanner.work)
+            };
+            let whole = scan(&[0, 16]);
+            assert_eq!(whole, scan(&[0, 5, 6, 16]), "case {case}");
+            assert_eq!(whole, scan(&(0..=16).collect::<Vec<_>>()), "case {case}");
+        }
     }
 }

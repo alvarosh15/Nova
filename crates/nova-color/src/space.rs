@@ -108,6 +108,63 @@ fn clamp01(v: f64) -> f64 {
     if v.is_nan() { 0.0 } else { v.clamp(0.0, 1.0) }
 }
 
+const fn swop_rgb(r: u8, g: u8, b: u8) -> [f64; 3] {
+    [r as f64 / 255.0, g as f64 / 255.0, b as f64 / 255.0]
+}
+
+/// US Web Coated (SWOP) v2 16-corner sRGB primaries indexed by `c + 2*m + 4*y + 8*k`.
+const SWOP_CORNERS_SRGB: [[f64; 3]; 16] = [
+    swop_rgb(255, 255, 255), // 0000 W
+    swop_rgb(0, 174, 239),   // 1000 C
+    swop_rgb(236, 0, 140),   // 0100 M
+    swop_rgb(46, 49, 146),   // 1100 CM
+    swop_rgb(255, 242, 0),   // 0010 Y
+    swop_rgb(0, 166, 81),    // 1010 CY
+    swop_rgb(237, 28, 36),   // 0110 MY
+    swop_rgb(54, 54, 57),    // 1110 CMY
+    swop_rgb(35, 31, 32),    // 0001 K
+    swop_rgb(0, 27, 38),     // 1001 CK
+    swop_rgb(37, 0, 19),     // 0101 MK
+    swop_rgb(10, 7, 25),     // 1101 CMK
+    swop_rgb(39, 34, 0),     // 0011 YK
+    swop_rgb(0, 28, 12),     // 1011 CYK
+    swop_rgb(39, 4, 5),      // 0111 MYK
+    swop_rgb(0, 0, 0),       // 1111 CMYK
+];
+
+/// Converts `DeviceCMYK` `(c, m, y, k)` in `[0.0, 1.0]` to sRGB `[r, g, b]` using a
+/// US Web Coated (SWOP) v2 16-corner Neugebauer ink model with standard web-offset dot gain.
+#[inline]
+pub fn cmyk_to_srgb_swop(c: f64, m: f64, y: f64, k: f64) -> [f64; 3] {
+    #[inline]
+    fn dot_gain(t: f64) -> f64 {
+        let t = clamp01(t);
+        t + 0.15 * t * (1.0 - t)
+    }
+
+    let c = dot_gain(c);
+    let m = dot_gain(m);
+    let y = dot_gain(y);
+    let k = dot_gain(k);
+
+    let c0 = 1.0 - c;
+    let m0 = 1.0 - m;
+    let y0 = 1.0 - y;
+    let k0 = 1.0 - k;
+
+    let mut rgb = [0.0; 3];
+    for (idx, corner) in SWOP_CORNERS_SRGB.iter().enumerate() {
+        let w = if idx & 1 != 0 { c } else { c0 }
+            * if idx & 2 != 0 { m } else { m0 }
+            * if idx & 4 != 0 { y } else { y0 }
+            * if idx & 8 != 0 { k } else { k0 };
+        rgb[0] += w * corner[0];
+        rgb[1] += w * corner[1];
+        rgb[2] += w * corner[2];
+    }
+    [clamp01(rgb[0]), clamp01(rgb[1]), clamp01(rgb[2])]
+}
+
 /// PDF Color Spaces (ISO 32000-1 §8.6).
 #[derive(Debug, Clone, PartialEq)]
 pub enum ColorSpace {
@@ -155,14 +212,9 @@ pub enum ColorSpace {
         matrix: [f64; 9],
     },
     /// ICC profile-based color space (§8.6.5.5) backed by its `alternate` color space.
-    IccBased {
-        n: u8,
-        alternate: Box<ColorSpace>,
-    },
+    IccBased { n: u8, alternate: Box<ColorSpace> },
     /// Pattern color space (§8.7), optionally wrapping an underlying color space for uncolored patterns.
-    Pattern {
-        underlying: Option<Box<ColorSpace>>,
-    },
+    Pattern { underlying: Option<Box<ColorSpace>> },
 }
 
 impl ColorSpace {
@@ -246,11 +298,9 @@ impl ColorSpace {
     /// into base color space components (ISO 32000-1 §8.6.6.3).
     pub fn component_ranges(&self) -> Vec<(f64, f64)> {
         match self {
-            Self::Lab { range, .. } => vec![
-                (0.0, 100.0),
-                (range[0], range[1]),
-                (range[2], range[3]),
-            ],
+            Self::Lab { range, .. } => {
+                vec![(0.0, 100.0), (range[0], range[1]), (range[2], range[3])]
+            }
             Self::IccBased { alternate, .. } => alternate.component_ranges(),
             Self::Indexed { hival, .. } => vec![(0.0, f64::from(*hival))],
             _ => vec![(0.0, 1.0); self.num_components()],

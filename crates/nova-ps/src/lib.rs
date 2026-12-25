@@ -5,6 +5,8 @@
 //! - Type 4: PostScript calculator functions (§7.10.5, Table 42)
 
 pub mod compiler;
+pub(crate) mod fast_int;
+pub(crate) mod flat_repeat;
 pub mod ps;
 pub mod sampled;
 
@@ -821,7 +823,12 @@ mod tests {
     // Type 4 (PostScript Calculator) Tests
     // ========================================================================
 
-    fn eval_ps(code: &str, domain: Vec<(f64, f64)>, range: Vec<(f64, f64)>, inputs: &[f64]) -> Vec<f64> {
+    fn eval_ps(
+        code: &str,
+        domain: Vec<(f64, f64)>,
+        range: Vec<(f64, f64)>,
+        inputs: &[f64],
+    ) -> Vec<f64> {
         let f = PdfFunction::PostScript(
             PostScriptFunction::parse(domain, range.clone(), code.as_bytes()).unwrap(),
         );
@@ -965,15 +972,18 @@ mod tests {
         let mut out = [0.0];
 
         // Division by zero
-        let f_div0 = PostScriptFunction::parse(vec![(0.0, 1.0)], vec![(0.0, 1.0)], b"{ 0 div }").unwrap();
+        let f_div0 =
+            PostScriptFunction::parse(vec![(0.0, 1.0)], vec![(0.0, 1.0)], b"{ 0 div }").unwrap();
         assert!(f_div0.eval(&[1.0], &mut out, &budget).is_err());
 
         // Negative copy
-        let f_neg_copy = PostScriptFunction::parse(vec![(0.0, 1.0)], vec![(0.0, 1.0)], b"{ -1 copy }").unwrap();
+        let f_neg_copy =
+            PostScriptFunction::parse(vec![(0.0, 1.0)], vec![(0.0, 1.0)], b"{ -1 copy }").unwrap();
         assert!(f_neg_copy.eval(&[1.0], &mut out, &budget).is_err());
 
         // Out-of-range index
-        let f_oob_idx = PostScriptFunction::parse(vec![(0.0, 1.0)], vec![(0.0, 1.0)], b"{ 99 index }").unwrap();
+        let f_oob_idx =
+            PostScriptFunction::parse(vec![(0.0, 1.0)], vec![(0.0, 1.0)], b"{ 99 index }").unwrap();
         assert!(f_oob_idx.eval(&[1.0], &mut out, &budget).is_err());
 
         // Stack overflow via dup
@@ -1046,12 +1056,9 @@ mod tests {
             "{ pop -1 sqrt }",
             "{ pop 1e20 cvi }",
         ] {
-            let f = PostScriptFunction::parse(
-                vec![(0.0, 1.0)],
-                vec![(0.0, 1.0)],
-                bad_code.as_bytes(),
-            )
-            .unwrap();
+            let f =
+                PostScriptFunction::parse(vec![(0.0, 1.0)], vec![(0.0, 1.0)], bad_code.as_bytes())
+                    .unwrap();
             assert!(f.eval(&[0.5], &mut out, &Budget::default()).is_err());
         }
 

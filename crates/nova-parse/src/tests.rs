@@ -1060,3 +1060,200 @@ fn million_level_page_tree() {
     }
     let _ = std::fs::remove_file(&path);
 }
+
+#[test]
+fn damaged_dict_start_recovers_indirect_object() {
+    for body in [
+        "E< /Type /Page /Parent 2 0 R /Contents 4 0 R /MediaBox [0 0 120 80] >>",
+        "junk<< /Type /Page /Parent 2 0 R /Contents 4 0 R /MediaBox [0 0 120 80] >>",
+    ] {
+        let mut pdf = Pdf::new();
+        pdf.obj(1, CATALOG)
+            .obj(2, "<</Type/Pages/Kids[3 0 R]/Count 1>>")
+            .obj(3, body)
+            .stream(4, "", "1 0 0 rg");
+        let doc = open(pdf.finish());
+        let page = doc.page(0).unwrap();
+        assert_eq!(page.media_box, Rect::new(0.0, 0.0, 120.0, 80.0));
+        assert_eq!(text(&doc, &page), "1 0 0 rg");
+    }
+
+    // Empty damaged dict still recovers cleanly.
+    let mut pdf = minimal();
+    pdf.obj(5, "E< >>");
+    let doc = open(pdf.finish());
+    assert_eq!(
+        doc.get_object(ObjRef::new(5, 0))
+            .unwrap()
+            .as_dict()
+            .unwrap()
+            .len(),
+        0
+    );
+
+    // Genuine invalid keywords not starting a dict must still fail cleanly.
+    let mut pdf = minimal();
+    pdf.obj(5, "E 1 2 3").obj(6, "E<not_a_dict>");
+    let doc = open(pdf.finish());
+    assert!(doc.get_object(ObjRef::new(5, 0)).is_err());
+    assert!(doc.get_object(ObjRef::new(6, 0)).is_err());
+}
+
+#[test]
+fn encrypted_attachment_only_opens_without_password() {
+    let build = |stmf: &str| {
+        let mut pdf = minimal();
+        // V=5 R=6 Standard /Encrypt with arbitrary non-empty-password O/U/OE/UE/Perms.
+        pdf.obj(
+            12,
+            format!(
+                "<< /V 5 /R 6 /Length 256 /P -4 /Filter /Standard \
+                 /O <{0}> /U <{0}> /OE <{1}> /UE <{1}> /Perms <{2}> \
+                 /CF << /StdCF << /CFM /AESV3 /Length 32 >> >> \
+                 /StmF /{stmf} /StrF /Identity /EFF /StdCF >>",
+                "aa".repeat(48),
+                "bb".repeat(32),
+                "cc".repeat(16),
+            ),
+        );
+        let at = pdf.xref("/Size 13 /Root 1 0 R /Encrypt 12 0 R");
+        pdf.startxref(at);
+        pdf.buf
+    };
+
+    // Document strings & streams are /Identity -> opens cleanly without user password.
+    let doc = open(build("Identity"));
+    assert_eq!(doc.page_count(), 1);
+    assert_eq!(text(&doc, &doc.page(0).unwrap()), "0 0 10 10 re f");
+
+    // Document streams encrypted with /StdCF -> empty password must still fail authentication.
+    assert!(try_open(build("StdCF")).is_err());
+}
+
+#[test]
+fn catalog_pages_pointing_to_leaf_page() {
+    // Case A: /Pages points to a /Page whose /Parent is a multi-page /Pages root.
+    let mut pdf = Pdf::new();
+    pdf.obj(1, "<</Type/Catalog/Pages 3 0 R>>")
+        .obj(2, "<</Type/Pages/Kids[3 0 R 4 0 R]/Count 2>>")
+        .obj(3, "<</Type/Page/Parent 2 0 R/Mark 0>>")
+        .obj(4, "<</Type/Page/Parent 2 0 R/Mark 1>>");
+    let doc = open(pdf.finish());
+    assert_eq!(doc.page_count(), 2);
+    assert_eq!(mark(&doc.page(0).unwrap()), 0);
+    assert_eq!(mark(&doc.page(1).unwrap()), 1);
+
+    // Case B: /Pages points to a standalone /Page with no /Parent.
+    let mut pdf = Pdf::new();
+    pdf.obj(1, "<</Type/Catalog/Pages 3 0 R>>")
+        .obj(3, "<</Type/Page/Mark 7/MediaBox[0 0 150 250]>>");
+    let doc = open(pdf.finish());
+    assert_eq!(doc.page_count(), 1);
+    let page = doc.page(0).unwrap();
+    assert_eq!(page.obj_ref, Some(ObjRef::new(3, 0)));
+    assert_eq!(mark(&page), 7);
+    assert_eq!(page.media_box, Rect::new(0.0, 0.0, 150.0, 250.0));
+
+    // Case C: /Pages points to a /Page with a circular /Parent chain.
+    let mut pdf = Pdf::new();
+    pdf.obj(1, "<</Type/Catalog/Pages 3 0 R>>")
+        .obj(3, "<</Type/Page/Parent 3 0 R/Mark 9>>");
+    let doc = open(pdf.finish());
+    assert_eq!(doc.page_count(), 1);
+    assert_eq!(mark(&doc.page(0).unwrap()), 9);
+}
+
+#[test]
+fn medium_width_tree_prefetch_boundary() {
+    // Nodes with 7, 8, 9, and 15 kids straddling MAX_PREFETCH_KIDS=8, with /Kids before /Count
+    // and inheritable /Rotate placed after /Kids, above SMALL_TREE so descend trusts /Count.
+    let widths = [7u32, 8, 9, 15];
+    let groups = 12u32;
+    let total: u32 = widths.iter().sum::<u32>() * groups;
+    let mut pdf = Pdf::new();
+    pdf.obj(1, CATALOG);
+    let mut root_kids = String::new();
+    let mut next_obj = 3u32;
+    let mut mark_id = 0u32;
+    for g in 0..groups {
+        for (wi, &w) in widths.iter().enumerate() {
+            let node_obj = next_obj;
+            next_obj += 1;
+            root_kids += &format!("{node_obj} 0 R ");
+            let mut kids_str = String::new();
+            for _ in 0..w {
+                let page_obj = next_obj;
+                next_obj += 1;
+                kids_str += &format!("{page_obj} 0 R ");
+                pdf.obj(page_obj, format!("<</Type/Page/Mark {mark_id}>>"));
+                mark_id += 1;
+            }
+            let rot = ((g as usize + wi) % 4) * 90;
+            // Alternate key order and put /Rotate after /Kids to verify prefetch never skips it.
+            let body = if wi % 2 == 0 {
+                format!("<</Kids[{kids_str}]/Type/Pages/Count {w}/Rotate {rot}>>")
+            } else {
+                format!("<</Type/Pages/Count {w}/Kids[{kids_str}]/Rotate {rot}>>")
+            };
+            pdf.obj(node_obj, body);
+        }
+    }
+    pdf.obj(
+        2,
+        format!("<</Type/Pages/Kids[{root_kids}]/Count {total}>>"),
+    );
+    let doc = open(pdf.finish());
+    assert_eq!(doc.page_count(), total as usize);
+    let mut idx = 0usize;
+    for g in 0..groups {
+        for (wi, &w) in widths.iter().enumerate() {
+            let want_rot = (((g as usize + wi) % 4) * 90) as i32;
+            for _ in 0..w {
+                let page = doc.page(idx).unwrap();
+                assert_eq!(mark(&page), idx as i64);
+                assert_eq!(page.rotate, want_rot);
+                idx += 1;
+            }
+        }
+    }
+}
+
+#[test]
+fn objstm_header_comments_and_wrong_index_fallback() {
+    let objects = [
+        "<</Type/Catalog/Pages 2 0 R>>",
+        "<</Type/Pages/Kids[3 0 R]/Count 1>>",
+        "<</Type/Page/Contents 4 0 R/MediaBox[0 0 11 13]>>",
+    ];
+    let mut header = String::from("% comment in ObjStm header\n");
+    let mut body = String::new();
+    for (i, o) in objects.iter().enumerate() {
+        header += &format!("{} {} ", i + 1, body.len());
+        body += o;
+        body += " ";
+    }
+    let mut pdf = Pdf::new();
+    pdf.stream(4, "", "from-objstm");
+    pdf.stream(
+        5,
+        &format!("/Type/ObjStm/N 3/First {}", header.len()),
+        header + &body,
+    );
+    let at = pdf.buf.len();
+    // Deliberately swap indices inside ObjStm 5 to exercise lazy by_number binary search.
+    let table = vec![
+        (0, 0, 65535),
+        (2, 5, 2), // obj 1 actually at index 0
+        (2, 5, 0), // obj 2 actually at index 1
+        (2, 5, 1), // obj 3 actually at index 2
+        (1, pdf.offsets[&4] as u32, 0),
+        (1, pdf.offsets[&5] as u32, 0),
+        (1, at as u32, 0),
+    ];
+    pdf.stream(6, "/Type/XRef/Root 1 0 R/W[1 4 2]/Size 7", rows(&table));
+    pdf.startxref(at);
+    let doc = open(pdf.buf);
+    let page = doc.page(0).unwrap();
+    assert_eq!(page.media_box, Rect::new(0.0, 0.0, 11.0, 13.0));
+    assert_eq!(text(&doc, &page), "from-objstm");
+}

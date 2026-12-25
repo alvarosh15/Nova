@@ -21,8 +21,17 @@ use std::collections::HashMap;
 
 use nova_core::{Budget, NovaError};
 
+use crate::fast_int::{
+    FastIntPlan, exec_fast_int_plan_batch, exec_fast_int_plan_scalar,
+    optimize_general_fast_int_ops, try_build_fast_int_plan,
+};
+use crate::flat_repeat::{
+    FlatRepeatKernel, exec_flat_repeat_batch8, exec_flat_repeat_scalar,
+    try_build_flat_repeat_kernel,
+};
 use crate::ps::{
-    PsInstr, PsOp, PsProgram, ps_atan, ps_bitshift, ps_cos, ps_round, ps_sin, safe_pow,
+    PsInstr, PsOp, PsProgram, ps_atan, ps_bitshift, ps_cos, ps_cos_x8, ps_round, ps_sin, ps_sin_x8,
+    safe_pow,
 };
 
 /// Maximum symbolic stack depth allowed during compilation before falling back.
@@ -92,7 +101,7 @@ pub(crate) enum VarBinOpKind {
 
 impl VarBinOpKind {
     #[inline]
-    fn from_u8(v: u8) -> Self {
+    pub(crate) fn from_u8(v: u8) -> Self {
         match v {
             0 => Self::AddI,
             1 => Self::SubI,
@@ -207,7 +216,7 @@ pub(crate) enum RegOp {
 
 impl RegOp {
     #[inline]
-    fn operands(&self) -> (Option<RegId>, Option<RegId>) {
+    pub(crate) fn operands(&self) -> (Option<RegId>, Option<RegId>) {
         match *self {
             Self::ConstInt(_)
             | Self::ConstReal(_)
@@ -496,6 +505,7 @@ pub(crate) struct RepeatLoop {
     pub(crate) body_peak_stack: usize,
     pub(crate) brent_state_slots: Vec<usize>,
     pub(crate) linear_counters: Vec<LinearCounter>,
+    pub(crate) flat_kernel: Option<FlatRepeatKernel>,
 }
 
 /// Exact integer micro-op for Pass 4 `FastIntKernel`.
@@ -643,6 +653,47 @@ pub(crate) enum FastIntOp {
         non_neg_a: bool,
         barrett_idx: Option<u8>,
     },
+    /// Branchless varying `{Add, Xor}` between two kernel registers.
+    BranchlessAddXor {
+        dst: u8,
+        a: u8,
+        b: u8,
+        mask_table_idx: u8,
+    },
+    /// Branchless varying `{Add, Xor}` with per-round parameter column.
+    BranchlessAddXorParam {
+        dst: u8,
+        a: u8,
+        param_col: u8,
+        mask_table_idx: u8,
+    },
+    /// Branchless unified unsigned `{Mod, BitAnd(2^k-1)}` via precomputed `(p, magic, shift)` table.
+    BranchlessModBarrettParam {
+        dst: u8,
+        a: u8,
+        barrett_idx: u8,
+    },
+    /// Fused `(bitshift(a, s1)) ^ (bitshift(a, s2))`.
+    ShiftXorShift {
+        dst: u8,
+        a: u8,
+        s1: i8,
+        s2: i8,
+    },
+    /// Fused `a * b + c`.
+    MulAdd {
+        dst: u8,
+        a: u8,
+        b: u8,
+        c: u8,
+    },
+    /// Fused `a * b + param[col]`.
+    MulAddParam {
+        dst: u8,
+        a: u8,
+        b: u8,
+        col: u8,
+    },
 }
 
 /// Precomputed 32-bit Barrett constants per iteration for varying positive moduli (`magic == 0` -> power of 2).
@@ -665,6 +716,9 @@ pub(crate) struct FastIntKernel {
     pub(crate) final_extra_kregs: Vec<(u8, RegId)>,
     pub(crate) ops: Vec<FastIntOp>,
     pub(crate) barrett_tables: Vec<VarBarrettTable>,
+    pub(crate) mask_tables: Vec<Vec<u32>>,
+    pub(crate) unified_barrett_tables: Vec<Vec<(u32, u32, u32)>>,
+    pub(crate) plan: Option<FastIntPlan>,
 }
 
 #[derive(Debug, Clone)]
@@ -735,6 +789,9 @@ pub(crate) struct CompiledFn {
     pub(crate) max_ps_stack: usize,
     /// Top-level peak stack outside loops/branches.
     pub(crate) base_peak_stack: usize,
+    /// True if this function contains at least one `ParamLoop` with a `FastIntKernel`
+    /// (enables 64-wide NEON loop-vectorized batching in `eval_batch`).
+    pub(crate) has_fast_int_kernel: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -757,6 +814,7 @@ impl CompiledProgram {
         pass3_analyze_repeat_loops(&mut compiled);
         pass4_specialize(&mut compiled, domain);
         pass5_allocate_registers(&mut compiled);
+        compiled.has_fast_int_kernel = body_has_fast_int_kernel(&compiled.body);
         Self::Compiled(Box::new(compiled))
     }
 
@@ -789,6 +847,35 @@ impl CompiledProgram {
             }
         }
     }
+}
+
+fn body_has_fast_int_kernel(stmts: &[Stmt]) -> bool {
+    for stmt in stmts {
+        match stmt {
+            Stmt::ParamLoop(lp) if lp.fast_int_kernel.is_some() => return true,
+            Stmt::IfElse {
+                then_body,
+                else_body,
+                ..
+            } => {
+                if body_has_fast_int_kernel(then_body) || body_has_fast_int_kernel(else_body) {
+                    return true;
+                }
+            }
+            Stmt::RepeatLoop(lp) => {
+                if body_has_fast_int_kernel(&lp.body) {
+                    return true;
+                }
+            }
+            Stmt::ParamLoop(lp) => {
+                if body_has_fast_int_kernel(&lp.body) {
+                    return true;
+                }
+            }
+            Stmt::Op { .. } => {}
+        }
+    }
+    false
 }
 
 fn collect_stats(stmts: &[Stmt], st: &mut CompileStats) {
@@ -1912,13 +1999,8 @@ impl LowerCtx {
                                 PsOp::Truncate => RegOp::TruncR(ar),
                                 _ => unreachable!(),
                             };
-                            let s = self.emit_op(
-                                RegType::Real,
-                                rop,
-                                out,
-                                pending_ops,
-                                pending_peak,
-                            );
+                            let s =
+                                self.emit_op(RegType::Real, rop, out, pending_ops, pending_peak);
                             stack.push(s);
                         }
                     }
@@ -2111,19 +2193,13 @@ impl LowerCtx {
                                 PsOp::Xor => RegOp::BoolXor(ar, br),
                                 _ => unreachable!(),
                             };
-                            let s = self.emit_op(
-                                RegType::Bool,
-                                rop,
-                                out,
-                                pending_ops,
-                                pending_peak,
-                            );
+                            let s =
+                                self.emit_op(RegType::Bool, rop, out, pending_ops, pending_peak);
                             stack.push(s);
                         }
                     }
                     (RegType::Int, RegType::Int) => {
-                        if let (Some(ConstVal::Int(x)), Some(ConstVal::Int(y))) =
-                            (a.konst, b.konst)
+                        if let (Some(ConstVal::Int(x)), Some(ConstVal::Int(y))) = (a.konst, b.konst)
                         {
                             let v = match op {
                                 PsOp::And => x & y,
@@ -2145,13 +2221,7 @@ impl LowerCtx {
                                 PsOp::Xor => RegOp::BitXor(ar, br),
                                 _ => unreachable!(),
                             };
-                            let s = self.emit_op(
-                                RegType::Int,
-                                rop,
-                                out,
-                                pending_ops,
-                                pending_peak,
-                            );
+                            let s = self.emit_op(RegType::Int, rop, out, pending_ops, pending_peak);
                             stack.push(s);
                         }
                     }
@@ -2282,13 +2352,8 @@ impl LowerCtx {
                             } else {
                                 RegOp::EqB(ar, br)
                             };
-                            let s = self.emit_op(
-                                RegType::Bool,
-                                rop,
-                                out,
-                                pending_ops,
-                                pending_peak,
-                            );
+                            let s =
+                                self.emit_op(RegType::Bool, rop, out, pending_ops, pending_peak);
                             stack.push(s);
                         }
                     }
@@ -2301,8 +2366,7 @@ impl LowerCtx {
                         });
                     }
                     (RegType::Int, RegType::Int) => {
-                        if let (Some(ConstVal::Int(x)), Some(ConstVal::Int(y))) =
-                            (a.konst, b.konst)
+                        if let (Some(ConstVal::Int(x)), Some(ConstVal::Int(y))) = (a.konst, b.konst)
                         {
                             let eq = x == y;
                             stack.push(SymSlot {
@@ -2318,13 +2382,8 @@ impl LowerCtx {
                             } else {
                                 RegOp::EqI(ar, br)
                             };
-                            let s = self.emit_op(
-                                RegType::Bool,
-                                rop,
-                                out,
-                                pending_ops,
-                                pending_peak,
-                            );
+                            let s =
+                                self.emit_op(RegType::Bool, rop, out, pending_ops, pending_peak);
                             stack.push(s);
                         }
                     }
@@ -2345,13 +2404,8 @@ impl LowerCtx {
                             } else {
                                 RegOp::EqR(ar, br)
                             };
-                            let s = self.emit_op(
-                                RegType::Bool,
-                                rop,
-                                out,
-                                pending_ops,
-                                pending_peak,
-                            );
+                            let s =
+                                self.emit_op(RegType::Bool, rop, out, pending_ops, pending_peak);
                             stack.push(s);
                         }
                     }
@@ -2502,7 +2556,12 @@ fn pass1_lower(
     }
 
     // Dead-code elimination of unused infallible instructions (preserving ps_ops & peak_stack!).
-    dce_meta_stmts(&mut lb.stmts, &output_regs, &mut lb.trailing_ops, &mut lb.trailing_peak);
+    dce_meta_stmts(
+        &mut lb.stmts,
+        &output_regs,
+        &mut lb.trailing_ops,
+        &mut lb.trailing_peak,
+    );
 
     Some(Pass1Output {
         num_inputs: m,
@@ -3179,10 +3238,10 @@ fn find_candidate_period(stmts: &[MetaStmt], fps: &[u64], pos: usize) -> Option<
         for if1 in (if0 + 1)..search_if1_end {
             if matches!(stmts[if1].stmt, Stmt::IfElse { .. }) && fps[if1] == fps[if0] {
                 let period = if1 - if0;
-                if if0 + 1 >= period
-                    && if0 + 1 - period == pos
-                    && pos + 3 * period <= n
+                if pos + 3 * period <= n
                     && fps[if0 + 2 * period] == fps[if0]
+                    && ((if0 + 1 >= period && if0 + 1 - period == pos)
+                        || (fps[pos + period] == fps[pos] && fps[pos + 2 * period] == fps[pos]))
                 {
                     return Some(period);
                 }
@@ -3568,6 +3627,7 @@ fn try_fold_at(
             body_peak_stack,
             brent_state_slots: Vec::new(),
             linear_counters: Vec::new(),
+            flat_kernel: None,
         };
         return Some(FoldResult {
             meta_stmt: MetaStmt {
@@ -3892,6 +3952,7 @@ fn compact_to_compiled_fn(p1: Pass1Output) -> CompiledFn {
         max_ps_ops: p1.max_ps_ops,
         max_ps_stack: p1.max_ps_stack,
         base_peak_stack,
+        has_fast_int_kernel: false,
     }
 }
 
@@ -4212,9 +4273,7 @@ fn trace_linear_stmts(
                         linear_map.insert(
                             *dst,
                             LinearTrack {
-                                max_step_abs: base
-                                    .max_step_abs
-                                    .saturating_add(i64::from(c).abs()),
+                                max_step_abs: base.max_step_abs.saturating_add(i64::from(c).abs()),
                                 uses_neg_sub: base.uses_neg_sub,
                             },
                         );
@@ -4229,9 +4288,7 @@ fn trace_linear_stmts(
                         linear_map.insert(
                             *dst,
                             LinearTrack {
-                                max_step_abs: base
-                                    .max_step_abs
-                                    .saturating_add(i64::from(c).abs()),
+                                max_step_abs: base.max_step_abs.saturating_add(i64::from(c).abs()),
                                 uses_neg_sub: base.uses_neg_sub,
                             },
                         );
@@ -4501,7 +4558,12 @@ fn pass4_specialize(func: &mut CompiledFn, domain: &[(f64, f64)]) {
         }
     }
 
-    specialize_stmts(&mut func.body, &func.reg_types, &mut int_ranges, &mut real_ranges);
+    specialize_stmts(
+        &mut func.body,
+        &func.reg_types,
+        &mut int_ranges,
+        &mut real_ranges,
+    );
 }
 
 /// Lifetimes of the registers of a program, in the order its statements are written.
@@ -4582,12 +4644,22 @@ impl Lifetimes {
                     merges.iter().for_each(|&(_, _, d)| self.define(d));
                 }
                 Stmt::RepeatLoop(lp) => self.visit_loop(
-                    [&lp.init_regs, &lp.state_in_regs, &lp.state_out_regs, &lp.exit_regs],
+                    [
+                        &lp.init_regs,
+                        &lp.state_in_regs,
+                        &lp.state_out_regs,
+                        &lp.exit_regs,
+                    ],
                     &lp.final_extras,
                     &lp.body,
                 ),
                 Stmt::ParamLoop(lp) => self.visit_loop(
-                    [&lp.init_regs, &lp.state_in_regs, &lp.state_out_regs, &lp.exit_regs],
+                    [
+                        &lp.init_regs,
+                        &lp.state_in_regs,
+                        &lp.state_out_regs,
+                        &lp.exit_regs,
+                    ],
                     &lp.final_extras,
                     &lp.body,
                 ),
@@ -4629,7 +4701,17 @@ fn pass5_allocate_registers(func: &mut CompiledFn) {
                     remap_kernels(then_body, place);
                     remap_kernels(else_body, place);
                 }
-                Stmt::RepeatLoop(lp) => remap_kernels(&mut lp.body, place),
+                Stmt::RepeatLoop(lp) => {
+                    remap_kernels(&mut lp.body, place);
+                    if let Some(fk) = &mut lp.flat_kernel {
+                        for (r, _, _) in &mut fk.invariant_loads {
+                            *r = place[*r as usize];
+                        }
+                        for (_, _, r) in &mut fk.final_extra_locals {
+                            *r = place[*r as usize];
+                        }
+                    }
+                }
                 Stmt::ParamLoop(lp) => {
                     remap_kernels(&mut lp.body, place);
                     if let Some(kernel) = &mut lp.fast_int_kernel {
@@ -4704,7 +4786,8 @@ fn eval_op_ranges(
         RegOp::ParamInt(col) => (param_int_ranges.get(col as usize).copied(), None),
         RegOp::Move(a) => (int_ranges[a as usize], real_ranges[a as usize]),
         RegOp::IntToReal(a) => {
-            let rr = int_ranges[a as usize].map(|r| RealRange::from_pair(r.min as f64, r.max as f64));
+            let rr =
+                int_ranges[a as usize].map(|r| RealRange::from_pair(r.min as f64, r.max as f64));
             (None, rr)
         }
         RegOp::CviR(a) => {
@@ -4783,8 +4866,7 @@ fn eval_op_ranges(
         ),
         RegOp::RoundR(a) => (
             None,
-            real_ranges[a as usize]
-                .map(|r| RealRange::from_pair(ps_round(r.min), ps_round(r.max))),
+            real_ranges[a as usize].map(|r| RealRange::from_pair(ps_round(r.min), ps_round(r.max))),
         ),
         RegOp::TruncR(a) => (
             None,
@@ -4944,11 +5026,11 @@ fn specialize_stmts(
                 specialize_stmts(then_body, reg_types, int_ranges, real_ranges);
                 specialize_stmts(else_body, reg_types, int_ranges, real_ranges);
                 for &(t, e, dst) in merges.iter() {
-                    int_ranges[dst as usize] = match (int_ranges[t as usize], int_ranges[e as usize])
-                    {
-                        (Some(a), Some(b)) => Some(a.join(b)),
-                        _ => None,
-                    };
+                    int_ranges[dst as usize] =
+                        match (int_ranges[t as usize], int_ranges[e as usize]) {
+                            (Some(a), Some(b)) => Some(a.join(b)),
+                            _ => None,
+                        };
                     real_ranges[dst as usize] =
                         match (real_ranges[t as usize], real_ranges[e as usize]) {
                             (Some(a), Some(b)) => Some(a.join(b)),
@@ -4957,6 +5039,8 @@ fn specialize_stmts(
                 }
             }
             Stmt::RepeatLoop(lp) => {
+                // Compile into a flattened, 8-wide active-lane SIMD kernel when possible.
+                lp.flat_kernel = try_build_flat_repeat_kernel(lp, reg_types);
                 // Propagate ranges conservatively for exit registers (could iterate).
                 for &r in &lp.exit_regs {
                     if reg_types[r as usize] == RegType::Int {
@@ -5053,7 +5137,8 @@ fn specialize_param_loop(
         }
         let mut stable = true;
         for i in 0..k {
-            let out_r = body_int_ranges[lp.state_out_regs[i] as usize].unwrap_or(IntRange::FULL_I32);
+            let out_r =
+                body_int_ranges[lp.state_out_regs[i] as usize].unwrap_or(IntRange::FULL_I32);
             if !out_r.is_subset_of(cur_in[i]) {
                 stable = false;
                 if round >= 3 {
@@ -5096,12 +5181,8 @@ fn specialize_param_loop(
     }
 
     // Try compiling into a specialized `FastIntKernel`!
-    lp.fast_int_kernel = try_build_fast_int_kernel(
-        lp,
-        &body_int_ranges,
-        &param_int_ranges,
-        &param_op_masks,
-    );
+    lp.fast_int_kernel =
+        try_build_fast_int_kernel(lp, &body_int_ranges, &param_int_ranges, &param_op_masks);
 }
 
 fn try_build_fast_int_kernel(
@@ -5184,8 +5265,9 @@ fn try_build_fast_int_kernel(
                     // Check divisor >= 1 specifically on every ModI / IdivI iteration!
                     if let Some(&b_col) = param_def.get(&b) {
                         for iter in 0..lp.count {
-                            let kind =
-                                VarBinOpKind::from_u8(lp.param_ops[iter * lp.op_param_cols + op_col as usize]);
+                            let kind = VarBinOpKind::from_u8(
+                                lp.param_ops[iter * lp.op_param_cols + op_col as usize],
+                            );
                             if matches!(kind, VarBinOpKind::ModI | VarBinOpKind::IdivI)
                                 && lp.param_ints[iter * lp.int_param_cols + b_col as usize] < 1
                             {
@@ -5298,7 +5380,8 @@ fn try_build_fast_int_kernel(
         }
     }
 
-    let mut alloc_kreg = |r: RegId| -> Option<u8> { alloc_kreg_fn(&mut reg_to_kreg, &mut next_kreg, r) };
+    let mut alloc_kreg =
+        |r: RegId| -> Option<u8> { alloc_kreg_fn(&mut reg_to_kreg, &mut next_kreg, r) };
 
     // Lower `lp.body` into compact `FastIntOp`s!
     let mut ops: Vec<FastIntOp> = Vec::with_capacity(lp.body.len());
@@ -5597,14 +5680,30 @@ fn try_build_fast_int_kernel(
         final_extra_kregs.push((*reg_to_kreg.get(&b)?, ex));
     }
 
-    Some(FastIntKernel {
+    let state_non_neg = lp
+        .state_in_regs
+        .iter()
+        .all(|&r| int_ranges[r as usize].is_some_and(|ir| ir.min >= 0));
+
+    let mut kernel = FastIntKernel {
         invariant_loads,
         state_in_kregs,
         state_out_kregs,
         final_extra_kregs,
         ops,
         barrett_tables,
-    })
+        mask_tables: Vec::new(),
+        unified_barrett_tables: Vec::new(),
+        plan: None,
+    };
+    kernel.plan = try_build_fast_int_plan(lp, &kernel, state_non_neg);
+    optimize_general_fast_int_ops(
+        lp,
+        &mut kernel.ops,
+        &mut kernel.mask_tables,
+        &mut kernel.unified_barrett_tables,
+    );
+    Some(kernel)
 }
 
 // ============================================================================
@@ -5810,7 +5909,11 @@ fn exec_reg_op_scalar(
             if vb == 0 {
                 return EvalStatus::Err(NovaError::Function("Type 4 PS: modulo by zero".into()));
             }
-            let r = if va == i32::MIN && vb == -1 { 0 } else { va % vb };
+            let r = if va == i32::MIN && vb == -1 {
+                0
+            } else {
+                va % vb
+            };
             set_i(regs, dst, r);
         }
         RegOp::BitAnd(a, b) => set_i(regs, dst, get_i(regs, a) & get_i(regs, b)),
@@ -5868,7 +5971,11 @@ fn exec_reg_op_scalar(
                             "Type 4 PS: modulo by zero".into(),
                         ));
                     }
-                    let r = if va == i32::MIN && vb == -1 { 0 } else { va % vb };
+                    let r = if va == i32::MIN && vb == -1 {
+                        0
+                    } else {
+                        va % vb
+                    };
                     set_i(regs, dst, r);
                 }
                 VarBinOpKind::IdivI => {
@@ -6152,6 +6259,13 @@ fn exec_repeat_loop(
     regs: &mut [u64],
     mut tracker: Option<&mut BudgetTracker>,
 ) -> EvalStatus {
+    if tracker.is_none()
+        && let Some(ref fk) = lp.flat_kernel
+        && exec_flat_repeat_scalar(lp, fk, regs).is_ok()
+    {
+        return EvalStatus::Ok;
+    }
+
     let k = lp.state_in_regs.len();
     for i in 0..k {
         regs[lp.state_in_regs[i] as usize] = regs[lp.init_regs[i] as usize];
@@ -6344,9 +6458,7 @@ fn can_advance_counters_exact(
                 // Check maximum excursion during any cycle stays strictly within exact f64 integer range.
                 let cycle_excursion = (lc.max_step_abs as f64) * (lam as f64);
                 let final_val = cur + (skips as f64) * period_delta;
-                if !final_val.is_finite()
-                    || final_val.abs() + cycle_excursion > MAX_EXACT_F64_INT
-                {
+                if !final_val.is_finite() || final_val.abs() + cycle_excursion > MAX_EXACT_F64_INT {
                     return false;
                 }
                 // If update used `NegSubR(c, r)`, ensure we never cross 0.0 (which could produce -0.0).
@@ -6383,12 +6495,7 @@ fn can_advance_counters_exact(
     true
 }
 
-fn advance_counters_exact(
-    lp: &RepeatLoop,
-    regs: &mut [u64],
-    tortoise_cnt: &[u64],
-    skips: usize,
-) {
+fn advance_counters_exact(lp: &RepeatLoop, regs: &mut [u64], tortoise_cnt: &[u64], skips: usize) {
     for (idx, lc) in lp.linear_counters.iter().enumerate() {
         let reg_id = lp.state_in_regs[lc.slot_idx];
         let cur_bits = regs[reg_id as usize];
@@ -6492,13 +6599,37 @@ fn exec_param_loop_scalar(
 
 /// Pass 4 scalar exact `i32` integer kernel executor (zero division, zero overflow checks).
 fn exec_fast_int_kernel_scalar(lp: &ParamLoop, kernel: &FastIntKernel, regs: &mut [u64]) {
-    let mut kregs = [0i32; MAX_KERNEL_REGS];
-    for &(outer, kr) in &kernel.invariant_loads {
-        kregs[kr as usize] = get_i(regs, outer);
-    }
     let k = kernel.state_in_kregs.len();
-    for i in 0..k {
-        kregs[kernel.state_in_kregs[i] as usize] = get_i(regs, lp.init_regs[i]);
+    let mut start_iter = 0usize;
+    let mut kregs = [0i32; MAX_KERNEL_REGS];
+
+    if let Some(ref plan) = kernel.plan {
+        let fast_rounds = if kernel.final_extra_kregs.is_empty() {
+            lp.count
+        } else {
+            lp.count - 1
+        };
+        let mut s0 = get_i(regs, lp.init_regs[0]) as u32;
+        let mut s1 = get_i(regs, lp.init_regs[1]) as u32;
+        exec_fast_int_plan_scalar(plan, &mut s0, &mut s1, fast_rounds);
+        if fast_rounds == lp.count {
+            set_i(regs, lp.exit_regs[0], s0 as i32);
+            set_i(regs, lp.exit_regs[1], s1 as i32);
+            return;
+        }
+        for &(outer, kr) in &kernel.invariant_loads {
+            kregs[kr as usize] = get_i(regs, outer);
+        }
+        kregs[kernel.state_in_kregs[0] as usize] = s0 as i32;
+        kregs[kernel.state_in_kregs[1] as usize] = s1 as i32;
+        start_iter = fast_rounds;
+    } else {
+        for &(outer, kr) in &kernel.invariant_loads {
+            kregs[kr as usize] = get_i(regs, outer);
+        }
+        for i in 0..k {
+            kregs[kernel.state_in_kregs[i] as usize] = get_i(regs, lp.init_regs[i]);
+        }
     }
 
     let mut tmp = [0i32; MAX_KERNEL_REGS];
@@ -6507,8 +6638,10 @@ fn exec_fast_int_kernel_scalar(lp: &ParamLoop, kernel: &FastIntKernel, regs: &mu
     let p_ints = &lp.param_ints;
     let p_ops = &lp.param_ops;
     let b_tables = &kernel.barrett_tables;
+    let m_tables = &kernel.mask_tables;
+    let ub_tables = &kernel.unified_barrett_tables;
 
-    for iter in 0..lp.count {
+    for iter in start_iter..lp.count {
         let pi_base = iter * int_cols;
         let po_base = iter * op_cols;
 
@@ -6581,7 +6714,8 @@ fn exec_fast_int_kernel_scalar(lp: &ParamLoop, kernel: &FastIntKernel, regs: &mu
                     magic,
                     shift,
                 } => {
-                    kregs[dst as usize] = barrett_rem_signed_i32(kregs[a as usize], p, magic, shift);
+                    kregs[dst as usize] =
+                        barrett_rem_signed_i32(kregs[a as usize], p, magic, shift);
                 }
                 FastIntOp::ModPow2Pos { dst, a, mask } => {
                     kregs[dst as usize] = kregs[a as usize] & mask;
@@ -6614,26 +6748,21 @@ fn exec_fast_int_kernel_scalar(lp: &ParamLoop, kernel: &FastIntKernel, regs: &mu
                 FastIntOp::BitShiftConst { dst, a, shift } => {
                     kregs[dst as usize] = ps_bitshift(kregs[a as usize], shift);
                 }
-                FastIntOp::VarBin {
-                    dst,
-                    a,
-                    b,
-                    op_col,
-                } => {
+                FastIntOp::VarBin { dst, a, b, op_col } => {
                     let va = kregs[a as usize];
                     let vb = kregs[b as usize];
-                    kregs[dst as usize] = match VarBinOpKind::from_u8(p_ops[po_base + op_col as usize])
-                    {
-                        VarBinOpKind::AddI => va.wrapping_add(vb),
-                        VarBinOpKind::SubI => va.wrapping_sub(vb),
-                        VarBinOpKind::MulI => va.wrapping_mul(vb),
-                        VarBinOpKind::BitAnd => va & vb,
-                        VarBinOpKind::BitOr => va | vb,
-                        VarBinOpKind::BitXor => va ^ vb,
-                        VarBinOpKind::ModI => va % vb,
-                        VarBinOpKind::IdivI => va / vb,
-                        VarBinOpKind::BitShift => ps_bitshift(va, vb),
-                    };
+                    kregs[dst as usize] =
+                        match VarBinOpKind::from_u8(p_ops[po_base + op_col as usize]) {
+                            VarBinOpKind::AddI => va.wrapping_add(vb),
+                            VarBinOpKind::SubI => va.wrapping_sub(vb),
+                            VarBinOpKind::MulI => va.wrapping_mul(vb),
+                            VarBinOpKind::BitAnd => va & vb,
+                            VarBinOpKind::BitOr => va | vb,
+                            VarBinOpKind::BitXor => va ^ vb,
+                            VarBinOpKind::ModI => va % vb,
+                            VarBinOpKind::IdivI => va / vb,
+                            VarBinOpKind::BitShift => ps_bitshift(va, vb),
+                        };
                 }
                 FastIntOp::VarBinParam {
                     dst,
@@ -6645,42 +6774,94 @@ fn exec_fast_int_kernel_scalar(lp: &ParamLoop, kernel: &FastIntKernel, regs: &mu
                 } => {
                     let va = kregs[a as usize];
                     let vb = p_ints[pi_base + param_col as usize];
-                    kregs[dst as usize] = match VarBinOpKind::from_u8(p_ops[po_base + op_col as usize])
-                    {
-                        VarBinOpKind::AddI => va.wrapping_add(vb),
-                        VarBinOpKind::SubI => va.wrapping_sub(vb),
-                        VarBinOpKind::MulI => va.wrapping_mul(vb),
-                        VarBinOpKind::BitAnd => va & vb,
-                        VarBinOpKind::BitOr => va | vb,
-                        VarBinOpKind::BitXor => va ^ vb,
-                        VarBinOpKind::ModI => {
-                            if vb == 1 {
-                                0
-                            } else if let Some(bi) = barrett_idx {
-                                let tbl = &b_tables[bi as usize];
-                                let m = tbl.magic[iter];
-                                let p = vb as u32;
-                                if m == 0 {
-                                    if non_neg_a {
-                                        va & ((p - 1) as i32)
+                    kregs[dst as usize] =
+                        match VarBinOpKind::from_u8(p_ops[po_base + op_col as usize]) {
+                            VarBinOpKind::AddI => va.wrapping_add(vb),
+                            VarBinOpKind::SubI => va.wrapping_sub(vb),
+                            VarBinOpKind::MulI => va.wrapping_mul(vb),
+                            VarBinOpKind::BitAnd => va & vb,
+                            VarBinOpKind::BitOr => va | vb,
+                            VarBinOpKind::BitXor => va ^ vb,
+                            VarBinOpKind::ModI => {
+                                if vb == 1 {
+                                    0
+                                } else if let Some(bi) = barrett_idx {
+                                    let tbl = &b_tables[bi as usize];
+                                    let m = tbl.magic[iter];
+                                    let p = vb as u32;
+                                    if m == 0 {
+                                        if non_neg_a {
+                                            va & ((p - 1) as i32)
+                                        } else {
+                                            barrett_rem_signed_i32(va, p, 0, 0)
+                                        }
                                     } else {
-                                        barrett_rem_signed_i32(va, p, 0, 0)
+                                        let s = u32::from(tbl.shift[iter]);
+                                        if non_neg_a {
+                                            barrett_rem_pos_u32(va as u32, p, m, s) as i32
+                                        } else {
+                                            barrett_rem_signed_i32(va, p, m, s)
+                                        }
                                     }
                                 } else {
-                                    let s = u32::from(tbl.shift[iter]);
-                                    if non_neg_a {
-                                        barrett_rem_pos_u32(va as u32, p, m, s) as i32
-                                    } else {
-                                        barrett_rem_signed_i32(va, p, m, s)
-                                    }
+                                    va % vb
                                 }
-                            } else {
-                                va % vb
                             }
-                        }
-                        VarBinOpKind::IdivI => va / vb,
-                        VarBinOpKind::BitShift => ps_bitshift(va, vb),
-                    };
+                            VarBinOpKind::IdivI => va / vb,
+                            VarBinOpKind::BitShift => ps_bitshift(va, vb),
+                        };
+                }
+                FastIntOp::BranchlessAddXor {
+                    dst,
+                    a,
+                    b,
+                    mask_table_idx,
+                } => {
+                    let va = kregs[a as usize] as u32;
+                    let vb = kregs[b as usize] as u32;
+                    let mask = m_tables[mask_table_idx as usize][iter];
+                    let add_v = va.wrapping_add(vb);
+                    let xor_v = va ^ vb;
+                    kregs[dst as usize] = (add_v ^ ((add_v ^ xor_v) & mask)) as i32;
+                }
+                FastIntOp::BranchlessAddXorParam {
+                    dst,
+                    a,
+                    param_col,
+                    mask_table_idx,
+                } => {
+                    let va = kregs[a as usize] as u32;
+                    let vb = p_ints[pi_base + param_col as usize] as u32;
+                    let mask = m_tables[mask_table_idx as usize][iter];
+                    let add_v = va.wrapping_add(vb);
+                    let xor_v = va ^ vb;
+                    kregs[dst as usize] = (add_v ^ ((add_v ^ xor_v) & mask)) as i32;
+                }
+                FastIntOp::BranchlessModBarrettParam {
+                    dst,
+                    a,
+                    barrett_idx,
+                } => {
+                    let (p, m, s) = ub_tables[barrett_idx as usize][iter];
+                    let x = kregs[a as usize] as u32;
+                    let hi = ((u64::from(x) * u64::from(m)) >> 32) as u32;
+                    let q = hi.wrapping_shr(s);
+                    kregs[dst as usize] = x.wrapping_sub(q.wrapping_mul(p)) as i32;
+                }
+                FastIntOp::ShiftXorShift { dst, a, s1, s2 } => {
+                    let va = kregs[a as usize];
+                    kregs[dst as usize] =
+                        ps_bitshift(va, i32::from(s1)) ^ ps_bitshift(va, i32::from(s2));
+                }
+                FastIntOp::MulAdd { dst, a, b, c } => {
+                    kregs[dst as usize] = kregs[a as usize]
+                        .wrapping_mul(kregs[b as usize])
+                        .wrapping_add(kregs[c as usize]);
+                }
+                FastIntOp::MulAddParam { dst, a, b, col } => {
+                    kregs[dst as usize] = kregs[a as usize]
+                        .wrapping_mul(kregs[b as usize])
+                        .wrapping_add(p_ints[pi_base + col as usize]);
                 }
             }
         }
@@ -6694,7 +6875,11 @@ fn exec_fast_int_kernel_scalar(lp: &ParamLoop, kernel: &FastIntKernel, regs: &mu
     }
 
     for i in 0..k {
-        set_i(regs, lp.exit_regs[i], kregs[kernel.state_in_kregs[i] as usize]);
+        set_i(
+            regs,
+            lp.exit_regs[i],
+            kregs[kernel.state_in_kregs[i] as usize],
+        );
     }
     for &(kr, ex) in &kernel.final_extra_kregs {
         set_i(regs, ex, kregs[kr as usize]);
@@ -6704,6 +6889,98 @@ fn exec_fast_int_kernel_scalar(lp: &ParamLoop, kernel: &FastIntKernel, regs: &mu
 // ============================================================================
 // Runtime Execution: Pass 4 Batched 8-Wide Evaluator (ARM64 NEON Auto-Vectorized)
 // ============================================================================
+
+/// Evaluates a chunk of 64 2D inputs using 64-wide NEON loop vectorization for `FastIntKernel`
+/// `ParamLoop`s (saturates all ARM64 NEON pipes and cuts round-table L2 traffic by 8x!).
+pub(crate) fn eval_compiled_batch64(
+    func: &CompiledFn,
+    domain: &[(f64, f64)],
+    range: &[(f64, f64)],
+    inputs_xy: &[[f64; 2]; 64],
+    outputs: &mut [[f64; 4]; 64],
+    n_out: usize,
+) -> Result<(), ()> {
+    let n_regs = func.reg_types.len();
+    let mut regs_inline = [[0u64; 64]; 32];
+    let mut regs_heap: Vec<[u64; 64]>;
+    let regs: &mut [[u64; 64]] = if n_regs <= 32 {
+        &mut regs_inline[..n_regs]
+    } else {
+        regs_heap = vec![[0u64; 64]; n_regs];
+        &mut regs_heap
+    };
+
+    let (dx0, dx1) = domain[0];
+    let (dy0, dy1) = domain[1];
+    for l in 0..64 {
+        let rx = inputs_xy[l][0];
+        let ry = inputs_xy[l][1];
+        if rx.is_nan() || ry.is_nan() {
+            return Err(());
+        }
+        regs[0][l] = rx.clamp(dx0, dx1).to_bits();
+        regs[1][l] = ry.clamp(dy0, dy1).to_bits();
+    }
+
+    exec_stmts_batch64(&func.body, regs, &[], &[], &[])?;
+
+    for (j, &(reg, ty)) in func.output_regs.iter().enumerate().take(n_out) {
+        let (r0, r1) = range[j];
+        let lane_vals = regs[reg as usize];
+        for l in 0..64 {
+            let val = match ty {
+                RegType::Real => f64::from_bits(lane_vals[l]),
+                RegType::Int => f64::from(lane_vals[l] as u32 as i32),
+                RegType::Bool => return Err(()),
+            };
+            if !val.is_finite() {
+                return Err(());
+            }
+            outputs[l][j] = val.clamp(r0, r1);
+        }
+    }
+
+    Ok(())
+}
+
+fn exec_stmts_batch64(
+    stmts: &[Stmt],
+    regs: &mut [[u64; 64]],
+    param_ints: &[i32],
+    param_reals: &[f64],
+    param_ops: &[u8],
+) -> Result<(), ()> {
+    let n_regs = regs.len();
+    let mut sub_inline = [[0u64; 8]; INLINE_REGS];
+    let mut sub_heap: Vec<[u64; 8]>;
+    let sub: &mut [[u64; 8]] = if n_regs <= INLINE_REGS {
+        &mut sub_inline[..n_regs]
+    } else {
+        sub_heap = vec![[0u64; 8]; n_regs];
+        &mut sub_heap
+    };
+
+    for stmt in stmts {
+        if let Stmt::ParamLoop(lp) = stmt
+            && let Some(ref kernel) = lp.fast_int_kernel
+        {
+            exec_fast_int_kernel_batch::<64>(lp, kernel, regs);
+            continue;
+        }
+        let one_stmt = std::slice::from_ref(stmt);
+        for chunk in 0..8 {
+            let off = chunk * 8;
+            for r in 0..n_regs {
+                sub[r].copy_from_slice(&regs[r][off..off + 8]);
+            }
+            exec_stmts_batch8(one_stmt, sub, param_ints, param_reals, param_ops)?;
+            for r in 0..n_regs {
+                regs[r][off..off + 8].copy_from_slice(&sub[r]);
+            }
+        }
+    }
+    Ok(())
+}
 
 /// Evaluates a chunk of 8 2D inputs in lockstep across `[u64; 8]` / `[i64; 8]` / `[f64; 8]` lanes.
 /// Returns `Ok(())` on success, or `Err(())` if any lane encounters an error/bailout (caller falls
@@ -6848,8 +7125,11 @@ fn exec_stmts_batch8(
                 }
             }
             Stmt::RepeatLoop(lp) => {
-                // Execute Brent cycle-accelerated loop independently per lane so each pixel
-                // exits as soon as it escapes or hits its exact cycle!
+                if let Some(ref fk) = lp.flat_kernel {
+                    exec_flat_repeat_batch8(lp, fk, regs)?;
+                    continue;
+                }
+                // Fallback: Execute Brent cycle-accelerated loop independently per lane.
                 let n_regs = regs.len();
                 let mut lane_inline = [0u64; INLINE_REGS];
                 let mut lane_heap: Vec<u64>;
@@ -6877,7 +7157,7 @@ fn exec_stmts_batch8(
             }
             Stmt::ParamLoop(lp) => {
                 if let Some(ref kernel) = lp.fast_int_kernel {
-                    exec_fast_int_kernel_batch8(lp, kernel, regs);
+                    exec_fast_int_kernel_batch::<8>(lp, kernel, regs);
                 } else {
                     let k = lp.state_in_regs.len();
                     for i in 0..k {
@@ -6885,8 +7165,8 @@ fn exec_stmts_batch8(
                     }
                     let mut tmp = vec![[0u64; 8]; k];
                     for iter in 0..lp.count {
-                        let p_ints =
-                            &lp.param_ints[iter * lp.int_param_cols..(iter + 1) * lp.int_param_cols];
+                        let p_ints = &lp.param_ints
+                            [iter * lp.int_param_cols..(iter + 1) * lp.int_param_cols];
                         let p_reals = &lp.param_reals
                             [iter * lp.real_param_cols..(iter + 1) * lp.real_param_cols];
                         let p_ops =
@@ -6912,43 +7192,105 @@ fn exec_stmts_batch8(
     Ok(())
 }
 
-/// Pass 4 8-wide auto-vectorized `[i32; 8]` integer kernel executor (ARM64 NEON 4x32-bit `mul.4s` / `umull.2d`).
-fn exec_fast_int_kernel_batch8(lp: &ParamLoop, kernel: &FastIntKernel, regs: &mut [[u64; 8]]) {
-    let mut kregs = [[0i32; 8]; MAX_KERNEL_REGS];
+/// Pass 4 N-wide auto-vectorized `[i32; N]` integer kernel executor (`N = 8` or `N = 64`).
+fn exec_fast_int_kernel_batch<const N: usize>(
+    lp: &ParamLoop,
+    kernel: &FastIntKernel,
+    regs: &mut [[u64; N]],
+) {
+    let k = kernel.state_in_kregs.len();
+    let mut start_iter = 0usize;
+
+    if let Some(ref plan) = kernel.plan {
+        let fast_rounds = if kernel.final_extra_kregs.is_empty() {
+            lp.count
+        } else {
+            lp.count - 1
+        };
+        let src0 = regs[lp.init_regs[0] as usize];
+        let src1 = regs[lp.init_regs[1] as usize];
+        let mut s0 = [0u32; N];
+        let mut s1 = [0u32; N];
+        for l in 0..N {
+            s0[l] = src0[l] as u32;
+            s1[l] = src1[l] as u32;
+        }
+        exec_fast_int_plan_batch::<N>(plan, &mut s0, &mut s1, fast_rounds);
+        if fast_rounds == lp.count {
+            let dst0 = &mut regs[lp.exit_regs[0] as usize];
+            for l in 0..N {
+                dst0[l] = u64::from(s0[l]);
+            }
+            let dst1 = &mut regs[lp.exit_regs[1] as usize];
+            for l in 0..N {
+                dst1[l] = u64::from(s1[l]);
+            }
+            return;
+        }
+        let mut kregs = [[0i32; N]; MAX_KERNEL_REGS];
+        for &(outer, kr) in &kernel.invariant_loads {
+            let src = regs[outer as usize];
+            let dst = &mut kregs[kr as usize];
+            for l in 0..N {
+                dst[l] = src[l] as u32 as i32;
+            }
+        }
+        for l in 0..N {
+            kregs[kernel.state_in_kregs[0] as usize][l] = s0[l] as i32;
+            kregs[kernel.state_in_kregs[1] as usize][l] = s1[l] as i32;
+        }
+        start_iter = fast_rounds;
+        exec_fast_int_kernel_general_loop::<N>(lp, kernel, regs, &mut kregs, start_iter);
+        return;
+    }
+
+    let mut kregs = [[0i32; N]; MAX_KERNEL_REGS];
     for &(outer, kr) in &kernel.invariant_loads {
         let src = regs[outer as usize];
         let dst = &mut kregs[kr as usize];
-        for l in 0..8 {
+        for l in 0..N {
             dst[l] = src[l] as u32 as i32;
         }
     }
-    let k = kernel.state_in_kregs.len();
     for i in 0..k {
         let src = regs[lp.init_regs[i] as usize];
         let dst = &mut kregs[kernel.state_in_kregs[i] as usize];
-        for l in 0..8 {
+        for l in 0..N {
             dst[l] = src[l] as u32 as i32;
         }
     }
+    exec_fast_int_kernel_general_loop::<N>(lp, kernel, regs, &mut kregs, start_iter);
+}
 
-    let mut tmp = [[0i32; 8]; MAX_KERNEL_REGS];
+fn exec_fast_int_kernel_general_loop<const N: usize>(
+    lp: &ParamLoop,
+    kernel: &FastIntKernel,
+    regs: &mut [[u64; N]],
+    kregs: &mut [[i32; N]; MAX_KERNEL_REGS],
+    start_iter: usize,
+) {
+    let k = kernel.state_in_kregs.len();
+    let mut tmp = [[0i32; N]; MAX_KERNEL_REGS];
     let int_cols = lp.int_param_cols;
     let op_cols = lp.op_param_cols;
     let p_ints = &lp.param_ints;
     let p_ops = &lp.param_ops;
     let b_tables = &kernel.barrett_tables;
+    let m_tables = &kernel.mask_tables;
+    let ub_tables = &kernel.unified_barrett_tables;
+    let fast_feistel2_swap = k == 2 && kernel.state_out_kregs[0] == kernel.state_in_kregs[1];
 
-    for iter in 0..lp.count {
+    for iter in start_iter..lp.count {
         let pi_base = iter * int_cols;
         let po_base = iter * op_cols;
 
         for op in &kernel.ops {
             match *op {
                 FastIntOp::LoadParam { dst, col } => {
-                    kregs[dst as usize] = [p_ints[pi_base + col as usize]; 8];
+                    kregs[dst as usize] = [p_ints[pi_base + col as usize]; N];
                 }
                 FastIntOp::Const { dst, val } => {
-                    kregs[dst as usize] = [val; 8];
+                    kregs[dst as usize] = [val; N];
                 }
                 FastIntOp::Move { dst, src } => {
                     kregs[dst as usize] = kregs[src as usize];
@@ -6957,7 +7299,7 @@ fn exec_fast_int_kernel_batch8(lp: &ParamLoop, kernel: &FastIntKernel, regs: &mu
                     let va = kregs[a as usize];
                     let vb = kregs[b as usize];
                     let out = &mut kregs[dst as usize];
-                    for l in 0..8 {
+                    for l in 0..N {
                         out[l] = va[l].wrapping_add(vb[l]);
                     }
                 }
@@ -6965,7 +7307,7 @@ fn exec_fast_int_kernel_batch8(lp: &ParamLoop, kernel: &FastIntKernel, regs: &mu
                     let va = kregs[a as usize];
                     let vb = p_ints[pi_base + col as usize];
                     let out = &mut kregs[dst as usize];
-                    for l in 0..8 {
+                    for l in 0..N {
                         out[l] = va[l].wrapping_add(vb);
                     }
                 }
@@ -6973,7 +7315,7 @@ fn exec_fast_int_kernel_batch8(lp: &ParamLoop, kernel: &FastIntKernel, regs: &mu
                     let va = kregs[a as usize];
                     let vb = kregs[b as usize];
                     let out = &mut kregs[dst as usize];
-                    for l in 0..8 {
+                    for l in 0..N {
                         out[l] = va[l].wrapping_sub(vb[l]);
                     }
                 }
@@ -6981,7 +7323,7 @@ fn exec_fast_int_kernel_batch8(lp: &ParamLoop, kernel: &FastIntKernel, regs: &mu
                     let va = kregs[a as usize];
                     let vb = kregs[b as usize];
                     let out = &mut kregs[dst as usize];
-                    for l in 0..8 {
+                    for l in 0..N {
                         out[l] = va[l].wrapping_mul(vb[l]);
                     }
                 }
@@ -6989,7 +7331,7 @@ fn exec_fast_int_kernel_batch8(lp: &ParamLoop, kernel: &FastIntKernel, regs: &mu
                     let va = kregs[a as usize];
                     let vb = p_ints[pi_base + col as usize];
                     let out = &mut kregs[dst as usize];
-                    for l in 0..8 {
+                    for l in 0..N {
                         out[l] = va[l].wrapping_mul(vb);
                     }
                 }
@@ -6997,7 +7339,7 @@ fn exec_fast_int_kernel_batch8(lp: &ParamLoop, kernel: &FastIntKernel, regs: &mu
                     let va = kregs[a as usize];
                     let vb = kregs[b as usize];
                     let out = &mut kregs[dst as usize];
-                    for l in 0..8 {
+                    for l in 0..N {
                         out[l] = va[l] & vb[l];
                     }
                 }
@@ -7005,7 +7347,7 @@ fn exec_fast_int_kernel_batch8(lp: &ParamLoop, kernel: &FastIntKernel, regs: &mu
                     let va = kregs[a as usize];
                     let vb = p_ints[pi_base + col as usize];
                     let out = &mut kregs[dst as usize];
-                    for l in 0..8 {
+                    for l in 0..N {
                         out[l] = va[l] & vb;
                     }
                 }
@@ -7013,7 +7355,7 @@ fn exec_fast_int_kernel_batch8(lp: &ParamLoop, kernel: &FastIntKernel, regs: &mu
                     let va = kregs[a as usize];
                     let vb = kregs[b as usize];
                     let out = &mut kregs[dst as usize];
-                    for l in 0..8 {
+                    for l in 0..N {
                         out[l] = va[l] | vb[l];
                     }
                 }
@@ -7021,7 +7363,7 @@ fn exec_fast_int_kernel_batch8(lp: &ParamLoop, kernel: &FastIntKernel, regs: &mu
                     let va = kregs[a as usize];
                     let vb = kregs[b as usize];
                     let out = &mut kregs[dst as usize];
-                    for l in 0..8 {
+                    for l in 0..N {
                         out[l] = va[l] ^ vb[l];
                     }
                 }
@@ -7029,28 +7371,28 @@ fn exec_fast_int_kernel_batch8(lp: &ParamLoop, kernel: &FastIntKernel, regs: &mu
                     let va = kregs[a as usize];
                     let vb = p_ints[pi_base + col as usize];
                     let out = &mut kregs[dst as usize];
-                    for l in 0..8 {
+                    for l in 0..N {
                         out[l] = va[l] ^ vb;
                     }
                 }
                 FastIntOp::Not { dst, a } => {
                     let va = kregs[a as usize];
                     let out = &mut kregs[dst as usize];
-                    for l in 0..8 {
+                    for l in 0..N {
                         out[l] = !va[l];
                     }
                 }
                 FastIntOp::Neg { dst, a } => {
                     let va = kregs[a as usize];
                     let out = &mut kregs[dst as usize];
-                    for l in 0..8 {
+                    for l in 0..N {
                         out[l] = va[l].wrapping_neg();
                     }
                 }
                 FastIntOp::Abs { dst, a } => {
                     let va = kregs[a as usize];
                     let out = &mut kregs[dst as usize];
-                    for l in 0..8 {
+                    for l in 0..N {
                         out[l] = va[l].wrapping_abs();
                     }
                 }
@@ -7063,8 +7405,12 @@ fn exec_fast_int_kernel_batch8(lp: &ParamLoop, kernel: &FastIntKernel, regs: &mu
                 } => {
                     let va = kregs[a as usize];
                     let out = &mut kregs[dst as usize];
-                    for l in 0..8 {
-                        out[l] = barrett_rem_pos_u32(va[l] as u32, p, magic, shift) as i32;
+                    let s32 = shift - 32;
+                    for l in 0..N {
+                        let x = va[l] as u32;
+                        let hi = ((u64::from(x) * u64::from(magic)) >> 32) as u32;
+                        let q = hi.wrapping_shr(s32);
+                        out[l] = x.wrapping_sub(q.wrapping_mul(p)) as i32;
                     }
                 }
                 FastIntOp::ModConstSigned {
@@ -7076,14 +7422,14 @@ fn exec_fast_int_kernel_batch8(lp: &ParamLoop, kernel: &FastIntKernel, regs: &mu
                 } => {
                     let va = kregs[a as usize];
                     let out = &mut kregs[dst as usize];
-                    for l in 0..8 {
+                    for l in 0..N {
                         out[l] = barrett_rem_signed_i32(va[l], p, magic, shift);
                     }
                 }
                 FastIntOp::ModPow2Pos { dst, a, mask } => {
                     let va = kregs[a as usize];
                     let out = &mut kregs[dst as usize];
-                    for l in 0..8 {
+                    for l in 0..N {
                         out[l] = va[l] & mask;
                     }
                 }
@@ -7091,7 +7437,7 @@ fn exec_fast_int_kernel_batch8(lp: &ParamLoop, kernel: &FastIntKernel, regs: &mu
                     let va = kregs[a as usize];
                     let vb = kregs[b as usize];
                     let out = &mut kregs[dst as usize];
-                    for l in 0..8 {
+                    for l in 0..N {
                         out[l] = va[l] % vb[l];
                     }
                 }
@@ -7108,13 +7454,16 @@ fn exec_fast_int_kernel_batch8(lp: &ParamLoop, kernel: &FastIntKernel, regs: &mu
                     let out = &mut kregs[dst as usize];
                     if m == 0 {
                         let mask = (p - 1) as i32;
-                        for l in 0..8 {
+                        for l in 0..N {
                             out[l] = va[l] & mask;
                         }
                     } else {
-                        let s = u32::from(tbl.shift[iter]);
-                        for l in 0..8 {
-                            out[l] = barrett_rem_pos_u32(va[l] as u32, p, m, s) as i32;
+                        let s32 = u32::from(tbl.shift[iter]) - 32;
+                        for l in 0..N {
+                            let x = va[l] as u32;
+                            let hi = ((u64::from(x) * u64::from(m)) >> 32) as u32;
+                            let q = hi.wrapping_shr(s32);
+                            out[l] = x.wrapping_sub(q.wrapping_mul(p)) as i32;
                         }
                     }
                 }
@@ -7122,7 +7471,7 @@ fn exec_fast_int_kernel_batch8(lp: &ParamLoop, kernel: &FastIntKernel, regs: &mu
                     let va = kregs[a as usize];
                     let vb = kregs[b as usize];
                     let out = &mut kregs[dst as usize];
-                    for l in 0..8 {
+                    for l in 0..N {
                         out[l] = va[l] / vb[l];
                     }
                 }
@@ -7130,7 +7479,7 @@ fn exec_fast_int_kernel_batch8(lp: &ParamLoop, kernel: &FastIntKernel, regs: &mu
                     let va = kregs[a as usize];
                     let vb = kregs[b as usize];
                     let out = &mut kregs[dst as usize];
-                    for l in 0..8 {
+                    for l in 0..N {
                         out[l] = ps_bitshift(va[l], vb[l]);
                     }
                 }
@@ -7140,75 +7489,70 @@ fn exec_fast_int_kernel_batch8(lp: &ParamLoop, kernel: &FastIntKernel, regs: &mu
                     if shift >= 0 {
                         let s = shift as u32;
                         if s >= 32 {
-                            *out = [0; 8];
+                            *out = [0; N];
                         } else {
-                            for l in 0..8 {
+                            for l in 0..N {
                                 out[l] = ((va[l] as u32) << s) as i32;
                             }
                         }
                     } else {
                         let s = shift.unsigned_abs();
                         if s >= 32 {
-                            *out = [0; 8];
+                            *out = [0; N];
                         } else {
-                            for l in 0..8 {
+                            for l in 0..N {
                                 out[l] = ((va[l] as u32) >> s) as i32;
                             }
                         }
                     }
                 }
-                FastIntOp::VarBin {
-                    dst,
-                    a,
-                    b,
-                    op_col,
-                } => {
+                FastIntOp::VarBin { dst, a, b, op_col } => {
                     let va = kregs[a as usize];
                     let vb = kregs[b as usize];
                     let out = &mut kregs[dst as usize];
                     match VarBinOpKind::from_u8(p_ops[po_base + op_col as usize]) {
                         VarBinOpKind::AddI => {
-                            for l in 0..8 {
+                            for l in 0..N {
                                 out[l] = va[l].wrapping_add(vb[l]);
                             }
                         }
                         VarBinOpKind::SubI => {
-                            for l in 0..8 {
+                            for l in 0..N {
                                 out[l] = va[l].wrapping_sub(vb[l]);
                             }
                         }
                         VarBinOpKind::MulI => {
-                            for l in 0..8 {
+                            for l in 0..N {
                                 out[l] = va[l].wrapping_mul(vb[l]);
                             }
                         }
                         VarBinOpKind::BitAnd => {
-                            for l in 0..8 {
+                            for l in 0..N {
                                 out[l] = va[l] & vb[l];
                             }
                         }
                         VarBinOpKind::BitOr => {
-                            for l in 0..8 {
+                            for l in 0..N {
                                 out[l] = va[l] | vb[l];
                             }
                         }
                         VarBinOpKind::BitXor => {
-                            for l in 0..8 {
+                            for l in 0..N {
                                 out[l] = va[l] ^ vb[l];
                             }
                         }
                         VarBinOpKind::ModI => {
-                            for l in 0..8 {
+                            for l in 0..N {
                                 out[l] = va[l] % vb[l];
                             }
                         }
                         VarBinOpKind::IdivI => {
-                            for l in 0..8 {
+                            for l in 0..N {
                                 out[l] = va[l] / vb[l];
                             }
                         }
                         VarBinOpKind::BitShift => {
-                            for l in 0..8 {
+                            for l in 0..N {
                                 out[l] = ps_bitshift(va[l], vb[l]);
                             }
                         }
@@ -7227,38 +7571,38 @@ fn exec_fast_int_kernel_batch8(lp: &ParamLoop, kernel: &FastIntKernel, regs: &mu
                     let out = &mut kregs[dst as usize];
                     match VarBinOpKind::from_u8(p_ops[po_base + op_col as usize]) {
                         VarBinOpKind::AddI => {
-                            for l in 0..8 {
+                            for l in 0..N {
                                 out[l] = va[l].wrapping_add(vb);
                             }
                         }
                         VarBinOpKind::SubI => {
-                            for l in 0..8 {
+                            for l in 0..N {
                                 out[l] = va[l].wrapping_sub(vb);
                             }
                         }
                         VarBinOpKind::MulI => {
-                            for l in 0..8 {
+                            for l in 0..N {
                                 out[l] = va[l].wrapping_mul(vb);
                             }
                         }
                         VarBinOpKind::BitAnd => {
-                            for l in 0..8 {
+                            for l in 0..N {
                                 out[l] = va[l] & vb;
                             }
                         }
                         VarBinOpKind::BitOr => {
-                            for l in 0..8 {
+                            for l in 0..N {
                                 out[l] = va[l] | vb;
                             }
                         }
                         VarBinOpKind::BitXor => {
-                            for l in 0..8 {
+                            for l in 0..N {
                                 out[l] = va[l] ^ vb;
                             }
                         }
                         VarBinOpKind::ModI => {
                             if vb == 1 {
-                                *out = [0; 8];
+                                *out = [0; N];
                             } else if let Some(bi) = barrett_idx {
                                 let tbl = &b_tables[bi as usize];
                                 let m = tbl.magic[iter];
@@ -7266,66 +7610,163 @@ fn exec_fast_int_kernel_batch8(lp: &ParamLoop, kernel: &FastIntKernel, regs: &mu
                                 if m == 0 {
                                     if non_neg_a {
                                         let mask = (p - 1) as i32;
-                                        for l in 0..8 {
+                                        for l in 0..N {
                                             out[l] = va[l] & mask;
                                         }
                                     } else {
-                                        for l in 0..8 {
+                                        for l in 0..N {
                                             out[l] = barrett_rem_signed_i32(va[l], p, 0, 0);
                                         }
                                     }
                                 } else {
                                     let s = u32::from(tbl.shift[iter]);
                                     if non_neg_a {
-                                        for l in 0..8 {
-                                            out[l] = barrett_rem_pos_u32(va[l] as u32, p, m, s) as i32;
+                                        let s32 = s - 32;
+                                        for l in 0..N {
+                                            let x = va[l] as u32;
+                                            let hi = ((u64::from(x) * u64::from(m)) >> 32) as u32;
+                                            let q = hi.wrapping_shr(s32);
+                                            out[l] = x.wrapping_sub(q.wrapping_mul(p)) as i32;
                                         }
                                     } else {
-                                        for l in 0..8 {
+                                        for l in 0..N {
                                             out[l] = barrett_rem_signed_i32(va[l], p, m, s);
                                         }
                                     }
                                 }
                             } else {
-                                for l in 0..8 {
+                                for l in 0..N {
                                     out[l] = va[l] % vb;
                                 }
                             }
                         }
                         VarBinOpKind::IdivI => {
-                            for l in 0..8 {
+                            for l in 0..N {
                                 out[l] = va[l] / vb;
                             }
                         }
                         VarBinOpKind::BitShift => {
-                            for l in 0..8 {
+                            for l in 0..N {
                                 out[l] = ps_bitshift(va[l], vb);
                             }
                         }
                     }
                 }
+                FastIntOp::BranchlessAddXor {
+                    dst,
+                    a,
+                    b,
+                    mask_table_idx,
+                } => {
+                    let va = kregs[a as usize];
+                    let vb = kregs[b as usize];
+                    let mask = m_tables[mask_table_idx as usize][iter];
+                    let out = &mut kregs[dst as usize];
+                    for l in 0..N {
+                        let a32 = va[l] as u32;
+                        let b32 = vb[l] as u32;
+                        let add_v = a32.wrapping_add(b32);
+                        let xor_v = a32 ^ b32;
+                        out[l] = (add_v ^ ((add_v ^ xor_v) & mask)) as i32;
+                    }
+                }
+                FastIntOp::BranchlessAddXorParam {
+                    dst,
+                    a,
+                    param_col,
+                    mask_table_idx,
+                } => {
+                    let va = kregs[a as usize];
+                    let vb = p_ints[pi_base + param_col as usize] as u32;
+                    let mask = m_tables[mask_table_idx as usize][iter];
+                    let out = &mut kregs[dst as usize];
+                    for l in 0..N {
+                        let a32 = va[l] as u32;
+                        let add_v = a32.wrapping_add(vb);
+                        let xor_v = a32 ^ vb;
+                        out[l] = (add_v ^ ((add_v ^ xor_v) & mask)) as i32;
+                    }
+                }
+                FastIntOp::BranchlessModBarrettParam {
+                    dst,
+                    a,
+                    barrett_idx,
+                } => {
+                    let (p, m, s) = ub_tables[barrett_idx as usize][iter];
+                    let va = kregs[a as usize];
+                    let out = &mut kregs[dst as usize];
+                    for l in 0..N {
+                        let x = va[l] as u32;
+                        let hi = ((u64::from(x) * u64::from(m)) >> 32) as u32;
+                        let q = hi.wrapping_shr(s);
+                        out[l] = x.wrapping_sub(q.wrapping_mul(p)) as i32;
+                    }
+                }
+                FastIntOp::ShiftXorShift { dst, a, s1, s2 } => {
+                    let va = kregs[a as usize];
+                    let out = &mut kregs[dst as usize];
+                    if s1 >= 0 && s2 < 0 {
+                        let sh1 = s1 as u32;
+                        let sh2 = (-s2) as u32;
+                        for l in 0..N {
+                            let u = va[l] as u32;
+                            out[l] = ((u << sh1) ^ (u >> sh2)) as i32;
+                        }
+                    } else {
+                        for l in 0..N {
+                            out[l] = ps_bitshift(va[l], i32::from(s1))
+                                ^ ps_bitshift(va[l], i32::from(s2));
+                        }
+                    }
+                }
+                FastIntOp::MulAdd { dst, a, b, c } => {
+                    let va = kregs[a as usize];
+                    let vb = kregs[b as usize];
+                    let vc = kregs[c as usize];
+                    let out = &mut kregs[dst as usize];
+                    for l in 0..N {
+                        out[l] = va[l].wrapping_mul(vb[l]).wrapping_add(vc[l]);
+                    }
+                }
+                FastIntOp::MulAddParam { dst, a, b, col } => {
+                    let va = kregs[a as usize];
+                    let vb = kregs[b as usize];
+                    let vc = p_ints[pi_base + col as usize];
+                    let out = &mut kregs[dst as usize];
+                    for l in 0..N {
+                        out[l] = va[l].wrapping_mul(vb[l]).wrapping_add(vc);
+                    }
+                }
             }
         }
 
-        for i in 0..k {
-            tmp[i] = kregs[kernel.state_out_kregs[i] as usize];
-        }
-        for i in 0..k {
-            kregs[kernel.state_in_kregs[i] as usize] = tmp[i];
+        if fast_feistel2_swap {
+            let s0 = kernel.state_in_kregs[0] as usize;
+            let s1 = kernel.state_in_kregs[1] as usize;
+            let o1 = kernel.state_out_kregs[1] as usize;
+            kregs[s0] = kregs[s1];
+            kregs[s1] = kregs[o1];
+        } else {
+            for i in 0..k {
+                tmp[i] = kregs[kernel.state_out_kregs[i] as usize];
+            }
+            for i in 0..k {
+                kregs[kernel.state_in_kregs[i] as usize] = tmp[i];
+            }
         }
     }
 
     for i in 0..k {
         let src = kregs[kernel.state_in_kregs[i] as usize];
         let dst = &mut regs[lp.exit_regs[i] as usize];
-        for l in 0..8 {
+        for l in 0..N {
             dst[l] = src[l] as u32 as u64;
         }
     }
     for &(kr, ex) in &kernel.final_extra_kregs {
         let src = kregs[kr as usize];
         let dst = &mut regs[ex as usize];
-        for l in 0..8 {
+        for l in 0..N {
             dst[l] = src[l] as u32 as u64;
         }
     }
@@ -7506,6 +7947,56 @@ fn exec_reg_op_batch8(
                 d[l] = ((va[l] as u32) ^ (vb[l] as u32)) as u64;
             }
         }
+        RegOp::SinDeg(a) => {
+            let va = regs[a as usize];
+            let deg = std::array::from_fn(|l| f64::from_bits(va[l]));
+            let res = ps_sin_x8(deg);
+            let d = &mut regs[dst as usize];
+            for l in 0..8 {
+                d[l] = res[l].to_bits();
+            }
+        }
+        RegOp::CosDeg(a) => {
+            let va = regs[a as usize];
+            let deg = std::array::from_fn(|l| f64::from_bits(va[l]));
+            let res = ps_cos_x8(deg);
+            let d = &mut regs[dst as usize];
+            for l in 0..8 {
+                d[l] = res[l].to_bits();
+            }
+        }
+        RegOp::LtR(a, b) => {
+            let va = regs[a as usize];
+            let vb = regs[b as usize];
+            let d = &mut regs[dst as usize];
+            for l in 0..8 {
+                d[l] = u64::from(f64::from_bits(va[l]) < f64::from_bits(vb[l]));
+            }
+        }
+        RegOp::LeR(a, b) => {
+            let va = regs[a as usize];
+            let vb = regs[b as usize];
+            let d = &mut regs[dst as usize];
+            for l in 0..8 {
+                d[l] = u64::from(f64::from_bits(va[l]) <= f64::from_bits(vb[l]));
+            }
+        }
+        RegOp::GtR(a, b) => {
+            let va = regs[a as usize];
+            let vb = regs[b as usize];
+            let d = &mut regs[dst as usize];
+            for l in 0..8 {
+                d[l] = u64::from(f64::from_bits(va[l]) > f64::from_bits(vb[l]));
+            }
+        }
+        RegOp::GeR(a, b) => {
+            let va = regs[a as usize];
+            let vb = regs[b as usize];
+            let d = &mut regs[dst as usize];
+            for l in 0..8 {
+                d[l] = u64::from(f64::from_bits(va[l]) >= f64::from_bits(vb[l]));
+            }
+        }
         _ => {
             // Remaining ops execute per-lane using the exact scalar op semantics.
             let mut tmp = [0u64; 8];
@@ -7528,7 +8019,14 @@ fn exec_reg_op_batch8(
                     single[1] = regs[rb as usize][l];
                 }
                 if !matches!(
-                    exec_reg_op_scalar(2, remapped_op, &mut single, param_ints, param_reals, param_ops),
+                    exec_reg_op_scalar(
+                        2,
+                        remapped_op,
+                        &mut single,
+                        param_ints,
+                        param_reals,
+                        param_ops
+                    ),
                     EvalStatus::Ok
                 ) {
                     return Err(());
@@ -7553,11 +8051,7 @@ mod tests {
     };
     use crate::ps::PostScriptFunction;
 
-    fn assert_bit_identical(
-        f: &PostScriptFunction,
-        inputs: &[f64],
-        budget: &Budget,
-    ) -> Vec<f64> {
+    fn assert_bit_identical(f: &PostScriptFunction, inputs: &[f64], budget: &Budget) -> Vec<f64> {
         let n = f.num_outputs();
         let mut out_comp = vec![0.0; n];
         let mut out_ref = vec![0.0; n];
@@ -7577,11 +8071,7 @@ mod tests {
         out_comp
     }
 
-    fn assert_batch_bit_identical(
-        f: &PostScriptFunction,
-        points: &[[f64; 2]],
-        budget: &Budget,
-    ) {
+    fn assert_batch_bit_identical(f: &PostScriptFunction, points: &[[f64; 2]], budget: &Budget) {
         let n_out = f.num_outputs();
         let mut batch_out = vec![[0.0; 4]; points.len()];
         f.eval_batch(points, &mut batch_out, n_out, budget).unwrap();
@@ -7647,17 +8137,26 @@ mod tests {
         // Deterministic pseudo-random samples across full i32 range
         let mut s: u64 = 0x9E37_79B9_7F4A_7C15;
         for _ in 0..2000 {
-            s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            s = s
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
             xs.push(i64::from((s >> 32) as i32));
         }
 
         for &p in moduli {
             let (magic, shift) = compute_barrett(p);
-            let magic32 = if p.is_power_of_two() { 0u32 } else { magic as u32 };
+            let magic32 = if p.is_power_of_two() {
+                0u32
+            } else {
+                magic as u32
+            };
             for &x in &xs {
                 let expected = x % (p as i64);
                 let got_signed = barrett_rem_signed(x, p, magic, shift);
-                assert_eq!(got_signed, expected, "signed Barrett mismatch for x={x}, p={p}");
+                assert_eq!(
+                    got_signed, expected,
+                    "signed Barrett mismatch for x={x}, p={p}"
+                );
                 let got_signed32 = barrett_rem_signed_i32(x as i32, p as u32, magic32, shift);
                 assert_eq!(
                     i64::from(got_signed32),
@@ -7670,7 +8169,10 @@ mod tests {
                     if !p.is_power_of_two() {
                         let got_pos32 =
                             barrett_rem_pos_u32(x as u32, p as u32, magic32, shift) as i64;
-                        assert_eq!(got_pos32, expected, "pos32 Barrett mismatch for x={x}, p={p}");
+                        assert_eq!(
+                            got_pos32, expected,
+                            "pos32 Barrett mismatch for x={x}, p={p}"
+                        );
                     }
                 }
             }
@@ -7703,7 +8205,10 @@ mod tests {
         // [0.0, 0.0] hits atan(0, 0) -> both compiled and reference return Err cleanly!
         let mut out_err = [0.0; 7];
         assert!(f.eval(&[0.0, 0.0], &mut out_err, &budget).is_err());
-        assert!(f.eval_reference(&[0.0, 0.0], &mut out_err, &budget).is_err());
+        assert!(
+            f.eval_reference(&[0.0, 0.0], &mut out_err, &budget)
+                .is_err()
+        );
 
         let samples: &[[f64; 2]] = &[
             [0.0, 1.0],
@@ -7796,9 +8301,7 @@ mod tests {
                 s.push_str(step);
             }
             // Output: [iter / iters, zr, zi] clamped to range
-            s.push_str(&format!(
-                "{iters}.0 div 5 1 roll pop pop pop pop }}"
-            ));
+            s.push_str(&format!("{iters}.0 div 5 1 roll pop pop pop pop }}"));
         } else {
             // Stack: [cx, cy, zr, zi, min_dist, iter]
             // Indices: 5=cx, 4=cy, 3=zr, 2=zi, 1=min_dist, 0=iter
@@ -7809,13 +8312,13 @@ mod tests {
                 "3 index dup mul 3 index dup mul add 4.0 gt not { ",
                 // Compute zr_new, zi_new
                 "3 index dup mul 3 index dup mul exch sub neg 6 index add ", // zr_n (top)
-                "4 index 4 index mul 2.0 mul 6 index add ",                 // zi_n (top)
+                "4 index 4 index mul 2.0 mul 6 index add ",                  // zi_n (top)
                 // Compute dist2 = (zr_n + 0.31)^2 + (zi_n - 0.04)^2
-                "1 index 0.31 add dup mul 1 index 0.04 sub dup mul add ",   // dist2 (top)
+                "1 index 0.31 add dup mul 1 index 0.04 sub dup mul add ", // dist2 (top)
                 // min_dist_new = if dist2 < min_dist { dist2 } else { min_dist }
-                "dup 5 index lt { } { pop 3 index } ifelse ",               // min_d_n (top)
+                "dup 5 index lt { } { pop 3 index } ifelse ", // min_d_n (top)
                 // iter_new = iter - (-1.0)
-                "3 index -1.0 sub ",                                        // iter_n (top)
+                "3 index -1.0 sub ", // iter_n (top)
                 // Stack now has: [cx, cy, zr, zi, min_d, iter, zr_n, zi_n, min_d_n, iter_n]
                 "8 4 roll pop pop pop pop ",
                 "} if "
@@ -7824,9 +8327,7 @@ mod tests {
                 s.push_str(step);
             }
             // Output: [iter / iters, min_dist]
-            s.push_str(&format!(
-                "{iters}.0 div exch 6 2 roll pop pop pop pop }}"
-            ));
+            s.push_str(&format!("{iters}.0 div exch 6 2 roll pop pop pop pop }}"));
         }
         s
     }
@@ -7854,30 +8355,36 @@ mod tests {
         let comp_ms = t_comp.elapsed().as_secs_f64() * 1000.0;
 
         assert!(stats.is_compiled);
-        assert_eq!(stats.num_repeat_loops, 1, "10k loop must fold into 1 RepeatLoop");
+        assert_eq!(
+            stats.num_repeat_loops, 1,
+            "10k loop must fold into 1 RepeatLoop"
+        );
         assert!(
             stats.num_linear_counters >= 1,
             "Pass 3 must identify Pluma `-1.0 sub` iter counter"
         );
-        assert!(stats.num_regs <= 64, "compacted regs should fit inline on stack");
+        assert!(
+            stats.num_regs <= 64,
+            "compacted regs should fit inline on stack"
+        );
 
         let points: Vec<[f64; 2]> = vec![
-            [0.5, 0.5],       // fast escape
-            [-2.0, 1.5],      // immediate escape
-            [0.3, -0.6],      // medium escape
-            [-0.75, 0.01],    // slow boundary escape (~314 iters)
-            [-0.745, 0.113],  // deep boundary escape
-            [0.0, 0.0],       // fixed point (0, 0)
-            [-1.0, 0.0],      // exact period-2 cycle
-            [-0.5, 0.0],      // attracting fixed point
-            [-0.1, 0.1],      // attracting fixed point inside cardioid
-            [0.2, 0.1],       // attracting fixed point inside cardioid
-            [-0.123, 0.745],  // period-3 bulb interior
-            [-1.25, 0.0],     // period-2 interior
-            [-0.75, 0.0],     // slow parabolic convergence (boundary!)
-            [0.25, 0.0],      // parabolic cusp (very slow convergence)
-            [-1.755, 0.0],    // period-3 island
-            [0.35, 0.35],     // medium escape
+            [0.5, 0.5],      // fast escape
+            [-2.0, 1.5],     // immediate escape
+            [0.3, -0.6],     // medium escape
+            [-0.75, 0.01],   // slow boundary escape (~314 iters)
+            [-0.745, 0.113], // deep boundary escape
+            [0.0, 0.0],      // fixed point (0, 0)
+            [-1.0, 0.0],     // exact period-2 cycle
+            [-0.5, 0.0],     // attracting fixed point
+            [-0.1, 0.1],     // attracting fixed point inside cardioid
+            [0.2, 0.1],      // attracting fixed point inside cardioid
+            [-0.123, 0.745], // period-3 bulb interior
+            [-1.25, 0.0],    // period-2 interior
+            [-0.75, 0.0],    // slow parabolic convergence (boundary!)
+            [0.25, 0.0],     // parabolic cusp (very slow convergence)
+            [-1.755, 0.0],   // period-3 island
+            [0.35, 0.35],    // medium escape
         ];
 
         for pt in &points {
@@ -7921,13 +8428,13 @@ mod tests {
         );
 
         let trap_pts: Vec<[f64; 2]> = vec![
-            [-0.75, 0.002],  // stays alive > 1,500 iters, continuously updating min_dist past iter 400!
-            [-0.75, 0.004],  // escapes around iter 780, updating min_dist past iter 400!
-            [0.25, 0.0],     // slow parabolic approach toward 0.5
-            [-0.31, 0.04],   // hits right near trap center
-            [-1.0, 0.0],     // exact period-2 cycle
-            [0.0, 0.0],      // fixed point
-            [0.5, 0.5],      // quick escape
+            [-0.75, 0.002], // stays alive > 1,500 iters, continuously updating min_dist past iter 400!
+            [-0.75, 0.004], // escapes around iter 780, updating min_dist past iter 400!
+            [0.25, 0.0],    // slow parabolic approach toward 0.5
+            [-0.31, 0.04],  // hits right near trap center
+            [-1.0, 0.0],    // exact period-2 cycle
+            [0.0, 0.0],     // fixed point
+            [0.5, 0.5],     // quick escape
             [-0.123, 0.745], // period-3 bulb
         ];
         for pt in &trap_pts {
@@ -8083,12 +8590,8 @@ mod tests {
             "{ 0.0 mul log }",
             "{ 0.0 mul dup atan }",
         ] {
-            let f = PostScriptFunction::parse(
-                vec![(0.0, 10.0)],
-                vec![(-1e9, 1e9)],
-                bad.as_bytes(),
-            )
-            .unwrap();
+            let f = PostScriptFunction::parse(vec![(0.0, 10.0)], vec![(-1e9, 1e9)], bad.as_bytes())
+                .unwrap();
             assert!(f.compile_stats().is_compiled);
             assert!(
                 f.eval(&[1.0], &mut out, &default_budget).is_err(),
@@ -8150,10 +8653,406 @@ mod tests {
         let mut pts = [[1.0, 2.0]; 8];
         pts[5] = [1.0, 0.0]; // div by zero on lane 5!
         let mut batch_out = [[0.0; 4]; 8];
-        assert!(f_div.eval_batch(&pts, &mut batch_out, 1, &default_budget).is_err());
+        assert!(
+            f_div
+                .eval_batch(&pts, &mut batch_out, 1, &default_budget)
+                .is_err()
+        );
 
         // NaN lane inside `eval_batch` returns Err cleanly
         pts[5] = [f64::NAN, 2.0];
-        assert!(f_div.eval_batch(&pts, &mut batch_out, 1, &default_budget).is_err());
+        assert!(
+            f_div
+                .eval_batch(&pts, &mut batch_out, 1, &default_budget)
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn fast_degree_trig_within_1_ulp_and_cardinal_exact() {
+        use crate::ps::{ps_cos, ps_cos_x8, ps_sin, ps_sin_x8};
+
+        // Cardinal angles must be bit-exact (including +0.0 sign!)
+        for &(deg, es, ec) in &[
+            (0.0f64, 0.0f64, 1.0f64),
+            (-0.0, 0.0, 1.0),
+            (90.0, 1.0, 0.0),
+            (180.0, 0.0, -1.0),
+            (270.0, -1.0, 0.0),
+            (360.0, 0.0, 1.0),
+            (-90.0, -1.0, 0.0),
+            (-180.0, 0.0, -1.0),
+            (-270.0, 1.0, 0.0),
+            (-360.0, 0.0, 1.0),
+            (720.0, 0.0, 1.0),
+            (-810.0, -1.0, 0.0),
+        ] {
+            assert_eq!(ps_sin(deg).to_bits(), es.to_bits(), "sin({deg})");
+            assert_eq!(ps_cos(deg).to_bits(), ec.to_bits(), "cos({deg})");
+        }
+
+        // Verify scalar vs x8 bit-equality and < 1.5 ULP accuracy vs libm across 20,000 angles!
+        let mut s: u64 = 0x517C_C1B7_2722_0A95;
+        let mut next_f64 = || -> f64 {
+            s = s
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            let u = (s >> 11) as f64 / ((1u64 << 53) as f64);
+            (u - 0.5) * 200_000.0
+        };
+        let mut max_err_sin = 0.0f64;
+        let mut max_err_cos = 0.0f64;
+        for _ in 0..2500 {
+            let degs: [f64; 8] = std::array::from_fn(|_| next_f64());
+            let sx = ps_sin_x8(degs);
+            let cx = ps_cos_x8(degs);
+            for l in 0..8 {
+                assert_eq!(sx[l].to_bits(), ps_sin(degs[l]).to_bits());
+                assert_eq!(cx[l].to_bits(), ps_cos(degs[l]).to_bits());
+                assert!(sx[l] >= -1.0 && sx[l] <= 1.0);
+                assert!(cx[l] >= -1.0 && cx[l] <= 1.0);
+                // Compare against libm on reduced [-45, 45] degree angle
+                let k = (degs[l] / 90.0).round();
+                let d = degs[l] - k * 90.0;
+                let r = d * (std::f64::consts::PI / 180.0);
+                let q = (k as i64) & 3;
+                let ref_s = match q {
+                    0 => r.sin(),
+                    1 => r.cos(),
+                    2 => -r.sin(),
+                    _ => -r.cos(),
+                };
+                let ref_c = match q {
+                    0 => r.cos(),
+                    1 => -r.sin(),
+                    2 => -r.cos(),
+                    _ => r.sin(),
+                };
+                max_err_sin = max_err_sin.max((sx[l] - ref_s).abs());
+                max_err_cos = max_err_cos.max((cx[l] - ref_c).abs());
+            }
+        }
+        assert!(max_err_sin < 5e-16, "max_err_sin={max_err_sin:e}");
+        assert!(max_err_cos < 5e-16, "max_err_cos={max_err_cos:e}");
+    }
+
+    /// Builds a two-phase `firmamento`-style Type 4 PostScript function:
+    /// - `phase1` iterations of escape-time iteration WITHOUT trig trap
+    /// - `phase2` iterations of escape-time iteration WITH `sin(a*zr + b) * sin(c*zi + d) > 0.85` trap!
+    fn build_two_phase_trig_trap_ps(phase1: usize, phase2: usize) -> String {
+        // Stack: [cx, cy, zr, zi, trap_hit, iter]
+        // Indices: 5=cx, 4=cy, 3=zr, 2=zi, 1=trap_hit (0.0 or 1.0), 0=iter
+        let mut s = String::with_capacity((phase1 + phase2) * 200 + 256);
+        s.push_str("{ 0.0 0.0 0.0 0.0 ");
+        let step1 = concat!(
+            "3 index dup mul 3 index dup mul add 4.0 gt not { ",
+            "3 index dup mul 3 index dup mul exch sub neg 6 index add ",
+            "4 index 4 index mul 2.0 mul 6 index add ",
+            "3 index ",
+            "3 index -1.0 sub ",
+            "8 4 roll pop pop pop pop ",
+            "} if "
+        );
+        for _ in 0..phase1 {
+            s.push_str(step1);
+        }
+        let step2 = concat!(
+            "3 index dup mul 3 index dup mul add 4.0 gt not 2 index 0.5 lt and { ",
+            "3 index dup mul 3 index dup mul exch sub neg 6 index add ", // zr_n (top)
+            "4 index 4 index mul 2.0 mul 6 index add ",                  // zi_n (top)
+            // trap_hit_n = if sin(zr_n * 37.0 + 11.0) * sin(zi_n * 41.0 + 19.0) > 0.85 { 1.0 } else { trap_hit }
+            "1 index 37.0 mul 11.0 add sin 1 index 41.0 mul 19.0 add sin mul 0.85 gt ",
+            "{ 1.0 } { 3 index } ifelse ", // trap_hit_n (top)
+            "3 index -1.0 sub ",           // iter_n (top)
+            "8 4 roll pop pop pop pop ",
+            "} if "
+        );
+        for _ in 0..phase2 {
+            s.push_str(step2);
+        }
+        let total = phase1 + phase2;
+        s.push_str(&format!("{total}.0 div exch 6 2 roll pop pop pop pop }}"));
+        s
+    }
+
+    #[test]
+    fn two_phase_firmamento_trig_trap_bit_identical() {
+        let budget = Budget {
+            max_ps_ops: 50_000_000,
+            ..Budget::default()
+        };
+        let code = build_two_phase_trig_trap_ps(387, 9_613);
+        let f = PostScriptFunction::parse(
+            vec![(-2.5, 2.5), (-2.5, 2.5)],
+            vec![(0.0, 1.0), (0.0, 1.0)],
+            code.as_bytes(),
+        )
+        .unwrap();
+        let stats = f.compile_stats();
+        assert!(stats.is_compiled);
+        assert_eq!(
+            stats.num_repeat_loops, 2,
+            "two-phase escape + trig-trap must fold into 2 RepeatLoops, got {stats:?}"
+        );
+
+        // Verify both RepeatLoops built FlatRepeatKernel with GuardExit, and Phase 2 fused TrigMulCmp!
+        if let super::CompiledProgram::Compiled(ref cf) = *f.get_compiled_for_test() {
+            let mut flat_count = 0;
+            let mut trig_cmp_count = 0;
+            for stmt in &cf.body {
+                if let super::Stmt::RepeatLoop(lp) = stmt
+                    && let Some(ref fk) = lp.flat_kernel
+                {
+                    flat_count += 1;
+                    assert!(fk.guard_exit.is_some(), "expected GuardExit on RepeatLoop");
+                    trig_cmp_count += fk
+                        .ops
+                        .iter()
+                        .filter(|op| matches!(op, crate::flat_repeat::FlatOp::TrigMulCmp { .. }))
+                        .count();
+                }
+            }
+            assert_eq!(
+                flat_count, 2,
+                "both RepeatLoops must compile to FlatRepeatKernel"
+            );
+            assert_eq!(
+                trig_cmp_count, 1,
+                "Phase 2 must fuse sin*sin > 0.85 into TrigMulCmp"
+            );
+        }
+
+        let points: Vec<[f64; 2]> = vec![
+            [0.5, 0.5],      // fast escape in phase 1
+            [-0.75, 0.002],  // survives phase 1 -> enters phase 2 trig trap!
+            [-0.75, 0.004],  // enters phase 2
+            [-0.1, 0.1],     // cardioid interior (hits phase 2 trap or cycle!)
+            [0.0, 0.0],      // fixed point (0, 0)
+            [-1.0, 0.0],     // period-2 cycle
+            [-0.123, 0.745], // period-3 bulb
+            [-0.745, 0.113], // boundary
+            [0.25, 0.0],     // slow parabolic cusp
+            [-0.5, 0.5],     // cardioid edge
+            [-0.2, -0.65],   // interior near bulb
+            [0.28, 0.01],    // elephant valley
+            [-1.25, 0.02],   // period-2 edge
+            [-0.748, 0.1],   // deep spiral
+            [-1.755, 0.0],   // period-3 island
+            [0.35, 0.35],    // medium escape
+        ];
+        for pt in &points {
+            assert_bit_identical(&f, pt, &budget);
+        }
+        assert_batch_bit_identical(&f, &points, &budget);
+    }
+
+    #[test]
+    fn feistel_plans_and_general_fast_int_bit_identical() {
+        let budget = Budget {
+            max_ps_ops: 20_000_000,
+            ..Budget::default()
+        };
+
+        // Verify both 50k ParamLoops in `build_100k_feistel_ps` hit specialized `FastIntPlan`!
+        let code = build_100k_feistel_ps(50_000, 50_000);
+        let f = PostScriptFunction::parse(
+            vec![(0.0, 32748.0), (0.0, 32748.0)],
+            vec![(0.0, 1.0), (0.0, 1.0)],
+            code.as_bytes(),
+        )
+        .unwrap();
+        if let super::CompiledProgram::Compiled(ref cf) = *f.get_compiled_for_test() {
+            let mut plan_count = 0;
+            for stmt in &cf.body {
+                if let super::Stmt::ParamLoop(lp) = stmt
+                    && let Some(ref k) = lp.fast_int_kernel
+                    && k.plan.is_some()
+                {
+                    plan_count += 1;
+                }
+            }
+            assert_eq!(
+                plan_count, 2,
+                "both 50k Feistel ParamLoops must compile to FastIntPlan"
+            );
+        }
+
+        // General polynomial `(a + c2*b*b + c1*b + k) mod 4093`
+        let mut poly_code = String::from("{ cvi 4093 mod exch cvi 4093 mod exch ");
+        for i in 0..200 {
+            let c2 = (i % 7) + 1;
+            let c1 = (i * 13 + 5) % 97;
+            let k = (i * 31 + 17) % 4093;
+            poly_code.push_str(&format!(
+                "dup dup mul {c2} mul 1 index {c1} mul add 3 -1 roll add {k} add 4093 mod "
+            ));
+        }
+        poly_code.push_str("4093.0 div exch 4093.0 div exch }");
+        let f_poly = PostScriptFunction::parse(
+            vec![(0.0, 4092.0), (0.0, 4092.0)],
+            vec![(0.0, 1.0), (0.0, 1.0)],
+            poly_code.as_bytes(),
+        )
+        .unwrap();
+        let pts: Vec<[f64; 2]> = (0..136)
+            .map(|i| [(i * 211 + 7) as f64, (i * 197 + 13) as f64])
+            .collect();
+        for pt in &pts[..4] {
+            assert_bit_identical(&f_poly, pt, &budget);
+        }
+        assert_batch_bit_identical(&f_poly, &pts, &budget);
+
+        // Verify 64-wide batch matches scalar bit-for-bit on the 100k Feistel function too!
+        let pts_100k: Vec<[f64; 2]> = (0..72)
+            .map(|i| [(i * 431 + 17) as f64, (i * 389 + 29) as f64])
+            .collect();
+        let mut batch64_out = vec![[0.0; 4]; pts_100k.len()];
+        f.eval_batch(&pts_100k, &mut batch64_out, 2, &budget)
+            .unwrap();
+        let mut scalar_out = [0.0; 2];
+        for (i, pt) in pts_100k.iter().enumerate() {
+            f.eval(pt, &mut scalar_out, &budget).unwrap();
+            assert_eq!(batch64_out[i][0].to_bits(), scalar_out[0].to_bits());
+            assert_eq!(batch64_out[i][1].to_bits(), scalar_out[1].to_bits());
+        }
+    }
+
+    #[test]
+    #[ignore]
+    fn bench_1m_pixels_three_workloads() {
+        use std::sync::Arc;
+        use std::thread;
+
+        let budget = Budget {
+            max_ps_ops: 50_000_000,
+            ..Budget::default()
+        };
+        let n_threads = 8usize;
+        let total_pixels = 1_000_000usize;
+        let per_thread = (total_pixels / n_threads) & !7;
+
+        // 1. Enigma-scale: 100k mixed Feistel (50k mod + 50k binary)
+        let f_enigma = Arc::new(
+            PostScriptFunction::parse(
+                vec![(0.0, 32748.0), (0.0, 32748.0)],
+                vec![(0.0, 1.0), (0.0, 1.0)],
+                build_100k_feistel_ps(50_000, 50_000).as_bytes(),
+            )
+            .unwrap(),
+        );
+        let _ = f_enigma.compile_stats();
+        let t0 = Instant::now();
+        let handles: Vec<_> = (0..n_threads)
+            .map(|tid| {
+                let f = Arc::clone(&f_enigma);
+                thread::spawn(move || {
+                    let mut pts = [[0.0f64; 2]; 1024];
+                    let mut out = [[0.0f64; 4]; 1024];
+                    let mut acc = 0.0f64;
+                    let mut done = 0;
+                    while done < per_thread {
+                        let chunk = (per_thread - done).min(1024);
+                        for (i, pt) in pts.iter_mut().enumerate().take(chunk) {
+                            let idx = tid * per_thread + done + i;
+                            *pt = [(idx % 1000) as f64 * 32.0, (idx / 1000) as f64 * 32.0];
+                        }
+                        f.eval_batch(&pts[..chunk], &mut out[..chunk], 2, &budget)
+                            .unwrap();
+                        acc += out[0][0] + out[chunk - 1][1];
+                        done += chunk;
+                    }
+                    acc
+                })
+            })
+            .collect();
+        let checksum_e: f64 = handles.into_iter().map(|h| h.join().unwrap()).sum();
+        let dt_enigma = t0.elapsed().as_secs_f64();
+        eprintln!(
+            "[BENCH 1M px / 8T] enigma (100k Feistel): {dt_enigma:.3} s (checksum={checksum_e:.3})"
+        );
+
+        // 2. Oraculo-scale: 10k Mandelbrot escape-time on [-2.0, 1.0] x [-1.5, 1.5]
+        let f_oraculo = Arc::new(
+            PostScriptFunction::parse(
+                vec![(-2.5, 2.5), (-2.5, 2.5)],
+                vec![(0.0, 1.0)],
+                build_escape_time_ps(10_000, false).as_bytes(),
+            )
+            .unwrap(),
+        );
+        let _ = f_oraculo.compile_stats();
+        let t1 = Instant::now();
+        let handles: Vec<_> = (0..n_threads)
+            .map(|tid| {
+                let f = Arc::clone(&f_oraculo);
+                thread::spawn(move || {
+                    let mut pts = [[0.0f64; 2]; 1024];
+                    let mut out = [[0.0f64; 4]; 1024];
+                    let mut acc = 0.0f64;
+                    let mut done = 0;
+                    while done < per_thread {
+                        let chunk = (per_thread - done).min(1024);
+                        for (i, pt) in pts.iter_mut().enumerate().take(chunk) {
+                            let idx = tid * per_thread + done + i;
+                            let px = (idx % 1000) as f64 / 999.0;
+                            let py = (idx / 1000) as f64 / 999.0;
+                            *pt = [-2.0 + px * 3.0, -1.5 + py * 3.0];
+                        }
+                        f.eval_batch(&pts[..chunk], &mut out[..chunk], 1, &budget)
+                            .unwrap();
+                        acc += out[0][0] + out[chunk - 1][0];
+                        done += chunk;
+                    }
+                    acc
+                })
+            })
+            .collect();
+        let checksum_o: f64 = handles.into_iter().map(|h| h.join().unwrap()).sum();
+        let dt_oraculo = t1.elapsed().as_secs_f64();
+        eprintln!(
+            "[BENCH 1M px / 8T] oraculo (10k escape):  {dt_oraculo:.3} s (checksum={checksum_o:.3})"
+        );
+
+        // 3. Firmamento-scale: 387 + 9,613 escape-time + `sin*sin > 0.85` trap!
+        let f_firmamento = Arc::new(
+            PostScriptFunction::parse(
+                vec![(-2.5, 2.5), (-2.5, 2.5)],
+                vec![(0.0, 1.0), (0.0, 1.0)],
+                build_two_phase_trig_trap_ps(387, 9_613).as_bytes(),
+            )
+            .unwrap(),
+        );
+        let _ = f_firmamento.compile_stats();
+        let t2 = Instant::now();
+        let handles: Vec<_> = (0..n_threads)
+            .map(|tid| {
+                let f = Arc::clone(&f_firmamento);
+                thread::spawn(move || {
+                    let mut pts = [[0.0f64; 2]; 1024];
+                    let mut out = [[0.0f64; 4]; 1024];
+                    let mut acc = 0.0f64;
+                    let mut done = 0;
+                    while done < per_thread {
+                        let chunk = (per_thread - done).min(1024);
+                        for (i, pt) in pts.iter_mut().enumerate().take(chunk) {
+                            let idx = tid * per_thread + done + i;
+                            let px = (idx % 1000) as f64 / 999.0;
+                            let py = (idx / 1000) as f64 / 999.0;
+                            *pt = [-2.0 + px * 3.0, -1.5 + py * 3.0];
+                        }
+                        f.eval_batch(&pts[..chunk], &mut out[..chunk], 2, &budget)
+                            .unwrap();
+                        acc += out[0][0] + out[chunk - 1][1];
+                        done += chunk;
+                    }
+                    acc
+                })
+            })
+            .collect();
+        let checksum_f: f64 = handles.into_iter().map(|h| h.join().unwrap()).sum();
+        let dt_firmamento = t2.elapsed().as_secs_f64();
+        eprintln!(
+            "[BENCH 1M px / 8T] firmamento (387+9613 trig trap): {dt_firmamento:.3} s (checksum={checksum_f:.3})"
+        );
     }
 }

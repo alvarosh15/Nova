@@ -5,6 +5,7 @@
 //! them apart (§11.4.6), or through [`Layer::batch`], where plain colours wait to be painted
 //! together.
 
+use crate::background::{Background, Surface};
 use crate::batch::{Batch, Target};
 use crate::raster::{Canvas, CoverageMask, IRect, threads_for};
 use crate::work::WorkMeter;
@@ -15,6 +16,7 @@ use nova_color::{
 use nova_core::pool::par_chunks_mut;
 use nova_core::{Budget, NovaError, NovaResult, Pixmap};
 use nova_ps::PdfFunction;
+use std::sync::Arc;
 
 const BAND_ROWS: usize = 16;
 
@@ -128,7 +130,10 @@ pub struct Layer {
     /// Accumulated colour and alpha. In non-isolated groups they include the backdrop. Its pixels
     /// do not exist until something is painted on them.
     canvas: Canvas,
-    /// Objects painted after what the other fields contain.
+    /// Who is painting the last batches. Meanwhile it has the pixels of `canvas` and the values of
+    /// `group_alpha`.
+    background: Option<Background>,
+    /// Objects painted after all of that.
     batch: Batch,
     /// Times that `canvas` has changed.
     changes: u64,
@@ -153,6 +158,7 @@ impl Layer {
     pub fn isolated(rect: IRect, budget: &Budget) -> NovaResult<Self> {
         Ok(Self {
             canvas: Canvas::unpainted(rect, budget.max_memory_bytes)?,
+            background: None,
             batch: Batch::default(),
             changes: 0,
             backdrop: None,
@@ -170,16 +176,61 @@ impl Layer {
 
     /// Paints the objects that are waiting.
     pub(crate) fn flush(&mut self, budget: &Budget, work: &WorkMeter) -> NovaResult<()> {
+        self.settle()?;
         if self.batch.is_empty() {
             return Ok(());
         }
         self.changes += 1;
         self.canvas.create();
-        let target = Target::Canvas {
-            colors: &mut self.canvas.data,
-            group_alpha: &mut self.group_alpha,
+        let mut surface = self.lend();
+        let result = surface.paint(&mut self.batch, budget, work);
+        self.take_back(surface);
+        result
+    }
+
+    /// Starts to paint the objects that are waiting. They may still be being painted when it
+    /// returns, and an error in them may be reported later.
+    pub(crate) fn paint_ahead(&mut self, budget: &Budget, work: &Arc<WorkMeter>) -> NovaResult<()> {
+        if self.background.is_none() {
+            self.canvas.create();
+            let surface = self.lend();
+            match Background::start(surface, *budget, Arc::clone(work)) {
+                Ok(started) => self.background = Some(started),
+                Err(surface) => {
+                    self.take_back(surface);
+                    return self.flush(budget, work);
+                }
+            }
+        }
+        self.changes += 1;
+        let batch = std::mem::take(&mut self.batch);
+        match &self.background {
+            Some(background) if background.send(batch) => Ok(()),
+            _ => self.settle(),
+        }
+    }
+
+    /// Waits for what is being painted. The objects that are waiting stay so.
+    pub(crate) fn settle(&mut self) -> NovaResult<()> {
+        let done = self.background.take().and_then(Background::finish);
+        let Some((surface, result)) = done else {
+            return Ok(());
         };
-        self.batch.paint(self.canvas.rect, target, budget, work)
+        self.take_back(surface);
+        result
+    }
+
+    fn lend(&mut self) -> Surface {
+        Surface {
+            rect: self.canvas.rect,
+            colors: std::mem::take(&mut self.canvas.data),
+            group_alpha: std::mem::take(&mut self.group_alpha),
+        }
+    }
+
+    fn take_back(&mut self, surface: Surface) {
+        self.canvas.data = surface.colors;
+        self.group_alpha = surface.group_alpha;
     }
 
     /// Number that changes when something is painted that did not wait in the batch, or when the
@@ -190,6 +241,7 @@ impl Layer {
 
     /// Result of the page over white paper.
     pub(crate) fn print(mut self, budget: &Budget, work: &WorkMeter) -> NovaResult<Pixmap> {
+        self.settle()?;
         if !self.canvas.data.is_empty() {
             self.flush(budget, work)?;
             return self.finish().0.to_pixmap(budget.max_memory_bytes);
@@ -209,7 +261,7 @@ impl Layer {
         let mut layer = Self::isolated(rect, budget)?;
         layer.knockout = kind.knockout;
         if !kind.isolated && !rect.is_empty() {
-            debug_assert!(self.batch.is_empty());
+            debug_assert!(self.batch.is_empty() && self.background.is_none());
             // Inside a knockout group every element, groups included, sees the initial backdrop.
             let below = match (self.knockout, &self.backdrop) {
                 (false, _) => Some(&self.canvas),
@@ -256,7 +308,7 @@ impl Layer {
     /// Result of the group: its colour with the backdrop removed (§11.4.3), its alpha and, if an
     /// enclosing group needs it, its shape. Nothing may be waiting.
     pub fn finish(self) -> (Canvas, Option<CoverageMask>) {
-        debug_assert!(self.batch.is_empty());
+        debug_assert!(self.batch.is_empty() && self.background.is_none());
         let mut canvas = self.canvas;
         canvas.create();
         if let Some(backdrop) = &self.backdrop {
@@ -280,7 +332,7 @@ impl Layer {
 
     /// Composites `source` as the next element of the group. Nothing may be waiting.
     pub fn paint(&mut self, source: Source<'_>, with: &Compositing<'_>) {
-        debug_assert!(self.batch.is_empty());
+        debug_assert!(self.batch.is_empty() && self.background.is_none());
         self.changes += 1;
         let mut area = self.canvas.rect.intersect(with.bounds);
         if let Some(c) = with.coverage {

@@ -381,7 +381,8 @@ fn resolve_known_family(
 
     // Arial Black
     if (norm_full.starts_with("arialblack") || (family_norm == "arial" && style.black))
-        && let Some(f) = load_first_available(idx, &["Arial Black.ttf", "Arial Bold.ttf"], &[], style)
+        && let Some(f) =
+            load_first_available(idx, &["Arial Black.ttf", "Arial Bold.ttf"], &[], style)
     {
         return Some(f);
     }
@@ -416,12 +417,8 @@ fn resolve_known_family(
             | "roboto"
     ) {
         if family_norm == "helveticaneue"
-            && let Some(f) = load_first_available(
-                idx,
-                &["HelveticaNeue.ttc", "Helvetica.ttc"],
-                &[],
-                style,
-            )
+            && let Some(f) =
+                load_first_available(idx, &["HelveticaNeue.ttc", "Helvetica.ttc"], &[], style)
         {
             return Some(f);
         }
@@ -431,11 +428,7 @@ fn resolve_known_family(
     // Times New Roman (prefer Times New Roman*.ttf, fallback to Times.ttc)
     if matches!(
         family_norm,
-        "timesnewroman"
-            | "timesnewromanps"
-            | "timesnewromanpsmt"
-            | "timesnewromanmt"
-            | "timesnr"
+        "timesnewroman" | "timesnewromanps" | "timesnewromanpsmt" | "timesnewromanmt" | "timesnr"
     ) {
         return resolve_times(idx, style, true);
     }
@@ -704,10 +697,7 @@ fn resolve_courier(
             "DejaVuSansMono-BoldOblique.ttf",
         ],
         (true, false) => &["LiberationMono-Bold.ttf", "DejaVuSansMono-Bold.ttf"],
-        (false, true) => &[
-            "LiberationMono-Italic.ttf",
-            "DejaVuSansMono-Oblique.ttf",
-        ],
+        (false, true) => &["LiberationMono-Italic.ttf", "DejaVuSansMono-Oblique.ttf"],
         (false, false) => &["LiberationMono-Regular.ttf", "DejaVuSansMono.ttf"],
     };
 
@@ -937,11 +927,7 @@ fn load_font_face(
     parsed
 }
 
-fn select_ttc_face_index(
-    path: &Path,
-    preferred_ps_names: &[&str],
-    style: RequestedStyle,
-) -> usize {
+fn select_ttc_face_index(path: &Path, preferred_ps_names: &[&str], style: RequestedStyle) -> usize {
     let faces: Vec<FontNames> = {
         if let Ok(guard) = ttc_names_cache().lock()
             && let Some(cached) = guard.get(path)
@@ -996,7 +982,9 @@ fn select_ttc_face_index(
 
         let face_bold = contains_any(
             &combined,
-            &["bold", "heavy", "black", "demi", "semibold", "w6", "w7", "w8"],
+            &[
+                "bold", "heavy", "black", "demi", "semibold", "w6", "w7", "w8",
+            ],
         );
         let face_italic = contains_any(&combined, &["italic", "oblique", "slanted", "inclined"]);
         let face_light = contains_any(
@@ -1004,7 +992,8 @@ fn select_ttc_face_index(
             &["light", "thin", "ultralight", "extralight", "hairline"],
         );
         let face_narrow = contains_any(&combined, &["condensed", "narrow", "compressed"]);
-        let face_regular = contains_any(&combined, &["regular", "roman", "book", "plain", "normal"]);
+        let face_regular =
+            contains_any(&combined, &["regular", "roman", "book", "plain", "normal"]);
 
         let mut score = 0i32;
         score += if face_bold == style.bold { 40 } else { -30 };
@@ -1059,7 +1048,9 @@ fn detect_style(name: &str, flags: u32) -> RequestedStyle {
     let italic = (flags & FLAG_ITALIC) != 0
         || contains_any(
             &lower,
-            &["italic", "oblique", "slanted", "inclined", "-it", ",it", "ital"],
+            &[
+                "italic", "oblique", "slanted", "inclined", "-it", ",it", "ital",
+            ],
         );
     let narrow = contains_any(&lower, &["narrow", "condensed", "compressed"]);
     let black = lower.contains("black");
@@ -1178,7 +1169,10 @@ mod tests {
 
     #[test]
     fn strip_subset_prefix_handles_pdf_tags() {
-        assert_eq!(strip_subset_prefix("ABCDEF+Helvetica-Bold"), "Helvetica-Bold");
+        assert_eq!(
+            strip_subset_prefix("ABCDEF+Helvetica-Bold"),
+            "Helvetica-Bold"
+        );
         assert_eq!(strip_subset_prefix("abc123+Helvetica"), "abc123+Helvetica");
         assert_eq!(strip_subset_prefix("Times-Roman"), "Times-Roman");
     }
@@ -1292,7 +1286,10 @@ mod tests {
         ] {
             let font = resolve_system_font(cjk, true, FLAG_SYMBOLIC)
                 .unwrap_or_else(|| panic!("expected macOS CJK system font for `{cjk}`"));
-            assert!(font.num_glyphs() > 1000, "unexpectedly small CJK font `{cjk}`");
+            assert!(
+                font.num_glyphs() > 1000,
+                "unexpectedly small CJK font `{cjk}`"
+            );
             let gid_han = font.glyph_id_for_unicode('中');
             assert!(gid_han.is_some(), "expected '中' glyph in CJK font `{cjk}`");
             if let Some(g) = gid_han {
@@ -1323,14 +1320,24 @@ mod tests {
         let alpha_gid = sym
             .glyph_id_for_code(b'a', Some(&sym_enc))
             .expect("missing alpha in Symbol");
-        assert!(!sym.glyph_outline(alpha_gid, &budget).unwrap().path.is_empty());
+        assert!(
+            !sym.glyph_outline(alpha_gid, &budget)
+                .unwrap()
+                .path
+                .is_empty()
+        );
 
         let zd = resolve_system_font("ZapfDingbats", true, FLAG_SYMBOLIC).unwrap();
         let zd_enc = crate::Encoding::from_base(crate::StandardEncodingKind::ZapfDingbats);
         let scissors_gid = zd
             .glyph_id_for_code(0x22, Some(&zd_enc))
             .expect("missing scissors (0x22) in ZapfDingbats");
-        assert!(!zd.glyph_outline(scissors_gid, &budget).unwrap().path.is_empty());
+        assert!(
+            !zd.glyph_outline(scissors_gid, &budget)
+                .unwrap()
+                .path
+                .is_empty()
+        );
 
         // Unknown symbolic font returns None cleanly.
         assert!(resolve_system_font("CompletelyUnknownSymbolXYZ", true, FLAG_SYMBOLIC).is_none());

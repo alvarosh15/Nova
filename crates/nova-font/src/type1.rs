@@ -50,7 +50,8 @@ impl Type1Font {
 
         if data[0] == 0x80 {
             if let Ok((ascii_header, eexec_bytes, is_raw_binary_eexec)) = unpack_pfb(data)
-                && let Ok(font) = Self::parse_parts(&ascii_header, &eexec_bytes, is_raw_binary_eexec)
+                && let Ok(font) =
+                    Self::parse_parts(&ascii_header, &eexec_bytes, is_raw_binary_eexec)
             {
                 return Ok(font);
             }
@@ -60,7 +61,9 @@ impl Type1Font {
             if let Some(font) = Self::parse_pfa_or_raw_fallback(data) {
                 return Ok(font);
             }
-            return Err(NovaError::Font("invalid or truncated PFB Type 1 font".into()));
+            return Err(NovaError::Font(
+                "invalid or truncated PFB Type 1 font".into(),
+            ));
         }
 
         match split_pfa_or_pdf(data) {
@@ -151,7 +154,9 @@ impl Type1Font {
 
         let decrypted = decrypt_type1(&cipher, EEXEC_KEY);
         if decrypted.len() <= 4 {
-            return Err(NovaError::Font("empty decrypted Type 1 private section".into()));
+            return Err(NovaError::Font(
+                "empty decrypted Type 1 private section".into(),
+            ));
         }
         let private_plain = &decrypted[4..];
 
@@ -338,7 +343,9 @@ fn unpack_pfb(data: &[u8]) -> NovaResult<(Vec<u8>, Vec<u8>, bool)> {
                 if !ascii.is_empty() && !binary.is_empty() {
                     break;
                 }
-                return Err(NovaError::Font(format!("unknown PFB segment type {seg_type}")));
+                return Err(NovaError::Font(format!(
+                    "unknown PFB segment type {seg_type}"
+                )));
             }
         }
         pos = end;
@@ -364,7 +371,9 @@ fn split_pfa_or_pdf(data: &[u8]) -> NovaResult<(Vec<u8>, Vec<u8>, bool)> {
     let header = data[..eexec_pos].to_vec();
     let mut after = eexec_pos + b"eexec".len();
     if after >= data.len() {
-        return Err(NovaError::Font("truncated Type 1 stream after `eexec`".into()));
+        return Err(NovaError::Font(
+            "truncated Type 1 stream after `eexec`".into(),
+        ));
     }
 
     // Check whether the encrypted payload is ASCII hex or raw binary.
@@ -390,8 +399,8 @@ fn find_keyword(haystack: &[u8], needle: &[u8]) -> Option<usize> {
     for i in 0..=haystack.len() - needle.len() {
         if &haystack[i..i + needle.len()] == needle {
             let before_ok = i == 0 || is_t1_delim(haystack[i - 1]);
-            let after_ok = i + needle.len() == haystack.len()
-                || is_t1_delim(haystack[i + needle.len()]);
+            let after_ok =
+                i + needle.len() == haystack.len() || is_t1_delim(haystack[i + needle.len()]);
             if before_ok && after_ok {
                 return Some(i);
             }
@@ -492,8 +501,9 @@ fn parse_ascii_header(header: &[u8]) -> HeaderInfo {
             }
             "/FontMatrix" => {
                 if let Some((nums, next_i)) = read_number_array(&tokens, i + 1, 6) {
-                    info.font_matrix =
-                        Some(Matrix::new(nums[0], nums[1], nums[2], nums[3], nums[4], nums[5]));
+                    info.font_matrix = Some(Matrix::new(
+                        nums[0], nums[1], nums[2], nums[3], nums[4], nums[5],
+                    ));
                     i = next_i;
                 } else {
                     i += 1;
@@ -541,7 +551,11 @@ fn parse_ascii_header(header: &[u8]) -> HeaderInfo {
     info
 }
 
-fn read_number_array(tokens: &[String], start: usize, expected: usize) -> Option<(Vec<f64>, usize)> {
+fn read_number_array(
+    tokens: &[String],
+    start: usize,
+    expected: usize,
+) -> Option<(Vec<f64>, usize)> {
     if start >= tokens.len() {
         return None;
     }
@@ -625,8 +639,11 @@ fn tokenize_ascii_tokens(data: &[u8]) -> Vec<String> {
 fn parse_private_section(
     data: &[u8],
 ) -> NovaResult<(usize, Vec<Option<Vec<u8>>>, HashMap<String, Vec<u8>>)> {
-    let mut len_iv: usize = 4;
+    // Per Adobe Type 1 Font Format §7.1: default lenIV is 4; lenIV = 0 still encrypts
+    // charstrings with 0 random prefix bytes; lenIV = -1 disables charstring encryption.
+    let mut len_iv: i32 = 4;
     let mut subrs: Vec<Option<Vec<u8>>> = Vec::new();
+    let mut has_subrs = false;
     let mut charstrings: HashMap<String, Vec<u8>> = HashMap::new();
 
     let mut pos = 0usize;
@@ -635,9 +652,9 @@ fn parse_private_section(
             "/lenIV" => {
                 if let Some(num_tok) = next_private_token(data, &mut pos)
                     && let Ok(v) = num_tok.parse::<i32>()
-                    && (0..=64).contains(&v)
+                    && (-1..=64).contains(&v)
                 {
-                    len_iv = v as usize;
+                    len_iv = v;
                 }
             }
             "/Subrs" => {
@@ -645,7 +662,7 @@ fn parse_private_section(
                     break;
                 };
                 let declared = cnt_tok.parse::<usize>().unwrap_or(0).min(MAX_T1_SUBRS);
-                subrs.resize(declared, None);
+                let mut block_subrs: Vec<Option<Vec<u8>>> = vec![None; declared];
                 // Advance until `array`
                 while let Some(t) = next_private_token(data, &mut pos) {
                     if t == "array" {
@@ -654,7 +671,11 @@ fn parse_private_section(
                 }
                 // Parse `dup <idx> <len> <RD|-|> <binary bytes>`
                 while let Some(t) = next_private_token(data, &mut pos) {
-                    if t == "ND" || t == "|-" || t == "def" || t == "noaccess" || t == "/CharStrings"
+                    if t == "ND"
+                        || t == "|-"
+                        || t == "def"
+                        || t == "noaccess"
+                        || t == "/CharStrings"
                     {
                         if t == "/CharStrings" {
                             // Rewind slightly so outer loop catches `/CharStrings`
@@ -681,10 +702,27 @@ fn parse_private_section(
                         let raw = read_rd_binary(data, &mut pos, blen)?;
                         let dec = decrypt_charstring(&raw, len_iv)?;
                         if idx < MAX_T1_SUBRS {
-                            if idx >= subrs.len() {
-                                subrs.resize(idx + 1, None);
+                            if idx >= block_subrs.len() {
+                                block_subrs.resize(idx + 1, None);
                             }
-                            subrs[idx] = Some(dec);
+                            block_subrs[idx] = Some(dec);
+                        }
+                    }
+                }
+                // Some Type 1 fonts emit two `/Subrs` blocks guarded by a PostScript resolution
+                // check (`hires`/`fsmkr`), where the second block is a stub. Preserve the first
+                // non-empty `/Subrs` block and only populate previously empty slots from later ones.
+                let block_has_entries = block_subrs.iter().any(Option::is_some);
+                if !has_subrs {
+                    subrs = block_subrs;
+                    has_subrs = block_has_entries;
+                } else if block_has_entries {
+                    if block_subrs.len() > subrs.len() {
+                        subrs.resize(block_subrs.len(), None);
+                    }
+                    for (slot, entry) in subrs.iter_mut().zip(block_subrs) {
+                        if slot.is_none() {
+                            *slot = entry;
                         }
                     }
                 }
@@ -724,7 +762,7 @@ fn parse_private_section(
         }
     }
 
-    Ok((len_iv, subrs, charstrings))
+    Ok((len_iv.max(0) as usize, subrs, charstrings))
 }
 
 fn read_rd_binary(data: &[u8], pos: &mut usize, len: usize) -> NovaResult<Vec<u8>> {
@@ -746,17 +784,18 @@ fn read_rd_binary(data: &[u8], pos: &mut usize, len: usize) -> NovaResult<Vec<u8
     Ok(slice)
 }
 
-fn decrypt_charstring(cipher: &[u8], len_iv: usize) -> NovaResult<Vec<u8>> {
-    if len_iv == 0 {
+fn decrypt_charstring(cipher: &[u8], len_iv: i32) -> NovaResult<Vec<u8>> {
+    if len_iv < 0 {
         return Ok(cipher.to_vec());
     }
-    if cipher.len() < len_iv {
+    let skip = len_iv as usize;
+    if cipher.len() < skip {
         return Err(NovaError::Font(
             "truncated Type 1 charstring shorter than lenIV".into(),
         ));
     }
     let dec = decrypt_type1(cipher, CHARSTRING_KEY);
-    Ok(dec[len_iv..].to_vec())
+    Ok(dec[skip..].to_vec())
 }
 
 fn next_private_token(data: &[u8], pos: &mut usize) -> Option<String> {
@@ -954,8 +993,12 @@ impl<'a> Type1State<'a> {
                     if pos + 4 > code.len() {
                         break;
                     }
-                    let raw =
-                        i32::from_be_bytes([code[pos], code[pos + 1], code[pos + 2], code[pos + 3]]);
+                    let raw = i32::from_be_bytes([
+                        code[pos],
+                        code[pos + 1],
+                        code[pos + 2],
+                        code[pos + 3],
+                    ]);
                     pos += 4;
                     self.push(f64::from(raw))?;
                 }
@@ -1169,11 +1212,7 @@ impl<'a> Type1State<'a> {
             12 => {
                 let num2 = self.pop()?;
                 let num1 = self.pop()?;
-                self.push(if num2.abs() > 1e-30 {
-                    num1 / num2
-                } else {
-                    0.0
-                })?;
+                self.push(if num2.abs() > 1e-30 { num1 / num2 } else { 0.0 })?;
             }
             // callothersubr (16): arg1..argN n othersubr#
             16 => {
@@ -1275,14 +1314,7 @@ impl<'a> Type1State<'a> {
         Ok(())
     }
 
-    fn exec_seac(
-        &mut self,
-        asb: f64,
-        adx: f64,
-        ady: f64,
-        bchar: u8,
-        achar: u8,
-    ) -> NovaResult<()> {
+    fn exec_seac(&mut self, asb: f64, adx: f64, ady: f64, bchar: u8, achar: u8) -> NovaResult<()> {
         if self.seac_depth >= MAX_T1_SEAC_DEPTH {
             return Err(NovaError::LimitExceeded(
                 "Type 1 seac recursion depth exceeded".into(),
@@ -1304,11 +1336,10 @@ impl<'a> Type1State<'a> {
             )));
         }
 
-        let base_cs = self
-            .font
-            .charstrings
-            .get(base_name)
-            .ok_or_else(|| NovaError::Font(format!("Type 1 seac missing base `{base_name}`")))?;
+        let base_cs =
+            self.font.charstrings.get(base_name).ok_or_else(|| {
+                NovaError::Font(format!("Type 1 seac missing base `{base_name}`"))
+            })?;
         let accent_cs = self.font.charstrings.get(accent_name).ok_or_else(|| {
             NovaError::Font(format!("Type 1 seac missing accent `{accent_name}`"))
         })?;
@@ -1394,7 +1425,11 @@ currentfile eexec\n";
         let mut priv_plain = vec![0x11, 0x22, 0x33, 0x44]; // 4 random eexec bytes
         priv_plain.extend_from_slice(b"dup /Private 8 dict dup begin\n/lenIV 4 def\n");
         priv_plain.extend_from_slice(
-            format!("2 index /CharStrings {} dict dup begin\n", charstrings.len()).as_bytes(),
+            format!(
+                "2 index /CharStrings {} dict dup begin\n",
+                charstrings.len()
+            )
+            .as_bytes(),
         );
         for (name, ops) in charstrings {
             let enc = enc_cs(ops);
@@ -1402,7 +1437,9 @@ currentfile eexec\n";
             priv_plain.extend_from_slice(&enc);
             priv_plain.extend_from_slice(b" ND\n");
         }
-        priv_plain.extend_from_slice(b"end\nend\nreadonly put\nnoaccess put\nmark currentfile closefile\n");
+        priv_plain.extend_from_slice(
+            b"end\nend\nreadonly put\nnoaccess put\nmark currentfile closefile\n",
+        );
 
         let eexec_bin = encrypt_type1(&priv_plain, EEXEC_KEY);
         // Emit as hex PFA so header + eexec is cleanly separated.
@@ -1485,7 +1522,8 @@ currentfile eexec\n";
             }
         }
         // Specifically truncate inside RD payload so declared length exceeds available bytes:
-        let header = b"%!PS-AdobeFont-1.0: TruncT1\n/Encoding StandardEncoding def\ncurrentfile eexec\n";
+        let header =
+            b"%!PS-AdobeFont-1.0: TruncT1\n/Encoding StandardEncoding def\ncurrentfile eexec\n";
         let mut priv_plain = vec![1, 2, 3, 4];
         priv_plain.extend_from_slice(b"/CharStrings 1 dict dup begin\n/A 500 RD short");
         let enc = encrypt_type1(&priv_plain, EEXEC_KEY);
@@ -1518,10 +1556,15 @@ currentfile eexec\n";
         let cs_b = make_seac(0x41, 0xC2);
         let cs_acute = [139u8, 139, 13, 14];
 
-        let header = b"%!PS-AdobeFont-1.0: PfbT1\n/Encoding StandardEncoding def\ncurrentfile eexec\n";
+        let header =
+            b"%!PS-AdobeFont-1.0: PfbT1\n/Encoding StandardEncoding def\ncurrentfile eexec\n";
         let mut priv_plain = vec![0x01, 0x02, 0x03, 0x04];
         priv_plain.extend_from_slice(b"/CharStrings 3 dict dup begin\n");
-        for (name, ops) in [("A", cs_a.as_slice()), ("B", cs_b.as_slice()), ("acute", cs_acute.as_slice())] {
+        for (name, ops) in [
+            ("A", cs_a.as_slice()),
+            ("B", cs_b.as_slice()),
+            ("acute", cs_acute.as_slice()),
+        ] {
             let enc = enc_cs(ops);
             priv_plain.extend_from_slice(format!("/{name} {} RD ", enc.len()).as_bytes());
             priv_plain.extend_from_slice(&enc);
@@ -1566,7 +1609,8 @@ currentfile eexec\n";
         cs_a.push(7); // vlineto
         cs_a.extend_from_slice(&[255, 0x00, 0x01]); // truncated 32-bit operand at EOF!
 
-        let header = b"%!PS-AdobeFont-1.0: TolerantT1\n/Encoding StandardEncoding def\ncurrentfile eexec\n";
+        let header =
+            b"%!PS-AdobeFont-1.0: TolerantT1\n/Encoding StandardEncoding def\ncurrentfile eexec\n";
         let mut priv_plain = vec![0x01, 0x02, 0x03, 0x04];
         priv_plain.extend_from_slice(b"/CharStrings 1 dict dup begin\n");
         let enc = enc_cs(&cs_a);
@@ -1585,7 +1629,9 @@ currentfile eexec\n";
         trunc_pfb.extend_from_slice(&eexec_bin);
 
         let font1 = Type1Font::parse(&trunc_pfb).unwrap();
-        let o1 = font1.glyph_outline_by_name("A", &Budget::default()).unwrap();
+        let o1 = font1
+            .glyph_outline_by_name("A", &Budget::default())
+            .unwrap();
         assert!((o1.advance_width - 500.0).abs() < 1e-6);
         assert!(!o1.path.is_empty());
 
@@ -1597,7 +1643,119 @@ currentfile eexec\n";
         bad_marker_pfb.extend_from_slice(&eexec_bin); // missing 0x80 0x02 header!
 
         let font2 = Type1Font::parse(&bad_marker_pfb).unwrap();
-        let o2 = font2.glyph_outline_by_name("A", &Budget::default()).unwrap();
+        let o2 = font2
+            .glyph_outline_by_name("A", &Budget::default())
+            .unwrap();
         assert!(!o2.path.is_empty());
+    }
+
+    #[test]
+    fn type1_len_iv_zero_decrypts_and_negative_one_skips_decryption() {
+        // Simple square glyph: hsbw(0, 500) rmoveto(0, 0) hlineto(200) vlineto(300) closepath endchar
+        let mut cs_a = Vec::new();
+        cs_a.extend_from_slice(&t1_int(0));
+        cs_a.extend_from_slice(&t1_int(500));
+        cs_a.push(13);
+        cs_a.extend_from_slice(&t1_int(0));
+        cs_a.extend_from_slice(&t1_int(0));
+        cs_a.push(21);
+        cs_a.extend_from_slice(&t1_int(200));
+        cs_a.push(6);
+        cs_a.extend_from_slice(&t1_int(300));
+        cs_a.push(7);
+        cs_a.push(9);
+        cs_a.push(14);
+
+        let header =
+            b"%!PS-AdobeFont-1.0: LenIvTest\n/Encoding StandardEncoding def\ncurrentfile eexec\n";
+
+        // 1. `/lenIV 0 def`: encrypted with CHARSTRING_KEY and 0 prefix bytes!
+        let enc_zero = encrypt_type1(&cs_a, CHARSTRING_KEY);
+        let mut priv0 = vec![0x11, 0x22, 0x33, 0x44];
+        priv0.extend_from_slice(b"dup /Private 8 dict dup begin\n/lenIV 0 def\n");
+        priv0.extend_from_slice(b"/CharStrings 1 dict dup begin\n");
+        priv0.extend_from_slice(format!("/A {} -| ", enc_zero.len()).as_bytes());
+        priv0.extend_from_slice(&enc_zero);
+        priv0.extend_from_slice(b"|-\nend def\n");
+        let mut pfa0 = header.to_vec();
+        pfa0.extend_from_slice(&encrypt_type1(&priv0, EEXEC_KEY));
+
+        let font0 = Type1Font::parse(&pfa0).unwrap();
+        let o0 = font0
+            .glyph_outline_by_name("A", &Budget::default())
+            .unwrap();
+        assert!((o0.advance_width - 500.0).abs() < 1e-6);
+        assert!(!o0.path.is_empty());
+
+        // 2. `/lenIV -1 def`: unencrypted raw charstring bytes!
+        let mut priv_neg = vec![0x11, 0x22, 0x33, 0x44];
+        priv_neg.extend_from_slice(b"dup /Private 8 dict dup begin\n/lenIV -1 def\n");
+        priv_neg.extend_from_slice(b"/CharStrings 1 dict dup begin\n");
+        priv_neg.extend_from_slice(format!("/A {} RD ", cs_a.len()).as_bytes());
+        priv_neg.extend_from_slice(&cs_a);
+        priv_neg.extend_from_slice(b" ND\nend def\n");
+        let mut pfa_neg = header.to_vec();
+        pfa_neg.extend_from_slice(&encrypt_type1(&priv_neg, EEXEC_KEY));
+
+        let font_neg = Type1Font::parse(&pfa_neg).unwrap();
+        let o_neg = font_neg
+            .glyph_outline_by_name("A", &Budget::default())
+            .unwrap();
+        assert!((o_neg.advance_width - 500.0).abs() < 1e-6);
+        assert!(!o_neg.path.is_empty());
+    }
+
+    #[test]
+    fn type1_duplicate_subrs_hires_switch_preserves_primary_subrs() {
+        // Real subr 0 draws a box; second stub `/Subrs` replaces subr 0 with just `return`.
+        let mut real_subr = Vec::new();
+        real_subr.extend_from_slice(&t1_int(400));
+        real_subr.push(6); // hlineto
+        real_subr.extend_from_slice(&t1_int(400));
+        real_subr.push(7); // vlineto
+        real_subr.extend_from_slice(&t1_int(-400));
+        real_subr.push(6); // hlineto
+        real_subr.push(9); // closepath
+        real_subr.push(11); // return
+
+        let stub_subr = vec![11u8]; // return only
+
+        let mut cs_a = Vec::new();
+        cs_a.extend_from_slice(&t1_int(0));
+        cs_a.extend_from_slice(&t1_int(500));
+        cs_a.push(13); // hsbw
+        cs_a.extend_from_slice(&t1_int(0));
+        cs_a.extend_from_slice(&t1_int(0));
+        cs_a.push(21); // rmoveto
+        cs_a.extend_from_slice(&t1_int(0));
+        cs_a.push(10); // callsubr 0
+        cs_a.push(14); // endchar
+
+        let enc_real = enc_cs(&real_subr);
+        let enc_stub = enc_cs(&stub_subr);
+        let enc_a = enc_cs(&cs_a);
+
+        let header =
+            b"%!PS-AdobeFont-1.0: HiResTest\n/Encoding StandardEncoding def\ncurrentfile eexec\n";
+        let mut priv_plain = vec![0xAA, 0xBB, 0xCC, 0xDD];
+        priv_plain
+            .extend_from_slice(b"dup /Private 8 dict dup begin\n/lenIV 4 def\n/Subrs 1 array\n");
+        priv_plain.extend_from_slice(format!("dup 0 {} -| ", enc_real.len()).as_bytes());
+        priv_plain.extend_from_slice(&enc_real);
+        priv_plain.extend_from_slice(b" |\nnoaccess put\nhires {pop pop fsmkr restore}{userdict /fsmkr save put} ifelse\n/Subrs 1 array\n");
+        priv_plain.extend_from_slice(format!("dup 0 {} -| ", enc_stub.len()).as_bytes());
+        priv_plain.extend_from_slice(&enc_stub);
+        priv_plain.extend_from_slice(b" |\nnoaccess put\nhires not {pop pop fsmkr restore} if\nend readonly put\n/CharStrings 1 dict dup begin\n");
+        priv_plain.extend_from_slice(format!("/A {} -| ", enc_a.len()).as_bytes());
+        priv_plain.extend_from_slice(&enc_a);
+        priv_plain.extend_from_slice(b" |-\nend def\n");
+
+        let mut pfa = header.to_vec();
+        pfa.extend_from_slice(&encrypt_type1(&priv_plain, EEXEC_KEY));
+
+        let font = Type1Font::parse(&pfa).unwrap();
+        let outline = font.glyph_outline_by_name("A", &Budget::default()).unwrap();
+        assert!(!outline.path.is_empty());
+        assert!(outline.path.verbs.len() >= 4);
     }
 }

@@ -2,27 +2,30 @@
 //!
 //! The content of a tiling pattern runs once for all the visible tiles: each path is repeated at
 //! every tile and filled as a single one, so abutting tiles leave no seams between them.
+//!
+//! That is not possible with too many tiles, and it does not work either when cells are painted
+//! with other patterns, whose tiles multiply at every level. One period of the pattern is drawn
+//! then on a [`Texture`], where the patterns inside may use the same method, and the page takes the
+//! average of what falls in each pixel.
 
 use crate::interpreter::{Ctx, Renderer};
-use crate::raster::{Canvas, CoverageMask, FLATNESS, IRect, Winding, rasterize_mask, threads_for};
+use crate::raster::{Canvas, CoverageMask, FLATNESS, IRect, Winding, rasterize_mask};
 use crate::resources::{ExtGState, ResourceLoader, Resources};
 use crate::shading::{Shading, render_shading};
 use crate::state::{Clip, Color, GraphicsState, PatternPaint};
+use crate::texture::{Placement, Resolution, Texture, draw, is_flat, size_on_device, to_unit};
 use crate::transparency::{AlphaMeaning, GroupKind, Layer, Source};
 use nova_core::path::{FillRule, Path, flatten_path};
-use nova_core::pool::par_chunks_mut;
 use nova_core::{Budget, Matrix, NovaError, NovaResult, Point, Rect};
 use nova_parse::{ObjRef, PdfObj, PdfStream};
 use std::borrow::Cow;
 use std::cell::OnceCell;
 use std::rc::Rc;
 
-/// Above this number of tiles, a single one is rendered at high resolution and then sampled.
+/// Above this number of tiles, a single one is drawn at high resolution and then copied.
 const MAX_EXACT_TILES: f64 = 20_000.0;
-/// Limits of the raster of that single tile, in samples per side.
-const TILE_SAMPLES: (f64, f64) = (64.0, 1024.0);
-/// Points sampled in each pixel, per side.
-const SAMPLE_GRID: usize = 8;
+/// So are smaller cells than this, in pixels, when there are other patterns inside.
+const SMALL_CELL: f64 = 32.0;
 
 fn bad(message: &str) -> NovaError {
     NovaError::Render(format!("pattern: {message}"))
@@ -274,6 +277,36 @@ struct Tiling<'a> {
     color: &'a Color,
 }
 
+/// How to paint an area with a tiling pattern.
+enum Tiled {
+    Nothing,
+    /// Displacements of the tiles that may be seen. The ones that overlap are in separate passes.
+    Exact(Vec<Vec<Point>>),
+    /// With copies of a texture.
+    Copied(Copies),
+}
+
+/// Copies of a cell that has been drawn apart.
+#[derive(Clone, Copy)]
+struct Copies {
+    /// Device space to a space where every period takes a unit square.
+    from_device: Matrix,
+    resolution: Resolution,
+    /// Whether the average colour is enough.
+    flat: bool,
+}
+
+/// What the texture of a pattern depends on.
+#[derive(Clone, PartialEq, Eq, Hash)]
+pub(crate) struct CellKey {
+    pattern: ObjRef,
+    size: (usize, usize),
+    /// Texels per pixel of the page, bit by bit.
+    detail: u64,
+    /// Colour of uncoloured patterns, bit by bit.
+    color: Option<[u32; 3]>,
+}
+
 /// Indices of the first and last tiles that may be visible along one axis.
 fn tile_range(visible: (f64, f64), cell: (f64, f64), step: f64) -> (f64, f64) {
     // A tolerance keeps tiles that only touch the area out.
@@ -282,6 +315,26 @@ fn tile_range(visible: (f64, f64), cell: (f64, f64), step: f64) -> (f64, f64) {
         ((visible.0 - cell.1 + slack) / step).ceil(),
         ((visible.1 - cell.0 - slack) / step).floor(),
     )
+}
+
+impl Tiling<'_> {
+    /// Size of a period in device pixels.
+    fn period(&self) -> (f64, f64) {
+        size_on_device(self.matrix, self.pattern.step)
+    }
+
+    /// Device space to a space where every period takes a unit square, the one at the origin from
+    /// the corner of its cell. `None` if cells have no area.
+    fn to_periods(&self) -> Option<Matrix> {
+        let ((dx, dy), bbox) = (self.pattern.step, self.pattern.bbox);
+        let period = Rect::new(bbox.x0, bbox.y0, bbox.x0 + dx, bbox.y0 + dy);
+        to_unit(self.matrix, period).filter(|_| bbox.width() > 0.0 && bbox.height() > 0.0)
+    }
+
+    /// Corners of the cell at the origin, in device space.
+    fn cell(&self) -> [Point; 4] {
+        corners(self.pattern.bbox).map(|p| self.matrix.transform_point(p))
+    }
 }
 
 impl Renderer<'_> {
@@ -293,7 +346,7 @@ impl Renderer<'_> {
         paint: &PatternPaint,
         color: &Color,
         offset: Point,
-        mask: &CoverageMask,
+        mask: CoverageMask,
         alpha: f64,
     ) -> NovaResult<()> {
         let gs = &*ctx.gs;
@@ -301,83 +354,114 @@ impl Renderer<'_> {
             .rect
             .intersect(gs.clip.bounds)
             .intersect(self.layer.rect());
-        if area.is_empty() {
+        // The bounds of a path may be in sight when the path itself is not.
+        if area.is_empty() || mask.alpha.iter().all(|a| *a <= 0.0) {
             return Ok(());
         }
         let shift = Matrix::new(1.0, 0.0, 0.0, 1.0, offset.x, offset.y);
         let matrix = paint.matrix.concat(shift);
-        match &*paint.pattern {
+        let pattern = match &*paint.pattern {
+            Pattern::Tiling(pattern) => pattern,
             Pattern::Shading(p) => {
                 let (budget, work) = (&self.budget, &self.work);
                 let clip = gs.clip.mask(budget, work)?;
-                let through: Vec<_> = clip.as_deref().into_iter().chain([mask]).collect();
+                let through: Vec<_> = clip.as_deref().into_iter().chain([&mask]).collect();
                 let canvas =
                     render_shading(&p.shading, matrix, area, &through, true, budget, work)?;
                 let source = Source::Raster(&canvas, AlphaMeaning::Shape);
                 let Some(params) = &p.ext_gstate else {
-                    return self.composite(gs, source, Some(mask), alpha);
+                    return self.composite(gs, source, Some(&mask), alpha);
                 };
                 let mut state = gs.clone();
                 self.set_transparency(&mut state, params, &ctx.tiles);
                 let alpha = params.fill_alpha.unwrap_or(alpha);
-                self.composite(&state, source, Some(mask), alpha)
+                return self.composite(&state, source, Some(&mask), alpha);
             }
-            Pattern::Tiling(pattern) => {
-                let tiling = Tiling {
-                    pattern,
-                    resources: pattern.resources.as_ref().unwrap_or(&ctx.resources),
-                    matrix,
-                    color,
+        };
+        let tiling = Tiling {
+            pattern,
+            resources: pattern.resources.as_ref().unwrap_or(&ctx.resources),
+            matrix,
+            color,
+        };
+        // The cells make up a transparency group (§11.6.7).
+        match self.tiled(&tiling, area, true)? {
+            Tiled::Nothing => Ok(()),
+            Tiled::Exact(passes) => {
+                // A non-isolated group composited as is gives the same result as its elements.
+                let direct = alpha >= 1.0
+                    && gs.is_opaque(false)
+                    && gs.clip.node.is_none()
+                    && !self.layer.needs_shape()
+                    && (area.y0..area.y1)
+                        .all(|y| mask.row(y, area.x0, area.x1).iter().all(|a| *a >= 1.0));
+                if direct {
+                    return self.run_cells(&tiling, area, passes);
+                }
+                let kind = GroupKind {
+                    // Content that cannot see its backdrop does not need a copy of it.
+                    isolated: !self.loader.may_blend(tiling.resources),
+                    knockout: false,
                 };
-                let (canvas, shape) = self.render_tiles(&tiling, area, true)?;
+                let layer = self.nested_layer(area, kind)?;
+                let (canvas, shape) =
+                    self.in_layer(layer, |r| r.run_cells(&tiling, area, passes))?;
                 let meaning = shape
                     .as_ref()
                     .map_or(AlphaMeaning::Shape, AlphaMeaning::Both);
-                self.composite(gs, Source::Raster(&canvas, meaning), Some(mask), alpha)
+                self.composite(gs, Source::Raster(&canvas, meaning), Some(&mask), alpha)
+            }
+            Tiled::Copied(copies) if copies.flat => {
+                let texture = self.cell_texture(&tiling, copies.resolution)?;
+                self.paint_average(ctx, &texture, mask, alpha)
+            }
+            Tiled::Copied(copies) => {
+                let texture = self.cell_texture(&tiling, copies.resolution)?;
+                let place = Placement {
+                    from_device: copies.from_device,
+                    repeats: true,
+                    resolution: copies.resolution,
+                };
+                let (max, work) = (self.budget.max_memory_bytes, &self.work);
+                let canvas = draw(&texture, &place, area, Some(&mask), max, work)?;
+                let source = Source::Raster(&canvas, AlphaMeaning::Shape);
+                self.composite(gs, source, Some(&mask), alpha)
             }
         }
     }
 
-    /// Tiles that cover `area`, as a transparency group (§11.6.7).
-    fn render_tiles(
-        &mut self,
-        t: &Tiling<'_>,
-        area: IRect,
-        may_sample: bool,
-    ) -> NovaResult<(Canvas, Option<CoverageMask>)> {
-        let max = self.budget.max_memory_bytes;
+    /// Decides how to cover `area`. Cells can only be copied if `may_copy`.
+    fn tiled(&self, t: &Tiling<'_>, area: IRect, may_copy: bool) -> NovaResult<Tiled> {
         let bbox = t.pattern.bbox;
         let (dx, dy) = t.pattern.step;
-        let inverse = t
-            .matrix
-            .invert()
-            .filter(|_| bbox.width() > 0.0 && bbox.height() > 0.0);
-        let Some(inverse) = inverse else {
-            return Ok((Canvas::transparent(area, max)?, None)); // no area to paint
+        let Some(to_periods) = t.to_periods() else {
+            return Ok(Tiled::Nothing); // no area to paint
         };
-        let seen = extent(&corners(area.to_rect()).map(|p| inverse.transform_point(p)));
-        let (i0, i1) = tile_range((seen.x0, seen.x1), (bbox.x0, bbox.x1), dx);
-        let (j0, j1) = tile_range((seen.y0, seen.y1), (bbox.y0, bbox.y1), dy);
+        let seen = extent(&corners(area.to_rect()).map(|p| to_periods.transform_point(p)));
+        let (i0, i1) = tile_range((seen.x0, seen.x1), (0.0, bbox.width() / dx), 1.0);
+        let (j0, j1) = tile_range((seen.y0, seen.y1), (0.0, bbox.height() / dy), 1.0);
         let count = (i1 - i0 + 1.0).max(0.0) * (j1 - j0 + 1.0).max(0.0);
-        if !count.is_finite() {
+        if count <= 0.0 {
+            return Ok(Tiled::Nothing);
+        }
+        let (many, size) = (count.is_nan() || count > MAX_EXACT_TILES, t.period());
+        if may_copy && (many || self.copies_pay(t, size)) {
+            return Ok(Tiled::Copied(Copies {
+                from_device: to_periods,
+                resolution: Resolution::new(size, self.detail),
+                flat: is_flat(size, self.detail),
+            }));
+        }
+        if many {
             return Err(NovaError::LimitExceeded(
                 "pattern with too many tiles".into(),
             ));
-        }
-        if count > MAX_EXACT_TILES {
-            if !may_sample {
-                return Err(NovaError::LimitExceeded(
-                    "pattern with too many tiles".into(),
-                ));
-            }
-            return Ok((self.sample_tiles(t, inverse, area)?, None));
         }
 
         // Tiles that overlap are painted in separate passes.
         let passes = |size: f64, step: f64| (size / step - 1e-9).ceil().max(1.0) as i64;
         let (px, py) = (passes(bbox.width(), dx), passes(bbox.height(), dy));
-        let cell = corners(bbox).map(|p| t.matrix.transform_point(p));
-        let around = extent(&cell);
+        let around = extent(&t.cell());
         let mut groups: Vec<((i64, i64), Vec<Point>)> = Vec::new();
         for j in 0..(j1 - j0 + 1.0).max(0.0) as i64 {
             for i in 0..(i1 - i0 + 1.0).max(0.0) as i64 {
@@ -402,26 +486,32 @@ impl Renderer<'_> {
                 }
             }
         }
-
-        let kind = GroupKind {
-            // Content that cannot see its backdrop does not need a copy of it.
-            isolated: t.resources.is_plain(),
-            knockout: false,
-        };
-        let layer = self.nested_layer(area, kind)?;
-        self.in_layer(layer, |r| {
-            for (_, offsets) in groups {
-                let tiles = Tiles {
-                    offsets: offsets.into(),
-                    cell: Some(cell),
-                };
-                r.run_cell(t, area, tiles)?;
-            }
-            Ok(())
+        let passes: Vec<Vec<Point>> = groups.into_iter().map(|(_, offsets)| offsets).collect();
+        Ok(match passes.is_empty() {
+            true => Tiled::Nothing,
+            false => Tiled::Exact(passes),
         })
     }
 
-    fn run_cell(&mut self, t: &Tiling<'_>, area: IRect, tiles: Tiles) -> NovaResult<()> {
+    /// Whether cells of `size`, in pixels of the current device, are to be copied even if there are
+    /// few. It has to be possible to do it only once, and the copies must look the same.
+    fn copies_pay(&self, t: &Tiling<'_>, size: (f64, f64)) -> bool {
+        let small = size.0.max(size.1) < SMALL_CELL * self.detail;
+        let once = t.pattern.key.is_some() && t.pattern.resources.is_some();
+        small
+            && once
+            && (self.loader.has_tiles(t.resources)
+                || self.detail > 1.0 && is_flat(size, self.detail))
+            && !self.loader.may_blend(t.resources)
+    }
+
+    /// Runs the cell once for each pass, on the current layer.
+    fn run_cells(
+        &mut self,
+        t: &Tiling<'_>,
+        area: IRect,
+        passes: Vec<Vec<Point>>,
+    ) -> NovaResult<()> {
         let pattern = t.pattern;
         let content = match pattern.content.get() {
             Some(content) => content,
@@ -430,119 +520,99 @@ impl Renderer<'_> {
                 pattern.content.get_or_init(|| decoded)
             }
         };
-        let mut gs = GraphicsState::new(t.matrix, Clip::rect(area));
-        if pattern.uncoloured {
-            let color = Color {
-                pattern: None,
-                marks: true,
-                ..t.color.clone()
+        for offsets in passes {
+            let tiles = Tiles {
+                offsets: offsets.into(),
+                cell: Some(t.cell()),
             };
-            gs.fill = color.clone();
-            gs.stroke = color;
+            let mut gs = GraphicsState::new(t.matrix, Clip::rect(area));
+            if pattern.uncoloured {
+                let color = Color {
+                    pattern: None,
+                    marks: true,
+                    ..t.color.clone()
+                };
+                gs.fill = color.clone();
+                gs.stroke = color;
+            }
+            let mut ctx = Ctx::new(gs, Rc::clone(t.resources), tiles);
+            ctx.color_locked = pattern.uncoloured;
+            self.run_nested(pattern.key, &mut ctx, content)?;
         }
-        let mut ctx = Ctx::new(gs, Rc::clone(t.resources), tiles);
-        ctx.color_locked = pattern.uncoloured;
-        self.run_nested(pattern.key, &mut ctx, content)
+        Ok(())
     }
 
-    /// Runs `f` on a new isolated surface that has its own device space.
-    fn on_own_device<T>(
+    /// Paints through `mask` with the average colour of a texture.
+    pub(crate) fn paint_average(
         &mut self,
-        rect: IRect,
-        f: impl FnOnce(&mut Self) -> NovaResult<T>,
-    ) -> NovaResult<T> {
-        let layer = Layer::isolated(rect, &self.budget)?;
-        let device = std::mem::replace(&mut self.device, rect);
-        let mut result = None;
-        let done = self.in_layer(layer, |r| {
-            result = Some(f(r)?);
-            Ok(())
-        });
-        self.device = device;
-        done?;
-        result.ok_or_else(|| bad("tile not rendered"))
+        ctx: &Ctx,
+        texture: &Texture,
+        mut mask: CoverageMask,
+        alpha: f64,
+    ) -> NovaResult<()> {
+        let [r, g, b, a] = texture.average;
+        if a < 1.0 {
+            mask.alpha.iter_mut().for_each(|v| *v *= a);
+        }
+        self.paint_solid(ctx, mask, [r, g, b], alpha)
     }
 
-    /// Fills `area` with very small tiles: renders one period of the pattern with several samples
-    /// per device pixel and averages the samples that fall in each pixel.
-    fn sample_tiles(&mut self, t: &Tiling<'_>, inverse: Matrix, area: IRect) -> NovaResult<Canvas> {
-        let bbox = t.pattern.bbox;
+    /// Texture with one period of a pattern.
+    fn cell_texture(&mut self, t: &Tiling<'_>, resolution: Resolution) -> NovaResult<Rc<Texture>> {
+        let once = t.pattern.key.filter(|_| t.pattern.resources.is_some());
+        let key = once.map(|pattern| CellKey {
+            pattern,
+            size: (resolution.width, resolution.height),
+            detail: resolution.detail.to_bits(),
+            color: t.pattern.uncoloured.then(|| t.color.rgb.map(f32::to_bits)),
+        });
+        if let Some(known) = key.as_ref().and_then(|k| self.cells.get(k)) {
+            return Ok(known);
+        }
         let (dx, dy) = t.pattern.step;
-        // Size of a period in device pixels.
-        let across = dx * t.matrix.a.hypot(t.matrix.b);
-        let along = dy * t.matrix.c.hypot(t.matrix.d);
-        let samples = |size: f64| (size * 16.0).ceil().clamp(TILE_SAMPLES.0, TILE_SAMPLES.1);
-        let (w, h) = (samples(across), samples(along));
-        let to_period = Matrix::new(
-            w / dx,
-            0.0,
-            0.0,
-            h / dy,
-            -bbox.x0 * w / dx,
-            -bbox.y0 * h / dy,
-        );
-        let period = IRect::new(0, 0, w as i32, h as i32);
-        let single = Tiling {
-            matrix: to_period,
+        let (sx, sy) = (resolution.width as f64 / dx, resolution.height as f64 / dy);
+        let bbox = t.pattern.bbox;
+        let tiling = Tiling {
+            matrix: Matrix::new(sx, 0.0, 0.0, sy, -bbox.x0 * sx, -bbox.y0 * sy),
             ..*t
         };
-        let (mut period, _) =
-            self.on_own_device(period, |r| r.render_tiles(&single, period, false))?;
-        for px in period.data.chunks_exact_mut(4) {
-            let a = px[3];
-            px[..3].iter_mut().for_each(|c| *c *= a);
-        }
-
-        let mut canvas = Canvas::transparent(area, self.budget.max_memory_bytes)?;
-        let finish = |sum: [f32; 4], count: f32, px: &mut [f32]| {
-            if sum[3] > 0.0 {
-                for (p, s) in px.iter_mut().zip(&sum[..3]) {
-                    *p = (s / sum[3]).min(1.0);
-                }
-                px[3] = (sum[3] / count).min(1.0);
-            }
+        let period = resolution.surface();
+        let refused = self.refused;
+        let kind = GroupKind {
+            isolated: true,
+            knockout: false,
         };
-        if across < 0.5 && along < 0.5 {
-            // Several periods fit in a pixel: every pixel is the average of the whole pattern.
-            let mut sum = [0.0f64; 4];
-            for px in period.data.chunks_exact(4) {
-                for (s, c) in sum.iter_mut().zip(px) {
-                    *s += f64::from(*c);
-                }
+        let canvas = self.on_own_device(period, resolution.detail, kind, |r| {
+            match r.tiled(&tiling, period, false)? {
+                Tiled::Exact(passes) => r.run_cells(&tiling, period, passes),
+                _ => Ok(()),
             }
-            let mut average = [0.0; 4];
-            finish(sum.map(|s| s as f32), (w * h) as f32, &mut average);
-            for px in canvas.data.chunks_exact_mut(4) {
-                px.copy_from_slice(&average);
-            }
-            return Ok(canvas);
+        })?;
+        let texture = Rc::new(Texture::new(canvas));
+        // Content that is part of a cycle depends on where the cycle starts.
+        if let Some(key) = key.filter(|_| refused == self.refused) {
+            let weight = texture.byte_size();
+            self.cells.insert(key, Rc::clone(&texture), weight);
         }
+        Ok(texture)
+    }
 
-        let points = SAMPLE_GRID * SAMPLE_GRID;
-        self.work.charge((area.area() * points) as u64)?;
-        let to_period = inverse.concat(to_period);
-        let threads = threads_for(area.area().saturating_mul(points));
-        let (columns, rows) = (w as usize, h as usize);
-        par_chunks_mut(&mut canvas.data, area.width() * 4, threads, |row, out| {
-            let y = f64::from(area.y0) + row as f64;
-            for (column, px) in out.chunks_exact_mut(4).enumerate() {
-                let x = f64::from(area.x0) + column as f64;
-                let mut sum = [0.0f32; 4];
-                for i in 0..points {
-                    let at = |k: usize| (k as f64 + 0.5) / SAMPLE_GRID as f64;
-                    let p = Point::new(x + at(i % SAMPLE_GRID), y + at(i / SAMPLE_GRID));
-                    let p = to_period.transform_point(p);
-                    let u = (p.x.rem_euclid(w) as usize).min(columns - 1);
-                    let v = (p.y.rem_euclid(h) as usize).min(rows - 1);
-                    let o = (v * columns + u) * 4;
-                    for (s, c) in sum.iter_mut().zip(&period.data[o..o + 4]) {
-                        *s += c;
-                    }
-                }
-                finish(sum, points as f32, px);
-            }
-        });
-        Ok(canvas)
+    /// Runs `f` on a new surface that has its own device space, with `detail` pixels for each one of
+    /// the page.
+    pub(crate) fn on_own_device(
+        &mut self,
+        rect: IRect,
+        detail: f64,
+        kind: GroupKind,
+        f: impl FnOnce(&mut Self) -> NovaResult<()>,
+    ) -> NovaResult<Canvas> {
+        let layer = Layer::isolated(rect, &self.budget)?.nested(rect, kind, &self.budget)?;
+        let device = std::mem::replace(&mut self.device, rect);
+        let detail = std::mem::replace(&mut self.detail, detail);
+        let done = self.in_layer(layer, f);
+        self.device = device;
+        self.detail = detail;
+        done.map(|(canvas, _)| canvas)
     }
 }
 

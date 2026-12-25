@@ -9,7 +9,8 @@ use std::sync::{Arc, OnceLock};
 use nova_core::{Budget, NovaError, NovaResult};
 
 use crate::compiler::{
-    CompileStats, CompiledProgram, EvalStatus, eval_compiled_batch8, eval_compiled_scalar,
+    CompileStats, CompiledProgram, EvalStatus, eval_compiled_batch8, eval_compiled_batch64,
+    eval_compiled_scalar,
 };
 use crate::validate_pairs;
 
@@ -158,9 +159,7 @@ impl Clone for PostScriptFunction {
 
 impl PartialEq for PostScriptFunction {
     fn eq(&self, other: &Self) -> bool {
-        self.domain == other.domain
-            && self.range == other.range
-            && self.program == other.program
+        self.domain == other.domain && self.range == other.range && self.program == other.program
     }
 }
 
@@ -215,6 +214,11 @@ impl PostScriptFunction {
     fn get_compiled(&self) -> &CompiledProgram {
         self.compiled
             .get_or_init(|| CompiledProgram::compile(&self.program, &self.domain, &self.range))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn get_compiled_for_test(&self) -> &CompiledProgram {
+        self.get_compiled()
     }
 
     /// Returns compilation diagnostics (compiles once lazily if not yet compiled).
@@ -293,9 +297,32 @@ impl PostScriptFunction {
         {
             let total = inputs_xy.len();
             let mut idx = 0usize;
+            if compiled_fn.has_fast_int_kernel {
+                while idx + 64 <= total {
+                    let in_chunk: &[[f64; 2]; 64] = inputs_xy[idx..idx + 64].try_into().unwrap();
+                    let out_chunk: &mut [[f64; 4]; 64] =
+                        (&mut outputs[idx..idx + 64]).try_into().unwrap();
+                    if eval_compiled_batch64(
+                        compiled_fn,
+                        &self.domain,
+                        &self.range,
+                        in_chunk,
+                        out_chunk,
+                        n_out,
+                    )
+                    .is_err()
+                    {
+                        for k in 0..64 {
+                            self.eval(&inputs_xy[idx + k], &mut outputs[idx + k][..n_out], budget)?;
+                        }
+                    }
+                    idx += 64;
+                }
+            }
             while idx + 8 <= total {
                 let in_chunk: &[[f64; 2]; 8] = inputs_xy[idx..idx + 8].try_into().unwrap();
-                let out_chunk: &mut [[f64; 4]; 8] = (&mut outputs[idx..idx + 8]).try_into().unwrap();
+                let out_chunk: &mut [[f64; 4]; 8] =
+                    (&mut outputs[idx..idx + 8]).try_into().unwrap();
                 if eval_compiled_batch8(
                     compiled_fn,
                     &self.domain,
@@ -1156,8 +1183,70 @@ pub(crate) fn ps_round(x: f64) -> f64 {
     if x - f >= 0.5 { f + 1.0 } else { f }
 }
 
-#[inline]
-pub(crate) fn ps_sin(deg: f64) -> f64 {
+const INV_90: f64 = 1.0 / 90.0;
+/// High part of `pi / 180` (`0x1.1df46a2529d39p-6`).
+const PI_OVER_180_HI: f64 = 0.017_453_292_519_943_295;
+/// Low correction part of `pi / 180` (`pi/180 - PI_OVER_180_HI`).
+const PI_OVER_180_LO: f64 = 2.948_652_270_870_168_7e-19;
+/// Fast degree range reduction bound (`|deg| <= 1e12` guarantees `k * 90.0` is exact in `f64`).
+const FAST_TRIG_MAX_DEG: f64 = 1e12;
+
+/// Fast, branchless, `< 1 ULP` degree trig core (`q_off = 0` for sin, `q_off = 1` for cos).
+/// Precondition: `deg.abs() <= FAST_TRIG_MAX_DEG` (so `k * 90.0` and `deg - k * 90.0` are exact).
+#[inline(always)]
+fn ps_trig_deg_fast_core(deg: f64, q_off: i64) -> f64 {
+    const S1: f64 = -1.0 / 6.0;
+    const S2: f64 = 1.0 / 120.0;
+    const S3: f64 = -1.0 / 5_040.0;
+    const S4: f64 = 1.0 / 362_880.0;
+    const S5: f64 = -1.0 / 39_916_800.0;
+    const S6: f64 = 1.0 / 6_227_020_800.0;
+    const S7: f64 = -1.0 / 1_307_674_368_000.0;
+
+    const C2: f64 = 1.0 / 24.0;
+    const C3: f64 = -1.0 / 720.0;
+    const C4: f64 = 1.0 / 40_320.0;
+    const C5: f64 = -1.0 / 3_628_800.0;
+    const C6: f64 = 1.0 / 479_001_600.0;
+    const C7: f64 = -1.0 / 87_178_291_200.0;
+    const C8: f64 = 1.0 / 20_922_789_888_000.0;
+
+    let k = (deg * INV_90).round();
+    let d = k.mul_add(-90.0, deg);
+    let r = d * PI_OVER_180_HI;
+    let r_lo = d.mul_add(PI_OVER_180_HI, -r) + d * PI_OVER_180_LO;
+
+    let r2 = r * r;
+    let r4 = r2 * r2;
+    let r8 = r4 * r4;
+
+    // Estrin evaluation of sin(r) and cos(r) on [-pi/4, pi/4]
+    let ps0 = r2.mul_add(S2, S1);
+    let ps1 = r2.mul_add(S4, S3);
+    let ps2 = r2.mul_add(S6, S5);
+    let p_sin = r8.mul_add(r4.mul_add(S7, ps2), r4.mul_add(ps1, ps0));
+    let s_base = r.mul_add(r2 * p_sin, r);
+
+    let pc0 = r2.mul_add(C3, C2);
+    let pc1 = r2.mul_add(C5, C4);
+    let pc2 = r2.mul_add(C7, C6);
+    let p_cos = r8.mul_add(r4.mul_add(C8, pc2), r4.mul_add(pc1, pc0));
+
+    // Compensated `1.0 - 0.5 * r2` + high-order terms + `r_lo` correction
+    let h = 0.5 * r2;
+    let w = 1.0 - h;
+    let w_lo = (1.0 - w) - h;
+    let c_val = w + (w_lo + r4.mul_add(p_cos, -s_base * r_lo));
+    let s_val = c_val.mul_add(r_lo, s_base);
+
+    let q = ((k as i64) + q_off) & 3;
+    let mag = if (q & 1) == 0 { s_val } else { c_val };
+    let sign_flip = ((q as u64) & 2) << 62;
+    f64::from_bits(mag.to_bits() ^ sign_flip) + 0.0
+}
+
+#[cold]
+fn ps_sin_fallback(deg: f64) -> f64 {
     let a = deg.rem_euclid(360.0);
     if a == 0.0 || a == 180.0 {
         0.0
@@ -1170,8 +1259,8 @@ pub(crate) fn ps_sin(deg: f64) -> f64 {
     }
 }
 
-#[inline]
-pub(crate) fn ps_cos(deg: f64) -> f64 {
+#[cold]
+fn ps_cos_fallback(deg: f64) -> f64 {
     let a = deg.rem_euclid(360.0);
     if a == 0.0 {
         1.0
@@ -1185,9 +1274,57 @@ pub(crate) fn ps_cos(deg: f64) -> f64 {
 }
 
 #[inline]
+pub(crate) fn ps_sin(deg: f64) -> f64 {
+    if deg.abs() <= FAST_TRIG_MAX_DEG {
+        ps_trig_deg_fast_core(deg, 0)
+    } else {
+        ps_sin_fallback(deg)
+    }
+}
+
+#[inline]
+pub(crate) fn ps_cos(deg: f64) -> f64 {
+    if deg.abs() <= FAST_TRIG_MAX_DEG {
+        ps_trig_deg_fast_core(deg, 1)
+    } else {
+        ps_cos_fallback(deg)
+    }
+}
+
+/// 8-wide auto-vectorized degree `sin`, bit-for-bit identical to calling `ps_sin` per lane.
+#[inline]
+pub(crate) fn ps_sin_x8(deg: [f64; 8]) -> [f64; 8] {
+    if deg.iter().all(|&x| x.abs() <= FAST_TRIG_MAX_DEG) {
+        let mut out = [0.0f64; 8];
+        for l in 0..8 {
+            out[l] = ps_trig_deg_fast_core(deg[l], 0);
+        }
+        out
+    } else {
+        std::array::from_fn(|l| ps_sin(deg[l]))
+    }
+}
+
+/// 8-wide auto-vectorized degree `cos`, bit-for-bit identical to calling `ps_cos` per lane.
+#[inline]
+pub(crate) fn ps_cos_x8(deg: [f64; 8]) -> [f64; 8] {
+    if deg.iter().all(|&x| x.abs() <= FAST_TRIG_MAX_DEG) {
+        let mut out = [0.0f64; 8];
+        for l in 0..8 {
+            out[l] = ps_trig_deg_fast_core(deg[l], 1);
+        }
+        out
+    } else {
+        std::array::from_fn(|l| ps_cos(deg[l]))
+    }
+}
+
+#[inline]
 pub(crate) fn ps_atan(num: f64, den: f64) -> NovaResult<f64> {
     if num == 0.0 && den == 0.0 {
-        return Err(NovaError::Function("Type 4 PS: atan(0, 0) undefined".into()));
+        return Err(NovaError::Function(
+            "Type 4 PS: atan(0, 0) undefined".into(),
+        ));
     }
     let mut deg = num.atan2(den).to_degrees();
     if deg < 0.0 {

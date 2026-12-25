@@ -145,6 +145,9 @@ fn truncated_extra_rows_and_bad_predictor_metadata() {
     let mut zlib = vec![0x78, 0x9c];
     zlib.extend(&encoded);
     zlib.extend([0; 3]);
+    // A partial Adler trailer is harmless only with all rows present.
+    assert_eq!(decode(&zlib, &s).unwrap(), decode(&encoded, &s).unwrap());
+    zlib.truncate(2 + encoded.len() - 1);
     assert!(decode(&zlib, &s).is_err());
     for predictor in [0, 3, 9, 16] {
         assert!(decode(&encoded, &spec(3, predictor)).is_err());

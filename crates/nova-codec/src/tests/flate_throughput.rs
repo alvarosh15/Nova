@@ -131,7 +131,7 @@ fn dynamic_parallel_agrees_with_streaming_and_honors_cap() {
     compressed[..2].copy_from_slice(&[0x08, 0x1d]);
     assert_eq!(speculate(&compressed, plain.len(), 4).unwrap(), expected);
 
-    // PDF compatibility tolerates a bad checksum but never a partial one.
+    // Bad or partial checksums force sequential verification of the payload.
     *compressed.last_mut().unwrap() ^= 1;
     assert!(speculate(&compressed, plain.len(), 4).is_none());
     assert_eq!(
@@ -139,7 +139,11 @@ fn dynamic_parallel_agrees_with_streaming_and_honors_cap() {
         expected
     );
     compressed.pop();
-    assert!(decode_flate_parallel(&compressed, plain.len()).is_err());
+    assert!(speculate(&compressed, plain.len(), 4).is_none());
+    assert_eq!(
+        decode_flate_parallel(&compressed, plain.len()).unwrap(),
+        expected
+    );
 }
 
 #[test]

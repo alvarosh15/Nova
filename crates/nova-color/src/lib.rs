@@ -9,7 +9,9 @@ pub use blend::{
     remove_group_backdrop, sat, set_lum, set_sat,
 };
 pub use nova_core::{Budget, NovaError, NovaResult};
-pub use space::{ColorSpace, D50_WHITE_POINT, D65_WHITE_POINT, linear_to_srgb, xyz_to_srgb};
+pub use space::{
+    ColorSpace, D50_WHITE_POINT, D65_WHITE_POINT, cmyk_to_srgb_swop, linear_to_srgb, xyz_to_srgb,
+};
 
 /// Non-premultiplied sRGB color with channels in `[0.0, 1.0]`.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -93,7 +95,7 @@ pub fn rgb_to_u8(rgb: [f64; 3]) -> [u8; 3] {
 mod tests {
     use std::sync::Arc;
 
-    use nova_ps::{ExponentialFunction, PdfFunction, PostScriptFunction};
+    use nova_ps::{ExponentialFunction, PdfFunction, PostScriptFunction, SampledFunction};
 
     use super::*;
 
@@ -315,6 +317,66 @@ mod tests {
     }
 
     #[test]
+    fn devicen_with_none_colorant_and_zero_width_domain() {
+        let budget = Budget::default();
+        // Mirrors `/DeviceN [/Spot /None /Black] /DeviceCMYK` with Type 0 Domain [0 1 0 0 0 1].
+        let samples = vec![
+            0x00, 0x00, 0x00, 0x00, 0xff, 0x33, 0xb8, 0x00, 0x00, 0x00, 0x00, 0x00, 0xff, 0x33,
+            0xb8, 0x00, 0x00, 0x00, 0x00, 0xff, 0xff, 0x33, 0xb8, 0xff, 0x00, 0x00, 0x00, 0xff,
+            0xff, 0x33, 0xb8, 0xff,
+        ];
+        let tint_fn = Arc::new(PdfFunction::Sampled(
+            SampledFunction::new(
+                vec![(0.0, 1.0), (0.0, 0.0), (0.0, 1.0)],
+                vec![(0.0, 1.0); 4],
+                vec![2, 2, 2],
+                8,
+                1,
+                None,
+                None,
+                samples,
+            )
+            .unwrap(),
+        ));
+        let dn = ColorSpace::DeviceN {
+            names: vec![b"Spot".to_vec(), b"None".to_vec(), b"Black".to_vec()],
+            alternate: Box::new(ColorSpace::DeviceCMYK),
+            tint_transform: tint_fn,
+        };
+        assert!(!dn.is_none_separation());
+        let left = rgb_to_u8(dn.to_rgb(&[0.5, 0.0, 0.0], &budget).unwrap());
+        let right = rgb_to_u8(dn.to_rgb(&[0.0, 0.0, 1.0], &budget).unwrap());
+        assert_eq!(left, [128, 230, 163]);
+        assert_eq!(right, [0, 0, 0]);
+        // Non-zero tint on the `/None` channel with zero-width domain [0, 0] clamps cleanly.
+        assert_eq!(
+            rgb_to_u8(dn.to_rgb(&[0.5, 0.9, 0.0], &budget).unwrap()),
+            left
+        );
+    }
+
+    #[test]
+    fn cmyk_to_srgb_swop_primaries_and_ramps() {
+        assert_eq!(
+            rgb_to_u8(cmyk_to_srgb_swop(0.0, 0.0, 0.0, 0.0)),
+            [255, 255, 255]
+        );
+        assert_eq!(
+            rgb_to_u8(cmyk_to_srgb_swop(0.0, 0.0, 0.0, 1.0)),
+            [35, 31, 32]
+        );
+        assert_eq!(
+            rgb_to_u8(cmyk_to_srgb_swop(1.0, 0.0, 0.0, 0.0)),
+            [0, 174, 239]
+        );
+        assert_eq!(rgb_to_u8(cmyk_to_srgb_swop(1.0, 1.0, 1.0, 1.0)), [0, 0, 0]);
+        // Smooth monotonic cyan ramp from white to process cyan
+        let c_lo = cmyk_to_srgb_swop(0.2, 0.0, 0.0, 0.0);
+        let c_hi = cmyk_to_srgb_swop(0.8, 0.0, 0.0, 0.0);
+        assert!(c_lo[0] > c_hi[0] && c_lo[1] > c_hi[1] && c_lo[2] > c_hi[2]);
+    }
+
+    #[test]
     fn lab_calgray_calrgb_icc_pattern() {
         let budget = Budget::default();
 
@@ -508,35 +570,65 @@ mod tests {
     #[test]
     fn compositing_src_over_and_transparency_groups() {
         // Source-over normal: 50% red over opaque white -> pink (1.0, 0.5, 0.5)
-        let (rgb, a) = composite_src_over([1.0, 1.0, 1.0], 1.0, [1.0, 0.0, 0.0], 0.5, BlendMode::Normal);
+        let (rgb, a) = composite_src_over(
+            [1.0, 1.0, 1.0],
+            1.0,
+            [1.0, 0.0, 0.0],
+            0.5,
+            BlendMode::Normal,
+        );
         approx_rgb(rgb, [1.0, 0.5, 0.5], 1e-12);
         approx(a, 1.0, 1e-12);
 
         // Isolated group vs Non-isolated group with Multiply inside
         let page_bg = [0.8, 0.8, 0.8];
         // Isolated: starts over transparent, so Multiply inside sees no page_bg!
-        let (iso_g, iso_a) = composite_src_over([0.0, 0.0, 0.0], 0.0, [0.5, 0.5, 0.5], 0.5, BlendMode::Multiply);
-        let (iso_out, _) = composite_isolated_group(page_bg, 1.0, iso_g, iso_a, 1.0, BlendMode::Normal);
+        let (iso_g, iso_a) = composite_src_over(
+            [0.0, 0.0, 0.0],
+            0.0,
+            [0.5, 0.5, 0.5],
+            0.5,
+            BlendMode::Multiply,
+        );
+        let (iso_out, _) =
+            composite_isolated_group(page_bg, 1.0, iso_g, iso_a, 1.0, BlendMode::Normal);
         // 0.5 * 0.8 + 0.5 * 0.5 = 0.65
         approx_rgb(iso_out, [0.65, 0.65, 0.65], 1e-12);
 
         // Non-isolated: starts over page_bg, so Multiply blends with 0.8 -> 0.4!
-        let (ni_acc, _) = composite_src_over(page_bg, 1.0, [0.5, 0.5, 0.5], 0.5, BlendMode::Multiply);
-        let (ni_out, _) = composite_non_isolated_group(page_bg, 1.0, ni_acc, 0.5, 1.0, BlendMode::Normal);
+        let (ni_acc, _) =
+            composite_src_over(page_bg, 1.0, [0.5, 0.5, 0.5], 0.5, BlendMode::Multiply);
+        let (ni_out, _) =
+            composite_non_isolated_group(page_bg, 1.0, ni_acc, 0.5, 1.0, BlendMode::Normal);
         // 0.5 * 0.8 + 0.5 * (0.8 * 0.5) = 0.6
         approx_rgb(ni_out, [0.6, 0.6, 0.6], 1e-12);
 
         // Non-isolated with outer group opacity 0.5
-        let (ni_half, _) = composite_non_isolated_group(page_bg, 1.0, ni_acc, 0.5, 0.5, BlendMode::Normal);
+        let (ni_half, _) =
+            composite_non_isolated_group(page_bg, 1.0, ni_acc, 0.5, 0.5, BlendMode::Normal);
         // eff_alpha = 0.25, group color removed = 0.4 -> 0.75*0.8 + 0.25*0.4 = 0.7
         approx_rgb(ni_half, [0.7, 0.7, 0.7], 1e-12);
 
         // Knockout group (isolated): second fully-covered object knocks out first completely!
         let mut ko = KnockoutState::new_isolated();
-        ko = composite_knockout_step(([0.0; 3], 0.0), ko, [1.0, 0.0, 0.0], 1.0, 0.8, BlendMode::Normal);
+        ko = composite_knockout_step(
+            ([0.0; 3], 0.0),
+            ko,
+            [1.0, 0.0, 0.0],
+            1.0,
+            0.8,
+            BlendMode::Normal,
+        );
         approx_rgb(ko.rgb, [1.0, 0.0, 0.0], 1e-12);
         approx(ko.group_alpha, 0.8, 1e-12);
-        ko = composite_knockout_step(([0.0; 3], 0.0), ko, [0.0, 0.0, 1.0], 1.0, 0.4, BlendMode::Normal);
+        ko = composite_knockout_step(
+            ([0.0; 3], 0.0),
+            ko,
+            [0.0, 0.0, 1.0],
+            1.0,
+            0.4,
+            BlendMode::Normal,
+        );
         // First red element is completely knocked out by blue element with shape 1.0!
         approx_rgb(ko.rgb, [0.0, 0.0, 1.0], 1e-12);
         approx(ko.group_alpha, 0.4, 1e-12);

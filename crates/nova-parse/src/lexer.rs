@@ -490,6 +490,34 @@ impl<'a> Lexer<'a> {
         }
         true
     }
+
+    /// Recovers a damaged dictionary opening immediately following a stray keyword (such as `E<`
+    /// where the first `<` of `<<` was corrupted, or stray bytes right before `<<`).
+    pub(crate) fn try_damaged_dict_start(&mut self) -> bool {
+        if self.peek() != Some(b'<') {
+            return false;
+        }
+        let mut probe = self.clone();
+        probe.pos += 1;
+        if probe.peek() == Some(b'<') {
+            self.pos += 2;
+            return true;
+        }
+        probe.skip_whitespace();
+        let next = probe.peek();
+        let looks_like_dict = next == Some(b'/')
+            || (next == Some(b'>') && {
+                probe.pos += 1;
+                probe.peek() == Some(b'>')
+            });
+        self.hit_end |= probe.hit_end();
+        if looks_like_dict {
+            self.pos += 1;
+            true
+        } else {
+            false
+        }
+    }
 }
 
 fn hex_value(b: u8) -> Option<u8> {

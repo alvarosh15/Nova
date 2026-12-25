@@ -26,12 +26,30 @@ impl Polygons for Path {
     }
 }
 
+/// Destination of edges.
+pub(crate) trait EdgeOut {
+    fn edge(&mut self, edge: Edge);
+
+    /// Edges that take memory.
+    fn count(&self) -> usize;
+}
+
+impl EdgeOut for Vec<Edge> {
+    fn edge(&mut self, edge: Edge) {
+        self.push(edge);
+    }
+
+    fn count(&self) -> usize {
+        self.len()
+    }
+}
+
 /// Collects the edges of closed contours that may affect a window of the device.
 ///
 /// What lies above, below or to the right of the window changes nothing inside it, and is dropped.
 /// What lies to the left only matters for its winding number, so it is moved to the left side.
-pub(crate) struct EdgeSink<'a> {
-    edges: &'a mut Vec<Edge>,
+pub(crate) struct EdgeSink<'a, E: EdgeOut = Vec<Edge>> {
+    edges: &'a mut E,
     max_edges: usize,
     window: Rect,
     /// Box of the contours that reach the window.
@@ -40,10 +58,10 @@ pub(crate) struct EdgeSink<'a> {
     points: Vec<Point>,
 }
 
-impl<'a> EdgeSink<'a> {
+impl<'a, E: EdgeOut> EdgeSink<'a, E> {
     /// `points` is a buffer to work with.
     pub(crate) fn new(
-        edges: &'a mut Vec<Edge>,
+        edges: &'a mut E,
         points: Vec<Point>,
         window: IRect,
         budget: &Budget,
@@ -158,7 +176,7 @@ impl<'a> EdgeSink<'a> {
             for &p in points {
                 if a.y != p.y {
                     let (top, bottom, dir) = if a.y < p.y { (a, p, dir) } else { (p, a, -dir) };
-                    self.edges.push(Edge {
+                    self.edges.edge(Edge {
                         x0: top.x,
                         y0: top.y,
                         x1: bottom.x,
@@ -174,7 +192,7 @@ impl<'a> EdgeSink<'a> {
                 a = p;
             }
         }
-        if self.edges.len() > self.max_edges {
+        if self.edges.count() > self.max_edges {
             return Err(too_many_edges());
         }
         Ok(())
@@ -199,7 +217,7 @@ impl<'a> EdgeSink<'a> {
         } else {
             (x0, x1)
         };
-        self.edges.push(Edge {
+        self.edges.edge(Edge {
             x0,
             y0,
             x1,
@@ -209,7 +227,7 @@ impl<'a> EdgeSink<'a> {
     }
 }
 
-impl Polygons for EdgeSink<'_> {
+impl<E: EdgeOut> Polygons for EdgeSink<'_, E> {
     fn polygon(&mut self, points: &[Point]) -> NovaResult<()> {
         self.contour(points, false)
     }

@@ -186,6 +186,33 @@ fn recorded_forms_follow_every_inherited_state() {
 }
 
 #[test]
+fn recorded_forms_keep_their_lines_together() {
+    // Lines side by side, before, in and after the form.
+    let line = |y: u32| format!("5 {y} m 55 {y} l S ");
+    let lines = |from: u32, to: u32| (from..to).map(line).collect::<String>();
+    let content = format!("{} /F Do {}", lines(5, 10), lines(20, 25));
+    let page = (content, RESOURCES.to_owned());
+    let doc = |recorded| {
+        let form = form("/Resources << >>", &lines(10, 20), recorded);
+        document(&[page.clone(), page.clone()], &[(100, form)])
+    };
+    let (recorded, plain_doc) = (doc(true), doc(false));
+    let pages = in_session(&recorded, &[(0, 100), (1, 100), (0, 100)]);
+    assert!(pages.iter().all(|p| *p == pages[0]));
+    let expected = in_session(&plain_doc, &[(0, 100)]);
+    for (y, x) in (0..100).flat_map(|y| (0..100).map(move |x| (y, x))) {
+        let at = (y * 100 + x) * 3;
+        // What is recorded has nothing to do with the lines around it.
+        let is_end = [9, 19].contains(&(99 - y));
+        assert!(
+            is_end || pages[0].0[at] == expected[0].0[at],
+            "pixel ({x}, {y})"
+        );
+    }
+    assert_eq!(expected[0].0[(99 - 15) * 300 + 90], 0);
+}
+
+#[test]
 fn pages_do_not_depend_on_the_ones_before() {
     // The same names mean something else on every page, and the form has no resources.
     let page = |shade: f64, width: u32| {

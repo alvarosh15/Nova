@@ -13,8 +13,7 @@ pub mod type1;
 pub use cff::CffFont;
 pub use cmap::{CMap, CodeSpaceRange};
 pub use encoding::{
-    Encoding, StandardEncodingKind, glyph_name_to_char, glyph_name_to_unicode,
-    parse_gid_glyph_name,
+    Encoding, StandardEncodingKind, glyph_name_to_char, glyph_name_to_unicode, parse_gid_glyph_name,
 };
 pub use fallback::{fallback_advance_width, fallback_glyph_outline};
 pub use nova_core::{Budget, Matrix, NovaError, NovaResult};
@@ -94,17 +93,21 @@ impl EmbeddedFont {
         }
 
         // 3. CFF / Type 1C (major=1, hdrSize>=4, offSize 1..=4)
-        if data[0] == 1
-            && data[2] >= 4
-            && (1..=4).contains(&data[3])
-            && let Ok(cff) = CffFont::parse(data)
-        {
-            return Ok(Self::Cff(cff));
+        let mut cff_err: Option<NovaError> = None;
+        if data[0] == 1 && data[2] >= 4 && (1..=4).contains(&data[3]) {
+            match CffFont::parse(data) {
+                Ok(cff) => return Ok(Self::Cff(cff)),
+                Err(err) => cff_err = Some(err),
+            }
         }
 
         // 4. Fallback: raw Type 1 stream without `%!` header (contains `eexec`)
         if let Ok(t1) = Type1Font::parse(data) {
             return Ok(Self::Type1(t1));
+        }
+
+        if let Some(err) = cff_err {
+            return Err(err);
         }
 
         Err(NovaError::Font(
@@ -215,9 +218,19 @@ impl EmbeddedFont {
         // 1. If a PDF `/Encoding` is provided, map code -> glyph name first.
         if let Some(enc) = pdf_encoding
             && let Some(name) = enc.glyph_name(code)
-            && let Some(gid) = self.glyph_id_for_name(name)
         {
-            return Some(gid);
+            // Explicit `/.notdef` should not draw a TrueType/system tofu box; for ASCII space
+            // (`0x20`) fall back to `"space"` so word spacing is preserved without visible ink.
+            if name == ".notdef" {
+                return if code == b' ' {
+                    self.glyph_id_for_name("space")
+                } else {
+                    None
+                };
+            }
+            if let Some(gid) = self.glyph_id_for_name(name) {
+                return Some(gid);
+            }
         }
 
         // 2. Font-native encoding / cmap fallbacks per ISO 32000-1 §9.6.6.
@@ -307,9 +320,23 @@ mod tests {
             EmbeddedFont::parse(b"not a font"),
             Err(NovaError::Font(_))
         ));
-        assert!(matches!(
-            EmbeddedFont::parse(b""),
-            Err(NovaError::Font(_))
-        ));
+        assert!(matches!(EmbeddedFont::parse(b""), Err(NovaError::Font(_))));
+    }
+
+    #[test]
+    fn glyph_id_for_code_notdef_space_uses_space_not_tofu_box() {
+        // If a system font (e.g. Times-Roman) is available, `/Differences [32 /.notdef]` must
+        // map code 32 to the blank `"space"` glyph rather than GID 0's `.notdef` box.
+        let Some(font) = resolve_system_font("Times-Roman", false, 0) else {
+            return;
+        };
+        let mut enc = Encoding::from_base(StandardEncodingKind::Standard);
+        enc.set_difference(b' ', ".notdef");
+        enc.set_difference(b'A', ".notdef");
+
+        let space_gid = font.glyph_id_for_name("space");
+        assert_eq!(font.glyph_id_for_code(b' ', Some(&enc)), space_gid);
+        assert_ne!(font.glyph_id_for_code(b' ', Some(&enc)), Some(0));
+        assert_eq!(font.glyph_id_for_code(b'A', Some(&enc)), None);
     }
 }

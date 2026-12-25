@@ -100,6 +100,29 @@ fn gray_sequential_and_exact_storage_budget() {
 }
 
 #[test]
+fn sequential_scan_can_end_with_metadata_instead_of_eoi() {
+    let p = DctParams::default();
+    let mut j = Jpeg::new(0xc0, 8, 8, &[0x11]);
+    j.tables();
+    j.scan(&[1], [0, 63, 0], "0011 001 000");
+    let expected = j.image().data;
+    assert!(decode_dct(&j.0[..j.0.len() - 1], &p, 192).is_err());
+    assert_eq!(decode_dct(&j.0, &p, 192).unwrap(), expected);
+    j.0.extend(b"\0\0camera metadata");
+    assert_eq!(decode_dct(&j.0, &p, 192).unwrap(), expected);
+    assert!(matches!(
+        decode_dct(&j.0, &p, 191),
+        Err(NovaError::LimitExceeded(_))
+    ));
+
+    let mut partial = Jpeg::new(0xc0, 8, 8, &[0x11; 3]);
+    partial.tables();
+    partial.scan(&[1], [0, 63, 0], "0000 000");
+    partial.0.extend(b"metadata");
+    assert!(decode_dct(&partial.0, &p, 4096).is_err());
+}
+
+#[test]
 fn sampled_color_with_restarts_and_raw_transform() {
     for sampling in [0x22, 0x21, 0x12, 0x11, 0x31] {
         let nx = sampling >> 4;

@@ -85,7 +85,10 @@ impl SampledFunction {
                 }
                 enc
             }
-            None => size.iter().map(|&s| (0.0, f64::from(s.saturating_sub(1)))).collect(),
+            None => size
+                .iter()
+                .map(|&s| (0.0, f64::from(s.saturating_sub(1))))
+                .collect(),
         };
 
         let decode = match decode {

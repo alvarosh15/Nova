@@ -10,11 +10,11 @@ use crate::source::{PdfSource, find_bytes};
 use crate::xref::{XrefEntry, XrefTable};
 use nova_core::{Budget, NovaError, NovaResult};
 use std::collections::BTreeMap;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 /// First guess of an object's size; grows geometrically while the lexer runs out of bytes.
 const INITIAL_WINDOW: usize = 1024;
-const MAX_OBJSTM_CACHE: usize = 256 * 1024 * 1024;
+const MAX_OBJSTM_CACHE: usize = 1536 * 1024 * 1024;
 const MAX_FILTERS: usize = 32;
 
 /// Why an object could not be read.
@@ -63,11 +63,12 @@ pub(crate) struct Loader {
 
 /// Decoded object stream (§7.5.7).
 pub(crate) struct ObjStm {
-    data: Vec<u8>,
+    /// Decoded body starting at `/First` (the ASCII header prefix is discarded).
+    data: Box<[u8]>,
     /// `(object number, offset in data)` in stream order.
-    pub(crate) objects: Vec<(u32, usize)>,
-    /// Indices into `objects` sorted by object number.
-    by_number: Vec<u32>,
+    pub(crate) objects: Box<[(u32, u32)]>,
+    /// Indices into `objects` sorted by object number; built lazily if an xref index misses.
+    by_number: OnceLock<Box<[u32]>>,
 }
 
 impl ObjStm {
@@ -76,14 +77,18 @@ impl ObjStm {
         let offset = match self.objects.get(index as usize) {
             Some(&(n, offset)) if n == num => offset,
             _ => {
-                let i = self
-                    .by_number
+                let by_number = self.by_number.get_or_init(|| {
+                    let mut idx: Vec<u32> = (0..self.objects.len() as u32).collect();
+                    idx.sort_by_key(|&i| self.objects[i as usize].0);
+                    idx.into_boxed_slice()
+                });
+                let i = by_number
                     .binary_search_by_key(&num, |&i| self.objects[i as usize].0)
                     .ok()?;
-                self.objects[self.by_number[i] as usize].1
+                self.objects[by_number[i] as usize].1
             }
         };
-        self.data.get(offset..)
+        self.data.get(offset as usize..)
     }
 
     pub(crate) fn decoded_len(&self) -> usize {
@@ -99,7 +104,10 @@ impl ObjStm {
             from += i + 8;
         }
         let at = at?;
-        let before = self.objects.iter().filter(|(_, offset)| *offset <= at);
+        let before = self
+            .objects
+            .iter()
+            .filter(|(_, offset)| (*offset as usize) <= at);
         before
             .max_by_key(|(_, offset)| *offset)
             .map(|(num, _)| *num)
@@ -114,7 +122,7 @@ impl Loader {
             budget,
             security: Mutex::new(None),
             objstms: Mutex::new(GenCache::new(
-                (budget.max_memory_bytes / 8).min(MAX_OBJSTM_CACHE),
+                (budget.max_memory_bytes / 2).min(MAX_OBJSTM_CACHE),
             )),
             endstreams: Mutex::new(BTreeMap::new()),
         }
@@ -239,6 +247,14 @@ impl Loader {
         if first == Token::Keyword(b"endobj") {
             return Ok((PdfObj::Null, None, 0));
         }
+        let first = match first {
+            Token::Keyword(word)
+                if !matches!(word, b"true" | b"false" | b"null") && lx.try_damaged_dict_start() =>
+            {
+                Token::DictStart
+            }
+            other => other,
+        };
         let object = parse_object_from(lx, first, &self.budget, RefMode::Allow)?;
         let weight = lx.pos() - start;
         let data = match (&object, base) {
@@ -422,7 +438,7 @@ impl Loader {
         let (count, first) = (int("N")?, int("First")?);
         let data = self.decode(stream, &resolve, 0)?;
         let stm = Arc::new(parse_object_stream(data, count, first)?);
-        let weight = stm.data.len() + stm.objects.len() * 20;
+        let weight = stm.data.len() + stm.objects.len() * size_of::<(u32, u32)>() + 64;
         lock().insert(offset, Arc::clone(&stm), weight);
         Ok(stm)
     }
@@ -534,6 +550,51 @@ impl Loader {
     }
 }
 
+/// Fast parser for standard object stream headers containing only whitespace and decimal integers.
+/// Returns `None` on any comment or unusual token so the caller falls back to `Lexer`.
+fn parse_objstm_header_fast(
+    header: &[u8],
+    count: usize,
+    body_len: usize,
+) -> Option<Vec<(u32, u32)>> {
+    let mut objects = Vec::with_capacity(count);
+    let mut pos = 0usize;
+    let parse_u32 = |pos: &mut usize| -> Option<u32> {
+        while let Some(&b) = header.get(*pos) {
+            if crate::lexer::is_whitespace(b) {
+                *pos += 1;
+            } else {
+                break;
+            }
+        }
+        let start = *pos;
+        let mut val = 0u64;
+        while let Some(&b) = header.get(*pos) {
+            if b.is_ascii_digit() {
+                val = val.checked_mul(10)?.checked_add(u64::from(b - b'0'))?;
+                *pos += 1;
+            } else if crate::lexer::is_whitespace(b) {
+                break;
+            } else {
+                return None;
+            }
+        }
+        if *pos == start {
+            return None;
+        }
+        u32::try_from(val).ok()
+    };
+    for _ in 0..count {
+        let num = parse_u32(&mut pos)?;
+        let offset = parse_u32(&mut pos)?;
+        if offset as usize > body_len {
+            return None;
+        }
+        objects.push((num, offset));
+    }
+    Some(objects)
+}
+
 /// Parses the `N` pairs of integers at the start of a decoded object stream.
 fn parse_object_stream(data: Vec<u8>, count: usize, first: usize) -> NovaResult<ObjStm> {
     if first > data.len() {
@@ -545,26 +606,35 @@ fn parse_object_stream(data: Vec<u8>, count: usize, first: usize) -> NovaResult<
     if count > (first + 1) / 4 {
         return Err(parse_error("object stream /N does not fit before /First"));
     }
-    let mut lexer = Lexer::new(&data[..first]);
-    let mut objects = Vec::with_capacity(count);
-    for _ in 0..count {
-        let (Token::Int(num), Token::Int(offset)) = (lexer.next_token()?, lexer.next_token()?)
-        else {
-            return Err(parse_error("malformed object stream header"));
-        };
-        let offset = usize::try_from(offset)
-            .ok()
-            .and_then(|o| o.checked_add(first));
-        match (u32::try_from(num), offset) {
-            (Ok(num), Some(offset)) if offset <= data.len() => objects.push((num, offset)),
-            _ => return Err(parse_error("object stream header value out of range")),
-        }
+    let body_len = data.len() - first;
+    if u32::try_from(body_len).is_err() {
+        return Err(NovaError::LimitExceeded("object stream too large".into()));
     }
-    let mut by_number: Vec<u32> = (0..objects.len() as u32).collect();
-    by_number.sort_by_key(|&i| objects[i as usize].0);
+    let objects = match parse_objstm_header_fast(&data[..first], count, body_len) {
+        Some(objects) => objects,
+        None => {
+            let mut lexer = Lexer::new(&data[..first]);
+            let mut objects = Vec::with_capacity(count);
+            for _ in 0..count {
+                let (Token::Int(num), Token::Int(offset)) =
+                    (lexer.next_token()?, lexer.next_token()?)
+                else {
+                    return Err(parse_error("malformed object stream header"));
+                };
+                match (u32::try_from(num), u32::try_from(offset)) {
+                    (Ok(num), Ok(offset)) if (offset as usize) <= body_len => {
+                        objects.push((num, offset));
+                    }
+                    _ => return Err(parse_error("object stream header value out of range")),
+                }
+            }
+            objects
+        }
+    };
+    let body = data[first..].to_vec().into_boxed_slice();
     Ok(ObjStm {
-        data,
-        objects,
-        by_number,
+        data: body,
+        objects: objects.into_boxed_slice(),
+        by_number: OnceLock::new(),
     })
 }

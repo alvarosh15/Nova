@@ -239,7 +239,11 @@ pub fn composite_src_over(
         clamp01(backdrop_rgb[1]),
         clamp01(backdrop_rgb[2]),
     ];
-    let cs = [clamp01(src_rgb[0]), clamp01(src_rgb[1]), clamp01(src_rgb[2])];
+    let cs = [
+        clamp01(src_rgb[0]),
+        clamp01(src_rgb[1]),
+        clamp01(src_rgb[2]),
+    ];
 
     let ar = ab + as_ - ab * as_;
     if ar <= 0.0 {
@@ -389,13 +393,8 @@ pub fn composite_knockout_step(
 ) -> KnockoutState {
     let f_i = clamp01(src_shape);
     let q_i = clamp01(src_opacity);
-    let (c_elem, a_elem) = composite_src_over(
-        initial_backdrop.0,
-        initial_backdrop.1,
-        src_rgb,
-        q_i,
-        mode,
-    );
+    let (c_elem, a_elem) =
+        composite_src_over(initial_backdrop.0, initial_backdrop.1, src_rgb, q_i, mode);
 
     let one_minus_f = 1.0 - f_i;
     let prev_a = clamp01(prev.total_alpha);
