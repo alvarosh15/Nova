@@ -4,6 +4,8 @@ This document defines how the **Orchestrator** coordinates parallel autonomous d
 
 ## 1. Roster & Model Specialization
 
+- **Registered T3 Code Project ID**: `mcp:b908bdee-cbf0-4034-8059-cd7845b34e2b` (`/Users/alvaro/Developer/NovaPDF`)
+
 | Role | Provider (`providerInstanceId`) | Model (`model`) | Default Options | Best Suited For |
 |---|---|---|---|---|
 | **Orchestrator / Integrator** | `antigravity` (main thread) | `gemini-4-neon` | `thought_level: "high"` | Architecture, trait/API contracts, batch dispatch, git merges, running `pdf-arena` harnesses, metrics & roadmap decisions |
