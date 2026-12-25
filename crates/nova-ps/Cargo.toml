@@ -1,0 +1,11 @@
+[package]
+name = "nova-ps"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+nova-core = { path = "../nova-core" }
+
+[lints]
+workspace = true

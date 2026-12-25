@@ -1,0 +1,11 @@
+[package]
+name = "nova-font"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+nova-core = { path = "../nova-core" }
+
+[lints]
+workspace = true

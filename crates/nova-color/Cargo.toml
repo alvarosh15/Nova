@@ -1,0 +1,12 @@
+[package]
+name = "nova-color"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+nova-core = { path = "../nova-core" }
+nova-ps = { path = "../nova-ps" }
+
+[lints]
+workspace = true

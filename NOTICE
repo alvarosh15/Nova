@@ -1,0 +1,8 @@
+# Third-Party Data & Attribution Notice
+
+NovaPDF is written from scratch in pure Rust (MIT License) with zero external code crates.
+
+Any official static data tables or open-licensed substitution fonts bundled in the future (such as the Adobe Glyph List, standard Adobe CMaps, or open-licensed Standard 14 fallback fonts) MUST be sourced from their official upstream distributions and documented here with their full license text and upstream commit/version before merging.
+
+Currently bundled third-party data:
+- None yet.

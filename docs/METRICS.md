@@ -1,0 +1,10 @@
+# NovaPDF Arena Metrics Log
+
+Tracks progress across all 7 PDF Arena axes on local Apple M1 Pro runs.
+
+Formula:
+`Score = mean(Rend, Inter, Fid, Estab, Conf) * mean(Corr, Real)`
+
+| Date | Commit / Milestone | Nota | Rend (16) | Inter (%) | Fid (%) | Estab (120) | Conf (98) | Corr (320) | Real (813) | Notes |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---|
+| 2026-12-25 | Phase 0 bootstrap | — | 0/16 | — | — | — | 0/98 | 0/320 | 0/813 | Workspace & orchestration ready |

@@ -1,0 +1,17 @@
+[package]
+name = "nova-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "novapdf"
+path = "src/main.rs"
+
+[dependencies]
+nova-core = { path = "../nova-core" }
+nova-parse = { path = "../nova-parse" }
+nova-render = { path = "../nova-render" }
+
+[lints]
+workspace = true
