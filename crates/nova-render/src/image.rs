@@ -10,10 +10,12 @@
 use crate::codec_bridge::{CodecStreamDecoder, ImageFilter, dct_params, filter_spec};
 use crate::raster::{Canvas, CoverageMask, IRect, Winding, rasterize_mask, threads_for};
 use crate::resources::{ResourceLoader, Resources};
-use crate::stream::{RowReader, StreamedRows, in_order};
+use crate::stream::{RowBlock, RowReader, StreamedRows, in_order};
 use crate::work::WorkMeter;
-use nova_codec::{FilterSpec, JpxColorSpace, decode_dct_image, decode_jpx_image};
-use nova_color::ColorSpace;
+use nova_codec::{
+    FilterSpec, JpxColorSpace, decode_dct_image, decode_jpx_image, decode_jpx_indexed,
+};
+use nova_color::{ColorSpace, linear_to_srgb, swop_ink_coverage, swop_inks_to_linear};
 use nova_core::path::{FillRule, Path};
 use nova_core::pool::{default_threads, par_chunks_mut};
 use nova_core::{Budget, Matrix, NovaError, NovaResult, Point, Rect};
@@ -149,6 +151,7 @@ impl Samples {
         encoded: &[u8],
         parms: Option<&PdfDict>,
         color_channels: Option<usize>,
+        indexed: bool,
         budget: &Budget,
     ) -> NovaResult<Self> {
         // Covers the coefficients and the samples of images that are large once decoded.
@@ -167,7 +170,11 @@ impl Samples {
                 alpha: None,
             });
         }
-        let jpx = decode_jpx_image(encoded, max)?;
+        let jpx = if indexed {
+            decode_jpx_indexed(encoded, max)?
+        } else {
+            decode_jpx_image(encoded, max)?
+        };
         let channels = usize::from(jpx.components);
         let own = match jpx.color_space {
             JpxColorSpace::Gray => 1,
@@ -288,8 +295,11 @@ enum Converter {
     Table(Vec<[u8; 4]>),
     /// Three bytes that are already RGB.
     Rgb,
-    /// Bytes of DeviceRGB or DeviceCMYK, after `/Decode`.
-    Device(Vec<[f32; 256]>),
+    /// Bytes of DeviceRGB, after `/Decode`.
+    Device(Vec<[u8; 256]>),
+    /// Bytes of DeviceCMYK: how much paper each ink covers, after `/Decode`, and bytes of sRGB by
+    /// linear light.
+    Inks(Vec<[f64; 256]>, Vec<u8>),
     /// Any other space: `(minimum, step per unit)` of each component.
     General(Box<ColorSpace>, Vec<(f64, f64)>, Budget),
 }
@@ -386,7 +396,8 @@ impl Image {
                 let encoded = source.decode(loader, &filters, filters.names.len() - 1)?;
                 let parms = filters.parms.last().and_then(Option::as_ref);
                 let color_channels = space.as_ref().map(ColorSpace::num_components);
-                Samples::self_described(codec, &encoded, parms, color_channels, budget)?
+                let indexed = matches!(space, Some(ColorSpace::Indexed { .. }));
+                Samples::self_described(codec, &encoded, parms, color_channels, indexed, budget)?
             }
             _ => {
                 let layout = Layout::read(loader, dict, space.as_ref(), stencil, last)?;
@@ -463,7 +474,14 @@ impl Image {
                 });
             } else if let PdfObj::Stream(hard) = &hard {
                 let data = ImageData::Stream(hard);
-                let image = Self::load_as(loader, data, None, Role::ExplicitMask)?;
+                // Without `/ImageMask true`, which is required (§8.9.6.3), it is an ordinary image.
+                // Viewers take its samples as opacity then: white paints, unlike in a stencil.
+                let role = match loader.boolean(&hard.dict, "ImageMask") {
+                    Some(true) => Role::ExplicitMask,
+                    _ if hard.dict.contains_key("ColorSpace") => Role::SoftMask,
+                    _ => Role::ExplicitMask,
+                };
+                let image = Self::load_as(loader, data, None, role)?;
                 mask = Some(Mask {
                     image: Arc::new(image),
                     matte: None,
@@ -617,14 +635,26 @@ impl Converter {
             });
             return Ok(Self::Table(table.collect()));
         }
-        if bits == 8 && matches!(space, ColorSpace::DeviceRGB | ColorSpace::DeviceCMYK) {
-            if n == 3 && ranges[..3].iter().all(|r| *r == (0.0, 1.0)) {
+        if bits == 8 && space == ColorSpace::DeviceRGB {
+            if ranges[..3].iter().all(|r| *r == (0.0, 1.0)) {
                 return Ok(Self::Rgb);
             }
             let table = |&(lo, step): &(f64, f64)| {
-                std::array::from_fn(|v| (lo + v as f64 * step).clamp(0.0, 1.0) as f32)
+                std::array::from_fn(|v| to_byte((lo + v as f64 * step).clamp(0.0, 1.0)))
             };
             return Ok(Self::Device(steps.iter().map(table).collect()));
+        }
+        if bits == 8 && space == ColorSpace::DeviceCMYK {
+            let table = |&(lo, step): &(f64, f64)| {
+                std::array::from_fn(|v| swop_ink_coverage(lo + v as f64 * step))
+            };
+            // Fine enough to be less than one level off in the shadows, where the curve is steepest.
+            const LEVELS: u32 = 4096;
+            let light = |v| to_byte(linear_to_srgb(f64::from(v) / f64::from(LEVELS)));
+            return Ok(Self::Inks(
+                steps.iter().map(table).collect(),
+                (0..=LEVELS).map(light).collect(),
+            ));
         }
         Ok(Self::General(Box::new(space), steps, *budget))
     }
@@ -664,19 +694,23 @@ impl Image {
                     *px = [s[0], s[1], s[2], 255];
                 }
             }
-            Converter::Device(tables) if tables.len() == 3 => {
+            Converter::Device(tables) => {
                 for (px, s) in out.iter_mut().zip(row[x * 3..].chunks_exact(3)) {
-                    let at = |i: usize| (tables[i][usize::from(s[i])] * 255.0 + 0.5) as u8;
+                    let at = |i: usize| tables[i][usize::from(s[i])];
                     *px = [at(0), at(1), at(2), 255];
                 }
             }
-            Converter::Device(tables) => {
+            Converter::Inks(tables, light) => {
+                let levels = (light.len() - 1) as f64;
+                let mut last: (&[u8], [u8; 4]) = (&[], [0; 4]);
                 for (px, s) in out.iter_mut().zip(row[x * 4..].chunks_exact(4)) {
-                    let white = 1.0 - tables[3][usize::from(s[3])];
-                    let at = |i: usize| {
-                        ((1.0 - tables[i][usize::from(s[i])]) * white * 255.0 + 0.5) as u8
-                    };
-                    *px = [at(0), at(1), at(2), 255];
+                    if s != last.0 {
+                        let inks = std::array::from_fn(|i| tables[i][usize::from(s[i])]);
+                        let [r, g, b] =
+                            swop_inks_to_linear(inks).map(|v| light[(v * levels + 0.5) as usize]);
+                        last = (s, [r, g, b, 255]);
+                    }
+                    *px = last.1;
                 }
             }
             Converter::General(space, steps, budget) => {
@@ -730,7 +764,7 @@ enum Source<'a> {
 #[derive(Default)]
 struct Block {
     rows: Range<usize>,
-    data: [Vec<u8>; 2],
+    data: [RowBlock; 2],
 }
 
 impl<'a> Source<'a> {
@@ -753,7 +787,10 @@ impl<'a> Source<'a> {
         let row = |part: usize, image: &'a Image| -> Option<&[u8]> {
             let (data, y): (&[u8], usize) = match &image.data {
                 Data::Memory(data) => (data, y),
-                Data::Stream(_) => (&block.data[part], y.checked_sub(block.rows.start)?),
+                Data::Stream(_) => {
+                    let y = y.checked_sub(block.rows.start)?;
+                    (block.data[part].samples(), y)
+                }
             };
             let start = y * image.row_bytes;
             data.get(start..start + image.row_bytes)
@@ -838,6 +875,7 @@ impl<'a> Source<'a> {
                 Ok(!block.rows.is_empty())
             },
             |block| {
+                block.data.iter_mut().for_each(RowBlock::complete);
                 let rows = &Decoded {
                     source: self,
                     block,

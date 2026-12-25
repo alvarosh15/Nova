@@ -95,7 +95,12 @@ impl Frame {
             (1, _) => false,
             (3, Some(t)) => t == 1,
             (4, Some(t)) => t == 2,
-            _ => params.color_transform.unwrap_or(i32::from(count == 3)) == 1,
+            // Without an explicit PDF transform, respect the common SOF
+            // convention for literal RGB. Numeric IDs still default to YCbCr.
+            (3, None) if params.color_transform.is_none() => {
+                !self.planes.iter().map(|p| p.id).eq(*b"RGB")
+            }
+            _ => params.color_transform == Some(1),
         };
         let mut data = Vec::new();
         data.try_reserve_exact(self.output_len)

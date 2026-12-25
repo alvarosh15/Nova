@@ -454,6 +454,68 @@ fn colour_spaces() {
     assert!(red[0] >= 250 && red[1] <= 12 && red[2] <= 12, "{red:?}");
 }
 
+#[test]
+fn cmyk_is_the_same_wherever_it_is_used() {
+    // Cyan, magenta, yellow and black as bytes.
+    for inks in [
+        [0, 0, 0, 255],
+        [0, 0, 0, 0],
+        [191, 0, 255, 0],
+        [128, 64, 32, 16],
+        [255, 255, 0, 0],
+    ] {
+        let [c, m, y, k] = inks.map(|v: u8| f64::from(v) / 255.0);
+        let doc = Doc::new()
+            .resources("/XObject << /I 10 0 R >> /Shading << /S 11 0 R >>")
+            .stream(
+                10,
+                "/Subtype /Image /Width 2 /Height 1 /BitsPerComponent 8 /ColorSpace /DeviceCMYK",
+                [inks, inks].concat(),
+            )
+            .object(
+                11,
+                &format!(
+                    "<< /ShadingType 2 /ColorSpace /DeviceCMYK /Coords [0 0 100 0] /Function \
+                     << /FunctionType 2 /Domain [0 1] /C0 [{c} {m} {y} {k}] \
+                     /C1 [{c} {m} {y} {k}] /N 1 >> >>"
+                ),
+            );
+        let fill = doc.render(format!("{c} {m} {y} {k} k 0 0 100 100 re f"));
+        let fill = fill.at(50, 50);
+        doc.render("100 0 0 100 0 0 cm /I Do")
+            .check((50, 50), fill, 1);
+        doc.render("/S sh").check((50, 50), fill, 1);
+    }
+    // Black ink on paper is lighter than the black of the screen.
+    let black = Doc::new().render("0 0 0 1 k 0 0 100 100 re f");
+    black.check((50, 50), [35, 31, 32], 0);
+    let green = Doc::new().render("0.75 0 1 0 k 0 0 100 100 re f");
+    green.check((50, 50), [57, 181, 74], 12);
+}
+
+#[test]
+fn cmyk_meshes_are_not_interpolated_in_rgb() {
+    // From paper to solid black: half of the ink is much darker than the mean of both colours.
+    let mut data = Vec::new();
+    for (x, y, k) in [(0, 0, 0), (255, 0, 255), (0, 255, 0), (255, 255, 255)] {
+        data.extend([0, x, y, 0, 0, 0, k]);
+    }
+    // The flags of a strip: a new triangle and one more that shares its last side.
+    data[21] = 1;
+    let doc = Doc::new().resources("/Shading << /S 10 0 R >>").stream(
+        10,
+        "/ShadingType 4 /ColorSpace /DeviceCMYK /BitsPerCoordinate 8 /BitsPerComponent 8 \
+         /BitsPerFlag 8 /Decode [0 100 0 100 0 1 0 1 0 1 0 1]",
+        data,
+    );
+    let mesh = doc.render("/S sh");
+    for x in [25, 50, 75] {
+        let k = (f64::from(x) + 0.5) / 100.0;
+        let fill = Doc::new().render(format!("0 0 0 {k} k 0 0 100 100 re f"));
+        mesh.check((x, 50), fill.at(50, 50), 3);
+    }
+}
+
 // ---- Shadings ---------------------------------------------------------------------------------
 
 const RED_TO_BLUE: &str = "<< /FunctionType 2 /Domain [0 1] /C0 [1 0 0] /C1 [0 0 1] /N 1 >>";
@@ -746,6 +808,62 @@ fn tiling_patterns() {
 }
 
 #[test]
+fn tiles_that_overlap_are_painted_by_rows() {
+    // Cells of 16 every 10, each with a red square and a green one over the next cells.
+    let doc = |bbox: u32, step: u32, content: &str| {
+        Doc::new()
+            .resources("/Pattern << /T 10 0 R >>")
+            .stream(
+                10,
+                &format!(
+                    "/PatternType 1 /PaintType 1 /TilingType 1 /BBox [0 0 {bbox} {bbox}] \
+                     /XStep {step} /YStep {step} /Resources << >>"
+                ),
+                content,
+            )
+            .render("/Pattern cs /T scn 0 0 100 100 re f")
+    };
+    let picture = doc(
+        16,
+        10,
+        "1 0 0 rg 0 0 6 6 re f 0 0 1 rg 10 0 6 6 re f 0 1 0 rg 0 10 6 6 re f",
+    );
+    // The next cell of the row covers the blue square, and so does the next row with the green one.
+    for (x, y) in [(23, 23), (43, 73), (93, 93)] {
+        picture.check((x, y), RED, 0);
+    }
+    picture.check((28, 23), WHITE, 0);
+    // The other way round, what a cell paints over the ones before stays.
+    let picture = doc(16, 10, "1 0 0 rg 0 0 10 16 re f 0 0 1 rg 0 0 5 16 re f");
+    picture.check((22, 23), BLUE, 0);
+    picture.check((27, 23), RED, 0);
+}
+
+#[test]
+fn many_tiles_that_overlap_keep_their_order() {
+    // Cells of 15 every 10. What they paint outside the first 10 is covered by the next ones.
+    let show = |scale: f64| {
+        Doc::new()
+            .resources("/Pattern << /T 10 0 R >>")
+            .stream(
+                10,
+                &format!(
+                    "/PatternType 1 /PaintType 1 /TilingType 1 /BBox [0 0 15 15] /XStep 10 \
+                     /YStep 10 /Matrix [{scale} 0 0 {scale} 0 0] /Resources << >>"
+                ),
+                "1 0 0 rg 0 0 10 10 re f 0 0 1 rg 10 0 5 15 re f 0 1 0 rg 0 10 10 5 re f",
+            )
+            .render("/Pattern cs /T scn 0 0 100 100 re f")
+    };
+    // With 100 rows and columns, tiles are cut in pieces. With 10, they are painted whole.
+    for picture in [show(0.1), show(1.0)] {
+        for at in [(15, 15), (55, 25), (82, 91), (33, 48)] {
+            picture.check(at, RED, 0);
+        }
+    }
+}
+
+#[test]
 fn form_xobjects() {
     let doc = Doc::new().resources("/XObject << /F 10 0 R >>").stream(
         10,
@@ -781,6 +899,21 @@ fn type_3_fonts() {
     picture.check((32, 12), RED, 0);
     picture.check((42, 12), BLUE, 0);
     picture.check((60, 12), WHITE, 0);
+
+    // The modes that paint nothing hide them, but they still advance.
+    for mode in [3, 7] {
+        let content = format!("BT /F 20 Tf 10 10 Td {mode} Tr (a) Tj 0 Tr (b) Tj ET");
+        let picture = doc.render(content);
+        picture.check((12, 12), WHITE, 0);
+        picture.check((32, 12), RED, 0);
+    }
+    // The others change nothing.
+    let picture = doc.render("BT /F 20 Tf 10 10 Td 1 Tr (b) Tj ET");
+    picture.check((12, 12), RED, 0);
+    // They add nothing to the clip, and an empty text clip does not clip (§9.3.6).
+    let picture = doc.render("BT /F 20 Tf 10 10 Td 7 Tr (a) Tj ET 0 0 1 rg 0 0 100 100 re f");
+    picture.check((12, 12), BLUE, 0);
+    picture.check((60, 60), BLUE, 0);
 }
 
 #[test]
@@ -798,6 +931,107 @@ fn text_without_an_embedded_font() {
     // As a clip, the text lets through the same area.
     let clip = ink("BT /F 40 Tf 10 30 Td 7 Tr (HI) Tj ET 0 0 100 100 re f");
     assert!((clip - filled).abs() < 1.0, "{clip} {filled}");
+}
+
+#[test]
+fn missing_width_does_not_stretch_glyphs() {
+    let show = |entries: &str| {
+        Doc::new()
+            .resources("/Font << /F 10 0 R >>")
+            .object(
+                10,
+                &format!(
+                    "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica {entries} \
+                     /FontDescriptor << /Type /FontDescriptor /FontName /Helvetica /Flags 32 \
+                     /MissingWidth 1444 >> >>"
+                ),
+            )
+            .render("BT /F 40 Tf 10 30 Td (HI) Tj ET")
+    };
+    let natural = show("/FirstChar 72 /LastChar 73 /Widths [722 278]");
+    // Without the width of `H`, it keeps its shape and only what follows it moves.
+    let missing = show("/FirstChar 73 /LastChar 73 /Widths [278]");
+    assert!((natural.ink() - missing.ink()).abs() < 2.0);
+    for x in 10..38 {
+        // The font of the system may be some thousandths wider or narrower than Helvetica.
+        missing.check((x, 40), natural.at(x, 40), 4);
+    }
+    // A width that is given does change it.
+    let wide = show("/FirstChar 72 /LastChar 73 /Widths [1444 278]");
+    assert!(wide.ink() > natural.ink() * 1.2);
+}
+
+/// Font program with a single glyph, a square of 600 by 600 units, called `zz` or `H`.
+fn compact_font(standard_name: bool) -> Vec<u8> {
+    let index = |items: &[&[u8]]| {
+        let mut out = vec![0, items.len() as u8];
+        if items.is_empty() {
+            return out;
+        }
+        out.push(1);
+        let mut end = 1;
+        out.push(end);
+        for item in items {
+            end += item.len() as u8;
+            out.push(end);
+        }
+        out.extend(items.concat());
+        out
+    };
+    let number = |v: i16| [&[28][..], &v.to_be_bytes()].concat();
+    let start = [&[1, 0, 4, 1][..], &index(&[b"T"])].concat();
+    let names = [index(&[b"zz"]), index(&[])].concat();
+    // `/charset` and `/CharStrings`, with offsets of fixed size.
+    let top = |charset: i16, glyphs: i16| {
+        index(&[&[&number(charset)[..], &[15], &number(glyphs), &[17]].concat()])
+    };
+    let charset = start.len() + top(0, 0).len() + names.len();
+    let top = top(charset as i16, charset as i16 + 3);
+    let sid: u16 = if standard_name { 41 } else { 391 };
+    let square = [
+        &number(0)[..],
+        &number(0),
+        &[21],
+        &number(600),
+        &[6],
+        &number(600),
+        &[7],
+        &number(-600),
+        &[6, 14],
+    ]
+    .concat();
+    let glyphs = index(&[&[14], &square]);
+    [&start[..], &top, &names, &[0], &sid.to_be_bytes(), &glyphs].concat()
+}
+
+#[test]
+fn embedded_fonts_without_the_glyphs_are_replaced() {
+    let doc = |program: Option<Vec<u8>>| {
+        let file = program.as_ref().map_or("", |_| "/FontFile3 11 0 R");
+        Doc::new()
+            .resources("/Font << /F 10 0 R >>")
+            .object(
+                10,
+                &format!(
+                    "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding \
+                     /WinAnsiEncoding /FirstChar 72 /LastChar 72 /Widths [722] /FontDescriptor \
+                     << /Type /FontDescriptor /FontName /Helvetica /Flags 32 {file} >> >>"
+                ),
+            )
+            .stream(11, "/Subtype /Type1C", program.unwrap_or_default())
+    };
+    let content = "BT /F 50 Tf 10 30 Td (H) Tj ET";
+    let replaced = doc(None).render(content);
+    let own = doc(Some(compact_font(true))).render(content);
+    assert!((own.ink() - 900.0).abs() < 1.0, "{}", own.ink());
+    // None of the codes has a glyph in this one.
+    let (picture, warnings) = doc(Some(compact_font(false))).render_damaged(content);
+    assert!(
+        warnings[0].contains("no character has a glyph"),
+        "{warnings:?}"
+    );
+    assert_eq!(picture.0.pixmap.rgb, replaced.0.pixmap.rgb);
+    assert!(replaced.ink() > 100.0);
 }
 
 #[test]
@@ -908,6 +1142,39 @@ fn image_xobjects_and_masks() {
     let stencil = show("Stencil");
     stencil.check((20, 20), GREEN, 0);
     stencil.check((80, 20), WHITE, 0);
+}
+
+#[test]
+fn masks_that_are_not_stencils_are_opacity() {
+    let show = |entries: &str, data: &[u8]| {
+        Doc::new()
+            .resources("/XObject << /I 10 0 R >>")
+            .stream(
+                10,
+                "/Subtype /Image /Width 1 /Height 1 /BitsPerComponent 8 /ColorSpace /DeviceRGB \
+                 /Mask 11 0 R",
+                RED,
+            )
+            .stream(
+                11,
+                &format!("/Subtype /Image /Width 2 /Height 1 {entries}"),
+                data,
+            )
+            .render("100 0 0 100 0 0 cm /I Do")
+    };
+    // In a stencil, 1 masks out (§8.9.6.3). Samples of gray say how much is painted.
+    let stencil = show("/ImageMask true /BitsPerComponent 1", &[0b0100_0000]);
+    stencil.check((20, 50), RED, 0);
+    stencil.check((80, 50), WHITE, 0);
+    let bits = show(
+        "/ColorSpace /DeviceGray /BitsPerComponent 1",
+        &[0b0100_0000],
+    );
+    bits.check((20, 50), WHITE, 0);
+    bits.check((80, 50), RED, 0);
+    let bytes = show("/ColorSpace /DeviceGray /BitsPerComponent 8", &[255, 128]);
+    bytes.check((20, 50), RED, 0);
+    bytes.check((80, 50), [255, 127, 127], 1);
 }
 
 #[test]

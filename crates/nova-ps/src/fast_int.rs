@@ -143,6 +143,58 @@ pub(crate) struct PolyVarModRound {
     pub(crate) shift: u32,
 }
 
+/// Compact 20-byte round descriptor for mixed linear/quadratic Feistel with varying Barrett modulus.
+#[derive(Debug, Clone, Copy)]
+#[repr(C)]
+pub(crate) struct QuadMixVarRound {
+    /// `u32::MAX` (bit 31 set) means `b * b`; otherwise non-negative multiplier `c` (`b * c`).
+    pub(crate) c_enc: u32,
+    /// Low 31 bits = additive constant `k`; bit 31 = `is_xor` for combining with `a`.
+    pub(crate) k_enc: u32,
+    pub(crate) p: u32,
+    pub(crate) magic: u32,
+    pub(crate) shift: u32,
+}
+
+/// Contiguous homogeneous phase of a mixed linear/quadratic Feistel recurrence:
+/// `next = (((b * (is_quad ? b : c)) + k) <add|xor> a) <mod p | and mask>`.
+#[derive(Debug, Clone)]
+pub(crate) enum QuadMixSegment {
+    /// Constant non-power-of-two modulus `p`, pure `add`, 8 bytes/round `[c_enc, k]`.
+    ConstModAddOnly {
+        p: u32,
+        magic: u32,
+        shift: u32,
+        rounds: Vec<[u32; 2]>,
+    },
+    /// Constant power-of-two modulus (`mask = 2^k - 1`), pure `add`, 8 bytes/round `[c_enc, k]`.
+    Pow2MaskAddOnly { mask: u32, rounds: Vec<[u32; 2]> },
+    /// Constant power-of-two modulus (`mask = 2^k - 1`), mixed `{add, xor}`, 8 bytes/round `[c_enc, k_enc]`.
+    Pow2MaskAddXor { mask: u32, rounds: Vec<[u32; 2]> },
+    /// Constant non-power-of-two modulus `p`, mixed `{add, xor}`, 8 bytes/round `[c_enc, k_enc]`.
+    ConstModAddXor {
+        p: u32,
+        magic: u32,
+        shift: u32,
+        rounds: Vec<[u32; 2]>,
+    },
+    /// General varying modulus `p_i` (including `BitAnd(2^k-1)`), mixed `{add, xor}`, 20 bytes/round.
+    VarBarrettAddXor { rounds: Vec<QuadMixVarRound> },
+}
+
+impl QuadMixSegment {
+    #[inline]
+    fn len(&self) -> usize {
+        match self {
+            Self::ConstModAddOnly { rounds, .. }
+            | Self::Pow2MaskAddOnly { rounds, .. }
+            | Self::Pow2MaskAddXor { rounds, .. }
+            | Self::ConstModAddXor { rounds, .. } => rounds.len(),
+            Self::VarBarrettAddXor { rounds } => rounds.len(),
+        }
+    }
+}
+
 /// Specialized straight-line zero-dispatch execution plan for a `FastIntKernel`.
 #[derive(Debug, Clone)]
 pub(crate) enum FastIntPlan {
@@ -238,6 +290,15 @@ pub(crate) enum FastIntPlan {
         /// Two `k` constants `[k0, k1]` per loop iteration (8 bytes per 2 Feistel rounds!).
         pairs: Vec<[u32; 2]>,
     },
+    /// Phase-rotated 2-step quadratic Feistel with post-`k`:
+    /// `y0 = raw % p; y1 = (y0*y0 + prev_y + k0) % p; raw' = y1*y1 + y0 + k1; prev_y' = y1`.
+    Feistel2Rot2SqPostKModConst {
+        raw_slot: u8,
+        p: u32,
+        magic: u32,
+        shift: u32,
+        pairs: Vec<[u32; 2]>,
+    },
     /// Phase-rotated 1-step quadratic Feistel:
     /// `y = (raw + k) % p; raw' = y*y + prev_y; prev_y' = y`.
     Feistel2Rot1SqModConst {
@@ -246,6 +307,19 @@ pub(crate) enum FastIntPlan {
         magic: u32,
         shift: u32,
         ks: Vec<u32>,
+    },
+    /// Phase-rotated 1-step Feistel with `k` applied BEFORE reduction:
+    /// `y = reduce(raw <op2> k_i, m_i); raw_new = f(y) <op1> prev_y; prev_y_new = y`.
+    Feistel2RotPreKMixBarrett {
+        raw_slot: u8,
+        unary: UnaryMixOp,
+        rounds: Vec<MixBarrettRound>,
+    },
+    /// Segmented mixed linear/quadratic Feistel:
+    /// `(a, b) -> (b, (((b * (is_quad ? b : c_i)) + k_i) <add|xor> a) <mod p_i | and mask_i>)`.
+    Feistel2SegmentedQuadMix {
+        a_slot: u8,
+        segments: Vec<QuadMixSegment>,
     },
 }
 
@@ -366,6 +440,7 @@ fn fast_op_dst(op: &FastIntOp) -> u8 {
         | FastIntOp::BitShiftConst { dst, .. }
         | FastIntOp::VarBin { dst, .. }
         | FastIntOp::VarBinParam { dst, .. }
+        | FastIntOp::VarBinOrSelfParam { dst, .. }
         | FastIntOp::BranchlessAddXor { dst, .. }
         | FastIntOp::BranchlessAddXorParam { dst, .. }
         | FastIntOp::BranchlessModBarrettParam { dst, .. }
@@ -904,6 +979,45 @@ fn try_match_rotated_feistel(
                     }
                 }
             }
+            // Check A2: Phase-rotated 2-step quadratic Feistel with post-`k`:
+            // `y0 = raw_in % p; y1 = (y0*y0 + prev_y_in + k0) % p (== y_out); raw_out = (y1*y1 + y0) + k1`
+            let (raw_out_base, k1_post) = match_opt_add_scalar(ops, raw_out);
+            if let Some(&FastIntOp::Add { a, b, .. }) = find_def(ops, raw_out_base) {
+                let ra = resolve_move(ops, a);
+                let rb = resolve_move(ops, b);
+                let y0_opt = if matches!(match_unary_mix(ops, ra, y_out), Some(UnaryMixOp::Square))
+                {
+                    Some(rb)
+                } else if matches!(match_unary_mix(ops, rb, y_out), Some(UnaryMixOp::Square)) {
+                    Some(ra)
+                } else {
+                    None
+                };
+                if let Some(y0_kr) = y0_opt
+                    && match_sq_add(ops, raw1_kr, y0_kr, prev_y_in)
+                    && let Some(OuterReduction::ConstBarrett {
+                        inner: inner0,
+                        p: p0,
+                        ..
+                    }) = match_outer_reduction(lp, ops, y0_kr)
+                    && p0 == p1
+                    && resolve_move(ops, inner0) == raw_in
+                    && k1_src.all_non_neg(lp)
+                    && k1_post.all_non_neg(lp)
+                {
+                    let mut pairs = Vec::with_capacity(lp.count);
+                    for iter in 0..lp.count {
+                        pairs.push([k1_src.get(lp, iter) as u32, k1_post.get(lp, iter) as u32]);
+                    }
+                    return Some(FastIntPlan::Feistel2Rot2SqPostKModConst {
+                        raw_slot,
+                        p: p1,
+                        magic: m1,
+                        shift: sh1,
+                        pairs,
+                    });
+                }
+            }
         }
 
         // Check B: Phase-rotated 1-step Feistel:
@@ -941,13 +1055,93 @@ fn try_match_rotated_feistel(
             }
         }
 
-        // Subcase B2: `y_out = reduce(raw_in)` (no `k_pre`) and `raw_out = combine(f(y_out), prev_y_in, k_post)`
-        if inner_y != raw_in {
+        // Subcase B2: `y_out = reduce(raw_in)` and `raw_out = combine(f(y_out), prev_y_in, k_post)`,
+        // OR `y_out = reduce(raw_in <op2> k_pre)` and `raw_out = f(y_out) <op1> prev_y_in`!
+        let (unary, order, op1_spec, op2_spec, k_src) = if inner_y == raw_in {
+            let Some(m) = match_feistel_combine(lp, ops, raw_out, prev_y_in, y_out) else {
+                continue;
+            };
+            m
+        } else if let Some((lhs_k, rhs_k, op2_spec)) = match_add_xor_bin(lp, ops, inner_y) {
+            let lhs_r = resolve_move(ops, lhs_k);
+            let k_opt = match rhs_k {
+                BinRhs::Param(col) if lhs_r == raw_in => Some(ScalarSrc::Param(col)),
+                BinRhs::Reg(r) => {
+                    let rr = resolve_move(ops, r);
+                    if lhs_r == raw_in {
+                        as_scalar_src(ops, rr)
+                    } else if rr == raw_in {
+                        as_scalar_src(ops, lhs_r)
+                    } else {
+                        None
+                    }
+                }
+                _ => None,
+            };
+            let Some(k_pre) = k_opt else {
+                continue;
+            };
+            let Some((t1_l, BinRhs::Reg(t1_r), op1_spec)) = match_add_xor_bin(lp, ops, raw_out)
+            else {
+                continue;
+            };
+            let r1 = resolve_move(ops, t1_l);
+            let r2 = resolve_move(ops, t1_r);
+            let u_opt = if r1 == prev_y_in {
+                match_unary_mix(ops, r2, y_out)
+            } else if r2 == prev_y_in {
+                match_unary_mix(ops, r1, y_out)
+            } else {
+                None
+            };
+            let Some(u) = u_opt else {
+                continue;
+            };
+            if k_pre.all_non_neg(lp)
+                && let OuterReduction::VarBarrett {
+                    p_col,
+                    op_col,
+                    all_pow2_and: true,
+                    ..
+                } = outer
+            {
+                let mut rounds = Vec::with_capacity(lp.count);
+                let mut ok = true;
+                for iter in 0..lp.count {
+                    let raw_m = lp.param_ints[iter * lp.int_param_cols + p_col as usize];
+                    let is_and = op_col.is_some_and(|oc| {
+                        VarBinOpKind::from_u8(
+                            lp.param_ops[iter * lp.op_param_cols + oc as usize] & 0x7F,
+                        ) == VarBinOpKind::BitAnd
+                    });
+                    let p_val = if is_and {
+                        (raw_m as u32).wrapping_add(1)
+                    } else {
+                        raw_m as u32
+                    };
+                    let Some((p_eff, magic, shift)) = unified_barrett_u32(p_val) else {
+                        ok = false;
+                        break;
+                    };
+                    rounds.push(MixBarrettRound {
+                        k: k_pre.get(lp, iter) as u32,
+                        p: p_eff,
+                        magic,
+                        shift,
+                        op1_xor_mask: op1_spec.xor_mask(lp, iter),
+                        op2_xor_mask: op2_spec.xor_mask(lp, iter),
+                    });
+                }
+                if ok {
+                    return Some(FastIntPlan::Feistel2RotPreKMixBarrett {
+                        raw_slot,
+                        unary: u,
+                        rounds,
+                    });
+                }
+            }
             continue;
-        }
-        let Some((unary, order, op1_spec, op2_spec, k_src)) =
-            match_feistel_combine(lp, ops, raw_out, prev_y_in, y_out)
-        else {
+        } else {
             continue;
         };
         if !k_src.all_non_neg(lp) {
@@ -1246,6 +1440,17 @@ pub(crate) fn try_build_fast_int_plan(
             }
             _ => {}
         }
+    }
+
+    // ------------------------------------------------------------------------
+    // Path 1b: Mixed linear/quadratic Feistel:
+    // `(((b * (is_quad ? b : c_i)) + k_i) <add|xor> a) <mod p_i | and (2^m - 1)>`
+    // Split into maximal contiguous homogeneous segments (ConstMod / Pow2Mask / VarBarrett)!
+    // ------------------------------------------------------------------------
+    if let Some(plan) =
+        try_build_segmented_quad_mix(lp, &kernel.ops, a_slot, a_kr, b_kr, inner_kr, &outer)
+    {
+        return Some(plan);
     }
 
     // ------------------------------------------------------------------------
@@ -1762,6 +1967,7 @@ fn fast_op_reads(op: &FastIntOp) -> [u8; 3] {
         | FastIntOp::IdivVar { a, b, .. }
         | FastIntOp::BitShift { a, b, .. }
         | FastIntOp::VarBin { a, b, .. }
+        | FastIntOp::VarBinOrSelfParam { a, alt_b: b, .. }
         | FastIntOp::BranchlessAddXor { a, b, .. }
         | FastIntOp::MulAddParam { a, b, .. } => [a, b, NONE],
         FastIntOp::MulAdd { a, b, c, .. } => [a, b, c],
@@ -2038,6 +2244,25 @@ pub(crate) fn exec_fast_int_plan_batch<const N: usize>(
             let (raw, prev_y) = if *raw_slot == 0 { (s0, s1) } else { (s1, s0) };
             exec_rot2_sq_mod_const_n(raw, prev_y, *p, *magic, *shift, &pairs[..rounds_to_run]);
         }
+        FastIntPlan::Feistel2Rot2SqPostKModConst {
+            raw_slot,
+            p,
+            magic,
+            shift,
+            pairs,
+        } => {
+            let (raw, prev_y) = if *raw_slot == 0 { (s0, s1) } else { (s1, s0) };
+            let (p, magic, shift) = (*p, *magic, *shift);
+            for &[k0, k1] in &pairs[..rounds_to_run] {
+                for l in 0..N {
+                    let y0 = barrett_rem_u32_fast(raw[l], p, magic, shift);
+                    let raw1 = y0.wrapping_mul(y0).wrapping_add(prev_y[l]).wrapping_add(k0);
+                    let y1 = barrett_rem_u32_fast(raw1, p, magic, shift);
+                    raw[l] = y1.wrapping_mul(y1).wrapping_add(y0).wrapping_add(k1);
+                    prev_y[l] = y1;
+                }
+            }
+        }
         FastIntPlan::Feistel2Rot1SqModConst {
             raw_slot,
             p,
@@ -2130,6 +2355,507 @@ pub(crate) fn exec_fast_int_plan_batch<const N: usize>(
                     prev_y[l] = y;
                 }
             }
+        }
+        FastIntPlan::Feistel2RotPreKMixBarrett {
+            raw_slot,
+            unary,
+            rounds,
+        } => {
+            let (raw, prev_y) = if *raw_slot == 0 { (s0, s1) } else { (s1, s0) };
+            let unary = *unary;
+            for r in &rounds[..rounds_to_run] {
+                let (k, p, magic, shift, m1, m2) =
+                    (r.k, r.p, r.magic, r.shift, r.op1_xor_mask, r.op2_xor_mask);
+                for l in 0..N {
+                    let t0 = apply_op_u32::<2>(raw[l], k, m2);
+                    let y = barrett_rem_u32_fast(t0, p, magic, shift);
+                    let fb = eval_unary_u32(unary, y);
+                    raw[l] = apply_op_u32::<2>(fb, prev_y[l], m1);
+                    prev_y[l] = y;
+                }
+            }
+        }
+        FastIntPlan::Feistel2SegmentedQuadMix { a_slot, segments } => {
+            let (a, b) = if *a_slot == 0 { (s0, s1) } else { (s1, s0) };
+            let mut rem = rounds_to_run;
+            for seg in segments {
+                if rem == 0 {
+                    break;
+                }
+                let take = seg.len().min(rem);
+                match seg {
+                    QuadMixSegment::ConstModAddOnly {
+                        p,
+                        magic,
+                        shift,
+                        rounds,
+                    } => exec_quad_mix_const_mod_add_n(a, b, *p, *magic, *shift, &rounds[..take]),
+                    QuadMixSegment::Pow2MaskAddOnly { mask, rounds } => {
+                        exec_quad_mix_pow2_add_n(a, b, *mask, &rounds[..take]);
+                    }
+                    QuadMixSegment::Pow2MaskAddXor { mask, rounds } => {
+                        exec_quad_mix_pow2_add_xor_n(a, b, *mask, &rounds[..take]);
+                    }
+                    QuadMixSegment::ConstModAddXor {
+                        p,
+                        magic,
+                        shift,
+                        rounds,
+                    } => {
+                        exec_quad_mix_const_mod_add_xor_n(a, b, *p, *magic, *shift, &rounds[..take])
+                    }
+                    QuadMixSegment::VarBarrettAddXor { rounds } => {
+                        exec_quad_mix_var_barrett_n(a, b, &rounds[..take]);
+                    }
+                }
+                rem -= take;
+            }
+        }
+    }
+}
+
+/// Recognizes `(((b * (is_quad ? b : c_i)) + k_i) <add|xor> a) <mod p_i | and (2^m - 1)>`
+/// and compiles it into optimal contiguous homogeneous segments (`ConstMod` / `Pow2Mask` / `VarBarrett`).
+fn try_build_segmented_quad_mix(
+    lp: &ParamLoop,
+    ops: &[FastIntOp],
+    a_slot: u8,
+    a_kr: u8,
+    b_kr: u8,
+    inner_kr: u8,
+    outer: &OuterReduction,
+) -> Option<FastIntPlan> {
+    // Only handles reductions representable as unsigned modulus `p >= 2` (including `and (2^m - 1)`).
+    match outer {
+        OuterReduction::ConstBarrett { .. } => {}
+        OuterReduction::VarBarrett {
+            all_pow2_and: true, ..
+        }
+        | OuterReduction::VarAndOnly {
+            all_pow2_and: true, ..
+        } => {}
+        _ => return None,
+    }
+
+    // Step 1: Match outer combine `t1 <add|xor> a` (either operand order).
+    let (lhs, rhs, outer_op) = match_add_xor_bin(lp, ops, inner_kr)?;
+    let BinRhs::Reg(rhs_r) = rhs else {
+        return None;
+    };
+    let r1 = resolve_move(ops, lhs);
+    let r2 = resolve_move(ops, rhs_r);
+    let t1_kr = if r1 == a_kr {
+        r2
+    } else if r2 == a_kr {
+        r1
+    } else {
+        return None;
+    };
+
+    // Step 2: Match `t1 = mul_kr + k_i` (optional `+ k_i`, must be `Add` with non-negative `k_i`).
+    let (mul_kr, k_src) = match_opt_add_scalar(ops, t1_kr);
+    if !k_src.all_non_neg(lp) {
+        return None;
+    }
+
+    // Step 3: Match `mul_kr = b * (is_quad ? b : c_i)` (from `VarBinOrSelfParam`, `MulParam`, or `Mul(b, b)`).
+    enum MulKind {
+        VarQuadOrParam { param_col: u8, op_col: u8 },
+        ParamOnly { param_col: u8 },
+        SquareOnly,
+    }
+    let mul_kind = match *find_def(ops, resolve_move(ops, mul_kr))? {
+        FastIntOp::VarBinOrSelfParam {
+            a,
+            alt_b,
+            param_col,
+            op_col,
+            ..
+        } if resolve_move(ops, a) == b_kr && resolve_move(ops, alt_b) == b_kr => {
+            let ocols = lp.op_param_cols;
+            let oc = op_col as usize;
+            let icols = lp.int_param_cols;
+            let ic = param_col as usize;
+            for iter in 0..lp.count {
+                let raw = lp.param_ops[iter * ocols + oc];
+                if VarBinOpKind::from_u8(raw & 0x7F) != VarBinOpKind::MulI {
+                    return None;
+                }
+                if (raw & 0x80) == 0 && lp.param_ints[iter * icols + ic] < 0 {
+                    return None;
+                }
+            }
+            MulKind::VarQuadOrParam { param_col, op_col }
+        }
+        FastIntOp::MulParam { a, col, .. } if resolve_move(ops, a) == b_kr => {
+            if !ScalarSrc::Param(col).all_non_neg(lp) {
+                return None;
+            }
+            MulKind::ParamOnly { param_col: col }
+        }
+        FastIntOp::Mul { a, b, .. }
+            if resolve_move(ops, a) == b_kr && resolve_move(ops, b) == b_kr =>
+        {
+            MulKind::SquareOnly
+        }
+        _ => return None,
+    };
+
+    // Build per-round `(c_enc, k, is_xor, p_eff)` arrays and split into homogeneous segments!
+    let n = lp.count;
+    let mut c_encs = Vec::with_capacity(n);
+    let mut ks = Vec::with_capacity(n);
+    let mut is_xors = Vec::with_capacity(n);
+    let mut ps = Vec::with_capacity(n);
+
+    for iter in 0..n {
+        let c_enc = match mul_kind {
+            MulKind::VarQuadOrParam { param_col, op_col } => {
+                let raw = lp.param_ops[iter * lp.op_param_cols + op_col as usize];
+                if (raw & 0x80) != 0 {
+                    u32::MAX
+                } else {
+                    lp.param_ints[iter * lp.int_param_cols + param_col as usize] as u32
+                }
+            }
+            MulKind::ParamOnly { param_col } => {
+                lp.param_ints[iter * lp.int_param_cols + param_col as usize] as u32
+            }
+            MulKind::SquareOnly => u32::MAX,
+        };
+        let k = k_src.get(lp, iter) as u32;
+        let is_xor = outer_op.xor_mask(lp, iter) != 0;
+        let p_eff = match *outer {
+            OuterReduction::ConstBarrett { p, .. } => p,
+            OuterReduction::VarBarrett { p_col, op_col, .. } => {
+                let raw_m = lp.param_ints[iter * lp.int_param_cols + p_col as usize];
+                let is_and = op_col.is_some_and(|oc| {
+                    VarBinOpKind::from_u8(
+                        lp.param_ops[iter * lp.op_param_cols + oc as usize] & 0x7F,
+                    ) == VarBinOpKind::BitAnd
+                });
+                if is_and {
+                    (raw_m as u32).wrapping_add(1)
+                } else {
+                    raw_m as u32
+                }
+            }
+            OuterReduction::VarAndOnly { mask_col, .. } => {
+                (lp.param_ints[iter * lp.int_param_cols + mask_col as usize] as u32).wrapping_add(1)
+            }
+        };
+        if p_eff < 2 {
+            return None;
+        }
+        c_encs.push(c_enc);
+        ks.push(k);
+        is_xors.push(is_xor);
+        ps.push(p_eff);
+    }
+
+    const MIN_HOMOG_SEG: usize = 64;
+    let mut segments: Vec<QuadMixSegment> = Vec::new();
+    let mut var_buf: Vec<QuadMixVarRound> = Vec::new();
+    let mut i = 0usize;
+
+    while i < n {
+        let p0 = ps[i];
+        let mut j = i + 1;
+        while j < n && ps[j] == p0 {
+            j += 1;
+        }
+        let run_len = j - i;
+        if run_len >= MIN_HOMOG_SEG || (i == 0 && j == n) {
+            if !var_buf.is_empty() {
+                segments.push(QuadMixSegment::VarBarrettAddXor {
+                    rounds: std::mem::take(&mut var_buf),
+                });
+            }
+            let any_xor = is_xors[i..j].iter().any(|&x| x);
+            let mut rounds = Vec::with_capacity(run_len);
+            for t in i..j {
+                let k_enc = ks[t] | if is_xors[t] { 0x8000_0000 } else { 0 };
+                rounds.push([c_encs[t], k_enc]);
+            }
+            if p0.is_power_of_two() {
+                let mask = p0 - 1;
+                if any_xor {
+                    segments.push(QuadMixSegment::Pow2MaskAddXor { mask, rounds });
+                } else {
+                    segments.push(QuadMixSegment::Pow2MaskAddOnly { mask, rounds });
+                }
+            } else {
+                let (p_eff, magic, shift) = unified_barrett_u32(p0)?;
+                if any_xor {
+                    segments.push(QuadMixSegment::ConstModAddXor {
+                        p: p_eff,
+                        magic,
+                        shift,
+                        rounds,
+                    });
+                } else {
+                    segments.push(QuadMixSegment::ConstModAddOnly {
+                        p: p_eff,
+                        magic,
+                        shift,
+                        rounds,
+                    });
+                }
+            }
+        } else {
+            for t in i..j {
+                let (p_eff, magic, shift) = unified_barrett_u32(ps[t])?;
+                let k_enc = ks[t] | if is_xors[t] { 0x8000_0000 } else { 0 };
+                var_buf.push(QuadMixVarRound {
+                    c_enc: c_encs[t],
+                    k_enc,
+                    p: p_eff,
+                    magic,
+                    shift,
+                });
+            }
+        }
+        i = j;
+    }
+    if !var_buf.is_empty() {
+        segments.push(QuadMixSegment::VarBarrettAddXor { rounds: var_buf });
+    }
+
+    Some(FastIntPlan::Feistel2SegmentedQuadMix { a_slot, segments })
+}
+
+#[inline(never)]
+fn exec_quad_mix_const_mod_add_n<const N: usize>(
+    a: &mut [u32; N],
+    b: &mut [u32; N],
+    p: u32,
+    magic: u32,
+    shift: u32,
+    rounds: &[[u32; 2]],
+) {
+    let mut chunks = rounds.chunks_exact(2);
+    for pair in &mut chunks {
+        let [c0, k0] = pair[0];
+        let [c1, k1] = pair[1];
+        let qm0 = ((c0 as i32) >> 31) as u32;
+        let cv0 = c0 & !qm0;
+        let qm1 = ((c1 as i32) >> 31) as u32;
+        let cv1 = c1 & !qm1;
+        for l in 0..N {
+            let rhs0 = (b[l] & qm0) | cv0;
+            let s0 = b[l].wrapping_mul(rhs0).wrapping_add(k0).wrapping_add(a[l]);
+            let a_new = barrett_rem_u32_fast(s0, p, magic, shift);
+            let rhs1 = (a_new & qm1) | cv1;
+            let s1 = a_new.wrapping_mul(rhs1).wrapping_add(k1).wrapping_add(b[l]);
+            b[l] = barrett_rem_u32_fast(s1, p, magic, shift);
+            a[l] = a_new;
+        }
+    }
+    if let Some(&[c, k]) = chunks.remainder().first() {
+        let qm = ((c as i32) >> 31) as u32;
+        let cv = c & !qm;
+        for l in 0..N {
+            let rhs = (b[l] & qm) | cv;
+            let s = b[l].wrapping_mul(rhs).wrapping_add(k).wrapping_add(a[l]);
+            let next = barrett_rem_u32_fast(s, p, magic, shift);
+            a[l] = b[l];
+            b[l] = next;
+        }
+    }
+}
+
+#[inline(never)]
+fn exec_quad_mix_pow2_add_n<const N: usize>(
+    a: &mut [u32; N],
+    b: &mut [u32; N],
+    mask: u32,
+    rounds: &[[u32; 2]],
+) {
+    let mut chunks = rounds.chunks_exact(2);
+    for pair in &mut chunks {
+        let [c0, k0] = pair[0];
+        let [c1, k1] = pair[1];
+        let qm0 = ((c0 as i32) >> 31) as u32;
+        let cv0 = c0 & !qm0;
+        let qm1 = ((c1 as i32) >> 31) as u32;
+        let cv1 = c1 & !qm1;
+        for l in 0..N {
+            let rhs0 = (b[l] & qm0) | cv0;
+            let a_new = b[l].wrapping_mul(rhs0).wrapping_add(k0).wrapping_add(a[l]) & mask;
+            let rhs1 = (a_new & qm1) | cv1;
+            b[l] = a_new.wrapping_mul(rhs1).wrapping_add(k1).wrapping_add(b[l]) & mask;
+            a[l] = a_new;
+        }
+    }
+    if let Some(&[c, k]) = chunks.remainder().first() {
+        let qm = ((c as i32) >> 31) as u32;
+        let cv = c & !qm;
+        for l in 0..N {
+            let rhs = (b[l] & qm) | cv;
+            let next = b[l].wrapping_mul(rhs).wrapping_add(k).wrapping_add(a[l]) & mask;
+            a[l] = b[l];
+            b[l] = next;
+        }
+    }
+}
+
+#[inline(never)]
+fn exec_quad_mix_pow2_add_xor_n<const N: usize>(
+    a: &mut [u32; N],
+    b: &mut [u32; N],
+    mask: u32,
+    rounds: &[[u32; 2]],
+) {
+    let mut chunks = rounds.chunks_exact(2);
+    for pair in &mut chunks {
+        let [c0, ke0] = pair[0];
+        let [c1, ke1] = pair[1];
+        let qm0 = ((c0 as i32) >> 31) as u32;
+        let cv0 = c0 & !qm0;
+        let xm0 = ((ke0 as i32) >> 31) as u32;
+        let nxm0 = !xm0;
+        let k0 = ke0 & 0x7FFF_FFFF;
+
+        let qm1 = ((c1 as i32) >> 31) as u32;
+        let cv1 = c1 & !qm1;
+        let xm1 = ((ke1 as i32) >> 31) as u32;
+        let nxm1 = !xm1;
+        let k1 = ke1 & 0x7FFF_FFFF;
+
+        for l in 0..N {
+            let rhs0 = (b[l] & qm0) | cv0;
+            let t0 = b[l].wrapping_mul(rhs0).wrapping_add(k0);
+            let add0 = t0.wrapping_add(a[l]);
+            let xor0 = t0 ^ a[l];
+            let a_new = ((add0 & nxm0) | (xor0 & xm0)) & mask;
+
+            let rhs1 = (a_new & qm1) | cv1;
+            let t1 = a_new.wrapping_mul(rhs1).wrapping_add(k1);
+            let add1 = t1.wrapping_add(b[l]);
+            let xor1 = t1 ^ b[l];
+            b[l] = ((add1 & nxm1) | (xor1 & xm1)) & mask;
+            a[l] = a_new;
+        }
+    }
+    if let Some(&[c, ke]) = chunks.remainder().first() {
+        let qm = ((c as i32) >> 31) as u32;
+        let cv = c & !qm;
+        let xm = ((ke as i32) >> 31) as u32;
+        let nxm = !xm;
+        let k = ke & 0x7FFF_FFFF;
+        for l in 0..N {
+            let rhs = (b[l] & qm) | cv;
+            let t = b[l].wrapping_mul(rhs).wrapping_add(k);
+            let next = ((t.wrapping_add(a[l]) & nxm) | ((t ^ a[l]) & xm)) & mask;
+            a[l] = b[l];
+            b[l] = next;
+        }
+    }
+}
+
+#[inline(never)]
+fn exec_quad_mix_const_mod_add_xor_n<const N: usize>(
+    a: &mut [u32; N],
+    b: &mut [u32; N],
+    p: u32,
+    magic: u32,
+    shift: u32,
+    rounds: &[[u32; 2]],
+) {
+    let mut chunks = rounds.chunks_exact(2);
+    for pair in &mut chunks {
+        let [c0, ke0] = pair[0];
+        let [c1, ke1] = pair[1];
+        let qm0 = ((c0 as i32) >> 31) as u32;
+        let cv0 = c0 & !qm0;
+        let xm0 = ((ke0 as i32) >> 31) as u32;
+        let nxm0 = !xm0;
+        let k0 = ke0 & 0x7FFF_FFFF;
+
+        let qm1 = ((c1 as i32) >> 31) as u32;
+        let cv1 = c1 & !qm1;
+        let xm1 = ((ke1 as i32) >> 31) as u32;
+        let nxm1 = !xm1;
+        let k1 = ke1 & 0x7FFF_FFFF;
+
+        for l in 0..N {
+            let rhs0 = (b[l] & qm0) | cv0;
+            let t0 = b[l].wrapping_mul(rhs0).wrapping_add(k0);
+            let s0 = (t0.wrapping_add(a[l]) & nxm0) | ((t0 ^ a[l]) & xm0);
+            let a_new = barrett_rem_u32_fast(s0, p, magic, shift);
+
+            let rhs1 = (a_new & qm1) | cv1;
+            let t1 = a_new.wrapping_mul(rhs1).wrapping_add(k1);
+            let s1 = (t1.wrapping_add(b[l]) & nxm1) | ((t1 ^ b[l]) & xm1);
+            b[l] = barrett_rem_u32_fast(s1, p, magic, shift);
+            a[l] = a_new;
+        }
+    }
+    if let Some(&[c, ke]) = chunks.remainder().first() {
+        let qm = ((c as i32) >> 31) as u32;
+        let cv = c & !qm;
+        let xm = ((ke as i32) >> 31) as u32;
+        let nxm = !xm;
+        let k = ke & 0x7FFF_FFFF;
+        for l in 0..N {
+            let rhs = (b[l] & qm) | cv;
+            let t = b[l].wrapping_mul(rhs).wrapping_add(k);
+            let s = (t.wrapping_add(a[l]) & nxm) | ((t ^ a[l]) & xm);
+            let next = barrett_rem_u32_fast(s, p, magic, shift);
+            a[l] = b[l];
+            b[l] = next;
+        }
+    }
+}
+
+#[inline(never)]
+fn exec_quad_mix_var_barrett_n<const N: usize>(
+    a: &mut [u32; N],
+    b: &mut [u32; N],
+    rounds: &[QuadMixVarRound],
+) {
+    let mut chunks = rounds.chunks_exact(2);
+    for pair in &mut chunks {
+        let r0 = pair[0];
+        let r1 = pair[1];
+        let qm0 = ((r0.c_enc as i32) >> 31) as u32;
+        let cv0 = r0.c_enc & !qm0;
+        let xm0 = ((r0.k_enc as i32) >> 31) as u32;
+        let nxm0 = !xm0;
+        let k0 = r0.k_enc & 0x7FFF_FFFF;
+
+        let qm1 = ((r1.c_enc as i32) >> 31) as u32;
+        let cv1 = r1.c_enc & !qm1;
+        let xm1 = ((r1.k_enc as i32) >> 31) as u32;
+        let nxm1 = !xm1;
+        let k1 = r1.k_enc & 0x7FFF_FFFF;
+
+        for l in 0..N {
+            let rhs0 = (b[l] & qm0) | cv0;
+            let t0 = b[l].wrapping_mul(rhs0).wrapping_add(k0);
+            let s0 = (t0.wrapping_add(a[l]) & nxm0) | ((t0 ^ a[l]) & xm0);
+            let a_new = barrett_rem_u32_fast(s0, r0.p, r0.magic, r0.shift);
+
+            let rhs1 = (a_new & qm1) | cv1;
+            let t1 = a_new.wrapping_mul(rhs1).wrapping_add(k1);
+            let s1 = (t1.wrapping_add(b[l]) & nxm1) | ((t1 ^ b[l]) & xm1);
+            b[l] = barrett_rem_u32_fast(s1, r1.p, r1.magic, r1.shift);
+            a[l] = a_new;
+        }
+    }
+    if let Some(r) = chunks.remainder().first() {
+        let qm = ((r.c_enc as i32) >> 31) as u32;
+        let cv = r.c_enc & !qm;
+        let xm = ((r.k_enc as i32) >> 31) as u32;
+        let nxm = !xm;
+        let k = r.k_enc & 0x7FFF_FFFF;
+        for l in 0..N {
+            let rhs = (b[l] & qm) | cv;
+            let t = b[l].wrapping_mul(rhs).wrapping_add(k);
+            let s = (t.wrapping_add(a[l]) & nxm) | ((t ^ a[l]) & xm);
+            let next = barrett_rem_u32_fast(s, r.p, r.magic, r.shift);
+            a[l] = b[l];
+            b[l] = next;
         }
     }
 }
@@ -2853,6 +3579,34 @@ pub(crate) fn exec_fast_int_plan_scalar(
                 *s0 = prev_y;
             }
         }
+        FastIntPlan::Feistel2Rot2SqPostKModConst {
+            raw_slot,
+            p,
+            magic,
+            shift,
+            pairs,
+        } => {
+            let (mut raw, mut prev_y) = if *raw_slot == 0 {
+                (*s0, *s1)
+            } else {
+                (*s1, *s0)
+            };
+            let (p, magic, shift) = (*p, *magic, *shift);
+            for &[k0, k1] in &pairs[..rounds_to_run] {
+                let y0 = barrett_rem_u32_fast(raw, p, magic, shift);
+                let raw1 = y0.wrapping_mul(y0).wrapping_add(prev_y).wrapping_add(k0);
+                let y1 = barrett_rem_u32_fast(raw1, p, magic, shift);
+                raw = y1.wrapping_mul(y1).wrapping_add(y0).wrapping_add(k1);
+                prev_y = y1;
+            }
+            if *raw_slot == 0 {
+                *s0 = raw;
+                *s1 = prev_y;
+            } else {
+                *s1 = raw;
+                *s0 = prev_y;
+            }
+        }
         FastIntPlan::Feistel2Rot1SqModConst {
             raw_slot,
             p,
@@ -2961,6 +3715,123 @@ pub(crate) fn exec_fast_int_plan_scalar(
             } else {
                 *s1 = raw;
                 *s0 = prev_y;
+            }
+        }
+        FastIntPlan::Feistel2RotPreKMixBarrett {
+            raw_slot,
+            unary,
+            rounds,
+        } => {
+            let (mut raw, mut prev_y) = if *raw_slot == 0 {
+                (*s0, *s1)
+            } else {
+                (*s1, *s0)
+            };
+            for r in &rounds[..rounds_to_run] {
+                let t0 = apply_op_u32::<2>(raw, r.k, r.op2_xor_mask);
+                let y = barrett_rem_u32_fast(t0, r.p, r.magic, r.shift);
+                let fb = eval_unary_u32(*unary, y);
+                raw = apply_op_u32::<2>(fb, prev_y, r.op1_xor_mask);
+                prev_y = y;
+            }
+            if *raw_slot == 0 {
+                *s0 = raw;
+                *s1 = prev_y;
+            } else {
+                *s1 = raw;
+                *s0 = prev_y;
+            }
+        }
+        FastIntPlan::Feistel2SegmentedQuadMix { a_slot, segments } => {
+            let (mut a, mut b) = if *a_slot == 0 { (*s0, *s1) } else { (*s1, *s0) };
+            let mut rem = rounds_to_run;
+            for seg in segments {
+                if rem == 0 {
+                    break;
+                }
+                let take = seg.len().min(rem);
+                match seg {
+                    QuadMixSegment::ConstModAddOnly {
+                        p,
+                        magic,
+                        shift,
+                        rounds,
+                    } => {
+                        for &[c_enc, k] in &rounds[..take] {
+                            let rhs = if (c_enc as i32) < 0 { b } else { c_enc };
+                            let s = b.wrapping_mul(rhs).wrapping_add(k).wrapping_add(a);
+                            let next = barrett_rem_u32_fast(s, *p, *magic, *shift);
+                            a = b;
+                            b = next;
+                        }
+                    }
+                    QuadMixSegment::Pow2MaskAddOnly { mask, rounds } => {
+                        for &[c_enc, k] in &rounds[..take] {
+                            let rhs = if (c_enc as i32) < 0 { b } else { c_enc };
+                            let next = b.wrapping_mul(rhs).wrapping_add(k).wrapping_add(a) & *mask;
+                            a = b;
+                            b = next;
+                        }
+                    }
+                    QuadMixSegment::Pow2MaskAddXor { mask, rounds } => {
+                        for &[c_enc, k_enc] in &rounds[..take] {
+                            let rhs = if (c_enc as i32) < 0 { b } else { c_enc };
+                            let k = k_enc & 0x7FFF_FFFF;
+                            let t = b.wrapping_mul(rhs).wrapping_add(k);
+                            let s = if (k_enc as i32) < 0 {
+                                t ^ a
+                            } else {
+                                t.wrapping_add(a)
+                            };
+                            let next = s & *mask;
+                            a = b;
+                            b = next;
+                        }
+                    }
+                    QuadMixSegment::ConstModAddXor {
+                        p,
+                        magic,
+                        shift,
+                        rounds,
+                    } => {
+                        for &[c_enc, k_enc] in &rounds[..take] {
+                            let rhs = if (c_enc as i32) < 0 { b } else { c_enc };
+                            let k = k_enc & 0x7FFF_FFFF;
+                            let t = b.wrapping_mul(rhs).wrapping_add(k);
+                            let s = if (k_enc as i32) < 0 {
+                                t ^ a
+                            } else {
+                                t.wrapping_add(a)
+                            };
+                            let next = barrett_rem_u32_fast(s, *p, *magic, *shift);
+                            a = b;
+                            b = next;
+                        }
+                    }
+                    QuadMixSegment::VarBarrettAddXor { rounds } => {
+                        for r in &rounds[..take] {
+                            let rhs = if (r.c_enc as i32) < 0 { b } else { r.c_enc };
+                            let k = r.k_enc & 0x7FFF_FFFF;
+                            let t = b.wrapping_mul(rhs).wrapping_add(k);
+                            let s = if (r.k_enc as i32) < 0 {
+                                t ^ a
+                            } else {
+                                t.wrapping_add(a)
+                            };
+                            let next = barrett_rem_u32_fast(s, r.p, r.magic, r.shift);
+                            a = b;
+                            b = next;
+                        }
+                    }
+                }
+                rem -= take;
+            }
+            if *a_slot == 0 {
+                *s0 = a;
+                *s1 = b;
+            } else {
+                *s1 = a;
+                *s0 = b;
             }
         }
     }

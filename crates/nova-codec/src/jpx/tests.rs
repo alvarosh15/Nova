@@ -648,3 +648,23 @@ fn valid_psot_zero_and_tile_header_precedence() {
     s.extend([255, 217]);
     assert_eq!(decode_jpx(&s, 1).unwrap(), [146]);
 }
+
+#[test]
+fn pdf_indexed_retains_four_bit_indices_with_or_without_jp2_palette() {
+    let mut extra = jpbox(b"colr", &[1, 0, 0, 0, 0, 0, 16]);
+    let mut palette = vec![0, 16, 3, 7, 7, 7];
+    palette.extend([147, 147, 148].repeat(16));
+    extra.extend(jpbox(b"pclr", &palette));
+    extra.extend(jpbox(b"cmap", &[0, 0, 1, 0, 0, 0, 1, 1, 0, 0, 1, 2]));
+    let grid = size([1, 1, 0, 0, 1, 1, 0, 0], &[[3, 1, 1]]);
+    let raw = complete(grid, LOSSLESS, &[32, 32], &[0]);
+    let jp2 = wrap(1, 3, &extra, &raw);
+    assert_eq!(decode_jpx(&jp2, 3).unwrap(), [147, 147, 148]);
+    assert_eq!(decode_jpx(&raw, 1).unwrap(), [136]);
+    for input in [raw, jp2] {
+        let image = decode_jpx_indexed(&input, 1).unwrap();
+        assert_eq!(image.components, 1);
+        assert_eq!(image.data, [8]);
+        assert!(decode_jpx_indexed(&input, 0).is_err());
+    }
+}

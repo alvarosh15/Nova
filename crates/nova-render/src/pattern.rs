@@ -26,6 +26,8 @@ use std::rc::Rc;
 const MAX_EXACT_TILES: f64 = 20_000.0;
 /// So are smaller cells than this, in pixels, when there are other patterns inside.
 const SMALL_CELL: f64 = 32.0;
+/// Above this number of passes, tiles that overlap are cut in pieces to need fewer.
+const MAX_WHOLE_PASSES: usize = 256;
 
 fn bad(message: &str) -> NovaError {
     NovaError::Render(format!("pattern: {message}"))
@@ -280,10 +282,18 @@ struct Tiling<'a> {
 /// How to paint an area with a tiling pattern.
 enum Tiled {
     Nothing,
-    /// Displacements of the tiles that may be seen. The ones that overlap are in separate passes.
-    Exact(Vec<Vec<Point>>),
+    /// The tiles that may be seen, from first to last. The ones that overlap are in separate passes.
+    Exact(Vec<Pass>),
     /// With copies of a texture.
     Copied(Copies),
+}
+
+/// Tiles painted at once, which do not overlap.
+struct Pass {
+    /// Displacements of the tiles in device space.
+    offsets: Vec<Point>,
+    /// Part of the cell that is painted, in pattern space.
+    cell: Rect,
 }
 
 /// Copies of a cell that has been drawn apart.
@@ -329,11 +339,6 @@ impl Tiling<'_> {
         let ((dx, dy), bbox) = (self.pattern.step, self.pattern.bbox);
         let period = Rect::new(bbox.x0, bbox.y0, bbox.x0 + dx, bbox.y0 + dy);
         to_unit(self.matrix, period).filter(|_| bbox.width() > 0.0 && bbox.height() > 0.0)
-    }
-
-    /// Corners of the cell at the origin, in device space.
-    fn cell(&self) -> [Point; 4] {
-        corners(self.pattern.bbox).map(|p| self.matrix.transform_point(p))
     }
 }
 
@@ -458,35 +463,71 @@ impl Renderer<'_> {
             ));
         }
 
-        // Tiles that overlap are painted in separate passes.
-        let passes = |size: f64, step: f64| (size / step - 1e-9).ceil().max(1.0) as i64;
-        let (px, py) = (passes(bbox.width(), dx), passes(bbox.height(), dy));
-        let around = extent(&t.cell());
-        let mut groups: Vec<((i64, i64), Vec<Point>)> = Vec::new();
-        for j in 0..(j1 - j0 + 1.0).max(0.0) as i64 {
-            for i in 0..(i1 - i0 + 1.0).max(0.0) as i64 {
-                let (x, y) = ((i0 + i as f64) * dx, (j0 + j as f64) * dy);
-                let offset = Point::new(
-                    x * t.matrix.a + y * t.matrix.c,
-                    x * t.matrix.b + y * t.matrix.d,
-                );
+        let (ni, nj) = ((i1 - i0 + 1.0) as usize, (j1 - j0 + 1.0) as usize);
+        let offset = |i: usize, j: usize| {
+            let (x, y) = ((i0 + i as f64) * dx, (j0 + j as f64) * dy);
+            Point::new(
+                x * t.matrix.a + y * t.matrix.c,
+                x * t.matrix.b + y * t.matrix.d,
+            )
+        };
+        let mut passes = Vec::new();
+        let mut add = |cell: Rect, tiles: &mut dyn Iterator<Item = (usize, usize)>| {
+            let around = extent(&corners(cell).map(|p| t.matrix.transform_point(p)));
+            let mut offsets: Vec<Point> = tiles.map(|(i, j)| offset(i, j)).collect();
+            offsets.retain(|offset| {
                 let tile = Rect {
                     x0: around.x0 + offset.x,
                     y0: around.y0 + offset.y,
                     x1: around.x1 + offset.x,
                     y1: around.y1 + offset.y,
                 };
-                if IRect::covering(tile).intersect(area).is_empty() {
-                    continue;
-                }
-                let pass = (j % py, i % px);
-                match groups.binary_search_by(|(p, _)| p.cmp(&pass)) {
-                    Ok(at) => groups[at].1.push(offset),
-                    Err(at) => groups.insert(at, (pass, vec![offset])),
+                !IRect::covering(tile).intersect(area).is_empty()
+            });
+            if !offsets.is_empty() {
+                passes.push(Pass { offsets, cell });
+            }
+        };
+        // How many tiles overlap along each axis.
+        let overlap = |size: f64, step: f64| (size / step - 1e-9).ceil().max(1.0);
+        let (most_x, most_y) = (overlap(bbox.width(), dx), overlap(bbox.height(), dy));
+        let (px, py) = (
+            most_x.min(ni as f64) as usize,
+            most_y.min(nj as f64) as usize,
+        );
+        // The order of the tiles is up to each viewer (§8.7.3.1). The usual one is by rows, from
+        // the first tile to the last, so the last ones are on top. The tiles of a pass do not
+        // overlap, and all those before them that they overlap are in earlier passes.
+        let (along, across) = (usize::from(px > 1), if py > 1 { px } else { 0 });
+        let whole = (ni - 1) * along + (nj - 1) * across + 1;
+        if whole <= MAX_WHOLE_PASSES || most_x * most_y > 4.0 {
+            let mut order: Vec<Vec<(usize, usize)>> = vec![Vec::new(); whole];
+            for j in 0..nj {
+                for i in 0..ni {
+                    order[i * along + j * across].push((i, j));
                 }
             }
+            for tiles in order {
+                add(bbox, &mut tiles.into_iter());
+            }
+        } else {
+            // The same order at each point, with one pass for each tile that covers it. Shapes that
+            // go from one piece to another are divided, so this may leave faint seams.
+            let (px, py) = (most_x as usize, most_y as usize);
+            for (a, b) in (0..py)
+                .rev()
+                .flat_map(|b| (0..px).rev().map(move |a| (a, b)))
+            {
+                let piece = |start: f64, end: f64, step: f64, i: usize| {
+                    let from = start + step * i as f64;
+                    (from.min(end), (from + step).min(end))
+                };
+                let (x0, x1) = piece(bbox.x0, bbox.x1, dx, a);
+                let (y0, y1) = piece(bbox.y0, bbox.y1, dy, b);
+                let mut tiles = (0..nj).flat_map(|j| (0..ni).map(move |i| (i, j)));
+                add(Rect { x0, y0, x1, y1 }, &mut tiles);
+            }
         }
-        let passes: Vec<Vec<Point>> = groups.into_iter().map(|(_, offsets)| offsets).collect();
         Ok(match passes.is_empty() {
             true => Tiled::Nothing,
             false => Tiled::Exact(passes),
@@ -506,12 +547,7 @@ impl Renderer<'_> {
     }
 
     /// Runs the cell once for each pass, on the current layer.
-    fn run_cells(
-        &mut self,
-        t: &Tiling<'_>,
-        area: IRect,
-        passes: Vec<Vec<Point>>,
-    ) -> NovaResult<()> {
+    fn run_cells(&mut self, t: &Tiling<'_>, area: IRect, passes: Vec<Pass>) -> NovaResult<()> {
         let pattern = t.pattern;
         let content = match pattern.content.get() {
             Some(content) => content,
@@ -520,10 +556,10 @@ impl Renderer<'_> {
                 pattern.content.get_or_init(|| decoded)
             }
         };
-        for offsets in passes {
+        for Pass { offsets, cell } in passes {
             let tiles = Tiles {
                 offsets: offsets.into(),
-                cell: Some(t.cell()),
+                cell: Some(corners(cell).map(|p| t.matrix.transform_point(p))),
             };
             let mut gs = GraphicsState::new(t.matrix, Clip::rect(area));
             if pattern.uncoloured {

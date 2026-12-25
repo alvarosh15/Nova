@@ -39,6 +39,14 @@ pub fn decode_jpx_image(input: &[u8], max_output: usize) -> NovaResult<DecodedJp
     decode(input, max_output, u64::MAX, usize::MAX)
 }
 
+/// Decode a JPX image for a PDF /Indexed colour space (ISO 32000-1 §7.4.9).
+/// Return one byte per index, without scaling sub-byte samples or applying
+/// the JP2 palette. The PDF lookup table supplies the actual colours.
+/// Use [`decode_jpx_image`] when the PDF does not specify /Indexed.
+pub fn decode_jpx_indexed(input: &[u8], max_output: usize) -> NovaResult<DecodedJpx> {
+    decode_with_mapping(input, max_output, u64::MAX, usize::MAX, true)
+}
+
 /// Return the interleaved samples from [`decode_jpx_image`].
 pub fn decode_jpx(input: &[u8], max_output: usize) -> NovaResult<Vec<u8>> {
     Ok(decode_jpx_image(input, max_output)?.data)
@@ -113,6 +121,16 @@ pub(crate) fn decode(
     pixels: u64,
     memory: usize,
 ) -> NovaResult<DecodedJpx> {
+    decode_with_mapping(input, max, pixels, memory, false)
+}
+
+fn decode_with_mapping(
+    input: &[u8],
+    max: usize,
+    pixels: u64,
+    memory: usize,
+    indexed: bool,
+) -> NovaResult<DecodedJpx> {
     let mut limits = Limits {
         memory: memory.min(MAX_MEMORY),
         blocks: MAX_BLOCKS,
@@ -123,7 +141,11 @@ pub(crate) fn decode(
     let (stream, mut mapping) = boxes::parse(input, &mut limits)?;
     let mut stream = Reader(stream);
     let grid = markers::size(&mut stream)?;
-    mapping.validate(&grid)?;
+    if indexed {
+        mapping.use_pdf_palette(&grid)?;
+    } else {
+        mapping.validate(&grid)?;
+    }
     let area = grid.image.area();
     let channels = mapping.channels.len();
     let size = area.checked_mul(channels as u64).ok_or_else(limit)?;

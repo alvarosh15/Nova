@@ -813,7 +813,7 @@ fn rasterize_gouraud_tri(
     let direct_rgb = if !has_fn
         && matches!(
             shading.color_space,
-            ColorSpace::DeviceGray | ColorSpace::DeviceRGB | ColorSpace::DeviceCMYK
+            ColorSpace::DeviceGray | ColorSpace::DeviceRGB
         ) {
         Some([
             shading.color_space.to_rgb(&v0.comps, budget)?,

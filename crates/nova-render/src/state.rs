@@ -424,7 +424,12 @@ mod tests {
         let initial = |space| Color::initial(Arc::new(space), &budget).unwrap();
         let cmyk = initial(ColorSpace::DeviceCMYK);
         assert_eq!(cmyk.components, [0.0, 0.0, 0.0, 1.0]);
-        assert_eq!(cmyk.rgb, [0.0; 3]);
+        // Black ink, which is not the black of the screen.
+        assert!(
+            cmyk.rgb.iter().all(|v| *v > 0.1 && *v < 0.15),
+            "{:?}",
+            cmyk.rgb
+        );
         assert_eq!(initial(ColorSpace::DeviceRGB).components, [0.0; 3]);
         assert!(!initial(ColorSpace::Pattern { underlying: None }).marks);
     }

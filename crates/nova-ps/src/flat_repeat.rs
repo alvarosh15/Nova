@@ -8,10 +8,11 @@
 
 use std::collections::HashMap;
 
-use crate::compiler::{LinearCounter, RegId, RegOp, RegType, RepeatLoop, Stmt};
+use crate::compiler::{LinearCounter, RegId, RegOp, RegType, RepeatLoop, Stmt, VarBinOpKind};
 use crate::ps::{ps_atan, ps_cos, ps_cos_x8, ps_round, ps_sin, ps_sin_x8, safe_pow};
 
 const MAX_FLAT_REAL_REGS: usize = 64;
+const MAX_FLAT_INT_REGS: usize = 32;
 const MAX_FLAT_BOOL_REGS: usize = 16;
 const MAX_STATE_SLOTS: usize = 16;
 const MAX_EXACT_F64_INT: f64 = 4_503_599_627_370_496.0;
@@ -154,7 +155,7 @@ pub(crate) struct FlatMerge {
     pub(crate) then_src: u16,
     pub(crate) else_src: u16,
     pub(crate) dst: u16,
-    pub(crate) is_bool: bool,
+    pub(crate) ty: RegType,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -163,9 +164,114 @@ pub(crate) enum FlatOp {
         dst: u16,
         val: f64,
     },
+    ConstI {
+        dst: u16,
+        val: i32,
+    },
     ConstB {
         dst: u16,
         val: bool,
+    },
+    IntToReal {
+        dst: u16,
+        a: u16,
+    },
+
+    // Core integer arithmetic (Guard returns Err(()) on overflow to bail out to reference VM)
+    AddIGuard {
+        dst: u16,
+        a: u16,
+        b: u16,
+    },
+    AddIExact {
+        dst: u16,
+        a: u16,
+        b: u16,
+    },
+    AddConstIGuard {
+        dst: u16,
+        a: u16,
+        c: i32,
+    },
+    AddConstIExact {
+        dst: u16,
+        a: u16,
+        c: i32,
+    },
+    SubIGuard {
+        dst: u16,
+        a: u16,
+        b: u16,
+    },
+    SubIExact {
+        dst: u16,
+        a: u16,
+        b: u16,
+    },
+    SubConstIGuard {
+        dst: u16,
+        a: u16,
+        c: i32,
+    },
+    SubConstIExact {
+        dst: u16,
+        a: u16,
+        c: i32,
+    },
+    MulIGuard {
+        dst: u16,
+        a: u16,
+        b: u16,
+    },
+    MulIExact {
+        dst: u16,
+        a: u16,
+        b: u16,
+    },
+    BitAndI {
+        dst: u16,
+        a: u16,
+        b: u16,
+    },
+    BitOrI {
+        dst: u16,
+        a: u16,
+        b: u16,
+    },
+    BitXorI {
+        dst: u16,
+        a: u16,
+        b: u16,
+    },
+    EqI {
+        dst: u16,
+        a: u16,
+        b: u16,
+    },
+    NeI {
+        dst: u16,
+        a: u16,
+        b: u16,
+    },
+    LtI {
+        dst: u16,
+        a: u16,
+        b: u16,
+    },
+    LeI {
+        dst: u16,
+        a: u16,
+        b: u16,
+    },
+    GtI {
+        dst: u16,
+        a: u16,
+        b: u16,
+    },
+    GeI {
+        dst: u16,
+        a: u16,
+        b: u16,
     },
 
     // Core IEEE-754 real arithmetic
@@ -414,19 +520,45 @@ pub(crate) enum FlatOp {
     },
 }
 
+/// Zero-dispatch specialized kernel for guarded 2D quadratic escape-time recurrences:
+///   while (zr*zr + zi*zi < limit) [or <=]:
+///       zi' = [abs_out]([abs_zr](zr) * [abs_zi](zi) * k) + cy
+///       zr' = (zr*zr - zi*zi) + cx   [or -(zi*zi - zr*zr) + cx]
+///       iter' = iter + step
+#[derive(Debug, Clone)]
+pub(crate) struct Escape2DPlan {
+    pub(crate) zr_slot: u8,
+    pub(crate) zi_slot: u8,
+    pub(crate) iter_slot: Option<(u8, RegType)>,
+    pub(crate) cx_local: u16,
+    pub(crate) cy_local: u16,
+    pub(crate) limit: f64,
+    pub(crate) inclusive: bool,
+    pub(crate) k: f64,
+    pub(crate) abs_zr: bool,
+    pub(crate) abs_zi: bool,
+    pub(crate) abs_out: bool,
+    pub(crate) use_neg_sub: bool,
+    pub(crate) step_i: i32,
+    pub(crate) step_r: f64,
+}
+
 #[derive(Debug, Clone)]
 pub(crate) struct FlatRepeatKernel {
-    pub(crate) invariant_loads: Vec<(RegId, u16, bool)>,
-    pub(crate) state_in_locals: Vec<(u16, bool)>,
-    pub(crate) state_out_locals: Vec<(u16, bool)>,
-    pub(crate) final_extra_locals: Vec<(u16, bool, RegId)>,
+    pub(crate) invariant_loads: Vec<(RegId, u16, RegType)>,
+    pub(crate) state_in_locals: Vec<(u16, RegType)>,
+    pub(crate) state_out_locals: Vec<(u16, RegType)>,
+    pub(crate) final_extra_locals: Vec<(u16, RegType, RegId)>,
     pub(crate) ops: Vec<FlatOp>,
     pub(crate) merges: Vec<FlatMerge>,
     pub(crate) guard_exit: Option<GuardExit>,
     pub(crate) brent_real_locals: Vec<u16>,
+    pub(crate) brent_int_locals: Vec<u16>,
     pub(crate) brent_bool_locals: Vec<u16>,
-    /// Parallel to `lp.linear_counters`: local rreg index of each linear counter.
-    pub(crate) linear_counter_rregs: Vec<u16>,
+    /// Parallel to `lp.linear_counters`: local `(reg_idx, ty)` of each linear counter.
+    pub(crate) linear_counter_locals: Vec<(u16, RegType)>,
+    /// Optional zero-dispatch 2D quadratic escape-time fast plan.
+    pub(crate) escape2d_plan: Option<Escape2DPlan>,
 }
 
 // ============================================================================
@@ -436,6 +568,7 @@ pub(crate) struct FlatRepeatKernel {
 #[derive(Hash, PartialEq, Eq, Clone, Copy)]
 enum CseKey {
     ConstR(u64),
+    ConstI(i32),
     ConstB(bool),
     AddR(u16, u16),
     SubR(u16, u16),
@@ -459,8 +592,9 @@ enum CseKey {
 
 struct FlatBuilder<'a> {
     reg_types: &'a [RegType],
-    reg_to_local: HashMap<RegId, (u16, bool)>,
+    reg_to_local: HashMap<RegId, (u16, RegType)>,
     num_rregs: usize,
+    num_iregs: usize,
     num_bregs: usize,
     ops: Vec<FlatOp>,
     merges: Vec<FlatMerge>,
@@ -473,7 +607,7 @@ struct FlatBuilder<'a> {
 }
 
 impl<'a> FlatBuilder<'a> {
-    fn alloc_local(&mut self, r: RegId) -> Option<(u16, bool)> {
+    fn alloc_local(&mut self, r: RegId) -> Option<(u16, RegType)> {
         if let Some(&loc) = self.reg_to_local.get(&r) {
             return Some(loc);
         }
@@ -485,8 +619,17 @@ impl<'a> FlatBuilder<'a> {
                 }
                 let id = self.num_rregs as u16;
                 self.num_rregs += 1;
-                self.reg_to_local.insert(r, (id, false));
-                Some((id, false))
+                self.reg_to_local.insert(r, (id, RegType::Real));
+                Some((id, RegType::Real))
+            }
+            RegType::Int => {
+                if self.num_iregs >= MAX_FLAT_INT_REGS {
+                    return None;
+                }
+                let id = self.num_iregs as u16;
+                self.num_iregs += 1;
+                self.reg_to_local.insert(r, (id, RegType::Int));
+                Some((id, RegType::Int))
             }
             RegType::Bool => {
                 if self.num_bregs >= MAX_FLAT_BOOL_REGS {
@@ -494,21 +637,25 @@ impl<'a> FlatBuilder<'a> {
                 }
                 let id = self.num_bregs as u16;
                 self.num_bregs += 1;
-                self.reg_to_local.insert(r, (id, true));
-                Some((id, true))
+                self.reg_to_local.insert(r, (id, RegType::Bool));
+                Some((id, RegType::Bool))
             }
-            RegType::Int => None,
         }
     }
 
     fn get_r(&self, r: RegId) -> Option<u16> {
-        let &(id, is_b) = self.reg_to_local.get(&r)?;
-        if is_b { None } else { Some(id) }
+        let &(id, ty) = self.reg_to_local.get(&r)?;
+        (ty == RegType::Real).then_some(id)
+    }
+
+    fn get_i(&self, r: RegId) -> Option<u16> {
+        let &(id, ty) = self.reg_to_local.get(&r)?;
+        (ty == RegType::Int).then_some(id)
     }
 
     fn get_b(&self, r: RegId) -> Option<u16> {
-        let &(id, is_b) = self.reg_to_local.get(&r)?;
-        if is_b { Some(id) } else { None }
+        let &(id, ty) = self.reg_to_local.get(&r)?;
+        (ty == RegType::Bool).then_some(id)
     }
 
     fn is_single_use(&self, r: RegId) -> bool {
@@ -834,20 +981,20 @@ impl<'a> FlatBuilder<'a> {
 
                     let merges_start = self.merges.len();
                     for &(t, e, d) in merges {
-                        let (tl, tb) = *self.reg_to_local.get(&t)?;
-                        let (el, eb) = *self.reg_to_local.get(&e)?;
-                        if tb != eb {
+                        let (tl, tty) = *self.reg_to_local.get(&t)?;
+                        let (el, ety) = *self.reg_to_local.get(&e)?;
+                        if tty != ety {
                             return None;
                         }
-                        let (dl, db) = self.alloc_local(d)?;
-                        if db != tb {
+                        let (dl, dty) = self.alloc_local(d)?;
+                        if dty != tty {
                             return None;
                         }
                         self.merges.push(FlatMerge {
                             then_src: tl,
                             else_src: el,
                             dst: dl,
-                            is_bool: db,
+                            ty: dty,
                         });
                     }
                     let merges_len = self.merges.len() - merges_start;
@@ -992,8 +1139,8 @@ impl<'a> FlatBuilder<'a> {
         if let Some(key) = self.make_cse_key(op)
             && let Some(&existing) = cse.get(&key)
         {
-            let is_bool = self.reg_types[dst as usize] == RegType::Bool;
-            self.reg_to_local.insert(dst, (existing, is_bool));
+            let ty = self.reg_types[dst as usize];
+            self.reg_to_local.insert(dst, (existing, ty));
             return Some(());
         }
 
@@ -1004,16 +1151,195 @@ impl<'a> FlatBuilder<'a> {
                 cse.insert(CseKey::ConstR(val.to_bits()), d);
                 FlatOp::ConstR { dst: d, val }
             }
+            RegOp::ConstInt(val) => {
+                let (d, _) = self.alloc_local(dst)?;
+                cse.insert(CseKey::ConstI(val), d);
+                FlatOp::ConstI { dst: d, val }
+            }
             RegOp::ConstBool(val) => {
                 let (d, _) = self.alloc_local(dst)?;
                 cse.insert(CseKey::ConstB(val), d);
                 FlatOp::ConstB { dst: d, val }
             }
             RegOp::Move(a) => {
-                let &(src, is_b) = self.reg_to_local.get(&a)?;
+                let &(src, ty) = self.reg_to_local.get(&a)?;
                 // Pure SSA alias — zero move instruction needed!
-                self.reg_to_local.insert(dst, (src, is_b));
+                self.reg_to_local.insert(dst, (src, ty));
                 return Some(());
+            }
+            RegOp::IntToReal(a) => {
+                let la = self.get_i(a)?;
+                let (d, _) = self.alloc_local(dst)?;
+                FlatOp::IntToReal { dst: d, a: la }
+            }
+            RegOp::AddIGuard(a, b) => {
+                let (la, lb) = (self.get_i(a)?, self.get_i(b)?);
+                let (d, _) = self.alloc_local(dst)?;
+                FlatOp::AddIGuard {
+                    dst: d,
+                    a: la,
+                    b: lb,
+                }
+            }
+            RegOp::AddIExact(a, b) => {
+                let (la, lb) = (self.get_i(a)?, self.get_i(b)?);
+                let (d, _) = self.alloc_local(dst)?;
+                FlatOp::AddIExact {
+                    dst: d,
+                    a: la,
+                    b: lb,
+                }
+            }
+            RegOp::SubIGuard(a, b) => {
+                let (la, lb) = (self.get_i(a)?, self.get_i(b)?);
+                let (d, _) = self.alloc_local(dst)?;
+                FlatOp::SubIGuard {
+                    dst: d,
+                    a: la,
+                    b: lb,
+                }
+            }
+            RegOp::SubIExact(a, b) => {
+                let (la, lb) = (self.get_i(a)?, self.get_i(b)?);
+                let (d, _) = self.alloc_local(dst)?;
+                FlatOp::SubIExact {
+                    dst: d,
+                    a: la,
+                    b: lb,
+                }
+            }
+            RegOp::MulIGuard(a, b) => {
+                let (la, lb) = (self.get_i(a)?, self.get_i(b)?);
+                let (d, _) = self.alloc_local(dst)?;
+                FlatOp::MulIGuard {
+                    dst: d,
+                    a: la,
+                    b: lb,
+                }
+            }
+            RegOp::MulIExact(a, b) => {
+                let (la, lb) = (self.get_i(a)?, self.get_i(b)?);
+                let (d, _) = self.alloc_local(dst)?;
+                FlatOp::MulIExact {
+                    dst: d,
+                    a: la,
+                    b: lb,
+                }
+            }
+            RegOp::BinConstIGuard { kind, a, imm } => {
+                let la = self.get_i(a)?;
+                let (d, _) = self.alloc_local(dst)?;
+                match kind {
+                    VarBinOpKind::AddI => FlatOp::AddConstIGuard {
+                        dst: d,
+                        a: la,
+                        c: imm,
+                    },
+                    VarBinOpKind::SubI => FlatOp::SubConstIGuard {
+                        dst: d,
+                        a: la,
+                        c: imm,
+                    },
+                    _ => return None,
+                }
+            }
+            RegOp::BinConstIExact { kind, a, imm } => {
+                let la = self.get_i(a)?;
+                let (d, _) = self.alloc_local(dst)?;
+                match kind {
+                    VarBinOpKind::AddI => FlatOp::AddConstIExact {
+                        dst: d,
+                        a: la,
+                        c: imm,
+                    },
+                    VarBinOpKind::SubI => FlatOp::SubConstIExact {
+                        dst: d,
+                        a: la,
+                        c: imm,
+                    },
+                    _ => return None,
+                }
+            }
+            RegOp::BitAnd(a, b) => {
+                let (la, lb) = (self.get_i(a)?, self.get_i(b)?);
+                let (d, _) = self.alloc_local(dst)?;
+                FlatOp::BitAndI {
+                    dst: d,
+                    a: la,
+                    b: lb,
+                }
+            }
+            RegOp::BitOr(a, b) => {
+                let (la, lb) = (self.get_i(a)?, self.get_i(b)?);
+                let (d, _) = self.alloc_local(dst)?;
+                FlatOp::BitOrI {
+                    dst: d,
+                    a: la,
+                    b: lb,
+                }
+            }
+            RegOp::BitXor(a, b) => {
+                let (la, lb) = (self.get_i(a)?, self.get_i(b)?);
+                let (d, _) = self.alloc_local(dst)?;
+                FlatOp::BitXorI {
+                    dst: d,
+                    a: la,
+                    b: lb,
+                }
+            }
+            RegOp::EqI(a, b) => {
+                let (la, lb) = (self.get_i(a)?, self.get_i(b)?);
+                let (d, _) = self.alloc_local(dst)?;
+                FlatOp::EqI {
+                    dst: d,
+                    a: la,
+                    b: lb,
+                }
+            }
+            RegOp::NeI(a, b) => {
+                let (la, lb) = (self.get_i(a)?, self.get_i(b)?);
+                let (d, _) = self.alloc_local(dst)?;
+                FlatOp::NeI {
+                    dst: d,
+                    a: la,
+                    b: lb,
+                }
+            }
+            RegOp::LtI(a, b) => {
+                let (la, lb) = (self.get_i(a)?, self.get_i(b)?);
+                let (d, _) = self.alloc_local(dst)?;
+                FlatOp::LtI {
+                    dst: d,
+                    a: la,
+                    b: lb,
+                }
+            }
+            RegOp::LeI(a, b) => {
+                let (la, lb) = (self.get_i(a)?, self.get_i(b)?);
+                let (d, _) = self.alloc_local(dst)?;
+                FlatOp::LeI {
+                    dst: d,
+                    a: la,
+                    b: lb,
+                }
+            }
+            RegOp::GtI(a, b) => {
+                let (la, lb) = (self.get_i(a)?, self.get_i(b)?);
+                let (d, _) = self.alloc_local(dst)?;
+                FlatOp::GtI {
+                    dst: d,
+                    a: la,
+                    b: lb,
+                }
+            }
+            RegOp::GeI(a, b) => {
+                let (la, lb) = (self.get_i(a)?, self.get_i(b)?);
+                let (d, _) = self.alloc_local(dst)?;
+                FlatOp::GeI {
+                    dst: d,
+                    a: la,
+                    b: lb,
+                }
             }
             RegOp::AddR(a, b) => {
                 let (la, lb) = (self.get_r(a)?, self.get_r(b)?);
@@ -1443,6 +1769,7 @@ impl<'a> FlatBuilder<'a> {
     fn make_cse_key(&self, op: RegOp) -> Option<CseKey> {
         Some(match op {
             RegOp::ConstReal(v) => CseKey::ConstR(v.to_bits()),
+            RegOp::ConstInt(v) => CseKey::ConstI(v),
             RegOp::ConstBool(v) => CseKey::ConstB(v),
             RegOp::AddR(a, b) => {
                 let (la, lb) = (self.get_r(a)?, self.get_r(b)?);
@@ -1606,23 +1933,13 @@ fn detect_guard_exit(
     Some((last_idx, *cond, exit_on_false))
 }
 
-/// Compiles a `RepeatLoop` into a `FlatRepeatKernel` if all types/ops are Real/Bool and within limits.
+/// Compiles a `RepeatLoop` into a `FlatRepeatKernel` if all ops are supported and within limits.
 pub(crate) fn try_build_flat_repeat_kernel(
     lp: &RepeatLoop,
     reg_types: &[RegType],
 ) -> Option<FlatRepeatKernel> {
     if lp.state_in_regs.len() > MAX_STATE_SLOTS {
         return None;
-    }
-    for &r in &lp.state_in_regs {
-        if reg_types.get(r as usize) == Some(&RegType::Int) {
-            return None;
-        }
-    }
-    for lc in &lp.linear_counters {
-        if lc.ty != RegType::Real {
-            return None;
-        }
     }
 
     let mut ssa_defs = HashMap::new();
@@ -1654,6 +1971,7 @@ pub(crate) fn try_build_flat_repeat_kernel(
         reg_types,
         reg_to_local: HashMap::new(),
         num_rregs: 0,
+        num_iregs: 0,
         num_bregs: 0,
         ops: Vec::with_capacity(lp.body.len() * 2),
         merges: Vec::new(),
@@ -1670,8 +1988,8 @@ pub(crate) fn try_build_flat_repeat_kernel(
     let mut invariant_loads = Vec::new();
     for r in ext_reads {
         if !builder.reg_to_local.contains_key(&r) {
-            let (loc, is_b) = builder.alloc_local(r)?;
-            invariant_loads.push((r, loc, is_b));
+            let (loc, ty) = builder.alloc_local(r)?;
+            invariant_loads.push((r, loc, ty));
         }
     }
 
@@ -1724,31 +2042,32 @@ pub(crate) fn try_build_flat_repeat_kernel(
 
     let mut final_extra_locals = Vec::with_capacity(lp.final_extras.len());
     for &(b, ex) in &lp.final_extras {
-        let (loc, is_b) = *builder.reg_to_local.get(&b)?;
-        final_extra_locals.push((loc, is_b, ex));
+        let (loc, ty) = *builder.reg_to_local.get(&b)?;
+        final_extra_locals.push((loc, ty, ex));
     }
 
     let mut brent_real_locals = Vec::new();
+    let mut brent_int_locals = Vec::new();
     let mut brent_bool_locals = Vec::new();
     for &slot in &lp.brent_state_slots {
-        let (loc, is_b) = state_in_locals[slot];
-        if is_b {
-            brent_bool_locals.push(loc);
-        } else {
-            brent_real_locals.push(loc);
+        let (loc, ty) = state_in_locals[slot];
+        match ty {
+            RegType::Real => brent_real_locals.push(loc),
+            RegType::Int => brent_int_locals.push(loc),
+            RegType::Bool => brent_bool_locals.push(loc),
         }
     }
 
-    let mut linear_counter_rregs = Vec::with_capacity(lp.linear_counters.len());
+    let mut linear_counter_locals = Vec::with_capacity(lp.linear_counters.len());
     for lc in &lp.linear_counters {
-        let (loc, is_b) = state_in_locals[lc.slot_idx];
-        if is_b {
+        let (loc, ty) = state_in_locals[lc.slot_idx];
+        if ty != lc.ty || ty == RegType::Bool {
             return None;
         }
-        linear_counter_rregs.push(loc);
+        linear_counter_locals.push((loc, ty));
     }
 
-    Some(FlatRepeatKernel {
+    let mut kernel = FlatRepeatKernel {
         invariant_loads,
         state_in_locals,
         state_out_locals,
@@ -1757,8 +2076,405 @@ pub(crate) fn try_build_flat_repeat_kernel(
         merges: builder.merges,
         guard_exit,
         brent_real_locals,
+        brent_int_locals,
         brent_bool_locals,
-        linear_counter_rregs,
+        linear_counter_locals,
+        escape2d_plan: None,
+    };
+    kernel.escape2d_plan = try_build_escape2d_plan(lp, &kernel);
+    Some(kernel)
+}
+
+fn find_flat_rdef(ops: &[FlatOp], r: u16) -> Option<FlatOp> {
+    for &op in ops.iter().rev() {
+        let dst = match op {
+            FlatOp::ConstR { dst, .. }
+            | FlatOp::IntToReal { dst, .. }
+            | FlatOp::AddR { dst, .. }
+            | FlatOp::AddConstR { dst, .. }
+            | FlatOp::SubR { dst, .. }
+            | FlatOp::SubConstR { dst, .. }
+            | FlatOp::ConstSubR { dst, .. }
+            | FlatOp::MulR { dst, .. }
+            | FlatOp::MulConstR { dst, .. }
+            | FlatOp::DivR { dst, .. }
+            | FlatOp::NegR { dst, .. }
+            | FlatOp::NegSubR { dst, .. }
+            | FlatOp::AbsR { dst, .. }
+            | FlatOp::SqrtR { dst, .. }
+            | FlatOp::SinDeg { dst, .. }
+            | FlatOp::CosDeg { dst, .. }
+            | FlatOp::AtanDeg { dst, .. }
+            | FlatOp::ExpR { dst, .. }
+            | FlatOp::LnR { dst, .. }
+            | FlatOp::LogR { dst, .. }
+            | FlatOp::FloorR { dst, .. }
+            | FlatOp::CeilR { dst, .. }
+            | FlatOp::RoundR { dst, .. }
+            | FlatOp::TruncR { dst, .. }
+            | FlatOp::MulAddR { dst, .. }
+            | FlatOp::MulConstAddR { dst, .. }
+            | FlatOp::MulMulConstAddR { dst, .. }
+            | FlatOp::NegSubAddR { dst, .. }
+            | FlatOp::SubAddR { dst, .. } => Some(dst),
+            _ => None,
+        };
+        if dst == Some(r) {
+            return Some(op);
+        }
+    }
+    None
+}
+
+fn find_flat_idef(ops: &[FlatOp], r: u16) -> Option<FlatOp> {
+    for &op in ops.iter().rev() {
+        let dst = match op {
+            FlatOp::ConstI { dst, .. }
+            | FlatOp::AddIGuard { dst, .. }
+            | FlatOp::AddIExact { dst, .. }
+            | FlatOp::AddConstIGuard { dst, .. }
+            | FlatOp::AddConstIExact { dst, .. }
+            | FlatOp::SubIGuard { dst, .. }
+            | FlatOp::SubIExact { dst, .. }
+            | FlatOp::SubConstIGuard { dst, .. }
+            | FlatOp::SubConstIExact { dst, .. }
+            | FlatOp::MulIGuard { dst, .. }
+            | FlatOp::MulIExact { dst, .. }
+            | FlatOp::BitAndI { dst, .. }
+            | FlatOp::BitOrI { dst, .. }
+            | FlatOp::BitXorI { dst, .. } => Some(dst),
+            _ => None,
+        };
+        if dst == Some(r) {
+            return Some(op);
+        }
+    }
+    None
+}
+
+fn find_flat_bdef(ops: &[FlatOp], r: u16) -> Option<FlatOp> {
+    for &op in ops.iter().rev() {
+        let dst = match op {
+            FlatOp::ConstB { dst, .. }
+            | FlatOp::EqR { dst, .. }
+            | FlatOp::NeR { dst, .. }
+            | FlatOp::LtR { dst, .. }
+            | FlatOp::LeR { dst, .. }
+            | FlatOp::GtR { dst, .. }
+            | FlatOp::GeR { dst, .. }
+            | FlatOp::LtConstR { dst, .. }
+            | FlatOp::LeConstR { dst, .. }
+            | FlatOp::GtConstR { dst, .. }
+            | FlatOp::GeConstR { dst, .. }
+            | FlatOp::EqI { dst, .. }
+            | FlatOp::NeI { dst, .. }
+            | FlatOp::LtI { dst, .. }
+            | FlatOp::LeI { dst, .. }
+            | FlatOp::GtI { dst, .. }
+            | FlatOp::GeI { dst, .. }
+            | FlatOp::BoolAnd { dst, .. }
+            | FlatOp::BoolOr { dst, .. }
+            | FlatOp::BoolXor { dst, .. }
+            | FlatOp::BoolNot { dst, .. }
+            | FlatOp::EqB { dst, .. }
+            | FlatOp::NeB { dst, .. }
+            | FlatOp::TrigMulCmp { dst, .. } => Some(dst),
+            _ => None,
+        };
+        if dst == Some(r) {
+            return Some(op);
+        }
+    }
+    None
+}
+
+fn is_square_of(ops: &[FlatOp], r: u16, x: u16) -> bool {
+    matches!(find_flat_rdef(ops, r), Some(FlatOp::MulR { a, b, .. }) if a == x && b == x)
+}
+
+fn match_opt_abs(ops: &[FlatOp], r: u16, target: u16) -> Option<bool> {
+    if r == target {
+        return Some(false);
+    }
+    if matches!(find_flat_rdef(ops, r), Some(FlatOp::AbsR { a, .. }) if a == target) {
+        return Some(true);
+    }
+    None
+}
+
+fn try_build_escape2d_plan(lp: &RepeatLoop, kernel: &FlatRepeatKernel) -> Option<Escape2DPlan> {
+    let g = kernel.guard_exit?;
+    if !kernel.final_extra_locals.is_empty()
+        || kernel
+            .ops
+            .iter()
+            .any(|op| matches!(op, FlatOp::Branch { .. }))
+        || lp.brent_state_slots.len() != 2
+        || lp.linear_counters.len() > 1
+        || lp.state_in_regs.len() != lp.brent_state_slots.len() + lp.linear_counters.len()
+    {
+        return None;
+    }
+
+    let s0_slot = lp.brent_state_slots[0];
+    let s1_slot = lp.brent_state_slots[1];
+    let (s0_in, s0_ty) = kernel.state_in_locals[s0_slot];
+    let (s1_in, s1_ty) = kernel.state_in_locals[s1_slot];
+    if s0_ty != RegType::Real || s1_ty != RegType::Real {
+        return None;
+    }
+
+    let prefix = &kernel.ops[..g.guard_prefix_end];
+    let (sum_r, limit, inclusive) = match find_flat_bdef(prefix, g.cond_breg)? {
+        FlatOp::LtConstR { a, c, .. } if g.exit_on_false => (a, c, false),
+        FlatOp::LeConstR { a, c, .. } if g.exit_on_false => (a, c, true),
+        FlatOp::GeConstR { a, c, .. } if !g.exit_on_false => (a, c, false),
+        FlatOp::GtConstR { a, c, .. } if !g.exit_on_false => (a, c, true),
+        _ => return None,
+    };
+    if !limit.is_finite() || limit <= 0.0 || limit >= 1e100 {
+        return None;
+    }
+
+    // Verify guard computes `s0^2 + s1^2`!
+    let guard_ok = match find_flat_rdef(prefix, sum_r)? {
+        FlatOp::AddR { a, b, .. } => {
+            (is_square_of(prefix, a, s0_in) && is_square_of(prefix, b, s1_in))
+                || (is_square_of(prefix, a, s1_in) && is_square_of(prefix, b, s0_in))
+        }
+        FlatOp::MulAddR { a, b, c, .. } if a == b => {
+            (a == s0_in && is_square_of(prefix, c, s1_in))
+                || (a == s1_in && is_square_of(prefix, c, s0_in))
+        }
+        _ => false,
+    };
+    if !guard_ok {
+        return None;
+    }
+
+    let is_inv_real = |loc: u16| -> bool {
+        kernel
+            .invariant_loads
+            .iter()
+            .any(|&(_, l, ty)| l == loc && ty == RegType::Real)
+    };
+
+    // Try both assignments of `(zr, zi)` to `(s0, s1)`.
+    let all_ops = &kernel.ops;
+    let mut matched_pair = None;
+    for (zr_slot, zr_in, zr_out, zi_slot, zi_in, zi_out) in [
+        (
+            s0_slot,
+            s0_in,
+            kernel.state_out_locals[s0_slot].0,
+            s1_slot,
+            s1_in,
+            kernel.state_out_locals[s1_slot].0,
+        ),
+        (
+            s1_slot,
+            s1_in,
+            kernel.state_out_locals[s1_slot].0,
+            s0_slot,
+            s0_in,
+            kernel.state_out_locals[s0_slot].0,
+        ),
+    ] {
+        // Match `zr_out = (zr^2 - zi^2) + cx` or `(-(zi^2 - zr^2)) + cx`
+        let zr_match = match find_flat_rdef(all_ops, zr_out) {
+            Some(FlatOp::SubAddR { a, b, c, .. })
+                if is_square_of(all_ops, a, zr_in)
+                    && is_square_of(all_ops, b, zi_in)
+                    && is_inv_real(c) =>
+            {
+                Some((c, false))
+            }
+            Some(FlatOp::NegSubAddR { a, b, c, .. })
+                if is_square_of(all_ops, a, zi_in)
+                    && is_square_of(all_ops, b, zr_in)
+                    && is_inv_real(c) =>
+            {
+                Some((c, true))
+            }
+            Some(FlatOp::AddR { a, b, .. }) => {
+                let mut found = None;
+                for (diff_r, cx_r) in [(a, b), (b, a)] {
+                    if !is_inv_real(cx_r) {
+                        continue;
+                    }
+                    match find_flat_rdef(all_ops, diff_r) {
+                        Some(FlatOp::SubR { a: sa, b: sb, .. })
+                            if is_square_of(all_ops, sa, zr_in)
+                                && is_square_of(all_ops, sb, zi_in) =>
+                        {
+                            found = Some((cx_r, false));
+                            break;
+                        }
+                        Some(FlatOp::NegSubR { a: sa, b: sb, .. })
+                            if is_square_of(all_ops, sa, zi_in)
+                                && is_square_of(all_ops, sb, zr_in) =>
+                        {
+                            found = Some((cx_r, true));
+                            break;
+                        }
+                        _ => {}
+                    }
+                }
+                found
+            }
+            _ => None,
+        };
+        let Some((cx_local, use_neg_sub)) = zr_match else {
+            continue;
+        };
+
+        // Match `zi_out = [abs_out]([abs_zr](zr) * [abs_zi](zi) * k) + cy`
+        let match_cross_mul = |p1: u16, p2: u16| -> Option<(bool, bool)> {
+            if let (Some(azr), Some(azi)) = (
+                match_opt_abs(all_ops, p1, zr_in),
+                match_opt_abs(all_ops, p2, zi_in),
+            ) {
+                return Some((azr, azi));
+            }
+            if let (Some(azr), Some(azi)) = (
+                match_opt_abs(all_ops, p2, zr_in),
+                match_opt_abs(all_ops, p1, zi_in),
+            ) {
+                return Some((azr, azi));
+            }
+            None
+        };
+
+        let zi_match = match find_flat_rdef(all_ops, zi_out) {
+            Some(FlatOp::MulMulConstAddR { a, b, k, c, .. }) if is_inv_real(c) => {
+                match_cross_mul(a, b).map(|(azr, azi)| (c, k, azr, azi, false))
+            }
+            Some(FlatOp::MulConstAddR { a, k, b, .. }) if is_inv_real(b) => {
+                if let Some(FlatOp::MulR { a: p1, b: p2, .. }) = find_flat_rdef(all_ops, a) {
+                    match_cross_mul(p1, p2).map(|(azr, azi)| (b, k, azr, azi, false))
+                } else {
+                    None
+                }
+            }
+            Some(FlatOp::AddR { a, b, .. }) => {
+                let mut found = None;
+                for (term_r, cy_r) in [(a, b), (b, a)] {
+                    if !is_inv_real(cy_r) {
+                        continue;
+                    }
+                    let (inner_r, abs_out) = match find_flat_rdef(all_ops, term_r) {
+                        Some(FlatOp::AbsR { a: inner, .. }) => (inner, true),
+                        _ => (term_r, false),
+                    };
+                    let mul_k = match find_flat_rdef(all_ops, inner_r) {
+                        Some(FlatOp::MulConstR { a: prod, c: k, .. }) => Some((prod, k)),
+                        Some(FlatOp::MulR { a: x, b: y, .. }) => {
+                            if let Some(FlatOp::ConstR { val: k, .. }) = find_flat_rdef(all_ops, y)
+                            {
+                                Some((x, k))
+                            } else if let Some(FlatOp::ConstR { val: k, .. }) =
+                                find_flat_rdef(all_ops, x)
+                            {
+                                Some((y, k))
+                            } else {
+                                None
+                            }
+                        }
+                        _ => None,
+                    };
+                    if let Some((prod_r, k)) = mul_k
+                        && let Some(FlatOp::MulR { a: p1, b: p2, .. }) =
+                            find_flat_rdef(all_ops, prod_r)
+                        && let Some((azr, azi)) = match_cross_mul(p1, p2)
+                    {
+                        found = Some((cy_r, k, azr, azi, abs_out));
+                        break;
+                    }
+                }
+                found
+            }
+            _ => None,
+        };
+        let Some((cy_local, k, abs_zr, abs_zi, abs_out)) = zi_match else {
+            continue;
+        };
+        if !k.is_finite() || k.abs() >= 1e100 {
+            continue;
+        }
+        matched_pair = Some((
+            zr_slot as u8,
+            zi_slot as u8,
+            cx_local,
+            cy_local,
+            k,
+            abs_zr,
+            abs_zi,
+            abs_out,
+            use_neg_sub,
+        ));
+        break;
+    }
+
+    let (zr_slot, zi_slot, cx_local, cy_local, k, abs_zr, abs_zi, abs_out, use_neg_sub) =
+        matched_pair?;
+
+    // Match optional linear counter `iter`!
+    let mut iter_slot = None;
+    let mut step_i = 0i32;
+    let mut step_r = 0.0f64;
+    if let Some(lc) = lp.linear_counters.first() {
+        let slot = lc.slot_idx;
+        let (in_loc, ty) = kernel.state_in_locals[slot];
+        let (out_loc, _) = kernel.state_out_locals[slot];
+        match ty {
+            RegType::Int => {
+                let s = match find_flat_idef(all_ops, out_loc)? {
+                    FlatOp::AddConstIGuard { a, c, .. } | FlatOp::AddConstIExact { a, c, .. }
+                        if a == in_loc =>
+                    {
+                        c
+                    }
+                    FlatOp::SubConstIGuard { a, c, .. } | FlatOp::SubConstIExact { a, c, .. }
+                        if a == in_loc && c != i32::MIN =>
+                    {
+                        -c
+                    }
+                    _ => return None,
+                };
+                step_i = s;
+                iter_slot = Some((slot as u8, RegType::Int));
+            }
+            RegType::Real => {
+                let s = match find_flat_rdef(all_ops, out_loc)? {
+                    FlatOp::AddConstR { a, c, .. } if a == in_loc => c,
+                    FlatOp::SubConstR { a, c, .. } if a == in_loc => -c,
+                    _ => return None,
+                };
+                if !s.is_finite() || s.fract() != 0.0 || s.abs() > 1e9 {
+                    return None;
+                }
+                step_r = s;
+                iter_slot = Some((slot as u8, RegType::Real));
+            }
+            RegType::Bool => return None,
+        }
+    }
+
+    Some(Escape2DPlan {
+        zr_slot,
+        zi_slot,
+        iter_slot,
+        cx_local,
+        cy_local,
+        limit,
+        inclusive,
+        k,
+        abs_zr,
+        abs_zi,
+        abs_out,
+        use_neg_sub,
+        step_i,
+        step_r,
     })
 }
 
@@ -1804,6 +2520,7 @@ fn exec_flat_ops_scalar(
     ops: &[FlatOp],
     merges: &[FlatMerge],
     rregs: &mut [f64; MAX_FLAT_REAL_REGS],
+    iregs: &mut [i32; MAX_FLAT_INT_REGS],
     bregs: &mut [bool; MAX_FLAT_BOOL_REGS],
 ) -> Result<(), ()> {
     let mut pc = 0usize;
@@ -1811,7 +2528,66 @@ fn exec_flat_ops_scalar(
     while pc < len {
         match ops[pc] {
             FlatOp::ConstR { dst, val } => rregs[dst as usize] = val,
+            FlatOp::ConstI { dst, val } => iregs[dst as usize] = val,
             FlatOp::ConstB { dst, val } => bregs[dst as usize] = val,
+            FlatOp::IntToReal { dst, a } => rregs[dst as usize] = f64::from(iregs[a as usize]),
+            FlatOp::AddIGuard { dst, a, b } => {
+                iregs[dst as usize] = iregs[a as usize].checked_add(iregs[b as usize]).ok_or(())?;
+            }
+            FlatOp::AddIExact { dst, a, b } => {
+                iregs[dst as usize] = iregs[a as usize].wrapping_add(iregs[b as usize]);
+            }
+            FlatOp::AddConstIGuard { dst, a, c } => {
+                iregs[dst as usize] = iregs[a as usize].checked_add(c).ok_or(())?;
+            }
+            FlatOp::AddConstIExact { dst, a, c } => {
+                iregs[dst as usize] = iregs[a as usize].wrapping_add(c);
+            }
+            FlatOp::SubIGuard { dst, a, b } => {
+                iregs[dst as usize] = iregs[a as usize].checked_sub(iregs[b as usize]).ok_or(())?;
+            }
+            FlatOp::SubIExact { dst, a, b } => {
+                iregs[dst as usize] = iregs[a as usize].wrapping_sub(iregs[b as usize]);
+            }
+            FlatOp::SubConstIGuard { dst, a, c } => {
+                iregs[dst as usize] = iregs[a as usize].checked_sub(c).ok_or(())?;
+            }
+            FlatOp::SubConstIExact { dst, a, c } => {
+                iregs[dst as usize] = iregs[a as usize].wrapping_sub(c);
+            }
+            FlatOp::MulIGuard { dst, a, b } => {
+                iregs[dst as usize] = iregs[a as usize].checked_mul(iregs[b as usize]).ok_or(())?;
+            }
+            FlatOp::MulIExact { dst, a, b } => {
+                iregs[dst as usize] = iregs[a as usize].wrapping_mul(iregs[b as usize]);
+            }
+            FlatOp::BitAndI { dst, a, b } => {
+                iregs[dst as usize] = iregs[a as usize] & iregs[b as usize];
+            }
+            FlatOp::BitOrI { dst, a, b } => {
+                iregs[dst as usize] = iregs[a as usize] | iregs[b as usize];
+            }
+            FlatOp::BitXorI { dst, a, b } => {
+                iregs[dst as usize] = iregs[a as usize] ^ iregs[b as usize];
+            }
+            FlatOp::EqI { dst, a, b } => {
+                bregs[dst as usize] = iregs[a as usize] == iregs[b as usize];
+            }
+            FlatOp::NeI { dst, a, b } => {
+                bregs[dst as usize] = iregs[a as usize] != iregs[b as usize];
+            }
+            FlatOp::LtI { dst, a, b } => {
+                bregs[dst as usize] = iregs[a as usize] < iregs[b as usize];
+            }
+            FlatOp::LeI { dst, a, b } => {
+                bregs[dst as usize] = iregs[a as usize] <= iregs[b as usize];
+            }
+            FlatOp::GtI { dst, a, b } => {
+                bregs[dst as usize] = iregs[a as usize] > iregs[b as usize];
+            }
+            FlatOp::GeI { dst, a, b } => {
+                bregs[dst as usize] = iregs[a as usize] >= iregs[b as usize];
+            }
             FlatOp::AddR { dst, a, b } => {
                 let v = rregs[a as usize] + rregs[b as usize];
                 if !v.is_finite() {
@@ -2038,24 +2814,24 @@ fn exec_flat_ops_scalar(
                     &merges[merges_start as usize..(merges_start as usize + merges_len as usize)];
                 if bregs[cond as usize] {
                     if then_len > 0 {
-                        exec_flat_ops_scalar(&ops[t_start..e_start], merges, rregs, bregs)?;
+                        exec_flat_ops_scalar(&ops[t_start..e_start], merges, rregs, iregs, bregs)?;
                     }
                     for m in m_slice {
-                        if m.is_bool {
-                            bregs[m.dst as usize] = bregs[m.then_src as usize];
-                        } else {
-                            rregs[m.dst as usize] = rregs[m.then_src as usize];
+                        match m.ty {
+                            RegType::Real => rregs[m.dst as usize] = rregs[m.then_src as usize],
+                            RegType::Int => iregs[m.dst as usize] = iregs[m.then_src as usize],
+                            RegType::Bool => bregs[m.dst as usize] = bregs[m.then_src as usize],
                         }
                     }
                 } else {
                     if else_len > 0 {
-                        exec_flat_ops_scalar(&ops[e_start..end], merges, rregs, bregs)?;
+                        exec_flat_ops_scalar(&ops[e_start..end], merges, rregs, iregs, bregs)?;
                     }
                     for m in m_slice {
-                        if m.is_bool {
-                            bregs[m.dst as usize] = bregs[m.else_src as usize];
-                        } else {
-                            rregs[m.dst as usize] = rregs[m.else_src as usize];
+                        match m.ty {
+                            RegType::Real => rregs[m.dst as usize] = rregs[m.else_src as usize],
+                            RegType::Int => iregs[m.dst as usize] = iregs[m.else_src as usize],
+                            RegType::Bool => bregs[m.dst as usize] = bregs[m.else_src as usize],
                         }
                     }
                 }
@@ -2069,77 +2845,123 @@ fn exec_flat_ops_scalar(
 }
 
 #[inline]
-fn can_advance_real_counters_scalar(
+fn can_advance_counters_scalar(
     counters: &[LinearCounter],
-    counter_rregs: &[u16],
+    counter_locals: &[(u16, RegType)],
     rregs: &[f64; MAX_FLAT_REAL_REGS],
-    tor_cnt: &[f64; MAX_STATE_SLOTS],
+    iregs: &[i32; MAX_FLAT_INT_REGS],
+    tor_cnt: &[u64; MAX_STATE_SLOTS],
     skips: usize,
     lam: usize,
 ) -> bool {
     for (idx, lc) in counters.iter().enumerate() {
-        let cur = rregs[counter_rregs[idx] as usize];
-        let tor = tor_cnt[idx];
-        if cur.to_bits() == tor.to_bits() {
-            continue;
-        }
-        if cur.fract() != 0.0 || tor.fract() != 0.0 {
-            return false;
-        }
-        if cur.abs() > MAX_EXACT_F64_INT || tor.abs() > MAX_EXACT_F64_INT {
-            return false;
-        }
-        let period_delta = cur - tor;
-        if period_delta.fract() != 0.0 || period_delta.abs() > MAX_EXACT_F64_INT {
-            return false;
-        }
-        let cycle_excursion = (lc.max_step_abs as f64) * (lam as f64);
-        let final_val = cur + (skips as f64) * period_delta;
-        if !final_val.is_finite() || final_val.abs() + cycle_excursion > MAX_EXACT_F64_INT {
-            return false;
-        }
-        if lc.uses_neg_sub
-            && !((cur > 0.0 && period_delta > 0.0 && final_val > 0.0)
-                || (cur < 0.0 && period_delta < 0.0 && final_val < 0.0))
-        {
-            return false;
+        let (loc, ty) = counter_locals[idx];
+        match ty {
+            RegType::Real => {
+                let cur = rregs[loc as usize];
+                let tor = f64::from_bits(tor_cnt[idx]);
+                if cur.to_bits() == tor.to_bits() {
+                    continue;
+                }
+                if cur.fract() != 0.0 || tor.fract() != 0.0 {
+                    return false;
+                }
+                if cur.abs() > MAX_EXACT_F64_INT || tor.abs() > MAX_EXACT_F64_INT {
+                    return false;
+                }
+                let period_delta = cur - tor;
+                if period_delta.fract() != 0.0 || period_delta.abs() > MAX_EXACT_F64_INT {
+                    return false;
+                }
+                let cycle_excursion = (lc.max_step_abs as f64) * (lam as f64);
+                let final_val = cur + (skips as f64) * period_delta;
+                if !final_val.is_finite() || final_val.abs() + cycle_excursion > MAX_EXACT_F64_INT {
+                    return false;
+                }
+                if lc.uses_neg_sub
+                    && !((cur > 0.0 && period_delta > 0.0 && final_val > 0.0)
+                        || (cur < 0.0 && period_delta < 0.0 && final_val < 0.0))
+                {
+                    return false;
+                }
+            }
+            RegType::Int => {
+                let cur = i64::from(iregs[loc as usize]);
+                let tor = i64::from(tor_cnt[idx] as u32 as i32);
+                if cur == tor {
+                    continue;
+                }
+                let period_delta = cur - tor;
+                let Some(delta_total) = i64::try_from(skips)
+                    .ok()
+                    .and_then(|s| s.checked_mul(period_delta))
+                else {
+                    return false;
+                };
+                let Some(final_val) = cur.checked_add(delta_total) else {
+                    return false;
+                };
+                let excursion = lc.max_step_abs.saturating_mul(lam as i64);
+                let lo = cur.min(final_val).saturating_sub(excursion);
+                let hi = cur.max(final_val).saturating_add(excursion);
+                if lo < i64::from(i32::MIN) || hi > i64::from(i32::MAX) {
+                    return false;
+                }
+            }
+            RegType::Bool => return false,
         }
     }
     true
 }
 
 #[inline]
-fn advance_real_counters_scalar(
-    counter_rregs: &[u16],
+fn advance_counters_scalar(
+    counter_locals: &[(u16, RegType)],
     rregs: &mut [f64; MAX_FLAT_REAL_REGS],
-    tor_cnt: &[f64; MAX_STATE_SLOTS],
+    iregs: &mut [i32; MAX_FLAT_INT_REGS],
+    tor_cnt: &[u64; MAX_STATE_SLOTS],
     skips: usize,
 ) {
-    for (idx, &loc) in counter_rregs.iter().enumerate() {
-        let cur = rregs[loc as usize];
-        let tor = tor_cnt[idx];
-        if cur.to_bits() == tor.to_bits() {
-            continue;
+    for (idx, &(loc, ty)) in counter_locals.iter().enumerate() {
+        match ty {
+            RegType::Real => {
+                let cur = rregs[loc as usize];
+                let tor = f64::from_bits(tor_cnt[idx]);
+                if cur.to_bits() != tor.to_bits() {
+                    rregs[loc as usize] = cur + (skips as f64) * (cur - tor);
+                }
+            }
+            RegType::Int => {
+                let cur = i64::from(iregs[loc as usize]);
+                let tor = i64::from(tor_cnt[idx] as u32 as i32);
+                if cur != tor {
+                    iregs[loc as usize] = (cur + (skips as i64) * (cur - tor)) as i32;
+                }
+            }
+            RegType::Bool => {}
         }
-        rregs[loc as usize] = cur + (skips as f64) * (cur - tor);
     }
 }
 
-/// Core scalar loop starting from iteration `start_iter` on pre-loaded `rregs`/`bregs`.
+/// Core scalar loop starting from iteration `start_iter` on pre-loaded `rregs`/`iregs`/`bregs`.
 fn run_flat_scalar_from(
     lp: &RepeatLoop,
     kernel: &FlatRepeatKernel,
     rregs: &mut [f64; MAX_FLAT_REAL_REGS],
+    iregs: &mut [i32; MAX_FLAT_INT_REGS],
     bregs: &mut [bool; MAX_FLAT_BOOL_REGS],
     start_iter: usize,
 ) -> Result<(), ()> {
     let k = kernel.state_in_locals.len();
     let mut tmp_r = [0.0f64; MAX_STATE_SLOTS];
+    let mut tmp_i = [0i32; MAX_STATE_SLOTS];
     let mut tmp_b = [false; MAX_STATE_SLOTS];
 
     let mut tor_r = [0.0f64; MAX_STATE_SLOTS];
+    let mut tor_i = [0i32; MAX_STATE_SLOTS];
     let mut tor_b = [false; MAX_STATE_SLOTS];
-    let mut tor_cnt = [0.0f64; MAX_STATE_SLOTS];
+    let mut tor_cnt = [0u64; MAX_STATE_SLOTS];
+    let mut prev_cnt = [0u64; MAX_STATE_SLOTS];
 
     let mut power: usize = 1;
     let mut lam: usize = 0;
@@ -2148,59 +2970,135 @@ fn run_flat_scalar_from(
     for (idx, &loc) in kernel.brent_real_locals.iter().enumerate() {
         tor_r[idx] = rregs[loc as usize];
     }
+    for (idx, &loc) in kernel.brent_int_locals.iter().enumerate() {
+        tor_i[idx] = iregs[loc as usize];
+    }
     for (idx, &loc) in kernel.brent_bool_locals.iter().enumerate() {
         tor_b[idx] = bregs[loc as usize];
     }
-    for (idx, &loc) in kernel.linear_counter_rregs.iter().enumerate() {
-        tor_cnt[idx] = rregs[loc as usize];
+    for (idx, &(loc, ty)) in kernel.linear_counter_locals.iter().enumerate() {
+        tor_cnt[idx] = match ty {
+            RegType::Real => rregs[loc as usize].to_bits(),
+            RegType::Int => iregs[loc as usize] as u32 as u64,
+            RegType::Bool => 0,
+        };
     }
 
     let ops = &kernel.ops;
     let merges = &kernel.merges;
     let guard = kernel.guard_exit;
+    let check_fixed_point_1 = guard.is_none() && kernel.final_extra_locals.is_empty();
 
     while iter < lp.count {
         if lam == power {
             for (idx, &loc) in kernel.brent_real_locals.iter().enumerate() {
                 tor_r[idx] = rregs[loc as usize];
             }
+            for (idx, &loc) in kernel.brent_int_locals.iter().enumerate() {
+                tor_i[idx] = iregs[loc as usize];
+            }
             for (idx, &loc) in kernel.brent_bool_locals.iter().enumerate() {
                 tor_b[idx] = bregs[loc as usize];
             }
-            for (idx, &loc) in kernel.linear_counter_rregs.iter().enumerate() {
-                tor_cnt[idx] = rregs[loc as usize];
+            for (idx, &(loc, ty)) in kernel.linear_counter_locals.iter().enumerate() {
+                tor_cnt[idx] = match ty {
+                    RegType::Real => rregs[loc as usize].to_bits(),
+                    RegType::Int => iregs[loc as usize] as u32 as u64,
+                    RegType::Bool => 0,
+                };
             }
             power <<= 1;
             lam = 0;
         }
 
         if let Some(g) = guard {
-            exec_flat_ops_scalar(&ops[..g.guard_prefix_end], merges, rregs, bregs)?;
+            exec_flat_ops_scalar(&ops[..g.guard_prefix_end], merges, rregs, iregs, bregs)?;
             let cond_val = bregs[g.cond_breg as usize];
             if cond_val != g.exit_on_false {
                 // Guard-skipped fixed point: state is bit-identical for all remaining iterations!
                 break;
             }
-            exec_flat_ops_scalar(&ops[g.guard_prefix_end..], merges, rregs, bregs)?;
+            exec_flat_ops_scalar(&ops[g.guard_prefix_end..], merges, rregs, iregs, bregs)?;
         } else {
-            exec_flat_ops_scalar(ops, merges, rregs, bregs)?;
+            exec_flat_ops_scalar(ops, merges, rregs, iregs, bregs)?;
         }
 
         // Alias-safe state permutation: state_in <- state_out
         for i in 0..k {
-            let (out_loc, is_b) = kernel.state_out_locals[i];
-            if is_b {
-                tmp_b[i] = bregs[out_loc as usize];
-            } else {
-                tmp_r[i] = rregs[out_loc as usize];
+            let (out_loc, ty) = kernel.state_out_locals[i];
+            match ty {
+                RegType::Real => tmp_r[i] = rregs[out_loc as usize],
+                RegType::Int => tmp_i[i] = iregs[out_loc as usize],
+                RegType::Bool => tmp_b[i] = bregs[out_loc as usize],
             }
         }
+
+        // Immediate 1-step exact fixed-point detection when `guard_exit` is absent (e.g. multi-`if`
+        // loops with secondary traps): exits escaped lanes on the very first unchanged iteration!
+        if check_fixed_point_1 {
+            let mut fp = true;
+            for &slot in &lp.brent_state_slots {
+                let (in_loc, ty) = kernel.state_in_locals[slot];
+                let same = match ty {
+                    RegType::Real => rregs[in_loc as usize].to_bits() == tmp_r[slot].to_bits(),
+                    RegType::Int => iregs[in_loc as usize] == tmp_i[slot],
+                    RegType::Bool => bregs[in_loc as usize] == tmp_b[slot],
+                };
+                if !same {
+                    fp = false;
+                    break;
+                }
+            }
+            if fp {
+                for (idx, &(loc, ty)) in kernel.linear_counter_locals.iter().enumerate() {
+                    prev_cnt[idx] = match ty {
+                        RegType::Real => rregs[loc as usize].to_bits(),
+                        RegType::Int => iregs[loc as usize] as u32 as u64,
+                        RegType::Bool => 0,
+                    };
+                }
+                for i in 0..k {
+                    let (in_loc, ty) = kernel.state_in_locals[i];
+                    match ty {
+                        RegType::Real => rregs[in_loc as usize] = tmp_r[i],
+                        RegType::Int => iregs[in_loc as usize] = tmp_i[i],
+                        RegType::Bool => bregs[in_loc as usize] = tmp_b[i],
+                    }
+                }
+                iter += 1;
+                let remaining = lp.count - iter;
+                if remaining == 0 {
+                    break;
+                }
+                if can_advance_counters_scalar(
+                    &lp.linear_counters,
+                    &kernel.linear_counter_locals,
+                    rregs,
+                    iregs,
+                    &prev_cnt,
+                    remaining,
+                    1,
+                ) {
+                    advance_counters_scalar(
+                        &kernel.linear_counter_locals,
+                        rregs,
+                        iregs,
+                        &prev_cnt,
+                        remaining,
+                    );
+                    break;
+                }
+                lam += 1;
+                continue;
+            }
+        }
+
         for i in 0..k {
-            let (in_loc, is_b) = kernel.state_in_locals[i];
-            if is_b {
-                bregs[in_loc as usize] = tmp_b[i];
-            } else {
-                rregs[in_loc as usize] = tmp_r[i];
+            let (in_loc, ty) = kernel.state_in_locals[i];
+            match ty {
+                RegType::Real => rregs[in_loc as usize] = tmp_r[i],
+                RegType::Int => iregs[in_loc as usize] = tmp_i[i],
+                RegType::Bool => bregs[in_loc as usize] = tmp_b[i],
             }
         }
 
@@ -2217,6 +3115,14 @@ fn run_flat_scalar_from(
                 }
             }
             if matched {
+                for (idx, &loc) in kernel.brent_int_locals.iter().enumerate() {
+                    if iregs[loc as usize] != tor_i[idx] {
+                        matched = false;
+                        break;
+                    }
+                }
+            }
+            if matched {
                 for (idx, &loc) in kernel.brent_bool_locals.iter().enumerate() {
                     if bregs[loc as usize] != tor_b[idx] {
                         matched = false;
@@ -2229,18 +3135,20 @@ fn run_flat_scalar_from(
                 let remaining = lp.count - iter;
                 let skips = remaining / lam;
                 if skips > 0
-                    && can_advance_real_counters_scalar(
+                    && can_advance_counters_scalar(
                         &lp.linear_counters,
-                        &kernel.linear_counter_rregs,
+                        &kernel.linear_counter_locals,
                         rregs,
+                        iregs,
                         &tor_cnt,
                         skips,
                         lam,
                     )
                 {
-                    advance_real_counters_scalar(
-                        &kernel.linear_counter_rregs,
+                    advance_counters_scalar(
+                        &kernel.linear_counter_locals,
                         rregs,
+                        iregs,
                         &tor_cnt,
                         skips,
                     );
@@ -2249,28 +3157,40 @@ fn run_flat_scalar_from(
                     // Tail iterations (< lam) directly without Brent overhead
                     while iter < lp.count {
                         if let Some(g) = guard {
-                            exec_flat_ops_scalar(&ops[..g.guard_prefix_end], merges, rregs, bregs)?;
+                            exec_flat_ops_scalar(
+                                &ops[..g.guard_prefix_end],
+                                merges,
+                                rregs,
+                                iregs,
+                                bregs,
+                            )?;
                             if bregs[g.cond_breg as usize] != g.exit_on_false {
                                 break;
                             }
-                            exec_flat_ops_scalar(&ops[g.guard_prefix_end..], merges, rregs, bregs)?;
+                            exec_flat_ops_scalar(
+                                &ops[g.guard_prefix_end..],
+                                merges,
+                                rregs,
+                                iregs,
+                                bregs,
+                            )?;
                         } else {
-                            exec_flat_ops_scalar(ops, merges, rregs, bregs)?;
+                            exec_flat_ops_scalar(ops, merges, rregs, iregs, bregs)?;
                         }
                         for i in 0..k {
-                            let (out_loc, is_b) = kernel.state_out_locals[i];
-                            if is_b {
-                                tmp_b[i] = bregs[out_loc as usize];
-                            } else {
-                                tmp_r[i] = rregs[out_loc as usize];
+                            let (out_loc, ty) = kernel.state_out_locals[i];
+                            match ty {
+                                RegType::Real => tmp_r[i] = rregs[out_loc as usize],
+                                RegType::Int => tmp_i[i] = iregs[out_loc as usize],
+                                RegType::Bool => tmp_b[i] = bregs[out_loc as usize],
                             }
                         }
                         for i in 0..k {
-                            let (in_loc, is_b) = kernel.state_in_locals[i];
-                            if is_b {
-                                bregs[in_loc as usize] = tmp_b[i];
-                            } else {
-                                rregs[in_loc as usize] = tmp_r[i];
+                            let (in_loc, ty) = kernel.state_in_locals[i];
+                            match ty {
+                                RegType::Real => rregs[in_loc as usize] = tmp_r[i],
+                                RegType::Int => iregs[in_loc as usize] = tmp_i[i],
+                                RegType::Bool => bregs[in_loc as usize] = tmp_b[i],
                             }
                         }
                         iter += 1;
@@ -2284,48 +3204,539 @@ fn run_flat_scalar_from(
     Ok(())
 }
 
+/// Zero-dispatch scalar execution for `Escape2DPlan` (100% IEEE-754 bit-exact).
+#[allow(clippy::too_many_arguments)]
+fn run_escape2d_scalar(
+    count: usize,
+    plan: &Escape2DPlan,
+    cx: f64,
+    cy: f64,
+    zr: &mut f64,
+    zi: &mut f64,
+    iter_i: &mut i32,
+    iter_r: &mut f64,
+    start_iter: usize,
+) -> Result<(), ()> {
+    let limit = plan.limit;
+    let inclusive = plan.inclusive;
+    let k = plan.k;
+    let abs_zr = plan.abs_zr;
+    let abs_zi = plan.abs_zi;
+    let abs_out = plan.abs_out;
+    let use_neg_sub = plan.use_neg_sub;
+    let step_i = plan.step_i;
+    let step_r = plan.step_r;
+    let iter_ty = plan.iter_slot.map(|(_, ty)| ty);
+
+    let mut cur_zr = *zr;
+    let mut cur_zi = *zi;
+    let mut cur_ii = *iter_i;
+    let mut cur_ir = *iter_r;
+
+    let mut tor_zr = cur_zr;
+    let mut tor_zi = cur_zi;
+    let mut tor_ii = cur_ii;
+    let mut tor_ir = cur_ir;
+    let mut power = 1usize;
+    let mut lam = 0usize;
+    let mut it = start_iter;
+
+    while it < count {
+        if lam == power {
+            tor_zr = cur_zr;
+            tor_zi = cur_zi;
+            tor_ii = cur_ii;
+            tor_ir = cur_ir;
+            power <<= 1;
+            lam = 0;
+        }
+
+        let zr_sq = cur_zr * cur_zr;
+        let zi_sq = cur_zi * cur_zi;
+        let r2 = zi_sq + zr_sq;
+        if it == start_iter && !r2.is_finite() {
+            return Err(());
+        }
+        let pass = if inclusive { r2 <= limit } else { r2 < limit };
+        if !pass {
+            break;
+        }
+
+        let a = if abs_zr { cur_zr.abs() } else { cur_zr };
+        let b = if abs_zi { cur_zi.abs() } else { cur_zi };
+        let mut prod = (a * b) * k;
+        if abs_out {
+            prod = prod.abs();
+        }
+        let next_zi = prod + cy;
+        let next_zr = if use_neg_sub {
+            (-(zi_sq - zr_sq)) + cx
+        } else {
+            (zr_sq - zi_sq) + cx
+        };
+
+        cur_zr = next_zr;
+        cur_zi = next_zi;
+        match iter_ty {
+            Some(RegType::Int) => cur_ii = cur_ii.wrapping_add(step_i),
+            Some(RegType::Real) => cur_ir += step_r,
+            _ => {}
+        }
+
+        it += 1;
+        lam += 1;
+
+        if (lam <= 8 || (lam & 7) == 0)
+            && cur_zr.to_bits() == tor_zr.to_bits()
+            && cur_zi.to_bits() == tor_zi.to_bits()
+        {
+            let remaining = count - it;
+            let skips = remaining / lam;
+            if skips > 0 {
+                match iter_ty {
+                    Some(RegType::Int) => {
+                        cur_ii = (i64::from(cur_ii)
+                            + (skips as i64) * (i64::from(cur_ii) - i64::from(tor_ii)))
+                            as i32;
+                    }
+                    Some(RegType::Real) => {
+                        cur_ir += (skips as f64) * (cur_ir - tor_ir);
+                    }
+                    _ => {}
+                }
+                it += skips * lam;
+                while it < count {
+                    let zr_sq = cur_zr * cur_zr;
+                    let zi_sq = cur_zi * cur_zi;
+                    let r2 = zi_sq + zr_sq;
+                    let pass = if inclusive { r2 <= limit } else { r2 < limit };
+                    if !pass {
+                        break;
+                    }
+                    let a = if abs_zr { cur_zr.abs() } else { cur_zr };
+                    let b = if abs_zi { cur_zi.abs() } else { cur_zi };
+                    let mut prod = (a * b) * k;
+                    if abs_out {
+                        prod = prod.abs();
+                    }
+                    cur_zi = prod + cy;
+                    cur_zr = if use_neg_sub {
+                        (-(zi_sq - zr_sq)) + cx
+                    } else {
+                        (zr_sq - zi_sq) + cx
+                    };
+                    match iter_ty {
+                        Some(RegType::Int) => cur_ii = cur_ii.wrapping_add(step_i),
+                        Some(RegType::Real) => cur_ir += step_r,
+                        _ => {}
+                    }
+                    it += 1;
+                }
+                break;
+            }
+        }
+    }
+
+    *zr = cur_zr;
+    *zi = cur_zi;
+    *iter_i = cur_ii;
+    *iter_r = cur_ir;
+    Ok(())
+}
+
+/// Zero-dispatch 8-wide NEON execution for `Escape2DPlan` (100% IEEE-754 bit-exact).
+fn exec_escape2d_batch8(
+    lp: &RepeatLoop,
+    kernel: &FlatRepeatKernel,
+    plan: &Escape2DPlan,
+    regs: &mut [[u64; 8]],
+) -> Result<(), ()> {
+    // Load `cx` and `cy` and verify safe bounds so body ops are mathematically guaranteed finite!
+    let cx_outer = kernel
+        .invariant_loads
+        .iter()
+        .find(|&&(_, l, _)| l == plan.cx_local)
+        .ok_or(())?
+        .0;
+    let cy_outer = kernel
+        .invariant_loads
+        .iter()
+        .find(|&&(_, l, _)| l == plan.cy_local)
+        .ok_or(())?
+        .0;
+    let mut cx = [0.0f64; 8];
+    let mut cy = [0.0f64; 8];
+    for l in 0..8 {
+        cx[l] = f64::from_bits(regs[cx_outer as usize][l]);
+        cy[l] = f64::from_bits(regs[cy_outer as usize][l]);
+        if !cx[l].is_finite() || !cy[l].is_finite() || cx[l].abs() >= 1e100 || cy[l].abs() >= 1e100
+        {
+            return Err(());
+        }
+    }
+
+    let mut zr = [0.0f64; 8];
+    let mut zi = [0.0f64; 8];
+    let zr_src = regs[lp.init_regs[plan.zr_slot as usize] as usize];
+    let zi_src = regs[lp.init_regs[plan.zi_slot as usize] as usize];
+    for l in 0..8 {
+        zr[l] = f64::from_bits(zr_src[l]);
+        zi[l] = f64::from_bits(zi_src[l]);
+    }
+
+    let mut iter_i = [0i32; 8];
+    let mut iter_r = [0.0f64; 8];
+    let iter_ty = plan.iter_slot.map(|(_, ty)| ty);
+    if let Some((islot, ty)) = plan.iter_slot {
+        let isrc = regs[lp.init_regs[islot as usize] as usize];
+        match ty {
+            RegType::Int => {
+                let max_delta = (lp.count as i64).saturating_mul(i64::from(plan.step_i));
+                for l in 0..8 {
+                    let v = isrc[l] as u32 as i32;
+                    let end = i64::from(v).saturating_add(max_delta);
+                    if end < i64::from(i32::MIN) || end > i64::from(i32::MAX) {
+                        return Err(());
+                    }
+                    iter_i[l] = v;
+                }
+            }
+            RegType::Real => {
+                let max_delta = (lp.count as f64) * plan.step_r.abs();
+                for l in 0..8 {
+                    let v = f64::from_bits(isrc[l]);
+                    if v.fract() != 0.0 || v.abs() + max_delta > MAX_EXACT_F64_INT {
+                        return Err(());
+                    }
+                    iter_r[l] = v;
+                }
+            }
+            RegType::Bool => return Err(()),
+        }
+    }
+
+    let limit = plan.limit;
+    let inclusive = plan.inclusive;
+    let k = plan.k;
+    let abs_zr = plan.abs_zr;
+    let abs_zi = plan.abs_zi;
+    let abs_out = plan.abs_out;
+    let use_neg_sub = plan.use_neg_sub;
+    let step_i = plan.step_i;
+    let step_r = plan.step_r;
+
+    let mut tor_zr = zr;
+    let mut tor_zi = zi;
+    let mut tor_ii = iter_i;
+    let mut tor_ir = iter_r;
+    let mut active_mask: u8 = 0xFF;
+    let mut power = 1usize;
+    let mut lam = 0usize;
+    let mut it = 0usize;
+
+    while it < lp.count && active_mask != 0 {
+        if active_mask.count_ones() <= 2 && lp.count - it >= 16 {
+            let mut m = active_mask;
+            while m != 0 {
+                let l = m.trailing_zeros() as usize;
+                m &= m - 1;
+                run_escape2d_scalar(
+                    lp.count,
+                    plan,
+                    cx[l],
+                    cy[l],
+                    &mut zr[l],
+                    &mut zi[l],
+                    &mut iter_i[l],
+                    &mut iter_r[l],
+                    it,
+                )?;
+            }
+            break;
+        }
+
+        if lam == power {
+            tor_zr = zr;
+            tor_zi = zi;
+            tor_ii = iter_i;
+            tor_ir = iter_r;
+            power <<= 1;
+            lam = 0;
+        }
+
+        let mut zr_sq = [0.0f64; 8];
+        let mut zi_sq = [0.0f64; 8];
+        let mut r2 = [0.0f64; 8];
+        for l in 0..8 {
+            zr_sq[l] = zr[l] * zr[l];
+            zi_sq[l] = zi[l] * zi[l];
+            r2[l] = zi_sq[l] + zr_sq[l];
+        }
+        if it == 0 {
+            check_finite_masked(&r2, active_mask)?;
+        }
+
+        let mut pass_mask = 0u8;
+        if inclusive {
+            for (l, &v) in r2.iter().enumerate() {
+                pass_mask |= u8::from(v <= limit) << l;
+            }
+        } else {
+            for (l, &v) in r2.iter().enumerate() {
+                pass_mask |= u8::from(v < limit) << l;
+            }
+        }
+        active_mask &= pass_mask;
+        if active_mask == 0 {
+            break;
+        }
+
+        if active_mask == 0xFF {
+            for l in 0..8 {
+                let a = if abs_zr { zr[l].abs() } else { zr[l] };
+                let b = if abs_zi { zi[l].abs() } else { zi[l] };
+                let mut prod = (a * b) * k;
+                if abs_out {
+                    prod = prod.abs();
+                }
+                zi[l] = prod + cy[l];
+                zr[l] = if use_neg_sub {
+                    (-(zi_sq[l] - zr_sq[l])) + cx[l]
+                } else {
+                    (zr_sq[l] - zi_sq[l]) + cx[l]
+                };
+            }
+            match iter_ty {
+                Some(RegType::Int) => {
+                    for v in &mut iter_i {
+                        *v = v.wrapping_add(step_i);
+                    }
+                }
+                Some(RegType::Real) => {
+                    for v in &mut iter_r {
+                        *v += step_r;
+                    }
+                }
+                _ => {}
+            }
+        } else {
+            let mut m = active_mask;
+            while m != 0 {
+                let l = m.trailing_zeros() as usize;
+                m &= m - 1;
+                let a = if abs_zr { zr[l].abs() } else { zr[l] };
+                let b = if abs_zi { zi[l].abs() } else { zi[l] };
+                let mut prod = (a * b) * k;
+                if abs_out {
+                    prod = prod.abs();
+                }
+                zi[l] = prod + cy[l];
+                zr[l] = if use_neg_sub {
+                    (-(zi_sq[l] - zr_sq[l])) + cx[l]
+                } else {
+                    (zr_sq[l] - zi_sq[l]) + cx[l]
+                };
+                match iter_ty {
+                    Some(RegType::Int) => iter_i[l] = iter_i[l].wrapping_add(step_i),
+                    Some(RegType::Real) => iter_r[l] += step_r,
+                    _ => {}
+                }
+            }
+        }
+
+        it += 1;
+        lam += 1;
+
+        if lam <= 8 || (lam & 7) == 0 {
+            let mut matched = 0u8;
+            let mut m = active_mask;
+            while m != 0 {
+                let l = m.trailing_zeros() as usize;
+                m &= m - 1;
+                if zr[l].to_bits() == tor_zr[l].to_bits() && zi[l].to_bits() == tor_zi[l].to_bits()
+                {
+                    matched |= 1u8 << l;
+                }
+            }
+            if matched != 0 {
+                let remaining = lp.count - it;
+                let skips = remaining / lam;
+                if skips > 0 {
+                    let tail_start = it + skips * lam;
+                    let mut mm = matched;
+                    while mm != 0 {
+                        let l = mm.trailing_zeros() as usize;
+                        mm &= mm - 1;
+                        match iter_ty {
+                            Some(RegType::Int) => {
+                                iter_i[l] = (i64::from(iter_i[l])
+                                    + (skips as i64)
+                                        * (i64::from(iter_i[l]) - i64::from(tor_ii[l])))
+                                    as i32;
+                            }
+                            Some(RegType::Real) => {
+                                iter_r[l] += (skips as f64) * (iter_r[l] - tor_ir[l]);
+                            }
+                            _ => {}
+                        }
+                        if tail_start < lp.count {
+                            run_escape2d_scalar(
+                                lp.count,
+                                plan,
+                                cx[l],
+                                cy[l],
+                                &mut zr[l],
+                                &mut zi[l],
+                                &mut iter_i[l],
+                                &mut iter_r[l],
+                                tail_start,
+                            )?;
+                        }
+                        active_mask &= !(1u8 << l);
+                    }
+                }
+            }
+        }
+    }
+
+    let zr_dst = &mut regs[lp.exit_regs[plan.zr_slot as usize] as usize];
+    for l in 0..8 {
+        zr_dst[l] = zr[l].to_bits();
+    }
+    let zi_dst = &mut regs[lp.exit_regs[plan.zi_slot as usize] as usize];
+    for l in 0..8 {
+        zi_dst[l] = zi[l].to_bits();
+    }
+    if let Some((islot, ty)) = plan.iter_slot {
+        let idst = &mut regs[lp.exit_regs[islot as usize] as usize];
+        match ty {
+            RegType::Int => {
+                for l in 0..8 {
+                    idst[l] = iter_i[l] as u32 as u64;
+                }
+            }
+            RegType::Real => {
+                for l in 0..8 {
+                    idst[l] = iter_r[l].to_bits();
+                }
+            }
+            RegType::Bool => {}
+        }
+    }
+    Ok(())
+}
+
 /// Scalar entry point for `FlatRepeatKernel` (called from `exec_repeat_loop` on unchecked path).
 pub(crate) fn exec_flat_repeat_scalar(
     lp: &RepeatLoop,
     kernel: &FlatRepeatKernel,
     regs: &mut [u64],
 ) -> Result<(), ()> {
+    if let Some(ref plan) = kernel.escape2d_plan
+        && let Some(&(cx_outer, _, _)) = kernel
+            .invariant_loads
+            .iter()
+            .find(|&&(_, l, _)| l == plan.cx_local)
+        && let Some(&(cy_outer, _, _)) = kernel
+            .invariant_loads
+            .iter()
+            .find(|&&(_, l, _)| l == plan.cy_local)
+    {
+        let cx = f64::from_bits(regs[cx_outer as usize]);
+        let cy = f64::from_bits(regs[cy_outer as usize]);
+        if cx.is_finite() && cy.is_finite() && cx.abs() < 1e100 && cy.abs() < 1e100 {
+            let mut zr = f64::from_bits(regs[lp.init_regs[plan.zr_slot as usize] as usize]);
+            let mut zi = f64::from_bits(regs[lp.init_regs[plan.zi_slot as usize] as usize]);
+            let mut iter_i = 0i32;
+            let mut iter_r = 0.0f64;
+            let mut iter_ok = true;
+            if let Some((islot, ty)) = plan.iter_slot {
+                let raw = regs[lp.init_regs[islot as usize] as usize];
+                match ty {
+                    RegType::Int => {
+                        iter_i = raw as u32 as i32;
+                        let end = i64::from(iter_i).saturating_add(
+                            (lp.count as i64).saturating_mul(i64::from(plan.step_i)),
+                        );
+                        if end < i64::from(i32::MIN) || end > i64::from(i32::MAX) {
+                            iter_ok = false;
+                        }
+                    }
+                    RegType::Real => {
+                        iter_r = f64::from_bits(raw);
+                        if iter_r.fract() != 0.0
+                            || iter_r.abs() + (lp.count as f64) * plan.step_r.abs()
+                                > MAX_EXACT_F64_INT
+                        {
+                            iter_ok = false;
+                        }
+                    }
+                    RegType::Bool => iter_ok = false,
+                }
+            }
+            if iter_ok {
+                run_escape2d_scalar(
+                    lp.count,
+                    plan,
+                    cx,
+                    cy,
+                    &mut zr,
+                    &mut zi,
+                    &mut iter_i,
+                    &mut iter_r,
+                    0,
+                )?;
+                regs[lp.exit_regs[plan.zr_slot as usize] as usize] = zr.to_bits();
+                regs[lp.exit_regs[plan.zi_slot as usize] as usize] = zi.to_bits();
+                if let Some((islot, ty)) = plan.iter_slot {
+                    regs[lp.exit_regs[islot as usize] as usize] = match ty {
+                        RegType::Int => iter_i as u32 as u64,
+                        RegType::Real => iter_r.to_bits(),
+                        RegType::Bool => 0,
+                    };
+                }
+                return Ok(());
+            }
+        }
+    }
     let mut rregs = [0.0f64; MAX_FLAT_REAL_REGS];
+    let mut iregs = [0i32; MAX_FLAT_INT_REGS];
     let mut bregs = [false; MAX_FLAT_BOOL_REGS];
 
-    for &(outer, loc, is_b) in &kernel.invariant_loads {
-        if is_b {
-            bregs[loc as usize] = regs[outer as usize] != 0;
-        } else {
-            rregs[loc as usize] = f64::from_bits(regs[outer as usize]);
+    for &(outer, loc, ty) in &kernel.invariant_loads {
+        let raw = regs[outer as usize];
+        match ty {
+            RegType::Real => rregs[loc as usize] = f64::from_bits(raw),
+            RegType::Int => iregs[loc as usize] = raw as u32 as i32,
+            RegType::Bool => bregs[loc as usize] = raw != 0,
         }
     }
     let k = kernel.state_in_locals.len();
     for i in 0..k {
-        let (loc, is_b) = kernel.state_in_locals[i];
+        let (loc, ty) = kernel.state_in_locals[i];
         let raw = regs[lp.init_regs[i] as usize];
-        if is_b {
-            bregs[loc as usize] = raw != 0;
-        } else {
-            rregs[loc as usize] = f64::from_bits(raw);
+        match ty {
+            RegType::Real => rregs[loc as usize] = f64::from_bits(raw),
+            RegType::Int => iregs[loc as usize] = raw as u32 as i32,
+            RegType::Bool => bregs[loc as usize] = raw != 0,
         }
     }
 
-    run_flat_scalar_from(lp, kernel, &mut rregs, &mut bregs, 0)?;
+    run_flat_scalar_from(lp, kernel, &mut rregs, &mut iregs, &mut bregs, 0)?;
 
     for i in 0..k {
-        let (loc, is_b) = kernel.state_in_locals[i];
-        regs[lp.exit_regs[i] as usize] = if is_b {
-            u64::from(bregs[loc as usize])
-        } else {
-            rregs[loc as usize].to_bits()
+        let (loc, ty) = kernel.state_in_locals[i];
+        regs[lp.exit_regs[i] as usize] = match ty {
+            RegType::Real => rregs[loc as usize].to_bits(),
+            RegType::Int => iregs[loc as usize] as u32 as u64,
+            RegType::Bool => u64::from(bregs[loc as usize]),
         };
     }
-    for &(loc, is_b, ex) in &kernel.final_extra_locals {
-        regs[ex as usize] = if is_b {
-            u64::from(bregs[loc as usize])
-        } else {
-            rregs[loc as usize].to_bits()
+    for &(loc, ty, ex) in &kernel.final_extra_locals {
+        regs[ex as usize] = match ty {
+            RegType::Real => rregs[loc as usize].to_bits(),
+            RegType::Int => iregs[loc as usize] as u32 as u64,
+            RegType::Bool => u64::from(bregs[loc as usize]),
         };
     }
     Ok(())
@@ -2363,6 +3774,7 @@ fn exec_flat_ops_batch8(
     ops: &[FlatOp],
     merges: &[FlatMerge],
     rregs: &mut [[f64; 8]; MAX_FLAT_REAL_REGS],
+    iregs: &mut [[i32; 8]; MAX_FLAT_INT_REGS],
     bregs: &mut [u8; MAX_FLAT_BOOL_REGS],
     active_mask: u8,
 ) -> Result<(), ()> {
@@ -2371,7 +3783,189 @@ fn exec_flat_ops_batch8(
     while pc < len {
         match ops[pc] {
             FlatOp::ConstR { dst, val } => rregs[dst as usize] = [val; 8],
+            FlatOp::ConstI { dst, val } => iregs[dst as usize] = [val; 8],
             FlatOp::ConstB { dst, val } => bregs[dst as usize] = if val { 0xFF } else { 0x00 },
+            FlatOp::IntToReal { dst, a } => {
+                let va = iregs[a as usize];
+                let out = &mut rregs[dst as usize];
+                for l in 0..8 {
+                    out[l] = f64::from(va[l]);
+                }
+            }
+            FlatOp::AddIGuard { dst, a, b } => {
+                let va = iregs[a as usize];
+                let vb = iregs[b as usize];
+                let mut out = [0i32; 8];
+                let mut m = active_mask;
+                while m != 0 {
+                    let l = m.trailing_zeros() as usize;
+                    m &= m - 1;
+                    out[l] = va[l].checked_add(vb[l]).ok_or(())?;
+                }
+                iregs[dst as usize] = out;
+            }
+            FlatOp::AddIExact { dst, a, b } => {
+                let va = iregs[a as usize];
+                let vb = iregs[b as usize];
+                let out = &mut iregs[dst as usize];
+                for l in 0..8 {
+                    out[l] = va[l].wrapping_add(vb[l]);
+                }
+            }
+            FlatOp::AddConstIGuard { dst, a, c } => {
+                let va = iregs[a as usize];
+                let mut out = [0i32; 8];
+                let mut ov = false;
+                for l in 0..8 {
+                    let (v, o) = va[l].overflowing_add(c);
+                    out[l] = v;
+                    ov |= o & (((active_mask >> l) & 1) != 0);
+                }
+                if ov {
+                    return Err(());
+                }
+                iregs[dst as usize] = out;
+            }
+            FlatOp::AddConstIExact { dst, a, c } => {
+                let va = iregs[a as usize];
+                let out = &mut iregs[dst as usize];
+                for l in 0..8 {
+                    out[l] = va[l].wrapping_add(c);
+                }
+            }
+            FlatOp::SubIGuard { dst, a, b } => {
+                let va = iregs[a as usize];
+                let vb = iregs[b as usize];
+                let mut out = [0i32; 8];
+                let mut m = active_mask;
+                while m != 0 {
+                    let l = m.trailing_zeros() as usize;
+                    m &= m - 1;
+                    out[l] = va[l].checked_sub(vb[l]).ok_or(())?;
+                }
+                iregs[dst as usize] = out;
+            }
+            FlatOp::SubIExact { dst, a, b } => {
+                let va = iregs[a as usize];
+                let vb = iregs[b as usize];
+                let out = &mut iregs[dst as usize];
+                for l in 0..8 {
+                    out[l] = va[l].wrapping_sub(vb[l]);
+                }
+            }
+            FlatOp::SubConstIGuard { dst, a, c } => {
+                let va = iregs[a as usize];
+                let mut out = [0i32; 8];
+                let mut ov = false;
+                for l in 0..8 {
+                    let (v, o) = va[l].overflowing_sub(c);
+                    out[l] = v;
+                    ov |= o & (((active_mask >> l) & 1) != 0);
+                }
+                if ov {
+                    return Err(());
+                }
+                iregs[dst as usize] = out;
+            }
+            FlatOp::SubConstIExact { dst, a, c } => {
+                let va = iregs[a as usize];
+                let out = &mut iregs[dst as usize];
+                for l in 0..8 {
+                    out[l] = va[l].wrapping_sub(c);
+                }
+            }
+            FlatOp::MulIGuard { dst, a, b } => {
+                let va = iregs[a as usize];
+                let vb = iregs[b as usize];
+                let mut out = [0i32; 8];
+                let mut m = active_mask;
+                while m != 0 {
+                    let l = m.trailing_zeros() as usize;
+                    m &= m - 1;
+                    out[l] = va[l].checked_mul(vb[l]).ok_or(())?;
+                }
+                iregs[dst as usize] = out;
+            }
+            FlatOp::MulIExact { dst, a, b } => {
+                let va = iregs[a as usize];
+                let vb = iregs[b as usize];
+                let out = &mut iregs[dst as usize];
+                for l in 0..8 {
+                    out[l] = va[l].wrapping_mul(vb[l]);
+                }
+            }
+            FlatOp::BitAndI { dst, a, b } => {
+                let va = iregs[a as usize];
+                let vb = iregs[b as usize];
+                let out = &mut iregs[dst as usize];
+                for l in 0..8 {
+                    out[l] = va[l] & vb[l];
+                }
+            }
+            FlatOp::BitOrI { dst, a, b } => {
+                let va = iregs[a as usize];
+                let vb = iregs[b as usize];
+                let out = &mut iregs[dst as usize];
+                for l in 0..8 {
+                    out[l] = va[l] | vb[l];
+                }
+            }
+            FlatOp::BitXorI { dst, a, b } => {
+                let va = iregs[a as usize];
+                let vb = iregs[b as usize];
+                let out = &mut iregs[dst as usize];
+                for l in 0..8 {
+                    out[l] = va[l] ^ vb[l];
+                }
+            }
+            FlatOp::EqI { dst, a, b } => {
+                let (va, vb) = (iregs[a as usize], iregs[b as usize]);
+                let mut mask = 0u8;
+                for l in 0..8 {
+                    mask |= u8::from(va[l] == vb[l]) << l;
+                }
+                bregs[dst as usize] = mask;
+            }
+            FlatOp::NeI { dst, a, b } => {
+                let (va, vb) = (iregs[a as usize], iregs[b as usize]);
+                let mut mask = 0u8;
+                for l in 0..8 {
+                    mask |= u8::from(va[l] != vb[l]) << l;
+                }
+                bregs[dst as usize] = mask;
+            }
+            FlatOp::LtI { dst, a, b } => {
+                let (va, vb) = (iregs[a as usize], iregs[b as usize]);
+                let mut mask = 0u8;
+                for l in 0..8 {
+                    mask |= u8::from(va[l] < vb[l]) << l;
+                }
+                bregs[dst as usize] = mask;
+            }
+            FlatOp::LeI { dst, a, b } => {
+                let (va, vb) = (iregs[a as usize], iregs[b as usize]);
+                let mut mask = 0u8;
+                for l in 0..8 {
+                    mask |= u8::from(va[l] <= vb[l]) << l;
+                }
+                bregs[dst as usize] = mask;
+            }
+            FlatOp::GtI { dst, a, b } => {
+                let (va, vb) = (iregs[a as usize], iregs[b as usize]);
+                let mut mask = 0u8;
+                for l in 0..8 {
+                    mask |= u8::from(va[l] > vb[l]) << l;
+                }
+                bregs[dst as usize] = mask;
+            }
+            FlatOp::GeI { dst, a, b } => {
+                let (va, vb) = (iregs[a as usize], iregs[b as usize]);
+                let mut mask = 0u8;
+                for l in 0..8 {
+                    mask |= u8::from(va[l] >= vb[l]) << l;
+                }
+                bregs[dst as usize] = mask;
+            }
 
             FlatOp::AddR { dst, a, b } => {
                 let va = rregs[a as usize];
@@ -2821,13 +4415,20 @@ fn exec_flat_ops_batch8(
                 if then_mask == 0 {
                     // ALL active lanes take `else` (99.9% of iterations for rare traps!)
                     if else_len > 0 {
-                        exec_flat_ops_batch8(&ops[e_start..end], merges, rregs, bregs, else_mask)?;
+                        exec_flat_ops_batch8(
+                            &ops[e_start..end],
+                            merges,
+                            rregs,
+                            iregs,
+                            bregs,
+                            else_mask,
+                        )?;
                     }
                     for m in m_slice {
-                        if m.is_bool {
-                            bregs[m.dst as usize] = bregs[m.else_src as usize];
-                        } else {
-                            rregs[m.dst as usize] = rregs[m.else_src as usize];
+                        match m.ty {
+                            RegType::Real => rregs[m.dst as usize] = rregs[m.else_src as usize],
+                            RegType::Int => iregs[m.dst as usize] = iregs[m.else_src as usize],
+                            RegType::Bool => bregs[m.dst as usize] = bregs[m.else_src as usize],
                         }
                     }
                 } else if else_mask == 0 {
@@ -2837,15 +4438,16 @@ fn exec_flat_ops_batch8(
                             &ops[t_start..e_start],
                             merges,
                             rregs,
+                            iregs,
                             bregs,
                             then_mask,
                         )?;
                     }
                     for m in m_slice {
-                        if m.is_bool {
-                            bregs[m.dst as usize] = bregs[m.then_src as usize];
-                        } else {
-                            rregs[m.dst as usize] = rregs[m.then_src as usize];
+                        match m.ty {
+                            RegType::Real => rregs[m.dst as usize] = rregs[m.then_src as usize],
+                            RegType::Int => iregs[m.dst as usize] = iregs[m.then_src as usize],
+                            RegType::Bool => bregs[m.dst as usize] = bregs[m.then_src as usize],
                         }
                     }
                 } else {
@@ -2855,30 +4457,54 @@ fn exec_flat_ops_batch8(
                             &ops[t_start..e_start],
                             merges,
                             rregs,
+                            iregs,
                             bregs,
                             then_mask,
                         )?;
                     }
                     if else_len > 0 {
-                        exec_flat_ops_batch8(&ops[e_start..end], merges, rregs, bregs, else_mask)?;
+                        exec_flat_ops_batch8(
+                            &ops[e_start..end],
+                            merges,
+                            rregs,
+                            iregs,
+                            bregs,
+                            else_mask,
+                        )?;
                     }
                     for m in m_slice {
-                        if m.is_bool {
-                            let tv = bregs[m.then_src as usize];
-                            let ev = bregs[m.else_src as usize];
-                            bregs[m.dst as usize] = (tv & then_mask) | (ev & !then_mask);
-                        } else {
-                            let tv = rregs[m.then_src as usize];
-                            let ev = rregs[m.else_src as usize];
-                            let mut out = [0.0f64; 8];
-                            for l in 0..8 {
-                                out[l] = if (then_mask >> l) & 1 != 0 {
-                                    tv[l]
-                                } else {
-                                    ev[l]
-                                };
+                        match m.ty {
+                            RegType::Bool => {
+                                let tv = bregs[m.then_src as usize];
+                                let ev = bregs[m.else_src as usize];
+                                bregs[m.dst as usize] = (tv & then_mask) | (ev & !then_mask);
                             }
-                            rregs[m.dst as usize] = out;
+                            RegType::Int => {
+                                let tv = iregs[m.then_src as usize];
+                                let ev = iregs[m.else_src as usize];
+                                let mut out = [0i32; 8];
+                                for l in 0..8 {
+                                    out[l] = if (then_mask >> l) & 1 != 0 {
+                                        tv[l]
+                                    } else {
+                                        ev[l]
+                                    };
+                                }
+                                iregs[m.dst as usize] = out;
+                            }
+                            RegType::Real => {
+                                let tv = rregs[m.then_src as usize];
+                                let ev = rregs[m.else_src as usize];
+                                let mut out = [0.0f64; 8];
+                                for l in 0..8 {
+                                    out[l] = if (then_mask >> l) & 1 != 0 {
+                                        tv[l]
+                                    } else {
+                                        ev[l]
+                                    };
+                                }
+                                rregs[m.dst as usize] = out;
+                            }
                         }
                     }
                 }
@@ -2897,49 +4523,75 @@ pub(crate) fn exec_flat_repeat_batch8(
     kernel: &FlatRepeatKernel,
     regs: &mut [[u64; 8]],
 ) -> Result<(), ()> {
+    if let Some(ref plan) = kernel.escape2d_plan
+        && exec_escape2d_batch8(lp, kernel, plan, regs).is_ok()
+    {
+        return Ok(());
+    }
     let mut rregs = [[0.0f64; 8]; MAX_FLAT_REAL_REGS];
+    let mut iregs = [[0i32; 8]; MAX_FLAT_INT_REGS];
     let mut bregs = [0u8; MAX_FLAT_BOOL_REGS];
 
-    for &(outer, loc, is_b) in &kernel.invariant_loads {
+    for &(outer, loc, ty) in &kernel.invariant_loads {
         let src = regs[outer as usize];
-        if is_b {
-            let mut m = 0u8;
-            for (l, &s) in src.iter().enumerate() {
-                m |= u8::from(s != 0) << l;
+        match ty {
+            RegType::Bool => {
+                let mut m = 0u8;
+                for (l, &s) in src.iter().enumerate() {
+                    m |= u8::from(s != 0) << l;
+                }
+                bregs[loc as usize] = m;
             }
-            bregs[loc as usize] = m;
-        } else {
-            let dst = &mut rregs[loc as usize];
-            for l in 0..8 {
-                dst[l] = f64::from_bits(src[l]);
+            RegType::Int => {
+                let dst = &mut iregs[loc as usize];
+                for l in 0..8 {
+                    dst[l] = src[l] as u32 as i32;
+                }
+            }
+            RegType::Real => {
+                let dst = &mut rregs[loc as usize];
+                for l in 0..8 {
+                    dst[l] = f64::from_bits(src[l]);
+                }
             }
         }
     }
 
     let k = kernel.state_in_locals.len();
     for i in 0..k {
-        let (loc, is_b) = kernel.state_in_locals[i];
+        let (loc, ty) = kernel.state_in_locals[i];
         let src = regs[lp.init_regs[i] as usize];
-        if is_b {
-            let mut m = 0u8;
-            for (l, &s) in src.iter().enumerate() {
-                m |= u8::from(s != 0) << l;
+        match ty {
+            RegType::Bool => {
+                let mut m = 0u8;
+                for (l, &s) in src.iter().enumerate() {
+                    m |= u8::from(s != 0) << l;
+                }
+                bregs[loc as usize] = m;
             }
-            bregs[loc as usize] = m;
-        } else {
-            let dst = &mut rregs[loc as usize];
-            for l in 0..8 {
-                dst[l] = f64::from_bits(src[l]);
+            RegType::Int => {
+                let dst = &mut iregs[loc as usize];
+                for l in 0..8 {
+                    dst[l] = src[l] as u32 as i32;
+                }
+            }
+            RegType::Real => {
+                let dst = &mut rregs[loc as usize];
+                for l in 0..8 {
+                    dst[l] = f64::from_bits(src[l]);
+                }
             }
         }
     }
 
     let mut tmp_r = [[0.0f64; 8]; MAX_STATE_SLOTS];
+    let mut tmp_i = [[0i32; 8]; MAX_STATE_SLOTS];
     let mut tmp_b = [0u8; MAX_STATE_SLOTS];
 
     let mut tor_r = [[0.0f64; 8]; MAX_STATE_SLOTS];
+    let mut tor_i = [[0i32; 8]; MAX_STATE_SLOTS];
     let mut tor_b = [0u8; MAX_STATE_SLOTS];
-    let mut tor_cnt = [[0.0f64; 8]; MAX_STATE_SLOTS];
+    let mut tor_cnt = [[0u64; 8]; MAX_STATE_SLOTS];
 
     let has_extras = !kernel.final_extra_locals.is_empty();
     let mut saved_extras: Vec<[u64; 8]> = if has_extras {
@@ -2957,16 +4609,26 @@ pub(crate) fn exec_flat_repeat_batch8(
     for (idx, &loc) in kernel.brent_real_locals.iter().enumerate() {
         tor_r[idx] = rregs[loc as usize];
     }
+    for (idx, &loc) in kernel.brent_int_locals.iter().enumerate() {
+        tor_i[idx] = iregs[loc as usize];
+    }
     for (idx, &loc) in kernel.brent_bool_locals.iter().enumerate() {
         tor_b[idx] = bregs[loc as usize];
     }
-    for (idx, &loc) in kernel.linear_counter_rregs.iter().enumerate() {
-        tor_cnt[idx] = rregs[loc as usize];
+    for (idx, &(loc, ty)) in kernel.linear_counter_locals.iter().enumerate() {
+        for l in 0..8 {
+            tor_cnt[idx][l] = match ty {
+                RegType::Real => rregs[loc as usize][l].to_bits(),
+                RegType::Int => iregs[loc as usize][l] as u32 as u64,
+                RegType::Bool => 0,
+            };
+        }
     }
 
     let ops = &kernel.ops;
     let merges = &kernel.merges;
     let guard = kernel.guard_exit;
+    let check_fixed_point_1 = guard.is_none() && !has_extras;
 
     while iter < lp.count && active_mask != 0 {
         // Drop down to tight scalar `FlatRepeatKernel` when only 1–2 lanes remain with >= 16 iters left!
@@ -2977,44 +4639,47 @@ pub(crate) fn exec_flat_repeat_batch8(
                 rem_mask &= rem_mask - 1;
 
                 let mut sr = [0.0f64; MAX_FLAT_REAL_REGS];
+                let mut si = [0i32; MAX_FLAT_INT_REGS];
                 let mut sb = [false; MAX_FLAT_BOOL_REGS];
-                for &(outer, loc, is_b) in &kernel.invariant_loads {
+                for &(outer, loc, ty) in &kernel.invariant_loads {
                     let raw = regs[outer as usize][l];
-                    if is_b {
-                        sb[loc as usize] = raw != 0;
-                    } else {
-                        sr[loc as usize] = f64::from_bits(raw);
+                    match ty {
+                        RegType::Real => sr[loc as usize] = f64::from_bits(raw),
+                        RegType::Int => si[loc as usize] = raw as u32 as i32,
+                        RegType::Bool => sb[loc as usize] = raw != 0,
                     }
                 }
                 for i in 0..k {
-                    let (loc, is_b) = kernel.state_in_locals[i];
-                    if is_b {
-                        sb[loc as usize] = (bregs[loc as usize] >> l) & 1 != 0;
-                    } else {
-                        sr[loc as usize] = rregs[loc as usize][l];
+                    let (loc, ty) = kernel.state_in_locals[i];
+                    match ty {
+                        RegType::Real => sr[loc as usize] = rregs[loc as usize][l],
+                        RegType::Int => si[loc as usize] = iregs[loc as usize][l],
+                        RegType::Bool => sb[loc as usize] = (bregs[loc as usize] >> l) & 1 != 0,
                     }
                 }
 
-                run_flat_scalar_from(lp, kernel, &mut sr, &mut sb, iter)?;
+                run_flat_scalar_from(lp, kernel, &mut sr, &mut si, &mut sb, iter)?;
 
                 for i in 0..k {
-                    let (loc, is_b) = kernel.state_in_locals[i];
-                    if is_b {
-                        if sb[loc as usize] {
-                            bregs[loc as usize] |= 1u8 << l;
-                        } else {
-                            bregs[loc as usize] &= !(1u8 << l);
+                    let (loc, ty) = kernel.state_in_locals[i];
+                    match ty {
+                        RegType::Real => rregs[loc as usize][l] = sr[loc as usize],
+                        RegType::Int => iregs[loc as usize][l] = si[loc as usize],
+                        RegType::Bool => {
+                            if sb[loc as usize] {
+                                bregs[loc as usize] |= 1u8 << l;
+                            } else {
+                                bregs[loc as usize] &= !(1u8 << l);
+                            }
                         }
-                    } else {
-                        rregs[loc as usize][l] = sr[loc as usize];
                     }
                 }
                 if has_extras {
-                    for (ei, &(loc, is_b, _)) in kernel.final_extra_locals.iter().enumerate() {
-                        saved_extras[ei][l] = if is_b {
-                            u64::from(sb[loc as usize])
-                        } else {
-                            sr[loc as usize].to_bits()
+                    for (ei, &(loc, ty, _)) in kernel.final_extra_locals.iter().enumerate() {
+                        saved_extras[ei][l] = match ty {
+                            RegType::Real => sr[loc as usize].to_bits(),
+                            RegType::Int => si[loc as usize] as u32 as u64,
+                            RegType::Bool => u64::from(sb[loc as usize]),
                         };
                     }
                     extras_saved_mask |= 1u8 << l;
@@ -3027,11 +4692,20 @@ pub(crate) fn exec_flat_repeat_batch8(
             for (idx, &loc) in kernel.brent_real_locals.iter().enumerate() {
                 tor_r[idx] = rregs[loc as usize];
             }
+            for (idx, &loc) in kernel.brent_int_locals.iter().enumerate() {
+                tor_i[idx] = iregs[loc as usize];
+            }
             for (idx, &loc) in kernel.brent_bool_locals.iter().enumerate() {
                 tor_b[idx] = bregs[loc as usize];
             }
-            for (idx, &loc) in kernel.linear_counter_rregs.iter().enumerate() {
-                tor_cnt[idx] = rregs[loc as usize];
+            for (idx, &(loc, ty)) in kernel.linear_counter_locals.iter().enumerate() {
+                for l in 0..8 {
+                    tor_cnt[idx][l] = match ty {
+                        RegType::Real => rregs[loc as usize][l].to_bits(),
+                        RegType::Int => iregs[loc as usize][l] as u32 as u64,
+                        RegType::Bool => 0,
+                    };
+                }
             }
             power <<= 1;
             lam = 0;
@@ -3042,6 +4716,7 @@ pub(crate) fn exec_flat_repeat_batch8(
                 &ops[..g.guard_prefix_end],
                 merges,
                 &mut rregs,
+                &mut iregs,
                 &mut bregs,
                 active_mask,
             )?;
@@ -3058,45 +4733,117 @@ pub(crate) fn exec_flat_repeat_batch8(
                 &ops[g.guard_prefix_end..],
                 merges,
                 &mut rregs,
+                &mut iregs,
                 &mut bregs,
                 active_mask,
             )?;
         } else {
-            exec_flat_ops_batch8(ops, merges, &mut rregs, &mut bregs, active_mask)?;
+            exec_flat_ops_batch8(ops, merges, &mut rregs, &mut iregs, &mut bregs, active_mask)?;
         }
 
         // Alias-safe state update for active lanes ONLY!
         for i in 0..k {
-            let (out_loc, is_b) = kernel.state_out_locals[i];
-            if is_b {
-                tmp_b[i] = bregs[out_loc as usize];
-            } else {
-                tmp_r[i] = rregs[out_loc as usize];
+            let (out_loc, ty) = kernel.state_out_locals[i];
+            match ty {
+                RegType::Real => tmp_r[i] = rregs[out_loc as usize],
+                RegType::Int => tmp_i[i] = iregs[out_loc as usize],
+                RegType::Bool => tmp_b[i] = bregs[out_loc as usize],
             }
         }
+
+        // Immediate 1-step exact fixed-point detection when `guard_exit` is absent:
+        // deactivates any lane whose non-counter state is bit-identical to pre-step state!
+        let mut fp_mask = 0u8;
+        let mut fp_prev_cnt = [[0u64; 8]; MAX_STATE_SLOTS];
+        if check_fixed_point_1 {
+            fp_mask = active_mask;
+            for &slot in &lp.brent_state_slots {
+                let (in_loc, ty) = kernel.state_in_locals[slot];
+                match ty {
+                    RegType::Real => {
+                        let prev = rregs[in_loc as usize];
+                        let next = tmp_r[slot];
+                        let mut m = fp_mask;
+                        while m != 0 {
+                            let l = m.trailing_zeros() as usize;
+                            m &= m - 1;
+                            if prev[l].to_bits() != next[l].to_bits() {
+                                fp_mask &= !(1u8 << l);
+                            }
+                        }
+                    }
+                    RegType::Int => {
+                        let prev = iregs[in_loc as usize];
+                        let next = tmp_i[slot];
+                        let mut m = fp_mask;
+                        while m != 0 {
+                            let l = m.trailing_zeros() as usize;
+                            m &= m - 1;
+                            if prev[l] != next[l] {
+                                fp_mask &= !(1u8 << l);
+                            }
+                        }
+                    }
+                    RegType::Bool => {
+                        fp_mask &= !(bregs[in_loc as usize] ^ tmp_b[slot]);
+                    }
+                }
+                if fp_mask == 0 {
+                    break;
+                }
+            }
+            if fp_mask != 0 {
+                for (idx, &(loc, ty)) in kernel.linear_counter_locals.iter().enumerate() {
+                    let mut m = fp_mask;
+                    while m != 0 {
+                        let l = m.trailing_zeros() as usize;
+                        m &= m - 1;
+                        fp_prev_cnt[idx][l] = match ty {
+                            RegType::Real => rregs[loc as usize][l].to_bits(),
+                            RegType::Int => iregs[loc as usize][l] as u32 as u64,
+                            RegType::Bool => 0,
+                        };
+                    }
+                }
+            }
+        }
+
         if active_mask == 0xFF {
             for i in 0..k {
-                let (in_loc, is_b) = kernel.state_in_locals[i];
-                if is_b {
-                    bregs[in_loc as usize] = tmp_b[i];
-                } else {
-                    rregs[in_loc as usize] = tmp_r[i];
+                let (in_loc, ty) = kernel.state_in_locals[i];
+                match ty {
+                    RegType::Real => rregs[in_loc as usize] = tmp_r[i],
+                    RegType::Int => iregs[in_loc as usize] = tmp_i[i],
+                    RegType::Bool => bregs[in_loc as usize] = tmp_b[i],
                 }
             }
         } else {
             for i in 0..k {
-                let (in_loc, is_b) = kernel.state_in_locals[i];
-                if is_b {
-                    let prev = bregs[in_loc as usize];
-                    bregs[in_loc as usize] = (tmp_b[i] & active_mask) | (prev & !active_mask);
-                } else {
-                    let dst = &mut rregs[in_loc as usize];
-                    let src = &tmp_r[i];
-                    let mut m = active_mask;
-                    while m != 0 {
-                        let l = m.trailing_zeros() as usize;
-                        m &= m - 1;
-                        dst[l] = src[l];
+                let (in_loc, ty) = kernel.state_in_locals[i];
+                match ty {
+                    RegType::Bool => {
+                        let prev = bregs[in_loc as usize];
+                        bregs[in_loc as usize] = (tmp_b[i] & active_mask) | (prev & !active_mask);
+                    }
+                    RegType::Int => {
+                        let dst = &mut iregs[in_loc as usize];
+                        let src = &tmp_i[i];
+                        let mut m = active_mask;
+                        while m != 0 {
+                            let l = m.trailing_zeros() as usize;
+                            m &= m - 1;
+                            dst[l] = src[l];
+                        }
+                    }
+                    RegType::Real => {
+                        let dst = &mut rregs[in_loc as usize];
+                        let src = &tmp_r[i];
+                        let mut m = active_mask;
+                        while m != 0 {
+                            let l = m.trailing_zeros() as usize;
+                            m &= m - 1;
+                            dst[l] = src[l];
+                        }
                     }
                 }
             }
@@ -3104,6 +4851,64 @@ pub(crate) fn exec_flat_repeat_batch8(
 
         iter += 1;
         lam += 1;
+
+        if fp_mask != 0 {
+            let remaining = lp.count - iter;
+            if remaining == 0 {
+                break;
+            }
+            let mut mm = fp_mask;
+            while mm != 0 {
+                let l = mm.trailing_zeros() as usize;
+                mm &= mm - 1;
+                let mut lane_prev_cnt = [0u64; MAX_STATE_SLOTS];
+                let mut lane_cur_r = [0.0f64; MAX_FLAT_REAL_REGS];
+                let mut lane_cur_i = [0i32; MAX_FLAT_INT_REGS];
+                for (idx, &(loc, ty)) in kernel.linear_counter_locals.iter().enumerate() {
+                    lane_prev_cnt[idx] = fp_prev_cnt[idx][l];
+                    match ty {
+                        RegType::Real => lane_cur_r[loc as usize] = rregs[loc as usize][l],
+                        RegType::Int => lane_cur_i[loc as usize] = iregs[loc as usize][l],
+                        RegType::Bool => {}
+                    }
+                }
+                if can_advance_counters_scalar(
+                    &lp.linear_counters,
+                    &kernel.linear_counter_locals,
+                    &lane_cur_r,
+                    &lane_cur_i,
+                    &lane_prev_cnt,
+                    remaining,
+                    1,
+                ) {
+                    for (idx, &(loc, ty)) in kernel.linear_counter_locals.iter().enumerate() {
+                        match ty {
+                            RegType::Real => {
+                                let cur = rregs[loc as usize][l];
+                                let prev = f64::from_bits(lane_prev_cnt[idx]);
+                                if cur.to_bits() != prev.to_bits() {
+                                    rregs[loc as usize][l] =
+                                        cur + (remaining as f64) * (cur - prev);
+                                }
+                            }
+                            RegType::Int => {
+                                let cur = i64::from(iregs[loc as usize][l]);
+                                let prev = i64::from(lane_prev_cnt[idx] as u32 as i32);
+                                if cur != prev {
+                                    iregs[loc as usize][l] =
+                                        (cur + (remaining as i64) * (cur - prev)) as i32;
+                                }
+                            }
+                            RegType::Bool => {}
+                        }
+                    }
+                    active_mask &= !(1u8 << l);
+                }
+            }
+            if active_mask == 0 {
+                break;
+            }
+        }
 
         // Strided exact Brent check across all active lanes!
         if lam <= 8 || (lam & 7) == 0 {
@@ -3124,6 +4929,23 @@ pub(crate) fn exec_flat_repeat_batch8(
                 }
             }
             if matched_mask != 0 {
+                for (idx, &loc) in kernel.brent_int_locals.iter().enumerate() {
+                    let cur = iregs[loc as usize];
+                    let tor = tor_i[idx];
+                    let mut m = matched_mask;
+                    while m != 0 {
+                        let l = m.trailing_zeros() as usize;
+                        m &= m - 1;
+                        if cur[l] != tor[l] {
+                            matched_mask &= !(1u8 << l);
+                        }
+                    }
+                    if matched_mask == 0 {
+                        break;
+                    }
+                }
+            }
+            if matched_mask != 0 {
                 for (idx, &loc) in kernel.brent_bool_locals.iter().enumerate() {
                     matched_mask &= !(bregs[loc as usize] ^ tor_b[idx]);
                 }
@@ -3139,16 +4961,22 @@ pub(crate) fn exec_flat_repeat_batch8(
                         mm &= mm - 1;
 
                         // Check if this lane's linear counters can be advanced exactly!
-                        let mut lane_tor_cnt = [0.0f64; MAX_STATE_SLOTS];
+                        let mut lane_tor_cnt = [0u64; MAX_STATE_SLOTS];
                         let mut lane_cur_r = [0.0f64; MAX_FLAT_REAL_REGS];
-                        for (idx, &loc) in kernel.linear_counter_rregs.iter().enumerate() {
+                        let mut lane_cur_i = [0i32; MAX_FLAT_INT_REGS];
+                        for (idx, &(loc, ty)) in kernel.linear_counter_locals.iter().enumerate() {
                             lane_tor_cnt[idx] = tor_cnt[idx][l];
-                            lane_cur_r[loc as usize] = rregs[loc as usize][l];
+                            match ty {
+                                RegType::Real => lane_cur_r[loc as usize] = rregs[loc as usize][l],
+                                RegType::Int => lane_cur_i[loc as usize] = iregs[loc as usize][l],
+                                RegType::Bool => {}
+                            }
                         }
-                        if !can_advance_real_counters_scalar(
+                        if !can_advance_counters_scalar(
                             &lp.linear_counters,
-                            &kernel.linear_counter_rregs,
+                            &kernel.linear_counter_locals,
                             &lane_cur_r,
+                            &lane_cur_i,
                             &lane_tor_cnt,
                             skips,
                             lam,
@@ -3157,11 +4985,24 @@ pub(crate) fn exec_flat_repeat_batch8(
                         }
 
                         // Advance linear counters for lane `l`!
-                        for (idx, &loc) in kernel.linear_counter_rregs.iter().enumerate() {
-                            let cur = rregs[loc as usize][l];
-                            let tor = tor_cnt[idx][l];
-                            if cur.to_bits() != tor.to_bits() {
-                                rregs[loc as usize][l] = cur + (skips as f64) * (cur - tor);
+                        for (idx, &(loc, ty)) in kernel.linear_counter_locals.iter().enumerate() {
+                            match ty {
+                                RegType::Real => {
+                                    let cur = rregs[loc as usize][l];
+                                    let tor = f64::from_bits(tor_cnt[idx][l]);
+                                    if cur.to_bits() != tor.to_bits() {
+                                        rregs[loc as usize][l] = cur + (skips as f64) * (cur - tor);
+                                    }
+                                }
+                                RegType::Int => {
+                                    let cur = i64::from(iregs[loc as usize][l]);
+                                    let tor = i64::from(tor_cnt[idx][l] as u32 as i32);
+                                    if cur != tor {
+                                        iregs[loc as usize][l] =
+                                            (cur + (skips as i64) * (cur - tor)) as i32;
+                                    }
+                                }
+                                RegType::Bool => {}
                             }
                         }
 
@@ -3169,56 +5010,62 @@ pub(crate) fn exec_flat_repeat_batch8(
                         if tail_start < lp.count {
                             // Run remaining `< lam` tail iterations scalar on lane `l`!
                             let mut sr = [0.0f64; MAX_FLAT_REAL_REGS];
+                            let mut si = [0i32; MAX_FLAT_INT_REGS];
                             let mut sb = [false; MAX_FLAT_BOOL_REGS];
-                            for &(outer, loc, is_b) in &kernel.invariant_loads {
+                            for &(outer, loc, ty) in &kernel.invariant_loads {
                                 let raw = regs[outer as usize][l];
-                                if is_b {
-                                    sb[loc as usize] = raw != 0;
-                                } else {
-                                    sr[loc as usize] = f64::from_bits(raw);
+                                match ty {
+                                    RegType::Real => sr[loc as usize] = f64::from_bits(raw),
+                                    RegType::Int => si[loc as usize] = raw as u32 as i32,
+                                    RegType::Bool => sb[loc as usize] = raw != 0,
                                 }
                             }
                             for i in 0..k {
-                                let (loc, is_b) = kernel.state_in_locals[i];
-                                if is_b {
-                                    sb[loc as usize] = (bregs[loc as usize] >> l) & 1 != 0;
-                                } else {
-                                    sr[loc as usize] = rregs[loc as usize][l];
-                                }
-                            }
-                            run_flat_scalar_from(lp, kernel, &mut sr, &mut sb, tail_start)?;
-                            for i in 0..k {
-                                let (loc, is_b) = kernel.state_in_locals[i];
-                                if is_b {
-                                    if sb[loc as usize] {
-                                        bregs[loc as usize] |= 1u8 << l;
-                                    } else {
-                                        bregs[loc as usize] &= !(1u8 << l);
+                                let (loc, ty) = kernel.state_in_locals[i];
+                                match ty {
+                                    RegType::Real => sr[loc as usize] = rregs[loc as usize][l],
+                                    RegType::Int => si[loc as usize] = iregs[loc as usize][l],
+                                    RegType::Bool => {
+                                        sb[loc as usize] = (bregs[loc as usize] >> l) & 1 != 0
                                     }
-                                } else {
-                                    rregs[loc as usize][l] = sr[loc as usize];
+                                }
+                            }
+                            run_flat_scalar_from(
+                                lp, kernel, &mut sr, &mut si, &mut sb, tail_start,
+                            )?;
+                            for i in 0..k {
+                                let (loc, ty) = kernel.state_in_locals[i];
+                                match ty {
+                                    RegType::Real => rregs[loc as usize][l] = sr[loc as usize],
+                                    RegType::Int => iregs[loc as usize][l] = si[loc as usize],
+                                    RegType::Bool => {
+                                        if sb[loc as usize] {
+                                            bregs[loc as usize] |= 1u8 << l;
+                                        } else {
+                                            bregs[loc as usize] &= !(1u8 << l);
+                                        }
+                                    }
                                 }
                             }
                             if has_extras {
-                                for (ei, &(loc, is_b, _)) in
+                                for (ei, &(loc, ty, _)) in
                                     kernel.final_extra_locals.iter().enumerate()
                                 {
-                                    saved_extras[ei][l] = if is_b {
-                                        u64::from(sb[loc as usize])
-                                    } else {
-                                        sr[loc as usize].to_bits()
+                                    saved_extras[ei][l] = match ty {
+                                        RegType::Real => sr[loc as usize].to_bits(),
+                                        RegType::Int => si[loc as usize] as u32 as u64,
+                                        RegType::Bool => u64::from(sb[loc as usize]),
                                     };
                                 }
                                 extras_saved_mask |= 1u8 << l;
                             }
                         } else if has_extras {
-                            for (ei, &(loc, is_b, _)) in
-                                kernel.final_extra_locals.iter().enumerate()
+                            for (ei, &(loc, ty, _)) in kernel.final_extra_locals.iter().enumerate()
                             {
-                                saved_extras[ei][l] = if is_b {
-                                    u64::from((bregs[loc as usize] >> l) & 1 != 0)
-                                } else {
-                                    rregs[loc as usize][l].to_bits()
+                                saved_extras[ei][l] = match ty {
+                                    RegType::Real => rregs[loc as usize][l].to_bits(),
+                                    RegType::Int => iregs[loc as usize][l] as u32 as u64,
+                                    RegType::Bool => u64::from((bregs[loc as usize] >> l) & 1 != 0),
                                 };
                             }
                             extras_saved_mask |= 1u8 << l;
@@ -3233,29 +5080,40 @@ pub(crate) fn exec_flat_repeat_batch8(
 
     // Export final loop state to `lp.exit_regs` and `lp.final_extras`.
     for i in 0..k {
-        let (loc, is_b) = kernel.state_in_locals[i];
+        let (loc, ty) = kernel.state_in_locals[i];
         let dst = &mut regs[lp.exit_regs[i] as usize];
-        if is_b {
-            let m = bregs[loc as usize];
-            for (l, d) in dst.iter_mut().enumerate() {
-                *d = u64::from((m >> l) & 1 != 0);
+        match ty {
+            RegType::Bool => {
+                let m = bregs[loc as usize];
+                for (l, d) in dst.iter_mut().enumerate() {
+                    *d = u64::from((m >> l) & 1 != 0);
+                }
             }
-        } else {
-            let src = rregs[loc as usize];
-            for l in 0..8 {
-                dst[l] = src[l].to_bits();
+            RegType::Int => {
+                let src = iregs[loc as usize];
+                for l in 0..8 {
+                    dst[l] = src[l] as u32 as u64;
+                }
+            }
+            RegType::Real => {
+                let src = rregs[loc as usize];
+                for l in 0..8 {
+                    dst[l] = src[l].to_bits();
+                }
             }
         }
     }
-    for (ei, &(loc, is_b, ex)) in kernel.final_extra_locals.iter().enumerate() {
+    for (ei, &(loc, ty, ex)) in kernel.final_extra_locals.iter().enumerate() {
         let dst = &mut regs[ex as usize];
         for l in 0..8 {
             if (extras_saved_mask >> l) & 1 != 0 {
                 dst[l] = saved_extras[ei][l];
-            } else if is_b {
-                dst[l] = u64::from((bregs[loc as usize] >> l) & 1 != 0);
             } else {
-                dst[l] = rregs[loc as usize][l].to_bits();
+                dst[l] = match ty {
+                    RegType::Real => rregs[loc as usize][l].to_bits(),
+                    RegType::Int => iregs[loc as usize][l] as u32 as u64,
+                    RegType::Bool => u64::from((bregs[loc as usize] >> l) & 1 != 0),
+                };
             }
         }
     }

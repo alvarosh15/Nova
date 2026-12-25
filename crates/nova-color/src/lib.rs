@@ -10,7 +10,8 @@ pub use blend::{
 };
 pub use nova_core::{Budget, NovaError, NovaResult};
 pub use space::{
-    ColorSpace, D50_WHITE_POINT, D65_WHITE_POINT, cmyk_to_srgb_swop, linear_to_srgb, xyz_to_srgb,
+    ColorSpace, D50_WHITE_POINT, D65_WHITE_POINT, cmyk_to_srgb_swop, linear_to_srgb,
+    srgb_to_linear, swop_ink_coverage, swop_inks_to_linear, xyz_to_srgb,
 };
 
 /// Non-premultiplied sRGB color with channels in `[0.0, 1.0]`.
@@ -153,8 +154,9 @@ mod tests {
             ColorSpace::DeviceCMYK
                 .to_rgb(&ColorSpace::DeviceCMYK.default_color(), &budget)
                 .unwrap(),
-            [0.0, 0.0, 0.0],
-            1e-12,
+            // Black ink on paper reflects some light.
+            [35.0 / 255.0, 31.0 / 255.0, 32.0 / 255.0],
+            1e-9,
         );
         approx_rgb(
             ColorSpace::DeviceCMYK
@@ -170,8 +172,7 @@ mod tests {
         let c2 = ColorSpace::DeviceCMYK
             .to_rgb(&[1.0, 0.0, 0.0, 0.5], &budget)
             .unwrap();
-        approx(c1[0], 0.2, 1e-12);
-        approx(c2[0], 0.0, 1e-12);
+        assert!(c1[0] > c2[0] + 0.1, "{c1:?} {c2:?}");
     }
 
     // ========================================================================
@@ -346,8 +347,10 @@ mod tests {
         assert!(!dn.is_none_separation());
         let left = rgb_to_u8(dn.to_rgb(&[0.5, 0.0, 0.0], &budget).unwrap());
         let right = rgb_to_u8(dn.to_rgb(&[0.0, 0.0, 1.0], &budget).unwrap());
-        assert_eq!(left, [128, 230, 163]);
-        assert_eq!(right, [0, 0, 0]);
+        let cmyk = |c: [f64; 4]| rgb_to_u8(cmyk_to_srgb_swop(c[0], c[1], c[2], c[3]));
+        // Half of the samples ff, 33, b8 and 00.
+        assert_eq!(left, cmyk([0.5, 0.1, 184.0 / 510.0, 0.0]));
+        assert_eq!(right, [35, 31, 32]);
         // Non-zero tint on the `/None` channel with zero-width domain [0, 0] clamps cleanly.
         assert_eq!(
             rgb_to_u8(dn.to_rgb(&[0.5, 0.9, 0.0], &budget).unwrap()),
@@ -374,6 +377,60 @@ mod tests {
         let c_lo = cmyk_to_srgb_swop(0.2, 0.0, 0.0, 0.0);
         let c_hi = cmyk_to_srgb_swop(0.8, 0.0, 0.0, 0.0);
         assert!(c_lo[0] > c_hi[0] && c_lo[1] > c_hi[1] && c_lo[2] > c_hi[2]);
+    }
+
+    #[test]
+    fn swop_tints_match_the_usual_swatches() {
+        // Percentages of ink and the sRGB values that design software gives them with this profile.
+        for (inks, expected) in [
+            ([0, 0, 0, 50], [147, 149, 152]),
+            ([0, 0, 0, 20], [209, 211, 212]),
+            ([75, 0, 100, 0], [57, 181, 74]),
+            ([0, 50, 100, 0], [247, 148, 29]),
+            ([50, 0, 100, 0], [141, 198, 63]),
+            ([100, 100, 0, 0], [46, 49, 146]),
+            ([0, 100, 100, 0], [237, 28, 36]),
+        ] {
+            let [c, m, y, k] = inks.map(|v| f64::from(v) / 100.0);
+            let found = rgb_to_u8(cmyk_to_srgb_swop(c, m, y, k));
+            let far = found.iter().zip(expected).any(|(a, b)| a.abs_diff(b) > 12);
+            assert!(!far, "{inks:?}: {found:?} instead of {expected:?}");
+        }
+    }
+
+    #[test]
+    fn swop_accepts_any_number() {
+        for v in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, -3.0, 7.0] {
+            for i in 0..4 {
+                let mut inks = [0.3; 4];
+                inks[i] = v;
+                let rgb = cmyk_to_srgb_swop(inks[0], inks[1], inks[2], inks[3]);
+                assert!(
+                    rgb.iter().all(|c| (0.0..=1.0).contains(c)),
+                    "{inks:?} {rgb:?}"
+                );
+            }
+        }
+        // More ink is never lighter.
+        for i in 0..4 {
+            let sum = |t: u32| {
+                let mut inks = [0.2; 4];
+                inks[i] = f64::from(t) / 100.0;
+                cmyk_to_srgb_swop(inks[0], inks[1], inks[2], inks[3])
+                    .iter()
+                    .sum::<f64>()
+            };
+            assert!((0..100).all(|t| sum(t + 1) <= sum(t) + 1e-12), "ink {i}");
+        }
+    }
+
+    #[test]
+    fn srgb_transfer_round_trips() {
+        for i in 0..=1000 {
+            let v = f64::from(i) / 1000.0;
+            approx(linear_to_srgb(srgb_to_linear(v)), v, 1e-6);
+        }
+        assert_eq!(srgb_to_linear(f64::NAN), 0.0);
     }
 
     #[test]

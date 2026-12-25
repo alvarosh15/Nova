@@ -317,3 +317,25 @@ fn rejects_broken_restart_and_excess_eobrun() {
         Err(NovaError::Codec(_))
     ));
 }
+
+#[test]
+fn rgb_identifiers_without_transform_keep_gray_neutral() {
+    let mut j = Jpeg::new(0xc0, 1, 1, &[0x11; 3]);
+    for (field, id) in j.0[12..].chunks_exact_mut(3).zip(*b"RGB") {
+        field[0] = id;
+    }
+    j.tables();
+    j.scan(b"RGB", [0, 63, 0], &"0110 100111 000 ".repeat(3));
+    assert_eq!(j.image().data, [167; 3]);
+    let converted = decode_dct(
+        &j.finish(),
+        &DctParams {
+            color_transform: Some(1),
+        },
+        4096,
+    )
+    .unwrap();
+    assert_ne!(converted, [167; 3]);
+    j.segment(0xee, b"Adobe\0d\0\0\0\0\x01");
+    assert_eq!(j.image().data, converted);
+}

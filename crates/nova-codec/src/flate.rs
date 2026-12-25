@@ -631,7 +631,7 @@ pub struct FlateDecoder<R: Read> {
     window: Vec<u8>,
     produced: usize,
     max_output: usize,
-    adler: Adler,
+    adler: Option<Adler>,
     checksum: Option<bool>,
     error: Option<NovaError>,
 }
@@ -643,10 +643,35 @@ impl<R: Read> FlateDecoder<R> {
             window: Vec::new(),
             produced: 0,
             max_output,
-            adler: Adler::new(),
+            adler: Some(Adler::new()),
             checksum: None,
             error: None,
         }
+    }
+
+    // Resume at a verified block boundary. History is in chronological
+    // order and the source starts at the byte containing the next header.
+    pub(crate) fn resume(
+        source: R,
+        max_output: usize,
+        produced: usize,
+        mut history: Vec<u8>,
+        wrapped: bool,
+        skip: u8,
+    ) -> Self {
+        let mut reader = Self::new(source, max_output);
+        reader.produced = produced;
+        // A resumed decoder consumes the trailer for EOF/error parity.
+        // Its suffix checksum alone cannot verify the whole stream.
+        reader.adler = None;
+        history.rotate_right(produced % WINDOW);
+        reader.window = history;
+        reader.decoder.wrapped = wrapped;
+        if let Err(e) = reader.decoder.bits.take(skip) {
+            reader.decoder.block = Block::Done;
+            reader.error = Some(e);
+        }
+        reader
     }
 
     /// None for raw DEFLATE or when no complete trailer has been read.
@@ -666,8 +691,10 @@ impl<R: Read> FlateDecoder<R> {
             .pump(&mut buf[..n], &self.window, self.produced, written)?;
         self.produced += *written;
         remember(&mut self.window, &buf[..*written], self.produced);
-        if self.decoder.wrapped {
-            self.adler.update(&buf[..*written]);
+        if self.decoder.wrapped
+            && let Some(adler) = &mut self.adler
+        {
+            adler.update(&buf[..*written]);
         }
         if n == 0 {
             // At the cap, allow empty blocks and EOB but no further data.
@@ -683,7 +710,8 @@ impl<R: Read> FlateDecoder<R> {
                 .decoder
                 .bits
                 .trailer()?
-                .map(|value| value == self.adler.value());
+                .zip(self.adler.as_ref())
+                .map(|(value, adler)| value == adler.value());
         }
         Ok(())
     }

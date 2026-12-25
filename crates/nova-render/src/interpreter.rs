@@ -2205,6 +2205,11 @@ impl<'a> Renderer<'a> {
         glyph: Glyph,
         to_user: Matrix,
     ) -> NovaResult<()> {
+        // Glyph procedures paint as they please whatever the rendering mode, but the two modes that
+        // paint nothing hide them. They add nothing to the clip (ISO 32000-2 §9.3.6).
+        if matches!(ctx.gs.text.render_mode, 3 | 7) {
+            return Ok(());
+        }
         let Some(procedure) = font.procedure(&self.loader, glyph)? else {
             return Ok(());
         };

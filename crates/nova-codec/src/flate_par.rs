@@ -6,6 +6,9 @@
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread;
 
+mod reader;
+pub use reader::ParallelFlateReader;
+
 use crate::NovaResult;
 use crate::flate::{Adler, Deflate, WINDOW, remember, sequential};
 
@@ -27,24 +30,26 @@ pub fn decode_flate_parallel(input: &[u8], max_output: usize) -> NovaResult<Vec<
 
 // Check the code-length alphabet's Kraft sum before attempting a full
 // header parse. This rejects almost all false positives without allocating.
-fn possible_alphabet(mut header: u128) -> bool {
+fn possible_alphabet(header: u128) -> bool {
     if (header >> 3) & 31 > 29 {
         return false;
     }
-    let count = 4 + ((header >> 13) & 15);
-    header >>= 17;
-    let mut sum = 0u16;
-    for _ in 0..count {
-        let len = header & 7;
-        if len != 0 {
-            sum += 128 >> len;
-            if sum > 128 {
-                return false;
-            }
+    // Four 3-bit lengths per lookup. Zero lengths contribute nothing,
+    // so mask out unused entries and pad the 19th length with a zero.
+    static SUM: [u16; 4096] = {
+        let mut table = [0; 4096];
+        let mut i = 1;
+        while i < table.len() {
+            let len = i & 7;
+            table[i] = table[i >> 3] + if len == 0 { 0 } else { 128 >> len };
+            i += 1;
         }
-        header >>= 3;
-    }
-    sum == 128
+        table
+    };
+    let count = 4 + ((header >> 13) & 15);
+    let lengths = (header >> 17) as u64 & ((1 << (count * 3)) - 1);
+    let part = |shift: u32| SUM[((lengths >> shift) & 4095) as usize];
+    part(0) + part(12) + part(24) + part(36) + part(48) == 128
 }
 
 // Search all eight bit phases for dynamic headers. Stored blocks also
@@ -62,9 +67,13 @@ fn discover(input: &[u8], target: usize) -> Option<usize> {
         if bytes[0] <= 1 && bytes[1] ^ bytes[3] == 255 && bytes[2] ^ bytes[4] == 255 {
             return Some(bit);
         }
-        let mut header = u128::from_le_bytes(bytes.try_into().ok()?);
-        for shift in 0..8 {
-            if header & 6 == 4 && possible_alphabet(header) {
+        let word = u128::from_le_bytes(bytes.try_into().ok()?);
+        // Only phases with BTYPE=10 can start dynamic blocks.
+        let mut phases = ((word >> 2) & !(word >> 1)) as u8;
+        while phases != 0 {
+            let shift = phases.trailing_zeros() as usize;
+            phases &= phases - 1;
+            if possible_alphabet(word >> shift) {
                 // Bound the cost of fabricated, almost-valid headers.
                 attempts += 1;
                 if attempts > 512 {
@@ -74,7 +83,6 @@ fn discover(input: &[u8], target: usize) -> Option<usize> {
                     return Some(bit + shift);
                 }
             }
-            header >>= 1;
         }
     }
     None

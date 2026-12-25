@@ -181,6 +181,18 @@ pub(crate) enum RegOp {
     BitXor(RegId, RegId),
     BitNot(RegId),
     BitShift(RegId, RegId),
+    /// Binary integer op with an immediate `i32` RHS (reduces IR size and aligns constant vs self ops).
+    BinConstIGuard {
+        kind: VarBinOpKind,
+        a: RegId,
+        imm: i32,
+    },
+    /// Statically proven overflow-free binary integer op with an immediate `i32` RHS.
+    BinConstIExact {
+        kind: VarBinOpKind,
+        a: RegId,
+        imm: i32,
+    },
 
     // Boolean logic
     BoolAnd(RegId, RegId),
@@ -210,6 +222,20 @@ pub(crate) enum RegOp {
     VarBinI {
         a: RegId,
         b: RegId,
+        op_col: u16,
+    },
+    /// Fixed binary integer op with per-iteration parameter RHS (`param_ints[param_col]`).
+    BinParamI {
+        kind: VarBinOpKind,
+        a: RegId,
+        param_col: u16,
+    },
+    /// Varying binary integer op whose RHS is either `param_ints[param_col]` (bit 7 of `param_ops[op_col]` == 0)
+    /// or `alt_b` (bit 7 == 1, when `alt_b != RegId::MAX`); low 7 bits select `VarBinOpKind`.
+    VarBinOrConstI {
+        a: RegId,
+        alt_b: RegId,
+        param_col: u16,
         op_col: u16,
     },
 }
@@ -242,7 +268,18 @@ impl RegOp {
             | Self::AbsIGuard(a)
             | Self::AbsIExact(a)
             | Self::BitNot(a)
-            | Self::BoolNot(a) => (Some(a), None),
+            | Self::BoolNot(a)
+            | Self::BinConstIGuard { a, .. }
+            | Self::BinConstIExact { a, .. }
+            | Self::BinParamI { a, .. } => (Some(a), None),
+            Self::VarBinOrConstI { a, alt_b, .. } => (
+                Some(a),
+                if alt_b == RegId::MAX {
+                    None
+                } else {
+                    Some(alt_b)
+                },
+            ),
             Self::AddR(a, b)
             | Self::SubR(a, b)
             | Self::MulR(a, b)
@@ -329,6 +366,8 @@ impl RegOp {
             Self::BitXor(a, b) => Self::BitXor(f(a), f(b)),
             Self::BitNot(a) => Self::BitNot(f(a)),
             Self::BitShift(a, b) => Self::BitShift(f(a), f(b)),
+            Self::BinConstIGuard { kind, a, imm } => Self::BinConstIGuard { kind, a: f(a), imm },
+            Self::BinConstIExact { kind, a, imm } => Self::BinConstIExact { kind, a: f(a), imm },
             Self::BoolAnd(a, b) => Self::BoolAnd(f(a), f(b)),
             Self::BoolOr(a, b) => Self::BoolOr(f(a), f(b)),
             Self::BoolXor(a, b) => Self::BoolXor(f(a), f(b)),
@@ -350,6 +389,26 @@ impl RegOp {
             Self::VarBinI { a, b, op_col } => Self::VarBinI {
                 a: f(a),
                 b: f(b),
+                op_col,
+            },
+            Self::BinParamI { kind, a, param_col } => Self::BinParamI {
+                kind,
+                a: f(a),
+                param_col,
+            },
+            Self::VarBinOrConstI {
+                a,
+                alt_b,
+                param_col,
+                op_col,
+            } => Self::VarBinOrConstI {
+                a: f(a),
+                alt_b: if alt_b == RegId::MAX {
+                    RegId::MAX
+                } else {
+                    f(alt_b)
+                },
+                param_col,
                 op_col,
             },
         }
@@ -381,6 +440,23 @@ impl RegOp {
                 | Self::BitXor(_, _)
                 | Self::BitNot(_)
                 | Self::BitShift(_, _)
+                | Self::BinConstIGuard {
+                    kind: VarBinOpKind::BitAnd
+                        | VarBinOpKind::BitOr
+                        | VarBinOpKind::BitXor
+                        | VarBinOpKind::BitShift,
+                    ..
+                }
+                | Self::BinConstIExact {
+                    kind: VarBinOpKind::AddI
+                        | VarBinOpKind::SubI
+                        | VarBinOpKind::MulI
+                        | VarBinOpKind::BitAnd
+                        | VarBinOpKind::BitOr
+                        | VarBinOpKind::BitXor
+                        | VarBinOpKind::BitShift,
+                    ..
+                }
                 | Self::BoolAnd(_, _)
                 | Self::BoolOr(_, _)
                 | Self::BoolXor(_, _)
@@ -410,6 +486,22 @@ impl RegOp {
             (Self::ConstInt(a), Self::ConstInt(b)) => a == b,
             (Self::ConstReal(a), Self::ConstReal(b)) => a.to_bits() == b.to_bits(),
             (Self::ConstBool(a), Self::ConstBool(b)) => a == b,
+            (
+                Self::BinConstIGuard {
+                    kind: k1, imm: i1, ..
+                },
+                Self::BinConstIGuard {
+                    kind: k2, imm: i2, ..
+                },
+            )
+            | (
+                Self::BinConstIExact {
+                    kind: k1, imm: i1, ..
+                },
+                Self::BinConstIExact {
+                    kind: k2, imm: i2, ..
+                },
+            ) => k1 == k2 && i1 == i2,
             _ => std::mem::discriminant(self) == std::mem::discriminant(other),
         }
     }
@@ -455,7 +547,11 @@ impl RegOp {
             | Self::BitOr(_, _)
             | Self::BitXor(_, _)
             | Self::BitShift(_, _)
-            | Self::VarBinI { .. } => 40,
+            | Self::BinConstIGuard { .. }
+            | Self::BinConstIExact { .. }
+            | Self::VarBinI { .. }
+            | Self::BinParamI { .. }
+            | Self::VarBinOrConstI { .. } => 40,
             Self::NegIGuard(_) | Self::NegIExact(_) => 41,
             Self::AbsIGuard(_) | Self::AbsIExact(_) => 42,
             Self::BitNot(_) => 43,
@@ -653,6 +749,15 @@ pub(crate) enum FastIntOp {
         non_neg_a: bool,
         barrett_idx: Option<u8>,
     },
+    /// Varying binary integer op whose RHS is `kregs[alt_b]` when bit 7 of `param_ops[op_col]` is 1,
+    /// or `param_ints[param_col]` when bit 7 is 0; low 7 bits select `VarBinOpKind`.
+    VarBinOrSelfParam {
+        dst: u8,
+        a: u8,
+        alt_b: u8,
+        param_col: u8,
+        op_col: u8,
+    },
     /// Branchless varying `{Add, Xor}` between two kernel registers.
     BranchlessAddXor {
         dst: u8,
@@ -792,6 +897,13 @@ pub(crate) struct CompiledFn {
     /// True if this function contains at least one `ParamLoop` with a `FastIntKernel`
     /// (enables 64-wide NEON loop-vectorized batching in `eval_batch`).
     pub(crate) has_fast_int_kernel: bool,
+    /// Bitmask of function inputs (`0..64`) for which Pass 1 canonicalized `AddR(NegSubR(b, a), in_i)`
+    /// into `AddR(SubR(a, b), in_i)`. Bit-exact for ALL finite inputs except `-0.0`; if a masked
+    /// clamped input is literally `-0.0`, runtime cleanly falls back to the reference interpreter.
+    pub(crate) non_neg_zero_input_mask: u64,
+    /// True if a folded loop merged iterations with differing exact PS op counts (e.g. `1 copy` vs `dup`).
+    /// When `budget.max_ps_ops < max_ps_ops`, scalar evaluation falls back to reference VM for exact budgeting.
+    pub(crate) has_varying_ps_ops: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -986,17 +1098,52 @@ struct LoweredBlock {
 }
 
 struct LowerCtx {
+    num_inputs: usize,
     reg_types: Vec<RegType>,
     /// Defining `RegOp` for each `RegId` (for local peephole canonicalization).
     def_ops: Vec<Option<RegOp>>,
+    /// Bitmask of function inputs (`0..64`) assumed non-`-0.0` for `AddR(NegSubR(b, a), in_i)` -> `AddR(SubR(a, b), in_i)`.
+    non_neg_zero_input_mask: u64,
 }
 
 impl LowerCtx {
     fn new(num_inputs: usize) -> Self {
         Self {
+            num_inputs,
             reg_types: vec![RegType::Real; num_inputs],
             def_ops: vec![None; num_inputs],
+            non_neg_zero_input_mask: 0,
         }
+    }
+
+    #[inline]
+    fn is_reg_on_stack(stack: &[SymSlot], r: RegId) -> bool {
+        stack.iter().any(|s| s.reg == Some(r))
+    }
+
+    #[inline]
+    fn replace_last_op(
+        &mut self,
+        out: &mut [MetaStmt],
+        target: RegId,
+        new_op: RegOp,
+        pending_ops: &mut usize,
+        pending_peak: &mut usize,
+    ) -> bool {
+        if let Some(last) = out.last_mut()
+            && let Stmt::Op { dst, op } = &mut last.stmt
+            && *dst == target
+        {
+            *op = new_op;
+            self.def_ops[target as usize] = Some(new_op);
+            last.ps_ops = last.ps_ops.saturating_add(*pending_ops);
+            last.max_ps_ops = last.max_ps_ops.saturating_add(*pending_ops);
+            last.peak_stack = last.peak_stack.max(*pending_peak);
+            *pending_ops = 0;
+            *pending_peak = 0;
+            return true;
+        }
+        false
     }
 
     #[inline]
@@ -1550,14 +1697,30 @@ impl LowerCtx {
                                     konst: None,
                                 });
                             } else if let Some(RegOp::SubR(x, y)) = self.def_ops[ar as usize] {
-                                let s = self.emit_op(
-                                    RegType::Real,
-                                    RegOp::NegSubR(x, y),
-                                    out,
-                                    pending_ops,
-                                    pending_peak,
-                                );
-                                stack.push(s);
+                                if !Self::is_reg_on_stack(stack, ar)
+                                    && self.replace_last_op(
+                                        out,
+                                        ar,
+                                        RegOp::NegSubR(x, y),
+                                        pending_ops,
+                                        pending_peak,
+                                    )
+                                {
+                                    stack.push(SymSlot {
+                                        reg: Some(ar),
+                                        ty: RegType::Real,
+                                        konst: None,
+                                    });
+                                } else {
+                                    let s = self.emit_op(
+                                        RegType::Real,
+                                        RegOp::NegSubR(x, y),
+                                        out,
+                                        pending_ops,
+                                        pending_peak,
+                                    );
+                                    stack.push(s);
+                                }
                             } else {
                                 let s = self.emit_op(
                                     RegType::Real,
@@ -1574,8 +1737,8 @@ impl LowerCtx {
                 }
             }
             PsOp::Add => {
-                let b = stack.pop()?;
-                let a = stack.pop()?;
+                let mut b = stack.pop()?;
+                let mut a = stack.pop()?;
                 if a.ty == RegType::Bool || b.ty == RegType::Bool {
                     return None;
                 }
@@ -1591,16 +1754,39 @@ impl LowerCtx {
                             konst: Some(c),
                         });
                     } else {
-                        let ar = self.materialize(a, out, pending_ops, pending_peak);
-                        let br = self.materialize(b, out, pending_ops, pending_peak);
-                        let s = self.emit_op(
-                            RegType::Int,
-                            RegOp::AddIGuard(ar, br),
-                            out,
-                            pending_ops,
-                            pending_peak,
-                        );
-                        stack.push(s);
+                        // Commutative canonicalization: place unmaterialized constant on RHS.
+                        if a.konst.is_some() && b.konst.is_none() {
+                            std::mem::swap(&mut a, &mut b);
+                        }
+                        if let Some(ConstVal::Int(imm)) = b.konst {
+                            let ar = self.materialize(a, out, pending_ops, pending_peak);
+                            let s = self.emit_op(
+                                RegType::Int,
+                                RegOp::BinConstIGuard {
+                                    kind: VarBinOpKind::AddI,
+                                    a: ar,
+                                    imm,
+                                },
+                                out,
+                                pending_ops,
+                                pending_peak,
+                            );
+                            stack.push(s);
+                        } else {
+                            let mut ar = self.materialize(a, out, pending_ops, pending_peak);
+                            let mut br = self.materialize(b, out, pending_ops, pending_peak);
+                            if ar > br {
+                                std::mem::swap(&mut ar, &mut br);
+                            }
+                            let s = self.emit_op(
+                                RegType::Int,
+                                RegOp::AddIGuard(ar, br),
+                                out,
+                                pending_ops,
+                                pending_peak,
+                            );
+                            stack.push(s);
+                        }
                     }
                 } else {
                     if let (Some(ka), Some(kb)) = (const_as_f64(a.konst), const_as_f64(b.konst)) {
@@ -1614,7 +1800,40 @@ impl LowerCtx {
                             return Some(());
                         }
                     }
-                    let ar = self.as_real(a, out, pending_ops, pending_peak)?;
+                    // Commutative canonicalization: place unmaterialized constant on RHS.
+                    if a.konst.is_some() && b.konst.is_none() {
+                        std::mem::swap(&mut a, &mut b);
+                    }
+                    // Exact IEEE-754: `AddR(NegSubR(x, y), c)` == `AddR(SubR(y, x), c)` for ALL finite
+                    // `x, y, c` whenever `c` is not `-0.0` (verified at entry for masked input regs).
+                    for (ns_cand, c_cand) in [(a, b), (b, a)] {
+                        if ns_cand.ty == RegType::Real
+                            && let Some(ns_r) = ns_cand.reg
+                            && let Some(RegOp::NegSubR(x, y)) = self.def_ops[ns_r as usize]
+                            && !Self::is_reg_on_stack(stack, ns_r)
+                            && let Some(last) = out.last_mut()
+                            && let Stmt::Op { dst, op } = &mut last.stmt
+                            && *dst == ns_r
+                        {
+                            let ok = if let Some(v) = const_as_f64(c_cand.konst) {
+                                v.to_bits() != (-0.0_f64).to_bits()
+                            } else if let Some(cr) = c_cand.reg
+                                && (cr as usize) < self.num_inputs
+                                && (cr as usize) < 64
+                            {
+                                self.non_neg_zero_input_mask |= 1u64 << cr;
+                                true
+                            } else {
+                                false
+                            };
+                            if ok {
+                                *op = RegOp::SubR(y, x);
+                                self.def_ops[ns_r as usize] = Some(RegOp::SubR(y, x));
+                                break;
+                            }
+                        }
+                    }
+                    let mut ar = self.as_real(a, out, pending_ops, pending_peak)?;
                     // Exact IEEE-754: AddR(x, NegR(y)) == SubR(x, y)
                     if b.ty == RegType::Real
                         && let Some(br_existing) = b.reg
@@ -1630,7 +1849,10 @@ impl LowerCtx {
                         stack.push(s);
                         return Some(());
                     }
-                    let br = self.as_real(b, out, pending_ops, pending_peak)?;
+                    let mut br = self.as_real(b, out, pending_ops, pending_peak)?;
+                    if ar > br {
+                        std::mem::swap(&mut ar, &mut br);
+                    }
                     let s = self.emit_op(
                         RegType::Real,
                         RegOp::AddR(ar, br),
@@ -1658,25 +1880,23 @@ impl LowerCtx {
                             ty: c.reg_type(),
                             konst: Some(c),
                         });
-                    } else if let Some(ConstVal::Int(c)) = b.konst
-                        && c != i32::MIN
-                        && c < 0
-                    {
-                        // Exact canonicalization: `x - (-c)` -> `x + c` (Pluma-style `-1 sub` -> `1 add`)
+                    } else if let Some(ConstVal::Int(c)) = b.konst {
                         let ar = self.materialize(a, out, pending_ops, pending_peak);
-                        let pos_slot = SymSlot {
-                            reg: None,
-                            ty: RegType::Int,
-                            konst: Some(ConstVal::Int(-c)),
+                        let rop = if c != i32::MIN && c < 0 {
+                            // Exact canonicalization: `x - (-c)` -> `x + c`
+                            RegOp::BinConstIGuard {
+                                kind: VarBinOpKind::AddI,
+                                a: ar,
+                                imm: -c,
+                            }
+                        } else {
+                            RegOp::BinConstIGuard {
+                                kind: VarBinOpKind::SubI,
+                                a: ar,
+                                imm: c,
+                            }
                         };
-                        let cr = self.materialize(pos_slot, out, pending_ops, pending_peak);
-                        let s = self.emit_op(
-                            RegType::Int,
-                            RegOp::AddIGuard(ar, cr),
-                            out,
-                            pending_ops,
-                            pending_peak,
-                        );
+                        let s = self.emit_op(RegType::Int, rop, out, pending_ops, pending_peak);
                         stack.push(s);
                     } else {
                         let ar = self.materialize(a, out, pending_ops, pending_peak);
@@ -1721,13 +1941,16 @@ impl LowerCtx {
                     if let Some(kb) = const_as_f64(b.konst)
                         && kb.is_sign_negative()
                     {
-                        let ar = self.as_real(a, out, pending_ops, pending_peak)?;
+                        let mut ar = self.as_real(a, out, pending_ops, pending_peak)?;
                         let pos_slot = SymSlot {
                             reg: None,
                             ty: RegType::Real,
                             konst: Some(ConstVal::Real(-kb)),
                         };
-                        let cr = self.materialize(pos_slot, out, pending_ops, pending_peak);
+                        let mut cr = self.materialize(pos_slot, out, pending_ops, pending_peak);
+                        if ar > cr {
+                            std::mem::swap(&mut ar, &mut cr);
+                        }
                         let s = self.emit_op(
                             RegType::Real,
                             RegOp::AddR(ar, cr),
@@ -1743,10 +1966,14 @@ impl LowerCtx {
                         && let Some(br_existing) = b.reg
                         && let Some(RegOp::NegR(y)) = self.def_ops[br_existing as usize]
                     {
-                        let ar = self.as_real(a, out, pending_ops, pending_peak)?;
+                        let mut ar = self.as_real(a, out, pending_ops, pending_peak)?;
+                        let mut yr = y;
+                        if ar > yr {
+                            std::mem::swap(&mut ar, &mut yr);
+                        }
                         let s = self.emit_op(
                             RegType::Real,
-                            RegOp::AddR(ar, y),
+                            RegOp::AddR(ar, yr),
                             out,
                             pending_ops,
                             pending_peak,
@@ -1767,8 +1994,8 @@ impl LowerCtx {
                 }
             }
             PsOp::Mul => {
-                let b = stack.pop()?;
-                let a = stack.pop()?;
+                let mut b = stack.pop()?;
+                let mut a = stack.pop()?;
                 if a.ty == RegType::Bool || b.ty == RegType::Bool {
                     return None;
                 }
@@ -1784,16 +2011,38 @@ impl LowerCtx {
                             konst: Some(c),
                         });
                     } else {
-                        let ar = self.materialize(a, out, pending_ops, pending_peak);
-                        let br = self.materialize(b, out, pending_ops, pending_peak);
-                        let s = self.emit_op(
-                            RegType::Int,
-                            RegOp::MulIGuard(ar, br),
-                            out,
-                            pending_ops,
-                            pending_peak,
-                        );
-                        stack.push(s);
+                        if a.konst.is_some() && b.konst.is_none() {
+                            std::mem::swap(&mut a, &mut b);
+                        }
+                        if let Some(ConstVal::Int(imm)) = b.konst {
+                            let ar = self.materialize(a, out, pending_ops, pending_peak);
+                            let s = self.emit_op(
+                                RegType::Int,
+                                RegOp::BinConstIGuard {
+                                    kind: VarBinOpKind::MulI,
+                                    a: ar,
+                                    imm,
+                                },
+                                out,
+                                pending_ops,
+                                pending_peak,
+                            );
+                            stack.push(s);
+                        } else {
+                            let mut ar = self.materialize(a, out, pending_ops, pending_peak);
+                            let mut br = self.materialize(b, out, pending_ops, pending_peak);
+                            if ar > br {
+                                std::mem::swap(&mut ar, &mut br);
+                            }
+                            let s = self.emit_op(
+                                RegType::Int,
+                                RegOp::MulIGuard(ar, br),
+                                out,
+                                pending_ops,
+                                pending_peak,
+                            );
+                            stack.push(s);
+                        }
                     }
                 } else {
                     if let (Some(ka), Some(kb)) = (const_as_f64(a.konst), const_as_f64(b.konst)) {
@@ -1807,8 +2056,14 @@ impl LowerCtx {
                             return Some(());
                         }
                     }
-                    let ar = self.as_real(a, out, pending_ops, pending_peak)?;
-                    let br = self.as_real(b, out, pending_ops, pending_peak)?;
+                    if a.konst.is_some() && b.konst.is_none() {
+                        std::mem::swap(&mut a, &mut b);
+                    }
+                    let mut ar = self.as_real(a, out, pending_ops, pending_peak)?;
+                    let mut br = self.as_real(b, out, pending_ops, pending_peak)?;
+                    if ar > br {
+                        std::mem::swap(&mut ar, &mut br);
+                    }
                     let s = self.emit_op(
                         RegType::Real,
                         RegOp::MulR(ar, br),
@@ -1864,15 +2119,30 @@ impl LowerCtx {
                     return Some(());
                 }
                 let ar = self.materialize(a, out, pending_ops, pending_peak);
-                let br = self.materialize(b, out, pending_ops, pending_peak);
-                let s = self.emit_op(
-                    RegType::Int,
-                    RegOp::IdivI(ar, br),
-                    out,
-                    pending_ops,
-                    pending_peak,
-                );
-                stack.push(s);
+                if let Some(ConstVal::Int(imm)) = b.konst {
+                    let s = self.emit_op(
+                        RegType::Int,
+                        RegOp::BinConstIGuard {
+                            kind: VarBinOpKind::IdivI,
+                            a: ar,
+                            imm,
+                        },
+                        out,
+                        pending_ops,
+                        pending_peak,
+                    );
+                    stack.push(s);
+                } else {
+                    let br = self.materialize(b, out, pending_ops, pending_peak);
+                    let s = self.emit_op(
+                        RegType::Int,
+                        RegOp::IdivI(ar, br),
+                        out,
+                        pending_ops,
+                        pending_peak,
+                    );
+                    stack.push(s);
+                }
             }
             PsOp::Mod => {
                 let b = stack.pop()?;
@@ -1892,15 +2162,30 @@ impl LowerCtx {
                     return Some(());
                 }
                 let ar = self.materialize(a, out, pending_ops, pending_peak);
-                let br = self.materialize(b, out, pending_ops, pending_peak);
-                let s = self.emit_op(
-                    RegType::Int,
-                    RegOp::ModI(ar, br),
-                    out,
-                    pending_ops,
-                    pending_peak,
-                );
-                stack.push(s);
+                if let Some(ConstVal::Int(imm)) = b.konst {
+                    let s = self.emit_op(
+                        RegType::Int,
+                        RegOp::BinConstIGuard {
+                            kind: VarBinOpKind::ModI,
+                            a: ar,
+                            imm,
+                        },
+                        out,
+                        pending_ops,
+                        pending_peak,
+                    );
+                    stack.push(s);
+                } else {
+                    let br = self.materialize(b, out, pending_ops, pending_peak);
+                    let s = self.emit_op(
+                        RegType::Int,
+                        RegOp::ModI(ar, br),
+                        out,
+                        pending_ops,
+                        pending_peak,
+                    );
+                    stack.push(s);
+                }
             }
             PsOp::Atan => {
                 let den = stack.pop()?;
@@ -2166,8 +2451,8 @@ impl LowerCtx {
 
             // ---------------- Relational / Boolean / Bitwise ----------------
             PsOp::And | PsOp::Or | PsOp::Xor => {
-                let b = stack.pop()?;
-                let a = stack.pop()?;
+                let mut b = stack.pop()?;
+                let mut a = stack.pop()?;
                 match (a.ty, b.ty) {
                     (RegType::Bool, RegType::Bool) => {
                         if let (Some(ConstVal::Bool(x)), Some(ConstVal::Bool(y))) =
@@ -2185,8 +2470,14 @@ impl LowerCtx {
                                 konst: Some(ConstVal::Bool(v)),
                             });
                         } else {
-                            let ar = self.materialize(a, out, pending_ops, pending_peak);
-                            let br = self.materialize(b, out, pending_ops, pending_peak);
+                            if a.konst.is_some() && b.konst.is_none() {
+                                std::mem::swap(&mut a, &mut b);
+                            }
+                            let mut ar = self.materialize(a, out, pending_ops, pending_peak);
+                            let mut br = self.materialize(b, out, pending_ops, pending_peak);
+                            if ar > br {
+                                std::mem::swap(&mut ar, &mut br);
+                            }
                             let rop = match op {
                                 PsOp::And => RegOp::BoolAnd(ar, br),
                                 PsOp::Or => RegOp::BoolOr(ar, br),
@@ -2213,16 +2504,41 @@ impl LowerCtx {
                                 konst: Some(ConstVal::Int(v)),
                             });
                         } else {
-                            let ar = self.materialize(a, out, pending_ops, pending_peak);
-                            let br = self.materialize(b, out, pending_ops, pending_peak);
-                            let rop = match op {
-                                PsOp::And => RegOp::BitAnd(ar, br),
-                                PsOp::Or => RegOp::BitOr(ar, br),
-                                PsOp::Xor => RegOp::BitXor(ar, br),
-                                _ => unreachable!(),
-                            };
-                            let s = self.emit_op(RegType::Int, rop, out, pending_ops, pending_peak);
-                            stack.push(s);
+                            if a.konst.is_some() && b.konst.is_none() {
+                                std::mem::swap(&mut a, &mut b);
+                            }
+                            if let Some(ConstVal::Int(imm)) = b.konst {
+                                let ar = self.materialize(a, out, pending_ops, pending_peak);
+                                let kind = match op {
+                                    PsOp::And => VarBinOpKind::BitAnd,
+                                    PsOp::Or => VarBinOpKind::BitOr,
+                                    PsOp::Xor => VarBinOpKind::BitXor,
+                                    _ => unreachable!(),
+                                };
+                                let s = self.emit_op(
+                                    RegType::Int,
+                                    RegOp::BinConstIGuard { kind, a: ar, imm },
+                                    out,
+                                    pending_ops,
+                                    pending_peak,
+                                );
+                                stack.push(s);
+                            } else {
+                                let mut ar = self.materialize(a, out, pending_ops, pending_peak);
+                                let mut br = self.materialize(b, out, pending_ops, pending_peak);
+                                if ar > br {
+                                    std::mem::swap(&mut ar, &mut br);
+                                }
+                                let rop = match op {
+                                    PsOp::And => RegOp::BitAnd(ar, br),
+                                    PsOp::Or => RegOp::BitOr(ar, br),
+                                    PsOp::Xor => RegOp::BitXor(ar, br),
+                                    _ => unreachable!(),
+                                };
+                                let s =
+                                    self.emit_op(RegType::Int, rop, out, pending_ops, pending_peak);
+                                stack.push(s);
+                            }
                         }
                     }
                     _ => return None,
@@ -2252,7 +2568,23 @@ impl LowerCtx {
                                     });
                                     return Some(());
                                 }
-                                if let Some(flipped) = invert_comparison(def) {
+                                if let Some(flipped) = invert_comparison(def).map(canonical_cmp) {
+                                    if !Self::is_reg_on_stack(stack, ar)
+                                        && self.replace_last_op(
+                                            out,
+                                            ar,
+                                            flipped,
+                                            pending_ops,
+                                            pending_peak,
+                                        )
+                                    {
+                                        stack.push(SymSlot {
+                                            reg: Some(ar),
+                                            ty: RegType::Bool,
+                                            konst: None,
+                                        });
+                                        return Some(());
+                                    }
                                     let s = self.emit_op(
                                         RegType::Bool,
                                         flipped,
@@ -2318,20 +2650,35 @@ impl LowerCtx {
                     });
                 } else {
                     let vr = self.materialize(val, out, pending_ops, pending_peak);
-                    let sr = self.materialize(shift, out, pending_ops, pending_peak);
-                    let s = self.emit_op(
-                        RegType::Int,
-                        RegOp::BitShift(vr, sr),
-                        out,
-                        pending_ops,
-                        pending_peak,
-                    );
-                    stack.push(s);
+                    if let Some(ConstVal::Int(imm)) = shift.konst {
+                        let s = self.emit_op(
+                            RegType::Int,
+                            RegOp::BinConstIGuard {
+                                kind: VarBinOpKind::BitShift,
+                                a: vr,
+                                imm,
+                            },
+                            out,
+                            pending_ops,
+                            pending_peak,
+                        );
+                        stack.push(s);
+                    } else {
+                        let sr = self.materialize(shift, out, pending_ops, pending_peak);
+                        let s = self.emit_op(
+                            RegType::Int,
+                            RegOp::BitShift(vr, sr),
+                            out,
+                            pending_ops,
+                            pending_peak,
+                        );
+                        stack.push(s);
+                    }
                 }
             }
             PsOp::Eq | PsOp::Ne => {
-                let b = stack.pop()?;
-                let a = stack.pop()?;
+                let mut b = stack.pop()?;
+                let mut a = stack.pop()?;
                 let is_ne = matches!(op, PsOp::Ne);
                 match (a.ty, b.ty) {
                     (RegType::Bool, RegType::Bool) => {
@@ -2345,8 +2692,14 @@ impl LowerCtx {
                                 konst: Some(ConstVal::Bool(if is_ne { !eq } else { eq })),
                             });
                         } else {
-                            let ar = self.materialize(a, out, pending_ops, pending_peak);
-                            let br = self.materialize(b, out, pending_ops, pending_peak);
+                            if a.konst.is_some() && b.konst.is_none() {
+                                std::mem::swap(&mut a, &mut b);
+                            }
+                            let mut ar = self.materialize(a, out, pending_ops, pending_peak);
+                            let mut br = self.materialize(b, out, pending_ops, pending_peak);
+                            if ar > br {
+                                std::mem::swap(&mut ar, &mut br);
+                            }
                             let rop = if is_ne {
                                 RegOp::NeB(ar, br)
                             } else {
@@ -2375,8 +2728,14 @@ impl LowerCtx {
                                 konst: Some(ConstVal::Bool(if is_ne { !eq } else { eq })),
                             });
                         } else {
-                            let ar = self.materialize(a, out, pending_ops, pending_peak);
-                            let br = self.materialize(b, out, pending_ops, pending_peak);
+                            if a.konst.is_some() && b.konst.is_none() {
+                                std::mem::swap(&mut a, &mut b);
+                            }
+                            let mut ar = self.materialize(a, out, pending_ops, pending_peak);
+                            let mut br = self.materialize(b, out, pending_ops, pending_peak);
+                            if ar > br {
+                                std::mem::swap(&mut ar, &mut br);
+                            }
                             let rop = if is_ne {
                                 RegOp::NeI(ar, br)
                             } else {
@@ -2397,8 +2756,14 @@ impl LowerCtx {
                                 konst: Some(ConstVal::Bool(if is_ne { !eq } else { eq })),
                             });
                         } else {
-                            let ar = self.as_real(a, out, pending_ops, pending_peak)?;
-                            let br = self.as_real(b, out, pending_ops, pending_peak)?;
+                            if a.konst.is_some() && b.konst.is_none() {
+                                std::mem::swap(&mut a, &mut b);
+                            }
+                            let mut ar = self.as_real(a, out, pending_ops, pending_peak)?;
+                            let mut br = self.as_real(b, out, pending_ops, pending_peak)?;
+                            if ar > br {
+                                std::mem::swap(&mut ar, &mut br);
+                            }
                             let rop = if is_ne {
                                 RegOp::NeR(ar, br)
                             } else {
@@ -2434,13 +2799,13 @@ impl LowerCtx {
                     } else {
                         let ar = self.materialize(a, out, pending_ops, pending_peak);
                         let br = self.materialize(b, out, pending_ops, pending_peak);
-                        let rop = match op {
+                        let rop = canonical_cmp(match op {
                             PsOp::Ge => RegOp::GeI(ar, br),
                             PsOp::Gt => RegOp::GtI(ar, br),
                             PsOp::Le => RegOp::LeI(ar, br),
                             PsOp::Lt => RegOp::LtI(ar, br),
                             _ => unreachable!(),
-                        };
+                        });
                         let s = self.emit_op(RegType::Bool, rop, out, pending_ops, pending_peak);
                         stack.push(s);
                     }
@@ -2461,13 +2826,13 @@ impl LowerCtx {
                 } else {
                     let ar = self.as_real(a, out, pending_ops, pending_peak)?;
                     let br = self.as_real(b, out, pending_ops, pending_peak)?;
-                    let rop = match op {
+                    let rop = canonical_cmp(match op {
                         PsOp::Ge => RegOp::GeR(ar, br),
                         PsOp::Gt => RegOp::GtR(ar, br),
                         PsOp::Le => RegOp::LeR(ar, br),
                         PsOp::Lt => RegOp::LtR(ar, br),
                         _ => unreachable!(),
-                    };
+                    });
                     let s = self.emit_op(RegType::Bool, rop, out, pending_ops, pending_peak);
                     stack.push(s);
                 }
@@ -2483,6 +2848,17 @@ fn const_as_f64(c: Option<ConstVal>) -> Option<f64> {
         Some(ConstVal::Real(r)) => Some(r),
         Some(ConstVal::Int(i)) => Some(f64::from(i)),
         _ => None,
+    }
+}
+
+#[inline]
+fn canonical_cmp(op: RegOp) -> RegOp {
+    match op {
+        RegOp::GtR(a, b) => RegOp::LtR(b, a),
+        RegOp::GeR(a, b) => RegOp::LeR(b, a),
+        RegOp::GtI(a, b) => RegOp::LtI(b, a),
+        RegOp::GeI(a, b) => RegOp::LeI(b, a),
+        other => other,
     }
 }
 
@@ -2516,6 +2892,8 @@ struct Pass1Output {
     trailing_peak: usize,
     max_ps_ops: usize,
     max_ps_stack: usize,
+    non_neg_zero_input_mask: u64,
+    has_varying_ps_ops: bool,
 }
 
 fn pass1_lower(
@@ -2556,14 +2934,14 @@ fn pass1_lower(
     }
 
     // Dead-code elimination of unused infallible instructions (preserving ps_ops & peak_stack!).
-    dce_meta_stmts(
+    let removed_any = dce_meta_stmts(
         &mut lb.stmts,
         &output_regs,
         &mut lb.trailing_ops,
         &mut lb.trailing_peak,
     );
 
-    Some(Pass1Output {
+    let mut out = Pass1Output {
         num_inputs: m,
         output_regs,
         reg_types: ctx.reg_types,
@@ -2572,7 +2950,77 @@ fn pass1_lower(
         trailing_peak: lb.trailing_peak,
         max_ps_ops: lb.total_max_ops,
         max_ps_stack: lb.max_peak_stack,
-    })
+        non_neg_zero_input_mask: ctx.non_neg_zero_input_mask,
+        has_varying_ps_ops: false,
+    };
+
+    if removed_any {
+        renumber_pass1_regs(&mut out);
+    }
+
+    Some(out)
+}
+
+/// Densely renumbers all `RegId`s in `Pass1Output` after DCE so Pass 2 never sees `RegId` gaps
+/// caused by dead instructions eliminated in some iterations but not others.
+fn renumber_pass1_regs(p1: &mut Pass1Output) {
+    let old_n = p1.reg_types.len();
+    let mut remap = vec![RegId::MAX; old_n];
+    let mut new_types = Vec::with_capacity(old_n);
+    for (i, slot) in remap.iter_mut().enumerate().take(p1.num_inputs) {
+        *slot = i as RegId;
+        new_types.push(RegType::Real);
+    }
+    fn assign_stmts(
+        stmts: &mut [Stmt],
+        old_types: &[RegType],
+        remap: &mut [RegId],
+        new_types: &mut Vec<RegType>,
+    ) {
+        for s in stmts {
+            match s {
+                Stmt::Op { dst, op } => {
+                    *op = op.map_operands(|r| remap[r as usize]);
+                    let nd = new_types.len() as RegId;
+                    remap[*dst as usize] = nd;
+                    new_types.push(old_types[*dst as usize]);
+                    *dst = nd;
+                }
+                Stmt::IfElse {
+                    cond,
+                    then_body,
+                    else_body,
+                    merges,
+                    ..
+                } => {
+                    *cond = remap[*cond as usize];
+                    assign_stmts(then_body, old_types, remap, new_types);
+                    assign_stmts(else_body, old_types, remap, new_types);
+                    for (t, e, d) in merges {
+                        *t = remap[*t as usize];
+                        *e = remap[*e as usize];
+                        let nd = new_types.len() as RegId;
+                        remap[*d as usize] = nd;
+                        new_types.push(old_types[*d as usize]);
+                        *d = nd;
+                    }
+                }
+                Stmt::RepeatLoop(_) | Stmt::ParamLoop(_) => {}
+            }
+        }
+    }
+    for m in &mut p1.stmts {
+        assign_stmts(
+            std::slice::from_mut(&mut m.stmt),
+            &p1.reg_types,
+            &mut remap,
+            &mut new_types,
+        );
+    }
+    for (r, _) in &mut p1.output_regs {
+        *r = remap[*r as usize];
+    }
+    p1.reg_types = new_types;
 }
 
 fn dce_meta_stmts(
@@ -2580,7 +3028,7 @@ fn dce_meta_stmts(
     output_regs: &[(RegId, RegType)],
     trailing_ops: &mut usize,
     trailing_peak: &mut usize,
-) {
+) -> bool {
     let mut max_reg = 0usize;
     for &(r, _) in output_regs {
         max_reg = max_reg.max(r as usize + 1);
@@ -2616,7 +3064,7 @@ fn dce_meta_stmts(
     }
 
     if keep.iter().all(|&k| k) {
-        return;
+        return false;
     }
 
     let mut carried_ops = 0usize;
@@ -2638,6 +3086,7 @@ fn dce_meta_stmts(
     *trailing_ops = trailing_ops.saturating_add(carried_ops);
     *trailing_peak = (*trailing_peak).max(carried_peak);
     *stmts = new_stmts;
+    true
 }
 
 fn stmt_max_reg(stmt: &Stmt) -> RegId {
@@ -2834,8 +3283,14 @@ fn stmt_fingerprint(m: &MetaStmt) -> u64 {
                 if d <= 512 { d } else { 0xFFFF }
             });
             let db = b.map_or(0u64, |r| {
-                let d = dst.saturating_sub(r) as u64;
-                if d <= 512 { d } else { 0xFFFF }
+                // Group binary int self-ops `op(x, x)` with `op(x, imm)` so linear & quadratic
+                // Feistel rounds share the exact same structural fingerprint!
+                if tag == 40 && Some(r) == a {
+                    0
+                } else {
+                    let d = dst.saturating_sub(r) as u64;
+                    if d <= 512 { d } else { 0xFFFF }
+                }
             });
             (tag << 32) ^ (da << 16) ^ db
         }
@@ -2897,6 +3352,37 @@ enum DiffSlotKind {
     IntConst,
     RealConst,
     VarBinI,
+    /// `BinConstI` with same `VarBinOpKind` and varying `imm` -> `BinParamI`.
+    BinConstImmOnly,
+    /// `BinConstI` with varying `VarBinOpKind` and `imm` -> `VarBinOrConstI { alt_b: RegId::MAX }`.
+    VarBinOrConstI,
+    /// Mix of `BinConstI(a, imm)` and self-op `BinI(a, a)` -> `VarBinOrConstI { alt_b: a }`.
+    VarBinOrConstSelfI,
+}
+
+#[inline]
+fn merge_diff_kind(existing: DiffSlotKind, incoming: DiffSlotKind) -> DiffSlotKind {
+    match (existing, incoming) {
+        (a, b) if a == b => a,
+        (DiffSlotKind::VarBinOrConstSelfI, _) | (_, DiffSlotKind::VarBinOrConstSelfI) => {
+            DiffSlotKind::VarBinOrConstSelfI
+        }
+        (DiffSlotKind::VarBinOrConstI, DiffSlotKind::BinConstImmOnly)
+        | (DiffSlotKind::BinConstImmOnly, DiffSlotKind::VarBinOrConstI) => {
+            DiffSlotKind::VarBinOrConstI
+        }
+        (_, b) => b,
+    }
+}
+
+#[inline]
+fn bin_const_parts(op: RegOp) -> Option<(VarBinOpKind, RegId, i32)> {
+    match op {
+        RegOp::BinConstIGuard { kind, a, imm } | RegOp::BinConstIExact { kind, a, imm } => {
+            Some((kind, a, imm))
+        }
+        _ => None,
+    }
 }
 
 /// Checks whether `chunk_t` is structurally alpha-equivalent to `chunk_0` (optionally recording
@@ -2946,6 +3432,7 @@ fn match_meta_pair(
     allow_param: bool,
     site_counter: &mut usize,
     diffs: &mut Vec<(usize, DiffSlotKind)>,
+    varying_ps_ops: &mut bool,
 ) -> bool {
     let site = *site_counter;
     *site_counter += 1;
@@ -2954,6 +3441,50 @@ fn match_meta_pair(
             if (*d0 - r_lo_0) != (*dt - r_lo_t) {
                 return false;
             }
+            // Special case A: both are `BinConstI`
+            if let (Some((k0, a0, i0)), Some((kt, at, it))) =
+                (bin_const_parts(*op0), bin_const_parts(*opt))
+            {
+                if !check_operand(a0, at, r_lo_0, r_lo_t, ext_in_0, ext_in_t) {
+                    return false;
+                }
+                if k0 == kt && i0 == it {
+                    return true;
+                }
+                if !allow_param {
+                    return false;
+                }
+                if k0 == kt {
+                    diffs.push((site, DiffSlotKind::BinConstImmOnly));
+                } else {
+                    diffs.push((site, DiffSlotKind::VarBinOrConstI));
+                }
+                return true;
+            }
+            // Special case B: one is `BinConstI(a, imm)` and the other is self-op `BinI(a, a)`!
+            if allow_param {
+                if let (Some((_, a0, _)), Some((_, at, bt))) =
+                    (bin_const_parts(*op0), VarBinOpKind::from_reg_op(*opt))
+                    && at == bt
+                {
+                    if !check_operand(a0, at, r_lo_0, r_lo_t, ext_in_0, ext_in_t) {
+                        return false;
+                    }
+                    diffs.push((site, DiffSlotKind::VarBinOrConstSelfI));
+                    return true;
+                }
+                if let (Some((_, a0, b0)), Some((_, at, _))) =
+                    (VarBinOpKind::from_reg_op(*op0), bin_const_parts(*opt))
+                    && a0 == b0
+                {
+                    if !check_operand(a0, at, r_lo_0, r_lo_t, ext_in_0, ext_in_t) {
+                        return false;
+                    }
+                    diffs.push((site, DiffSlotKind::VarBinOrConstSelfI));
+                    return true;
+                }
+            }
+
             let (a0, b0) = op0.operands();
             let (at, bt) = opt.operands();
             match (a0, at) {
@@ -3016,8 +3547,11 @@ fn match_meta_pair(
                 ..
             },
         ) => {
-            if m0.len() != mt.len() || tpo0 != tpot || epo0 != epot {
+            if m0.len() != mt.len() {
                 return false;
+            }
+            if tpo0 != tpot || epo0 != epot {
+                *varying_ps_ops = true;
             }
             if !check_operand(*c0, *ct, r_lo_0, r_lo_t, ext_in_0, ext_in_t) {
                 return false;
@@ -3032,6 +3566,7 @@ fn match_meta_pair(
                 allow_param,
                 site_counter,
                 diffs,
+                varying_ps_ops,
             ) {
                 return false;
             }
@@ -3045,6 +3580,7 @@ fn match_meta_pair(
                 allow_param,
                 site_counter,
                 diffs,
+                varying_ps_ops,
             ) {
                 return false;
             }
@@ -3076,6 +3612,7 @@ fn match_stmt_slices(
     allow_param: bool,
     site_counter: &mut usize,
     diffs: &mut Vec<(usize, DiffSlotKind)>,
+    varying_ps_ops: &mut bool,
 ) -> bool {
     if s0_slice.len() != st_slice.len() {
         return false;
@@ -3091,6 +3628,7 @@ fn match_stmt_slices(
             allow_param,
             site_counter,
             diffs,
+            varying_ps_ops,
         ) {
             return false;
         }
@@ -3109,6 +3647,7 @@ fn match_meta_slices(
     allow_param: bool,
     site_counter: &mut usize,
     diffs: &mut Vec<(usize, DiffSlotKind)>,
+    varying_ps_ops: &mut bool,
 ) -> bool {
     if s0_slice.len() != st_meta.len() {
         return false;
@@ -3124,6 +3663,7 @@ fn match_meta_slices(
             allow_param,
             site_counter,
             diffs,
+            varying_ps_ops,
         ) {
             return false;
         }
@@ -3181,7 +3721,7 @@ fn verify_transitions(
     true
 }
 
-type PrevAbsorbResult = (Vec<RegId>, RegId, RegId, Vec<(usize, DiffSlotKind)>);
+type PrevAbsorbResult = (Vec<RegId>, RegId, RegId, Vec<(usize, DiffSlotKind)>, bool);
 
 /// Checks if a chunk `prev_chunk` immediately before `chunk_0` can be absorbed as iteration -1.
 fn can_absorb_prev(
@@ -3200,6 +3740,7 @@ fn can_absorb_prev(
     let mut ext_in_p_opt = vec![None; tmpl.ext_in_0.len()];
     let mut site_counter = 0usize;
     let mut diffs = Vec::new();
+    let mut varying_ps_ops = false;
     if !match_stmt_slices(
         &s0_vec,
         &sp_vec,
@@ -3210,6 +3751,7 @@ fn can_absorb_prev(
         allow_param,
         &mut site_counter,
         &mut diffs,
+        &mut varying_ps_ops,
     ) {
         return None;
     }
@@ -3217,7 +3759,7 @@ fn can_absorb_prev(
     if !verify_transitions(trans, &ext_in_p, &tmpl.ext_in_0, r_lo_p) {
         return None;
     }
-    Some((ext_in_p, r_lo_p, r_hi_p, diffs))
+    Some((ext_in_p, r_lo_p, r_hi_p, diffs, varying_ps_ops))
 }
 
 fn find_candidate_period(stmts: &[MetaStmt], fps: &[u64], pos: usize) -> Option<usize> {
@@ -3253,16 +3795,12 @@ fn find_candidate_period(stmts: &[MetaStmt], fps: &[u64], pos: usize) -> Option<
     let fp0 = fps[pos];
     let max_l = MAX_STRAIGHT_LOOP_PERIOD.min((n - pos) / 3);
     for l in 1..=max_l {
-        if fps[pos + l] == fp0 && fps[pos + 2 * l] == fp0 {
-            // Confirm middle and end of chunk also match fingerprint before full structural check.
-            let mid = l / 2;
-            let last = l - 1;
-            if fps[pos + mid] == fps[pos + l + mid]
-                && fps[pos + last] == fps[pos + l + last]
-                && fps[pos + last] == fps[pos + 2 * l + last]
-            {
-                return Some(l);
-            }
+        if fps[pos + l] == fp0
+            && fps[pos + 2 * l] == fp0
+            && fps[pos..pos + l] == fps[pos + l..pos + 2 * l]
+            && fps[pos..pos + l] == fps[pos + 2 * l..pos + 3 * l]
+        {
+            return Some(l);
         }
     }
     None
@@ -3297,16 +3835,15 @@ fn pass2_fold_and_compact(p1: &mut Pass1Output) {
                 &mut p1.reg_types,
             )
         {
-            // If we absorbed 1 previous iteration from `out_stmts`, pop those `period` stmts!
-            if folded.absorbed_prev {
-                for _ in 0..period {
-                    out_stmts.pop();
-                }
+            // If we absorbed previous iterations from `out_stmts`, pop those stmts!
+            for _ in 0..folded.absorbed_prev_stmts {
+                out_stmts.pop();
             }
             for (old_r, new_r) in folded.exit_remaps {
                 remap.insert(old_r, new_r);
             }
             p1.trailing_ops = p1.trailing_ops.saturating_add(folded.extra_base_ops);
+            p1.has_varying_ps_ops |= folded.has_varying_ps_ops;
             out_stmts.push(folded.meta_stmt);
             pos = folded.next_pos;
             continue;
@@ -3333,9 +3870,10 @@ fn pass2_fold_and_compact(p1: &mut Pass1Output) {
 struct FoldResult {
     meta_stmt: MetaStmt,
     next_pos: usize,
-    absorbed_prev: bool,
+    absorbed_prev_stmts: usize,
     exit_remaps: Vec<(RegId, RegId)>,
     extra_base_ops: usize,
+    has_varying_ps_ops: bool,
 }
 
 fn try_fold_at(
@@ -3371,6 +3909,7 @@ fn try_fold_at(
     let mut site_counter = 0usize;
     let mut all_varying_map: HashMap<usize, DiffSlotKind> = HashMap::new();
     let mut diffs_1 = Vec::new();
+    let mut varying_ps_ops = false;
     let allow_param = !has_if_else;
 
     if !match_stmt_slices(
@@ -3383,13 +3922,17 @@ fn try_fold_at(
         allow_param,
         &mut site_counter,
         &mut diffs_1,
+        &mut varying_ps_ops,
     ) {
         return None;
     }
     let ext_in_1: Vec<RegId> = ext_in_1_opt.into_iter().collect::<Option<Vec<_>>>()?;
     let trans = derive_transitions(&ext_in_0, &ext_in_1, r_lo_0, r_hi_0)?;
     for (site, kind) in diffs_1 {
-        all_varying_map.insert(site, kind);
+        all_varying_map
+            .entry(site)
+            .and_modify(|e| *e = merge_diff_kind(*e, kind))
+            .or_insert(kind);
     }
 
     // Extend forward as far as possible with ZERO per-iteration cloning/allocation!
@@ -3415,6 +3958,7 @@ fn try_fold_at(
         reuse_ext_opt.fill(None);
         reuse_diffs.clear();
         let mut sc = 0usize;
+        let mut iter_var_ops = false;
         if !match_meta_slices(
             &s0_vec,
             chunk_t,
@@ -3425,6 +3969,7 @@ fn try_fold_at(
             allow_param,
             &mut sc,
             &mut reuse_diffs,
+            &mut iter_var_ops,
         ) {
             break;
         }
@@ -3443,8 +3988,12 @@ fn try_fold_at(
         if !verify_transitions(&trans, &last_ext_in, &reuse_ext_vals, last_r_lo) {
             break;
         }
+        varying_ps_ops |= iter_var_ops;
         for &(site, kind) in &reuse_diffs {
-            all_varying_map.entry(site).or_insert(kind);
+            all_varying_map
+                .entry(site)
+                .and_modify(|e| *e = merge_diff_kind(*e, kind))
+                .or_insert(kind);
         }
         last_r_lo = r_lo_t;
         last_r_hi = r_hi_t;
@@ -3452,35 +4001,51 @@ fn try_fold_at(
         count += 1;
     }
 
-    // Try absorbing 1 previous iteration (e.g., Round 0 whose prologue offset didn't match fp).
-    let mut absorbed_prev = false;
+    // Try absorbing up to 2 previous iterations (e.g., Rounds 0 & 1 whose prologue offsets didn't match fp).
+    let mut absorbed_prev_stmts = 0usize;
     let mut start_pos = pos;
-    if pos >= period && out_stmts.len() >= period {
-        let prev_chunk = &stmts[pos - period..pos];
-        // Make sure `out_stmts` tail actually holds those exact unfolded statements.
-        let prev_matches_out = out_stmts[out_stmts.len() - period..]
+    let mut cur_r_lo = r_lo_0;
+    let mut cur_r_hi = r_hi_0;
+    let mut cur_ext_in = ext_in_0.clone();
+    for _ in 0..2 {
+        if start_pos < period || out_stmts.len() < absorbed_prev_stmts + period {
+            break;
+        }
+        let prev_chunk = &stmts[start_pos - period..start_pos];
+        let out_end = out_stmts.len() - absorbed_prev_stmts;
+        let prev_matches_out = out_stmts[out_end - period..out_end]
             .iter()
             .zip(prev_chunk.iter())
             .all(|(a, b)| std::mem::discriminant(&a.stmt) == std::mem::discriminant(&b.stmt));
-        if prev_matches_out {
-            let tmpl = MatchTemplate {
-                r_lo_0,
-                r_hi_0,
-                ext_in_0: ext_in_0.clone(),
-            };
-            if let Some((ext_in_p, r_lo_p, _r_hi_p, prev_diffs)) =
-                can_absorb_prev(prev_chunk, chunk_0, &tmpl, &trans, allow_param)
-            {
-                for (site, kind) in prev_diffs {
-                    all_varying_map.entry(site).or_insert(kind);
-                }
-                first_r_lo = r_lo_p;
-                first_ext_in = ext_in_p;
-                count += 1;
-                start_pos -= period;
-                absorbed_prev = true;
-            }
+        if !prev_matches_out {
+            break;
         }
+        let tmpl = MatchTemplate {
+            r_lo_0: cur_r_lo,
+            r_hi_0: cur_r_hi,
+            ext_in_0: cur_ext_in.clone(),
+        };
+        let cur_chunk = &stmts[start_pos..start_pos + period];
+        let Some((ext_in_p, r_lo_p, r_hi_p, prev_diffs, prev_var_ops)) =
+            can_absorb_prev(prev_chunk, cur_chunk, &tmpl, &trans, allow_param)
+        else {
+            break;
+        };
+        varying_ps_ops |= prev_var_ops;
+        for (site, kind) in prev_diffs {
+            all_varying_map
+                .entry(site)
+                .and_modify(|e| *e = merge_diff_kind(*e, kind))
+                .or_insert(kind);
+        }
+        first_r_lo = r_lo_p;
+        first_ext_in = ext_in_p.clone();
+        cur_r_lo = r_lo_p;
+        cur_r_hi = r_hi_p;
+        cur_ext_in = ext_in_p;
+        count += 1;
+        start_pos -= period;
+        absorbed_prev_stmts += period;
     }
 
     if count < MIN_LOOP_REPS {
@@ -3604,6 +4169,16 @@ fn try_fold_at(
     let body_max_ps_ops: usize = iter1_chunk.iter().map(|m| m.max_ps_ops).sum();
     let iter0_base_ps_ops: usize = first_chunk.iter().map(|m| m.ps_ops).sum();
     let extra_base_ops = iter0_base_ps_ops.saturating_sub(body_base_ps_ops);
+    if !varying_ps_ops {
+        for iter in 0..count {
+            let base = start_pos + iter * period;
+            let iter_ops: usize = stmts[base..base + period].iter().map(|m| m.ps_ops).sum();
+            if iter > 0 && iter_ops != body_base_ps_ops {
+                varying_ps_ops = true;
+                break;
+            }
+        }
+    }
     let body_peak_stack: usize = stmts[start_pos..end_pos]
         .iter()
         .map(|m| m.peak_stack)
@@ -3637,9 +4212,10 @@ fn try_fold_at(
                 peak_stack: body_peak_stack,
             },
             next_pos: end_pos,
-            absorbed_prev,
+            absorbed_prev_stmts,
             exit_remaps,
             extra_base_ops,
+            has_varying_ps_ops: varying_ps_ops,
         });
     }
 
@@ -3647,14 +4223,41 @@ fn try_fold_at(
     let mut varying_sites: Vec<(usize, DiffSlotKind)> = all_varying_map.into_iter().collect();
     varying_sites.sort_unstable_by_key(|&(site, _)| site);
 
-    let mut int_cols: Vec<usize> = Vec::new();
+    let mut int_cols: Vec<(usize, DiffSlotKind)> = Vec::new();
     let mut real_cols: Vec<usize> = Vec::new();
-    let mut op_cols: Vec<usize> = Vec::new();
+    let mut op_cols: Vec<(usize, DiffSlotKind)> = Vec::new();
+    let mut site_int_col: HashMap<usize, u16> = HashMap::new();
+    let mut site_op_col: HashMap<usize, u16> = HashMap::new();
     for &(site, kind) in &varying_sites {
         match kind {
-            DiffSlotKind::IntConst => int_cols.push(site),
+            DiffSlotKind::IntConst | DiffSlotKind::BinConstImmOnly => {
+                let col = int_cols.len();
+                if col > u16::MAX as usize {
+                    return None;
+                }
+                site_int_col.insert(site, col as u16);
+                int_cols.push((site, kind));
+            }
             DiffSlotKind::RealConst => real_cols.push(site),
-            DiffSlotKind::VarBinI => op_cols.push(site),
+            DiffSlotKind::VarBinI => {
+                let col = op_cols.len();
+                if col > u16::MAX as usize {
+                    return None;
+                }
+                site_op_col.insert(site, col as u16);
+                op_cols.push((site, kind));
+            }
+            DiffSlotKind::VarBinOrConstI | DiffSlotKind::VarBinOrConstSelfI => {
+                let ic = int_cols.len();
+                let oc = op_cols.len();
+                if ic > u16::MAX as usize || oc > u16::MAX as usize {
+                    return None;
+                }
+                site_int_col.insert(site, ic as u16);
+                site_op_col.insert(site, oc as u16);
+                int_cols.push((site, kind));
+                op_cols.push((site, kind));
+            }
         }
     }
 
@@ -3665,31 +4268,61 @@ fn try_fold_at(
         return None;
     }
 
-    // Rewrite varying sites in `body` to `ParamInt`/`ParamReal`/`VarBinI`.
-    for (col_idx, &site) in int_cols.iter().enumerate() {
-        if let Stmt::Op { op, .. } = &mut body[site] {
-            *op = RegOp::ParamInt(col_idx as u16);
-        } else {
+    // Rewrite varying sites in `body`.
+    for &(site, kind) in &varying_sites {
+        let Stmt::Op { op, .. } = &mut body[site] else {
             return None;
-        }
-    }
-    for (col_idx, &site) in real_cols.iter().enumerate() {
-        if let Stmt::Op { op, .. } = &mut body[site] {
-            *op = RegOp::ParamReal(col_idx as u16);
-        } else {
-            return None;
-        }
-    }
-    for (col_idx, &site) in op_cols.iter().enumerate() {
-        if let Stmt::Op { op, .. } = &mut body[site] {
-            let (_, a, b) = VarBinOpKind::from_reg_op(*op)?;
-            *op = RegOp::VarBinI {
-                a,
-                b,
-                op_col: col_idx as u16,
-            };
-        } else {
-            return None;
+        };
+        match kind {
+            DiffSlotKind::IntConst => {
+                *op = RegOp::ParamInt(site_int_col[&site]);
+            }
+            DiffSlotKind::RealConst => {
+                let col = real_cols.iter().position(|&s| s == site)?;
+                *op = RegOp::ParamReal(col as u16);
+            }
+            DiffSlotKind::VarBinI => {
+                let (_, a, b) = VarBinOpKind::from_reg_op(*op)?;
+                *op = RegOp::VarBinI {
+                    a,
+                    b,
+                    op_col: site_op_col[&site],
+                };
+            }
+            DiffSlotKind::BinConstImmOnly => {
+                let (k, a, _) = bin_const_parts(*op)?;
+                *op = RegOp::BinParamI {
+                    kind: k,
+                    a,
+                    param_col: site_int_col[&site],
+                };
+            }
+            DiffSlotKind::VarBinOrConstI => {
+                let (_, a, _) = bin_const_parts(*op)?;
+                *op = RegOp::VarBinOrConstI {
+                    a,
+                    alt_b: RegId::MAX,
+                    param_col: site_int_col[&site],
+                    op_col: site_op_col[&site],
+                };
+            }
+            DiffSlotKind::VarBinOrConstSelfI => {
+                let a = if let Some((_, a, _)) = bin_const_parts(*op) {
+                    a
+                } else if let Some((_, a, b)) = VarBinOpKind::from_reg_op(*op)
+                    && a == b
+                {
+                    a
+                } else {
+                    return None;
+                };
+                *op = RegOp::VarBinOrConstI {
+                    a,
+                    alt_b: a,
+                    param_col: site_int_col[&site],
+                    op_col: site_op_col[&site],
+                };
+            }
         }
     }
 
@@ -3700,15 +4333,32 @@ fn try_fold_at(
 
     for iter in 0..count {
         let iter_base = start_pos + iter * period;
-        for &site in &int_cols {
-            if let Stmt::Op {
-                op: RegOp::ConstInt(v),
-                ..
-            } = stmts[iter_base + site].stmt
-            {
-                param_ints.push(v);
-            } else {
+        for &(site, kind) in &int_cols {
+            let Stmt::Op { op, .. } = stmts[iter_base + site].stmt else {
                 return None;
+            };
+            match kind {
+                DiffSlotKind::IntConst => {
+                    if let RegOp::ConstInt(v) = op {
+                        param_ints.push(v);
+                    } else {
+                        return None;
+                    }
+                }
+                DiffSlotKind::BinConstImmOnly | DiffSlotKind::VarBinOrConstI => {
+                    let (_, _, imm) = bin_const_parts(op)?;
+                    param_ints.push(imm);
+                }
+                DiffSlotKind::VarBinOrConstSelfI => {
+                    if let Some((_, _, imm)) = bin_const_parts(op) {
+                        param_ints.push(imm);
+                    } else if VarBinOpKind::from_reg_op(op).is_some() {
+                        param_ints.push(0);
+                    } else {
+                        return None;
+                    }
+                }
+                _ => return None,
             }
         }
         for &site in &real_cols {
@@ -3722,12 +4372,31 @@ fn try_fold_at(
                 return None;
             }
         }
-        for &site in &op_cols {
-            if let Stmt::Op { op, .. } = stmts[iter_base + site].stmt {
-                let (kind, _, _) = VarBinOpKind::from_reg_op(op)?;
-                param_ops.push(kind as u8);
-            } else {
+        for &(site, kind) in &op_cols {
+            let Stmt::Op { op, .. } = stmts[iter_base + site].stmt else {
                 return None;
+            };
+            match kind {
+                DiffSlotKind::VarBinI => {
+                    let (k, _, _) = VarBinOpKind::from_reg_op(op)?;
+                    param_ops.push(k as u8);
+                }
+                DiffSlotKind::VarBinOrConstI => {
+                    let (k, _, _) = bin_const_parts(op)?;
+                    param_ops.push(k as u8);
+                }
+                DiffSlotKind::VarBinOrConstSelfI => {
+                    if let Some((k, _, _)) = bin_const_parts(op) {
+                        param_ops.push(k as u8);
+                    } else if let Some((k, a, b)) = VarBinOpKind::from_reg_op(op)
+                        && a == b
+                    {
+                        param_ops.push((k as u8) | 0x80);
+                    } else {
+                        return None;
+                    }
+                }
+                _ => return None,
             }
         }
     }
@@ -3760,9 +4429,10 @@ fn try_fold_at(
             peak_stack: body_peak_stack,
         },
         next_pos: end_pos,
-        absorbed_prev,
+        absorbed_prev_stmts,
         exit_remaps,
         extra_base_ops,
+        has_varying_ps_ops: varying_ps_ops,
     })
 }
 
@@ -3953,6 +4623,8 @@ fn compact_to_compiled_fn(p1: Pass1Output) -> CompiledFn {
         max_ps_stack: p1.max_ps_stack,
         base_peak_stack,
         has_fast_int_kernel: false,
+        non_neg_zero_input_mask: p1.non_neg_zero_input_mask,
+        has_varying_ps_ops: p1.has_varying_ps_ops,
     }
 }
 
@@ -4289,6 +4961,32 @@ fn trace_linear_stmts(
                             *dst,
                             LinearTrack {
                                 max_step_abs: base.max_step_abs.saturating_add(i64::from(c).abs()),
+                                uses_neg_sub: base.uses_neg_sub,
+                            },
+                        );
+                    }
+                    (
+                        RegOp::BinConstIGuard {
+                            kind: VarBinOpKind::AddI | VarBinOpKind::SubI,
+                            imm,
+                            ..
+                        }
+                        | RegOp::BinConstIExact {
+                            kind: VarBinOpKind::AddI | VarBinOpKind::SubI,
+                            imm,
+                            ..
+                        },
+                        RegType::Int,
+                    ) => {
+                        let Some(base) = a_lin else {
+                            return false;
+                        };
+                        linear_map.insert(
+                            *dst,
+                            LinearTrack {
+                                max_step_abs: base
+                                    .max_step_abs
+                                    .saturating_add(i64::from(imm).abs()),
                                 uses_neg_sub: base.uses_neg_sub,
                             },
                         );
@@ -4780,6 +5478,27 @@ fn eval_op_ranges(
     param_int_ranges: &[IntRange],
     param_op_masks: &[u16],
 ) -> (Option<IntRange>, Option<RealRange>) {
+    fn eval_bin_kind_range(kind: VarBinOpKind, ra: IntRange, rb: IntRange) -> (IntRange, bool) {
+        match kind {
+            VarBinOpKind::AddI => {
+                let r = ra.add(rb);
+                (r, r.fits_i32())
+            }
+            VarBinOpKind::SubI => {
+                let r = ra.sub(rb);
+                (r, r.fits_i32())
+            }
+            VarBinOpKind::MulI => {
+                let r = ra.mul(rb);
+                (r, r.fits_i32())
+            }
+            VarBinOpKind::BitAnd => (ra.bit_and(rb), true),
+            VarBinOpKind::BitOr | VarBinOpKind::BitXor => (ra.bit_or_or_xor(rb), true),
+            VarBinOpKind::ModI => (ra.rem_pos_divisor(rb), true),
+            VarBinOpKind::IdivI => (ra.idiv_pos_divisor(rb), true),
+            VarBinOpKind::BitShift => (ra.bitshift(rb), true),
+        }
+    }
     match *op {
         RegOp::ConstInt(v) => (Some(IntRange::exact(i64::from(v))), None),
         RegOp::ConstReal(v) => (None, Some(RealRange::from_pair(v, v))),
@@ -4959,6 +5678,83 @@ fn eval_op_ranges(
             let rb = int_ranges[b as usize].unwrap_or(IntRange::FULL_I32);
             (Some(ra.idiv_pos_divisor(rb)), None)
         }
+        RegOp::BinConstIGuard { kind, a, imm } | RegOp::BinConstIExact { kind, a, imm } => {
+            let ra = int_ranges[a as usize].unwrap_or(IntRange::FULL_I32);
+            let rb = IntRange::exact(i64::from(imm));
+            let (res, fits) = eval_bin_kind_range(kind, ra, rb);
+            if fits {
+                *op = RegOp::BinConstIExact { kind, a, imm };
+                (Some(res), None)
+            } else {
+                (Some(IntRange::FULL_I32), None)
+            }
+        }
+        RegOp::BinParamI { kind, a, param_col } => {
+            let ra = int_ranges[a as usize].unwrap_or(IntRange::FULL_I32);
+            let rb = param_int_ranges
+                .get(param_col as usize)
+                .copied()
+                .unwrap_or(IntRange::FULL_I32);
+            let (res, fits) = eval_bin_kind_range(kind, ra, rb);
+            (Some(if fits { res } else { IntRange::FULL_I32 }), None)
+        }
+        RegOp::VarBinOrConstI {
+            a,
+            alt_b,
+            param_col,
+            op_col,
+        } => {
+            let ra = int_ranges[a as usize].unwrap_or(IntRange::FULL_I32);
+            let rp = param_int_ranges
+                .get(param_col as usize)
+                .copied()
+                .unwrap_or(IntRange::FULL_I32);
+            let mask = param_op_masks.get(op_col as usize).copied().unwrap_or(0);
+            let rb = if alt_b != RegId::MAX && (mask & 0x8000) != 0 {
+                let r_alt = int_ranges[alt_b as usize].unwrap_or(IntRange::FULL_I32);
+                if (mask & 0x4000) != 0 {
+                    rp.join(r_alt)
+                } else {
+                    r_alt
+                }
+            } else {
+                rp
+            };
+            let mut acc: Option<IntRange> = None;
+            let mut push = |r: IntRange| {
+                acc = Some(match acc {
+                    Some(prev) => prev.join(r),
+                    None => r,
+                });
+            };
+            if (mask & (1 << VarBinOpKind::AddI as u8)) != 0 {
+                push(ra.add(rb));
+            }
+            if (mask & (1 << VarBinOpKind::SubI as u8)) != 0 {
+                push(ra.sub(rb));
+            }
+            if (mask & (1 << VarBinOpKind::MulI as u8)) != 0 {
+                push(ra.mul(rb));
+            }
+            if (mask & (1 << VarBinOpKind::BitAnd as u8)) != 0 {
+                push(ra.bit_and(rb));
+            }
+            if (mask & (1 << VarBinOpKind::BitOr as u8)) != 0
+                || (mask & (1 << VarBinOpKind::BitXor as u8)) != 0
+            {
+                push(ra.bit_or_or_xor(rb));
+            }
+            if (mask & (1 << VarBinOpKind::ModI as u8)) != 0 {
+                push(ra.rem_pos_divisor(rb));
+            }
+            if (mask & (1 << VarBinOpKind::IdivI as u8)) != 0 {
+                push(ra.idiv_pos_divisor(rb));
+            }
+            if (mask & (1 << VarBinOpKind::BitShift as u8)) != 0 {
+                push(ra.bitshift(rb));
+            }
+            (Some(acc.unwrap_or(IntRange::FULL_I32)), None)
+        }
         RegOp::VarBinI { a, b, op_col } => {
             let ra = int_ranges[a as usize].unwrap_or(IntRange::FULL_I32);
             let rb = int_ranges[b as usize].unwrap_or(IntRange::FULL_I32);
@@ -5082,9 +5878,15 @@ fn specialize_param_loop(
     for iter in 0..lp.count {
         let base = iter * lp.op_param_cols;
         for (col, mask) in param_op_masks.iter_mut().enumerate() {
-            let kind = lp.param_ops[base + col];
-            if kind < 16 {
+            let raw = lp.param_ops[base + col];
+            let kind = raw & 0x7F;
+            if kind < 14 {
                 *mask |= 1u16 << kind;
+            }
+            if (raw & 0x80) != 0 {
+                *mask |= 0x8000;
+            } else {
+                *mask |= 0x4000;
             }
         }
     }
@@ -5236,9 +6038,74 @@ fn try_build_fast_int_kernel(
             | RegOp::SubIGuard(_, _)
             | RegOp::MulIGuard(_, _)
             | RegOp::NegIGuard(_)
-            | RegOp::AbsIGuard(_) => {
+            | RegOp::AbsIGuard(_)
+            | RegOp::BinConstIGuard { .. } => {
                 // Overflow not statically ruled out -> keep general checked ParamLoop.
                 return None;
+            }
+            RegOp::BinConstIExact { kind, imm, .. } => {
+                if matches!(kind, VarBinOpKind::ModI | VarBinOpKind::IdivI) && imm < 1 {
+                    return None;
+                }
+            }
+            RegOp::BinParamI { kind, a, param_col } => {
+                let ra = int_ranges[a as usize]?;
+                let rb = param_int_ranges[param_col as usize];
+                match kind {
+                    VarBinOpKind::AddI if !ra.add(rb).fits_i32() => return None,
+                    VarBinOpKind::SubI if !ra.sub(rb).fits_i32() => return None,
+                    VarBinOpKind::MulI if !ra.mul(rb).fits_i32() => return None,
+                    VarBinOpKind::ModI | VarBinOpKind::IdivI if rb.min < 1 => return None,
+                    _ => {}
+                }
+            }
+            RegOp::VarBinOrConstI {
+                a,
+                alt_b,
+                param_col,
+                op_col,
+            } => {
+                let ra = int_ranges[a as usize]?;
+                let rp = param_int_ranges[param_col as usize];
+                let mask = param_op_masks[op_col as usize];
+                let rb = if alt_b != RegId::MAX && (mask & 0x8000) != 0 {
+                    let r_alt = int_ranges[alt_b as usize]?;
+                    if (mask & 0x4000) != 0 {
+                        rp.join(r_alt)
+                    } else {
+                        r_alt
+                    }
+                } else {
+                    rp
+                };
+                if (mask & (1 << VarBinOpKind::AddI as u8)) != 0 && !ra.add(rb).fits_i32() {
+                    return None;
+                }
+                if (mask & (1 << VarBinOpKind::SubI as u8)) != 0 && !ra.sub(rb).fits_i32() {
+                    return None;
+                }
+                if (mask & (1 << VarBinOpKind::MulI as u8)) != 0 && !ra.mul(rb).fits_i32() {
+                    return None;
+                }
+                if (mask & ((1 << VarBinOpKind::ModI as u8) | (1 << VarBinOpKind::IdivI as u8)))
+                    != 0
+                {
+                    for iter in 0..lp.count {
+                        let raw = lp.param_ops[iter * lp.op_param_cols + op_col as usize];
+                        let kind = VarBinOpKind::from_u8(raw & 0x7F);
+                        if matches!(kind, VarBinOpKind::ModI | VarBinOpKind::IdivI) {
+                            if (raw & 0x80) != 0 {
+                                if alt_b == RegId::MAX || int_ranges[alt_b as usize]?.min < 1 {
+                                    return None;
+                                }
+                            } else if lp.param_ints[iter * lp.int_param_cols + param_col as usize]
+                                < 1
+                            {
+                                return None;
+                            }
+                        }
+                    }
+                }
             }
             RegOp::ModI(_, b) | RegOp::IdivI(_, b) => {
                 let rb = int_ranges[b as usize]?;
@@ -5380,8 +6247,17 @@ fn try_build_fast_int_kernel(
         }
     }
 
-    let mut alloc_kreg =
-        |r: RegId| -> Option<u8> { alloc_kreg_fn(&mut reg_to_kreg, &mut next_kreg, r) };
+    let mut alloc_kreg = |r: RegId| -> Option<u8> {
+        if r == RegId::MAX {
+            if next_kreg >= MAX_KERNEL_REGS {
+                return None;
+            }
+            let k = next_kreg as u8;
+            next_kreg += 1;
+            return Some(k);
+        }
+        alloc_kreg_fn(&mut reg_to_kreg, &mut next_kreg, r)
+    };
 
     // Lower `lp.body` into compact `FastIntOp`s!
     let mut ops: Vec<FastIntOp> = Vec::with_capacity(lp.body.len());
@@ -5667,6 +6543,250 @@ fn try_build_fast_int_kernel(
                     });
                 }
             }
+            RegOp::BinConstIExact { kind, a, imm } => {
+                let ak = alloc_kreg(a)?;
+                let non_neg_a = int_ranges[a as usize].is_some_and(|r| r.min >= 0);
+                match kind {
+                    VarBinOpKind::ModI => {
+                        let p = imm as u32;
+                        if p == 1 {
+                            ops.push(FastIntOp::Const { dst: dk, val: 0 });
+                        } else if non_neg_a && p.is_power_of_two() {
+                            ops.push(FastIntOp::ModPow2Pos {
+                                dst: dk,
+                                a: ak,
+                                mask: (p - 1) as i32,
+                            });
+                        } else if p.is_power_of_two() {
+                            ops.push(FastIntOp::ModConstSigned {
+                                dst: dk,
+                                a: ak,
+                                p,
+                                magic: 0,
+                                shift: 0,
+                            });
+                        } else {
+                            let (magic, shift) = compute_barrett(u64::from(p));
+                            if non_neg_a {
+                                ops.push(FastIntOp::ModConstPos {
+                                    dst: dk,
+                                    a: ak,
+                                    p,
+                                    magic: magic as u32,
+                                    shift,
+                                });
+                            } else {
+                                ops.push(FastIntOp::ModConstSigned {
+                                    dst: dk,
+                                    a: ak,
+                                    p,
+                                    magic: magic as u32,
+                                    shift,
+                                });
+                            }
+                        }
+                    }
+                    VarBinOpKind::BitShift => {
+                        ops.push(FastIntOp::BitShiftConst {
+                            dst: dk,
+                            a: ak,
+                            shift: imm,
+                        });
+                    }
+                    _ => {
+                        let ck = alloc_kreg(RegId::MAX)?;
+                        ops.push(FastIntOp::Const { dst: ck, val: imm });
+                        let fop = match kind {
+                            VarBinOpKind::AddI => FastIntOp::Add {
+                                dst: dk,
+                                a: ak,
+                                b: ck,
+                            },
+                            VarBinOpKind::SubI => FastIntOp::Sub {
+                                dst: dk,
+                                a: ak,
+                                b: ck,
+                            },
+                            VarBinOpKind::MulI => FastIntOp::Mul {
+                                dst: dk,
+                                a: ak,
+                                b: ck,
+                            },
+                            VarBinOpKind::BitAnd => FastIntOp::And {
+                                dst: dk,
+                                a: ak,
+                                b: ck,
+                            },
+                            VarBinOpKind::BitOr => FastIntOp::Or {
+                                dst: dk,
+                                a: ak,
+                                b: ck,
+                            },
+                            VarBinOpKind::BitXor => FastIntOp::Xor {
+                                dst: dk,
+                                a: ak,
+                                b: ck,
+                            },
+                            VarBinOpKind::IdivI => FastIntOp::IdivVar {
+                                dst: dk,
+                                a: ak,
+                                b: ck,
+                            },
+                            VarBinOpKind::ModI | VarBinOpKind::BitShift => unreachable!(),
+                        };
+                        ops.push(fop);
+                    }
+                }
+            }
+            RegOp::BinParamI { kind, a, param_col } => {
+                if param_col > u8::MAX as u16 {
+                    return None;
+                }
+                let ak = alloc_kreg(a)?;
+                let col = param_col as u8;
+                let non_neg_a = int_ranges[a as usize].is_some_and(|r| r.min >= 0);
+                match kind {
+                    VarBinOpKind::AddI => ops.push(FastIntOp::AddParam {
+                        dst: dk,
+                        a: ak,
+                        col,
+                    }),
+                    VarBinOpKind::MulI => ops.push(FastIntOp::MulParam {
+                        dst: dk,
+                        a: ak,
+                        col,
+                    }),
+                    VarBinOpKind::BitAnd => ops.push(FastIntOp::AndParam {
+                        dst: dk,
+                        a: ak,
+                        col,
+                    }),
+                    VarBinOpKind::BitXor => ops.push(FastIntOp::XorParam {
+                        dst: dk,
+                        a: ak,
+                        col,
+                    }),
+                    VarBinOpKind::ModI
+                        if non_neg_a
+                            && param_int_ranges[param_col as usize].min >= 2
+                            && barrett_tables.len() < u8::MAX as usize =>
+                    {
+                        let mut magic = Vec::with_capacity(lp.count);
+                        let mut shift = Vec::with_capacity(lp.count);
+                        for iter in 0..lp.count {
+                            let p =
+                                lp.param_ints[iter * lp.int_param_cols + param_col as usize] as u32;
+                            if p.is_power_of_two() {
+                                magic.push(0);
+                                shift.push(0);
+                            } else {
+                                let (m, s) = compute_barrett(u64::from(p));
+                                magic.push(m as u32);
+                                shift.push(s as u8);
+                            }
+                        }
+                        let b_idx = barrett_tables.len() as u8;
+                        barrett_tables.push(VarBarrettTable { magic, shift });
+                        ops.push(FastIntOp::ModParamPos {
+                            dst: dk,
+                            a: ak,
+                            col,
+                            barrett_idx: b_idx,
+                        });
+                    }
+                    _ => {
+                        let pk = alloc_kreg(RegId::MAX)?;
+                        ops.push(FastIntOp::LoadParam { dst: pk, col });
+                        let fop = match kind {
+                            VarBinOpKind::SubI => FastIntOp::Sub {
+                                dst: dk,
+                                a: ak,
+                                b: pk,
+                            },
+                            VarBinOpKind::BitOr => FastIntOp::Or {
+                                dst: dk,
+                                a: ak,
+                                b: pk,
+                            },
+                            VarBinOpKind::ModI => FastIntOp::ModVar {
+                                dst: dk,
+                                a: ak,
+                                b: pk,
+                            },
+                            VarBinOpKind::IdivI => FastIntOp::IdivVar {
+                                dst: dk,
+                                a: ak,
+                                b: pk,
+                            },
+                            VarBinOpKind::BitShift => FastIntOp::BitShift {
+                                dst: dk,
+                                a: ak,
+                                b: pk,
+                            },
+                            _ => unreachable!(),
+                        };
+                        ops.push(fop);
+                    }
+                }
+            }
+            RegOp::VarBinOrConstI {
+                a,
+                alt_b,
+                param_col,
+                op_col,
+            } => {
+                if param_col > u8::MAX as u16 || op_col > u8::MAX as u16 {
+                    return None;
+                }
+                let ak = alloc_kreg(a)?;
+                let non_neg_a = int_ranges[a as usize].is_some_and(|r| r.min >= 0);
+                let mask = param_op_masks[op_col as usize];
+                let has_mod = (mask & (1 << VarBinOpKind::ModI as u8)) != 0;
+                let barrett_idx = if has_mod
+                    && (alt_b == RegId::MAX || (mask & 0x8000) == 0)
+                    && barrett_tables.len() < u8::MAX as usize
+                {
+                    let mut magic = Vec::with_capacity(lp.count);
+                    let mut shift = Vec::with_capacity(lp.count);
+                    for iter in 0..lp.count {
+                        let raw = lp.param_ops[iter * lp.op_param_cols + op_col as usize];
+                        let kind = VarBinOpKind::from_u8(raw & 0x7F);
+                        let p = lp.param_ints[iter * lp.int_param_cols + param_col as usize];
+                        if kind == VarBinOpKind::ModI && p >= 2 && !(p as u32).is_power_of_two() {
+                            let (m, s) = compute_barrett(p as u64);
+                            magic.push(m as u32);
+                            shift.push(s as u8);
+                        } else {
+                            magic.push(0);
+                            shift.push(0);
+                        }
+                    }
+                    let idx = barrett_tables.len() as u8;
+                    barrett_tables.push(VarBarrettTable { magic, shift });
+                    Some(idx)
+                } else {
+                    None
+                };
+                if alt_b == RegId::MAX || (mask & 0x8000) == 0 {
+                    ops.push(FastIntOp::VarBinParam {
+                        dst: dk,
+                        a: ak,
+                        param_col: param_col as u8,
+                        op_col: op_col as u8,
+                        non_neg_a,
+                        barrett_idx,
+                    });
+                } else {
+                    let alt_k = alloc_kreg(alt_b)?;
+                    ops.push(FastIntOp::VarBinOrSelfParam {
+                        dst: dk,
+                        a: ak,
+                        alt_b: alt_k,
+                        param_col: param_col as u8,
+                        op_col: op_col as u8,
+                    });
+                }
+            }
             _ => return None,
         }
     }
@@ -5946,56 +7066,111 @@ fn exec_reg_op_scalar(
 
         RegOp::ParamInt(col) => set_i(regs, dst, param_ints[col as usize]),
         RegOp::ParamReal(col) => set_r(regs, dst, param_reals[col as usize]),
-        RegOp::VarBinI { a, b, op_col } => {
+        RegOp::BinConstIGuard { kind, a, imm } => {
             let va = get_i(regs, a);
-            let vb = get_i(regs, b);
-            match VarBinOpKind::from_u8(param_ops[op_col as usize]) {
-                VarBinOpKind::AddI => match va.checked_add(vb) {
-                    Some(v) => set_i(regs, dst, v),
-                    None => return EvalStatus::Bailout,
-                },
-                VarBinOpKind::SubI => match va.checked_sub(vb) {
-                    Some(v) => set_i(regs, dst, v),
-                    None => return EvalStatus::Bailout,
-                },
-                VarBinOpKind::MulI => match va.checked_mul(vb) {
-                    Some(v) => set_i(regs, dst, v),
-                    None => return EvalStatus::Bailout,
-                },
+            let vb = imm;
+            return exec_var_bin_scalar(dst, kind, va, vb, regs);
+        }
+        RegOp::BinConstIExact { kind, a, imm } => {
+            let va = get_i(regs, a);
+            let vb = imm;
+            match kind {
+                VarBinOpKind::AddI => set_i(regs, dst, va.wrapping_add(vb)),
+                VarBinOpKind::SubI => set_i(regs, dst, va.wrapping_sub(vb)),
+                VarBinOpKind::MulI => set_i(regs, dst, va.wrapping_mul(vb)),
                 VarBinOpKind::BitAnd => set_i(regs, dst, va & vb),
                 VarBinOpKind::BitOr => set_i(regs, dst, va | vb),
                 VarBinOpKind::BitXor => set_i(regs, dst, va ^ vb),
-                VarBinOpKind::ModI => {
-                    if vb == 0 {
-                        return EvalStatus::Err(NovaError::Function(
-                            "Type 4 PS: modulo by zero".into(),
-                        ));
-                    }
-                    let r = if va == i32::MIN && vb == -1 {
-                        0
-                    } else {
-                        va % vb
-                    };
-                    set_i(regs, dst, r);
-                }
-                VarBinOpKind::IdivI => {
-                    if vb == 0 {
-                        return EvalStatus::Err(NovaError::Function(
-                            "Type 4 PS: integer division by zero".into(),
-                        ));
-                    }
-                    match va.checked_div(vb) {
-                        Some(q) => set_i(regs, dst, q),
-                        None => {
-                            return EvalStatus::Err(NovaError::Function(
-                                "Type 4 PS: idiv overflow".into(),
-                            ));
-                        }
-                    }
-                }
                 VarBinOpKind::BitShift => set_i(regs, dst, ps_bitshift(va, vb)),
+                VarBinOpKind::ModI | VarBinOpKind::IdivI => {
+                    return exec_var_bin_scalar(dst, kind, va, vb, regs);
+                }
             }
         }
+        RegOp::BinParamI { kind, a, param_col } => {
+            let va = get_i(regs, a);
+            let vb = param_ints[param_col as usize];
+            return exec_var_bin_scalar(dst, kind, va, vb, regs);
+        }
+        RegOp::VarBinOrConstI {
+            a,
+            alt_b,
+            param_col,
+            op_col,
+        } => {
+            let va = get_i(regs, a);
+            let raw = param_ops[op_col as usize];
+            let vb = if (raw & 0x80) != 0 && alt_b != RegId::MAX {
+                get_i(regs, alt_b)
+            } else {
+                param_ints[param_col as usize]
+            };
+            return exec_var_bin_scalar(dst, VarBinOpKind::from_u8(raw & 0x7F), va, vb, regs);
+        }
+        RegOp::VarBinI { a, b, op_col } => {
+            let va = get_i(regs, a);
+            let vb = get_i(regs, b);
+            return exec_var_bin_scalar(
+                dst,
+                VarBinOpKind::from_u8(param_ops[op_col as usize] & 0x7F),
+                va,
+                vb,
+                regs,
+            );
+        }
+    }
+    EvalStatus::Ok
+}
+
+#[inline]
+fn exec_var_bin_scalar(
+    dst: RegId,
+    kind: VarBinOpKind,
+    va: i32,
+    vb: i32,
+    regs: &mut [u64],
+) -> EvalStatus {
+    match kind {
+        VarBinOpKind::AddI => match va.checked_add(vb) {
+            Some(v) => set_i(regs, dst, v),
+            None => return EvalStatus::Bailout,
+        },
+        VarBinOpKind::SubI => match va.checked_sub(vb) {
+            Some(v) => set_i(regs, dst, v),
+            None => return EvalStatus::Bailout,
+        },
+        VarBinOpKind::MulI => match va.checked_mul(vb) {
+            Some(v) => set_i(regs, dst, v),
+            None => return EvalStatus::Bailout,
+        },
+        VarBinOpKind::BitAnd => set_i(regs, dst, va & vb),
+        VarBinOpKind::BitOr => set_i(regs, dst, va | vb),
+        VarBinOpKind::BitXor => set_i(regs, dst, va ^ vb),
+        VarBinOpKind::ModI => {
+            if vb == 0 {
+                return EvalStatus::Err(NovaError::Function("Type 4 PS: modulo by zero".into()));
+            }
+            let r = if va == i32::MIN && vb == -1 {
+                0
+            } else {
+                va % vb
+            };
+            set_i(regs, dst, r);
+        }
+        VarBinOpKind::IdivI => {
+            if vb == 0 {
+                return EvalStatus::Err(NovaError::Function(
+                    "Type 4 PS: integer division by zero".into(),
+                ));
+            }
+            match va.checked_div(vb) {
+                Some(q) => set_i(regs, dst, q),
+                None => {
+                    return EvalStatus::Err(NovaError::Function("Type 4 PS: idiv overflow".into()));
+                }
+            }
+        }
+        VarBinOpKind::BitShift => set_i(regs, dst, ps_bitshift(va, vb)),
     }
     EvalStatus::Ok
 }
@@ -6061,7 +7236,14 @@ pub(crate) fn eval_compiled_scalar(
             return EvalStatus::Err(NovaError::Function("Type 4 function: NaN input".into()));
         }
         let (d0, d1) = domain[i];
-        set_r(regs, i as RegId, raw_x.clamp(d0, d1));
+        let clamped = raw_x.clamp(d0, d1);
+        if i < 64
+            && (func.non_neg_zero_input_mask & (1u64 << i)) != 0
+            && clamped.to_bits() == (-0.0_f64).to_bits()
+        {
+            return EvalStatus::Bailout;
+        }
+        set_r(regs, i as RegId, clamped);
     }
 
     // Zero-overhead fast path when worst-case ops & stack are statically guaranteed within budget!
@@ -6069,6 +7251,8 @@ pub(crate) fn eval_compiled_scalar(
         func.max_ps_ops <= budget.max_ps_ops && func.max_ps_stack <= budget.max_ps_stack;
     let status = if within_budget {
         exec_stmts_unchecked(&func.body, regs, &[], &[], &[])
+    } else if func.has_varying_ps_ops {
+        return EvalStatus::Bailout;
     } else {
         let mut tracker = BudgetTracker {
             ops_remaining: budget.max_ps_ops,
@@ -6811,6 +7995,33 @@ fn exec_fast_int_kernel_scalar(lp: &ParamLoop, kernel: &FastIntKernel, regs: &mu
                             VarBinOpKind::BitShift => ps_bitshift(va, vb),
                         };
                 }
+                FastIntOp::VarBinOrSelfParam {
+                    dst,
+                    a,
+                    alt_b,
+                    param_col,
+                    op_col,
+                    ..
+                } => {
+                    let va = kregs[a as usize];
+                    let raw = p_ops[po_base + op_col as usize];
+                    let vb = if (raw & 0x80) != 0 {
+                        kregs[alt_b as usize]
+                    } else {
+                        p_ints[pi_base + param_col as usize]
+                    };
+                    kregs[dst as usize] = match VarBinOpKind::from_u8(raw & 0x7F) {
+                        VarBinOpKind::AddI => va.wrapping_add(vb),
+                        VarBinOpKind::SubI => va.wrapping_sub(vb),
+                        VarBinOpKind::MulI => va.wrapping_mul(vb),
+                        VarBinOpKind::BitAnd => va & vb,
+                        VarBinOpKind::BitOr => va | vb,
+                        VarBinOpKind::BitXor => va ^ vb,
+                        VarBinOpKind::ModI => va % vb,
+                        VarBinOpKind::IdivI => va / vb,
+                        VarBinOpKind::BitShift => ps_bitshift(va, vb),
+                    };
+                }
                 FastIntOp::BranchlessAddXor {
                     dst,
                     a,
@@ -6912,14 +8123,23 @@ pub(crate) fn eval_compiled_batch64(
 
     let (dx0, dx1) = domain[0];
     let (dy0, dy1) = domain[1];
+    let mask_nz = func.non_neg_zero_input_mask;
+    let neg_zero = (-0.0_f64).to_bits();
     for l in 0..64 {
         let rx = inputs_xy[l][0];
         let ry = inputs_xy[l][1];
         if rx.is_nan() || ry.is_nan() {
             return Err(());
         }
-        regs[0][l] = rx.clamp(dx0, dx1).to_bits();
-        regs[1][l] = ry.clamp(dy0, dy1).to_bits();
+        let cx = rx.clamp(dx0, dx1).to_bits();
+        let cy = ry.clamp(dy0, dy1).to_bits();
+        if mask_nz != 0
+            && (((mask_nz & 1) != 0 && cx == neg_zero) || ((mask_nz & 2) != 0 && cy == neg_zero))
+        {
+            return Err(());
+        }
+        regs[0][l] = cx;
+        regs[1][l] = cy;
     }
 
     exec_stmts_batch64(&func.body, regs, &[], &[], &[])?;
@@ -7005,14 +8225,23 @@ pub(crate) fn eval_compiled_batch8(
 
     let (dx0, dx1) = domain[0];
     let (dy0, dy1) = domain[1];
+    let mask_nz = func.non_neg_zero_input_mask;
+    let neg_zero = (-0.0_f64).to_bits();
     for l in 0..8 {
         let rx = inputs_xy[l][0];
         let ry = inputs_xy[l][1];
         if rx.is_nan() || ry.is_nan() {
             return Err(());
         }
-        regs[0][l] = rx.clamp(dx0, dx1).to_bits();
-        regs[1][l] = ry.clamp(dy0, dy1).to_bits();
+        let cx = rx.clamp(dx0, dx1).to_bits();
+        let cy = ry.clamp(dy0, dy1).to_bits();
+        if mask_nz != 0
+            && (((mask_nz & 1) != 0 && cx == neg_zero) || ((mask_nz & 2) != 0 && cy == neg_zero))
+        {
+            return Err(());
+        }
+        regs[0][l] = cx;
+        regs[1][l] = cy;
     }
 
     exec_stmts_batch8(&func.body, regs, &[], &[], &[])?;
@@ -7648,6 +8877,120 @@ fn exec_fast_int_kernel_general_loop<const N: usize>(
                         VarBinOpKind::BitShift => {
                             for l in 0..N {
                                 out[l] = ps_bitshift(va[l], vb);
+                            }
+                        }
+                    }
+                }
+                FastIntOp::VarBinOrSelfParam {
+                    dst,
+                    a,
+                    alt_b,
+                    param_col,
+                    op_col,
+                    ..
+                } => {
+                    let va = kregs[a as usize];
+                    let raw = p_ops[po_base + op_col as usize];
+                    let use_alt = (raw & 0x80) != 0;
+                    let kind = VarBinOpKind::from_u8(raw & 0x7F);
+                    if use_alt {
+                        let vb = kregs[alt_b as usize];
+                        let out = &mut kregs[dst as usize];
+                        match kind {
+                            VarBinOpKind::AddI => {
+                                for l in 0..N {
+                                    out[l] = va[l].wrapping_add(vb[l]);
+                                }
+                            }
+                            VarBinOpKind::SubI => {
+                                for l in 0..N {
+                                    out[l] = va[l].wrapping_sub(vb[l]);
+                                }
+                            }
+                            VarBinOpKind::MulI => {
+                                for l in 0..N {
+                                    out[l] = va[l].wrapping_mul(vb[l]);
+                                }
+                            }
+                            VarBinOpKind::BitAnd => {
+                                for l in 0..N {
+                                    out[l] = va[l] & vb[l];
+                                }
+                            }
+                            VarBinOpKind::BitOr => {
+                                for l in 0..N {
+                                    out[l] = va[l] | vb[l];
+                                }
+                            }
+                            VarBinOpKind::BitXor => {
+                                for l in 0..N {
+                                    out[l] = va[l] ^ vb[l];
+                                }
+                            }
+                            VarBinOpKind::ModI => {
+                                for l in 0..N {
+                                    out[l] = va[l] % vb[l];
+                                }
+                            }
+                            VarBinOpKind::IdivI => {
+                                for l in 0..N {
+                                    out[l] = va[l] / vb[l];
+                                }
+                            }
+                            VarBinOpKind::BitShift => {
+                                for l in 0..N {
+                                    out[l] = ps_bitshift(va[l], vb[l]);
+                                }
+                            }
+                        }
+                    } else {
+                        let vb = p_ints[pi_base + param_col as usize];
+                        let out = &mut kregs[dst as usize];
+                        match kind {
+                            VarBinOpKind::AddI => {
+                                for l in 0..N {
+                                    out[l] = va[l].wrapping_add(vb);
+                                }
+                            }
+                            VarBinOpKind::SubI => {
+                                for l in 0..N {
+                                    out[l] = va[l].wrapping_sub(vb);
+                                }
+                            }
+                            VarBinOpKind::MulI => {
+                                for l in 0..N {
+                                    out[l] = va[l].wrapping_mul(vb);
+                                }
+                            }
+                            VarBinOpKind::BitAnd => {
+                                for l in 0..N {
+                                    out[l] = va[l] & vb;
+                                }
+                            }
+                            VarBinOpKind::BitOr => {
+                                for l in 0..N {
+                                    out[l] = va[l] | vb;
+                                }
+                            }
+                            VarBinOpKind::BitXor => {
+                                for l in 0..N {
+                                    out[l] = va[l] ^ vb;
+                                }
+                            }
+                            VarBinOpKind::ModI => {
+                                for l in 0..N {
+                                    out[l] = va[l] % vb;
+                                }
+                            }
+                            VarBinOpKind::IdivI => {
+                                for l in 0..N {
+                                    out[l] = va[l] / vb;
+                                }
+                            }
+                            VarBinOpKind::BitShift => {
+                                for l in 0..N {
+                                    out[l] = ps_bitshift(va[l], vb);
+                                }
                             }
                         }
                     }
@@ -9054,5 +10397,255 @@ mod tests {
         eprintln!(
             "[BENCH 1M px / 8T] firmamento (387+9613 trig trap): {dt_firmamento:.3} s (checksum={checksum_f:.3})"
         );
+    }
+
+    #[test]
+    fn algebraic_canonicalization_folds_heterogeneous_escape_loop() {
+        let budget = Budget {
+            max_ps_ops: 5_000_000,
+            ..Budget::default()
+        };
+        let variants = [
+            "2 copy dup mul exch dup mul add 4 lt { 2 copy abs mul 1.99 mul 3 -2 roll dup mul exch dup mul sub neg 4 index add exch 3 index add 3 2 roll -1 sub 3 1 roll } if ",
+            "2 copy dup mul exch dup mul add 4 exch gt { 2 copy abs mul 1.99 exch mul 3 1 roll dup mul exch dup mul sub neg 4 index add exch 3 index add 3 2 roll 1 add 3 -2 roll } if ",
+            "2 copy 1 copy mul exch dup mul add 4 lt { 2 copy abs mul +1.99 mul 3 -2 roll dup mul exch dup mul exch sub 4 index add exch 3 index add 3 -1 roll 1 exch add 3 1 roll } if ",
+            "2 copy dup mul exch dup mul exch add 4 ge not { 2 copy abs mul 1.99 exch mul 3 -2 roll dup mul exch dup mul sub neg 4 index add exch 3 index exch add 3 2 roll 1 add 3 -2 roll } if ",
+            "2 copy dup exch mul exch dup exch mul add 4 lt { 2 copy abs mul +1.99 mul 3 -2 roll dup mul exch dup exch mul sub neg 4 index exch add exch 3 index add 3 -1 roll 1 add 3 1 roll } if ",
+        ];
+        let mut code = String::from("{ 0 0 0 ");
+        for i in 0..1_000 {
+            code.push_str(variants[i % variants.len()]);
+        }
+        code.push_str("pop pop 3 1 roll pop pop 1000.0 div }");
+
+        let f = PostScriptFunction::parse(
+            vec![(-2.0, 1.0), (-1.5, 1.5)],
+            vec![(0.0, 1.0)],
+            code.as_bytes(),
+        )
+        .unwrap();
+        let stats = f.compile_stats();
+        assert!(stats.is_compiled);
+        assert_eq!(
+            stats.num_repeat_loops, 1,
+            "all algebraically equivalent iterations must fold into 1 RepeatLoop: {stats:?}"
+        );
+        assert_eq!(stats.num_linear_counters, 1);
+
+        if let super::CompiledProgram::Compiled(ref cf) = *f.get_compiled_for_test() {
+            let mut has_esc2d = false;
+            for stmt in &cf.body {
+                if let super::Stmt::RepeatLoop(lp) = stmt
+                    && let Some(ref fk) = lp.flat_kernel
+                    && fk.escape2d_plan.is_some()
+                {
+                    has_esc2d = true;
+                }
+            }
+            assert!(
+                has_esc2d,
+                "canonicalized escape loop must build Escape2DPlan"
+            );
+        }
+
+        let pts: Vec<[f64; 2]> = vec![
+            [-0.0, -0.0],
+            [0.0, 0.0],
+            [-0.0, 0.25],
+            [0.5, 0.5],
+            [-1.0, 0.0],
+            [-0.75, 0.01],
+            [-0.5, 0.2],
+            [-1.5, 0.3],
+            [0.25, 0.0],
+            [-0.123, 0.745],
+            [-1.9, -1.2],
+            [0.4, -0.4],
+            [-0.3, 0.6],
+            [-0.8, 0.15],
+            [0.1, -0.1],
+            [-1.2, 0.05],
+        ];
+        for pt in &pts {
+            assert_bit_identical(&f, pt, &budget);
+        }
+        assert_batch_bit_identical(&f, &pts, &budget);
+
+        // Tight budget must fall back cleanly and match reference VM error!
+        let tight = Budget {
+            max_ps_ops: 200,
+            ..Budget::default()
+        };
+        let mut o_comp = [0.0];
+        let mut o_ref = [0.0];
+        let r_comp = f.eval(&[0.0, 0.0], &mut o_comp, &tight);
+        let r_ref = f.eval_reference(&[0.0, 0.0], &mut o_ref, &tight);
+        assert!(matches!(r_comp, Err(NovaError::LimitExceeded(_))));
+        assert!(matches!(r_ref, Err(NovaError::LimitExceeded(_))));
+    }
+
+    #[test]
+    fn mixed_linear_and_quadratic_feistel_folds_to_segmented_plan() {
+        let budget = Budget {
+            max_ps_ops: 20_000_000,
+            ..Budget::default()
+        };
+        let mut code = String::from("{ cvi 2 1 roll cvi exch ");
+        let mut rng: u64 = 0xCAFE_BABE_1234_5678;
+        let mut next = || -> u32 {
+            rng = rng
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (rng >> 32) as u32
+        };
+
+        // Phase 1: 1,000 mixed linear + quadratic rounds mod 3617 with varied shuffles
+        for i in 0..1_000 {
+            let c = (next() % 3616) + 1;
+            let k = next() % 3617;
+            match i % 6 {
+                0 => code.push_str(&format!("dup {c} mul {k} exch add 3 2 roll add 3617 mod ")),
+                1 => code.push_str(&format!("dup dup mul {k} add 3 -1 roll exch add 3617 mod ")),
+                2 => code.push_str(&format!("dup 1 copy mul {k} add 3 -1 roll add 3617 mod ")),
+                3 => code.push_str(&format!("dup {c} exch mul {k} add 3 2 roll add 3617 mod ")),
+                4 => code.push_str(&format!(
+                    "0 index dup mul {k} exch add 3 2 roll add 3617 mod "
+                )),
+                _ => code.push_str(&format!("dup {c} mul {k} add 3 -1 roll exch add 3617 mod ")),
+            }
+        }
+        // Phase 2: 1,000 mixed linear + quadratic + {add, xor} + {4095 and, 4096 mod}
+        for i in 0..1_000 {
+            let c = (next() % 4095) + 1;
+            let k = next() % 4096;
+            let comb = if i % 2 == 0 { "add" } else { "xor" };
+            let red = if i % 3 == 0 { "4095 and" } else { "4096 mod" };
+            if i % 2 == 0 {
+                code.push_str(&format!("dup {c} mul {k} exch add 3 2 roll {comb} {red} "));
+            } else {
+                code.push_str(&format!("dup dup mul {k} add 3 -1 roll {comb} {red} "));
+            }
+        }
+        code.push_str("exch 4095 div exch 4095 div }");
+
+        let f = PostScriptFunction::parse(
+            vec![(0.0, 1000.0), (0.0, 1000.0)],
+            vec![(0.0, 1.0), (0.0, 1.0)],
+            code.as_bytes(),
+        )
+        .unwrap();
+        let stats = f.compile_stats();
+        assert!(stats.is_compiled);
+        assert_eq!(
+            stats.num_param_loops, 1,
+            "expected 1 unified ParamLoop: {stats:?}"
+        );
+        assert_eq!(stats.num_fast_int_kernels, 1);
+
+        if let super::CompiledProgram::Compiled(ref cf) = *f.get_compiled_for_test() {
+            let mut seg_count = 0usize;
+            for stmt in &cf.body {
+                if let super::Stmt::ParamLoop(lp) = stmt {
+                    assert_eq!(
+                        lp.count, 2_000,
+                        "all 2,000 rounds must fold into 1 ParamLoop"
+                    );
+                    if let Some(ref k) = lp.fast_int_kernel
+                        && let Some(crate::fast_int::FastIntPlan::Feistel2SegmentedQuadMix {
+                            segments,
+                            ..
+                        }) = &k.plan
+                    {
+                        seg_count = segments.len();
+                    }
+                }
+            }
+            assert_eq!(
+                seg_count, 2,
+                "expected 2 optimal segments (mod 3617 + pow2 mask 4095)"
+            );
+        }
+
+        // Verify 72 points (exercises 64-wide batch + 8-wide batch + scalar) bit-for-bit!
+        let pts: Vec<[f64; 2]> = (0..72)
+            .map(|i| [(i * 13 + 7) as f64, (i * 11 + 19) as f64])
+            .collect();
+        for pt in &pts[..8] {
+            assert_bit_identical(&f, pt, &budget);
+        }
+        assert_batch_bit_identical(&f, &pts, &budget);
+    }
+
+    #[test]
+    fn two_phase_heterogeneous_trig_trap_folds_with_int_counter() {
+        let budget = Budget {
+            max_ps_ops: 10_000_000,
+            ..Budget::default()
+        };
+        let p1_vars = [
+            "2 copy dup mul exch dup mul add 4 exch gt { 2 copy mul 1.9 mul abs 3 1 roll dup mul 2 1 roll dup mul exch sub 4 index add exch 3 index add 3 -1 roll 1 add 3 1 roll } if ",
+            "2 copy dup mul exch dup mul add 4 lt { 2 copy mul 1.9 exch mul abs 3 -2 roll dup mul exch dup mul exch sub 4 index add exch 3 index add 3 2 roll -1 sub 3 -2 roll } if ",
+            "2 copy 1 copy mul exch dup mul add 4 ge not { 2 copy mul +1.90 mul abs 3 1 roll dup mul exch dup mul sub neg 4 index add exch 3 index add 3 2 roll 1 exch add 3 -2 roll } if ",
+        ];
+        let p2_vars = [
+            "2 copy dup mul exch dup mul add 4 lt { 2 copy mul 1.90 mul abs 3 1 roll dup mul exch 0 index mul exch sub 4 index add exch 3 index add 3 -1 roll 1 add 3 -2 roll } if 2 copy 33554 mul sin exch 33554 mul sin mul .8440 gt { exch pop 100 exch } if ",
+            "2 copy dup mul exch 0 index mul add 4 lt { 2 copy mul 1.9 exch mul abs 3 -2 roll 0 index mul exch 0 index mul sub neg 4 index add exch 3 index add 3 -1 roll -1 sub 3 1 roll } if 2 copy 33554 exch mul sin exch 33554 mul sin mul 0.844 le not { exch pop 100 2 -1 roll } if ",
+        ];
+        let mut code = String::from("{ 0 0 0 ");
+        for i in 0..80 {
+            code.push_str(p1_vars[i % p1_vars.len()]);
+        }
+        for i in 0..320 {
+            code.push_str(p2_vars[i % p2_vars.len()]);
+        }
+        code.push_str("pop pop 3 1 roll pop pop 400.0 div }");
+
+        let f = PostScriptFunction::parse(
+            vec![(-0.6, 0.2), (-0.4, 0.4)],
+            vec![(0.0, 1.0)],
+            code.as_bytes(),
+        )
+        .unwrap();
+        let stats = f.compile_stats();
+        assert!(stats.is_compiled);
+        assert_eq!(
+            stats.num_repeat_loops, 2,
+            "expected 2 RepeatLoops: {stats:?}"
+        );
+        assert_eq!(stats.num_linear_counters, 2);
+
+        if let super::CompiledProgram::Compiled(ref cf) = *f.get_compiled_for_test() {
+            let mut flat_loops = 0;
+            let mut trig_cmps = 0;
+            for stmt in &cf.body {
+                if let super::Stmt::RepeatLoop(lp) = stmt
+                    && let Some(ref fk) = lp.flat_kernel
+                {
+                    flat_loops += 1;
+                    trig_cmps += fk
+                        .ops
+                        .iter()
+                        .filter(|o| matches!(o, crate::flat_repeat::FlatOp::TrigMulCmp { .. }))
+                        .count();
+                }
+            }
+            assert_eq!(
+                flat_loops, 2,
+                "both RepeatLoops must build FlatRepeatKernel"
+            );
+            assert_eq!(trig_cmps, 1, "Phase 2 must fuse TrigMulCmp");
+        }
+
+        let pts: Vec<[f64; 2]> = (0..16)
+            .map(|i| {
+                let fx = (i % 4) as f64 / 3.0;
+                let fy = (i / 4) as f64 / 3.0;
+                [-0.55 + fx * 0.7, -0.35 + fy * 0.7]
+            })
+            .collect();
+        for pt in &pts {
+            assert_bit_identical(&f, pt, &budget);
+        }
+        assert_batch_bit_identical(&f, &pts, &budget);
     }
 }

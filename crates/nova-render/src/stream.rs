@@ -1,14 +1,14 @@
 //! Streams that are used while they are decoded, without ever being whole in memory.
 //!
-//! [`read_ahead`] decompresses in a thread of its own. For images, [`RowReader`] undoes the
-//! prediction of the rows in order and [`in_order`] processes them by blocks in other threads. The
-//! results are combined in the order of the rows, so they are the same as those of an image that is
-//! in memory.
+//! [`read_ahead`] decompresses in a thread of its own. For images, [`RowReader`] separates the rows
+//! in blocks and [`in_order`] processes them in other threads, which also undo most of the
+//! prediction ([`RowBlock::complete`]). The results are combined in the order of the rows, so they
+//! are the same as those of an image that is in memory.
 
 use crate::image::Filters;
 use crate::interpreter::is_fatal;
 use crate::resources::ResourceLoader;
-use nova_codec::{FilterSpec, FlateDecoder, unfilter_png_row};
+use nova_codec::{FilterSpec, ParallelFlateReader, unfilter_png_row};
 use nova_core::{NovaError, NovaResult};
 use nova_parse::{PdfDoc, PdfStream};
 use std::collections::BTreeMap;
@@ -137,7 +137,11 @@ impl ContentPart {
         Ok(match self.kind {
             PartKind::Stored => Box::new(stored()),
             // Who runs the content charges every byte, so its length needs no other limit.
-            PartKind::Flate => Box::new(FlateDecoder::new(stored(), usize::MAX)),
+            PartKind::Flate => Box::new(ParallelFlateReader::new(
+                stored(),
+                self.stream.data_len,
+                usize::MAX,
+            )),
             PartKind::Other => Box::new(io::Cursor::new(doc.stream_decoded_bytes(&self.stream)?)),
         })
     }
@@ -306,7 +310,7 @@ impl StreamedRows {
                 let max = total.saturating_add(MAX_EXCESS);
                 read_ahead(
                     scope,
-                    FlateDecoder::new(stored, max),
+                    ParallelFlateReader::new(stored, self.stream.data_len, max),
                     CHUNK_BYTES,
                     CHUNKS_AHEAD,
                 )
@@ -324,7 +328,37 @@ impl StreamedRows {
     }
 }
 
-/// Decodes rows from first to last.
+/// Consecutive rows of an image. The prediction of the first ones may still have to be undone.
+#[derive(Default)]
+pub(crate) struct RowBlock {
+    samples: Vec<u8>,
+    row_bytes: usize,
+    pixel_bytes: usize,
+    /// PNG filters of the rows that are not complete, all of them valid.
+    filters: Vec<u8>,
+    /// The row above the first one, complete, unless there is none or it does not matter.
+    above: Vec<u8>,
+}
+
+impl RowBlock {
+    /// Undoes the prediction that is left. Does not need any other block.
+    pub(crate) fn complete(&mut self) {
+        let mut previous = &self.above[..];
+        let rows = self.samples.chunks_exact_mut(self.row_bytes.max(1));
+        for (row, filter) in rows.zip(self.filters.drain(..)) {
+            let result = unfilter_png_row(filter, row, previous, self.pixel_bytes);
+            debug_assert!(result.is_ok(), "the reader checks the filters");
+            previous = row;
+        }
+    }
+
+    /// The samples, which are only right once they are complete.
+    pub(crate) fn samples(&self) -> &[u8] {
+        &self.samples
+    }
+}
+
+/// Reads rows from first to last.
 pub(crate) struct RowReader {
     input: ReadAhead,
     prediction: Prediction,
@@ -346,35 +380,48 @@ fn damaged(e: io::Error) -> NovaError {
 
 impl RowReader {
     /// Replaces `out` by the next `count` rows. There must be that many left.
-    pub(crate) fn read(&mut self, count: usize, out: &mut Vec<u8>) -> NovaResult<()> {
+    ///
+    /// Only what the following rows depend on is decoded here: from the last row that does not
+    /// depend on the one above. The rest is left for [`RowBlock::complete`].
+    pub(crate) fn read(&mut self, count: usize, out: &mut RowBlock) -> NovaResult<()> {
         self.left = self.left.saturating_sub(count);
-        out.resize(count * self.row_bytes, 0);
+        out.samples.resize(count * self.row_bytes, 0);
+        (out.row_bytes, out.pixel_bytes) = (self.row_bytes, self.pixel_bytes);
+        out.filters.clear();
+        out.above.clear();
         if self.prediction != Prediction::Png {
-            self.input.read_exact(out).map_err(damaged)?;
+            self.input.read_exact(&mut out.samples).map_err(damaged)?;
             if self.prediction == Prediction::Left {
-                for row in out.chunks_exact_mut(self.row_bytes) {
-                    // The PNG filter 1 is the same operation.
-                    unfilter_png_row(1, row, &[], self.pixel_bytes)?;
-                }
+                // The PNG filter 1 is the same operation.
+                out.filters.resize(count, 1);
             }
             return Ok(());
         }
-        let mut previous = &self.previous[..];
-        for row in out.chunks_exact_mut(self.row_bytes) {
+        for row in out.samples.chunks_exact_mut(self.row_bytes) {
             let mut filter = [0];
             self.input.read_exact(&mut filter).map_err(damaged)?;
             self.input.read_exact(row).map_err(damaged)?;
-            unfilter_png_row(filter[0], row, previous, self.pixel_bytes)?;
+            if filter[0] > 4 {
+                return Err(NovaError::Codec("invalid PNG filter".into()));
+            }
+            out.filters.push(filter[0]);
+        }
+        let first = out.filters.iter().rposition(|f| *f <= 1).unwrap_or(0);
+        let mut previous = &self.previous[..];
+        let rows = out.samples.chunks_exact_mut(self.row_bytes).skip(first);
+        for (row, filter) in rows.zip(out.filters.drain(first..)) {
+            unfilter_png_row(filter, row, previous, self.pixel_bytes)?;
             previous = row;
         }
-        self.previous = previous.to_vec();
+        let last = previous.to_vec();
+        out.above = std::mem::replace(&mut self.previous, last);
         Ok(())
     }
 
     /// Reads and forgets `count` rows.
     pub(crate) fn skip(&mut self, count: usize) -> NovaResult<()> {
         let at_once = (CHUNK_BYTES / self.row_bytes.max(1)).max(1);
-        let mut scratch = Vec::new();
+        let mut scratch = RowBlock::default();
         let mut rest = count;
         while rest > 0 {
             let n = rest.min(at_once);
@@ -398,19 +445,19 @@ impl RowReader {
 /// order in which they were produced.
 ///
 /// `produce` runs in this thread. It fills the block it is given, which may have been used before,
-/// and returns `false` when there are no more. Memory is bounded because there is a fixed number
+/// and returns `false` when there are no more. `process` may change its block. Memory is bounded because there is a fixed number
 /// of blocks, which are reused after combining their results. Every thread ends before returning.
 pub(crate) fn in_order<B: Default + Send, T: Send>(
     threads: usize,
     mut produce: impl FnMut(&mut B) -> NovaResult<bool>,
-    process: impl Fn(&B) -> T + Sync,
+    process: impl Fn(&mut B) -> T + Sync,
     mut combine: impl FnMut(&B, T) + Send,
 ) -> NovaResult<()> {
     let workers = threads.saturating_sub(1);
     if workers == 0 {
         let mut block = B::default();
         while produce(&mut block)? {
-            let result = process(&block);
+            let result = process(&mut block);
             combine(&block, result);
         }
         return Ok(());
@@ -441,10 +488,10 @@ pub(crate) fn in_order<B: Default + Send, T: Send>(
             scope.spawn(move || {
                 loop {
                     let job = queue.lock().unwrap_or_else(PoisonError::into_inner).recv();
-                    let Ok((position, block)) = job else {
+                    let Ok((position, mut block)) = job else {
                         return;
                     };
-                    let result = process(&block);
+                    let result = process(&mut block);
                     let mut results = results.lock().unwrap_or_else(PoisonError::into_inner);
                     let results = &mut *results;
                     results.early.insert(position, (block, result));
@@ -485,9 +532,9 @@ mod tests {
                 next += 1;
                 Ok(next <= 500)
             };
-            let process = |block: &u64| {
+            let process = |block: &mut u64| {
                 // Uneven work, so that results arrive out of order.
-                (0..(block * 7919) % 5000).fold(*block, |a, b| a ^ std::hint::black_box(b) ^ b)
+                (0..(*block * 7919) % 5000).fold(*block, |a, b| a ^ std::hint::black_box(b) ^ b)
             };
             in_order(threads, produce, process, |block, result| {
                 assert_eq!(*block, result);
@@ -496,6 +543,96 @@ mod tests {
             .unwrap();
             assert_eq!(seen, (0..500).collect::<Vec<u64>>());
         }
+    }
+
+    /// Rows of 6 bytes, with pixels of 3, as they are after decompressing them.
+    fn reader(filters: &[u8], prediction: Prediction) -> RowReader {
+        let mut data = Vec::new();
+        for (y, filter) in filters.iter().enumerate() {
+            if prediction == Prediction::Png {
+                data.push(*filter);
+            }
+            data.extend((0..6).map(|x| (y * 37 + x * 11 + 5) as u8));
+        }
+        let (send, chunks) = channel();
+        for piece in data.chunks(5) {
+            send.send(Ok(piece.to_vec())).unwrap();
+        }
+        RowReader {
+            input: ReadAhead {
+                chunks,
+                give_back: channel().0,
+                current: Vec::new(),
+                at: 0,
+            },
+            prediction,
+            row_bytes: 6,
+            pixel_bytes: 3,
+            left: filters.len(),
+            previous: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn rows_are_the_same_whatever_the_blocks() {
+        let mixed = [2, 4, 0, 1, 2, 3, 4, 4, 1, 3, 0, 0, 2];
+        for (filters, prediction) in [
+            (mixed, Prediction::Png),
+            ([4; 13], Prediction::Png),
+            ([1; 13], Prediction::Png),
+            ([0; 13], Prediction::Left),
+            ([0; 13], Prediction::None),
+        ] {
+            // One row after another, as they are defined.
+            let mut expected: Vec<Vec<u8>> = Vec::new();
+            for (y, filter) in filters.into_iter().enumerate() {
+                let mut row: Vec<u8> = (0..6).map(|x| (y * 37 + x * 11 + 5) as u8).collect();
+                let filter = if prediction == Prediction::Left {
+                    1
+                } else {
+                    filter
+                };
+                let above = expected.last().map_or(&[][..], |r| &r[..]);
+                if prediction != Prediction::None {
+                    unfilter_png_row(filter, &mut row, above, 3).unwrap();
+                }
+                expected.push(row);
+            }
+            for count in 1..=13 {
+                let mut rows = reader(&filters, prediction);
+                // The blocks are completed after reading all of them, and the last one first.
+                let mut blocks = Vec::new();
+                while rows.left > 0 {
+                    let mut block = RowBlock::default();
+                    rows.read(count.min(rows.left), &mut block).unwrap();
+                    blocks.push(block);
+                }
+                blocks.iter_mut().rev().for_each(RowBlock::complete);
+                let found: Vec<u8> = blocks.iter().flat_map(|b| b.samples().to_vec()).collect();
+                assert_eq!(found, expected.concat(), "{filters:?} by {count}");
+
+                // Skipped rows still count for the next ones.
+                let mut rows = reader(&filters, prediction);
+                rows.skip(count).unwrap();
+                let mut block = RowBlock::default();
+                rows.read(13 - count, &mut block).unwrap();
+                block.complete();
+                assert_eq!(block.samples(), expected[count..].concat());
+            }
+        }
+    }
+
+    #[test]
+    fn damaged_rows_are_errors_when_they_are_read() {
+        let mut block = RowBlock::default();
+        let result = reader(&[0, 5, 0], Prediction::Png).read(3, &mut block);
+        assert!(matches!(result, Err(NovaError::Codec(_))));
+        // What there is does not matter, but it must not panic.
+        block.complete();
+        let mut rows = reader(&[0, 2], Prediction::Png);
+        rows.left = 9;
+        assert!(rows.read(3, &mut block).is_err());
+        block.complete();
     }
 
     #[test]
@@ -510,7 +647,7 @@ mod tests {
                 }
             };
             let mut combined = 0;
-            let result = in_order(threads, produce, |()| (), |(), ()| combined += 1);
+            let result = in_order(threads, produce, |_| (), |(), ()| combined += 1);
             assert!(matches!(result, Err(NovaError::Codec(_))));
             assert_eq!(combined, 9);
         }

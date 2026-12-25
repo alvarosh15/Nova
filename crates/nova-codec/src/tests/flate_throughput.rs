@@ -305,3 +305,132 @@ fn stored_copy_discards_partial_word_lookahead() {
     expected.extend([255; 20]);
     assert_eq!(decode_flate(&w.bytes, 28).unwrap(), expected);
 }
+
+#[test]
+#[ignore = "set FLATE_FILE, FLATE_OFFSET and FLATE_LENGTH to benchmark a file range"]
+fn streaming_file_throughput() {
+    use crate::{FlateDecoder, ParallelFlateReader};
+    use std::io::{Read, Seek, SeekFrom};
+    let number = |key| std::env::var(key).unwrap().parse::<u64>().unwrap();
+    let len = number("FLATE_LENGTH");
+    let source = || {
+        let mut f = std::fs::File::open(std::env::var("FLATE_FILE").unwrap()).unwrap();
+        f.seek(SeekFrom::Start(number("FLATE_OFFSET"))).unwrap();
+        f.take(len)
+    };
+    let mut buf = vec![0; 256 << 10];
+    let mut times = vec![];
+    for _ in 0..3 {
+        let start = Instant::now();
+        let mut reader = ParallelFlateReader::new(source(), len, usize::MAX);
+        let mut n = 0;
+        loop {
+            let got = reader.read(&mut buf).unwrap();
+            if got == 0 {
+                break;
+            }
+            std::hint::black_box(&buf[..got]);
+            n += got;
+        }
+        times.push(start.elapsed());
+        eprintln!("{n} bytes in {:?}", times.last().unwrap());
+    }
+    let mut seq = FlateDecoder::new(source(), usize::MAX);
+    let mut par = ParallelFlateReader::new(source(), len, usize::MAX);
+    let mut check = vec![0; buf.len()];
+    loop {
+        let n = seq.read(&mut buf).unwrap();
+        if n == 0 {
+            break;
+        }
+        par.read_exact(&mut check[..n]).unwrap();
+        assert_eq!(&check[..n], &buf[..n]);
+    }
+    assert_eq!(par.read(&mut buf).unwrap(), 0);
+}
+
+#[test]
+fn streaming_parallel_dynamic_boundaries_limits_and_interrupted_input() {
+    use crate::ParallelFlateReader;
+    use std::io::{self, Read};
+
+    let (wrapped, plain) = dynamic_stream(150);
+    assert!(wrapped.len() >= 2 << 20);
+    let raw = &wrapped[2..wrapped.len() - 4];
+    // Both wrapped and raw streams cross bit-aligned block boundaries
+    // and use history produced by the previous worker.
+    for (input, cap) in [
+        (wrapped.as_slice(), plain.len()),
+        (raw, usize::MAX),
+        (&wrapped[..wrapped.len() - 3], plain.len()),
+        (&wrapped, 343_123),
+        (&wrapped, plain.len() - 1),
+    ] {
+        let mut reader = ParallelFlateReader::new(input, input.len() as u64, cap);
+        assert_eq!(reader.read(&mut []).unwrap(), 0);
+        let mut buf = [0; 3019];
+        let mut at = 0;
+        loop {
+            match reader.read(&mut buf) {
+                Ok(0) => {
+                    assert_eq!(at, plain.len());
+                    break;
+                }
+                Ok(n) => {
+                    assert!(at + n <= cap);
+                    assert_eq!(&buf[..n], &plain[at..at + n]);
+                    at += n;
+                }
+                Err(e) => {
+                    assert_eq!(e.kind(), io::ErrorKind::InvalidData);
+                    assert_eq!(at, cap);
+                    assert!(cap < plain.len());
+                    break;
+                }
+            }
+        }
+        assert_eq!(reader.read(&mut buf).unwrap(), 0);
+    }
+
+    struct Fault;
+    impl Read for Fault {
+        fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+            Err(io::Error::other("source stopped"))
+        }
+    }
+    let source = wrapped[..1_234_567].chain(Fault);
+    let mut reader = ParallelFlateReader::new(source, wrapped.len() as u64, usize::MAX);
+    let mut prefix = vec![];
+    let error = reader.read_to_end(&mut prefix).unwrap_err();
+    assert_eq!(error.to_string(), "source stopped");
+    assert!(!prefix.is_empty() && plain.starts_with(&prefix));
+
+    // Early drop while speculative workers still have chunks queued.
+    let mut reader = ParallelFlateReader::new(&wrapped[..], wrapped.len() as u64, usize::MAX);
+    reader.read_exact(&mut [0; 1]).unwrap();
+}
+
+#[test]
+fn streaming_parallel_small_stored_and_sync_flush() {
+    use crate::ParallelFlateReader;
+    use std::io::Read;
+    let mut stream = vec![0x78, 0x9c];
+    for _ in 0..33 {
+        stream.extend(super::stored(&vec![42; 65535], false));
+    }
+    stream.extend(super::stored(&[], false));
+    let len = stream.len();
+    stream.extend_from_slice(b"outside stream");
+    let mut source = stream.as_slice();
+    let mut reader = ParallelFlateReader::new(&mut source, len as u64, usize::MAX);
+    let mut decoded = vec![];
+    reader.read_to_end(&mut decoded).unwrap();
+    assert_eq!(decoded, vec![42; 33 * 65535]);
+    drop(reader);
+    assert_eq!(source, b"outside stream");
+    let small = [0x78, 0x9c, 0xcb, 0x48, 0xcd, 0xc9, 0xc9, 0x07, 0];
+    let mut reader = ParallelFlateReader::new(&small[..], small.len() as u64, 5);
+    decoded.clear();
+    reader.read_to_end(&mut decoded).unwrap();
+    assert_eq!(decoded, b"hello");
+}

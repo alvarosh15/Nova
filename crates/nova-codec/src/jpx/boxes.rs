@@ -30,6 +30,7 @@ pub(super) struct Channel {
 }
 #[derive(Default)]
 pub(super) struct Mapping {
+    indexed: bool,
     header: Option<(u32, u32, u16, u8)>,
     bpcc: Vec<u8>,
     color: Option<JpxColorSpace>,
@@ -177,6 +178,22 @@ impl Mapping {
         b.done()
     }
 
+    pub(super) fn use_pdf_palette(&mut self, grid: &Grid) -> NovaResult<()> {
+        if grid.components.len() != 1 || grid.components[0].precision.bits > 8 {
+            return Err(invalid(
+                "expected a single JPX index component of at most 8 bits",
+            ));
+        }
+        // Keep ihdr/bpcc validation, but replace JP2 channel composition
+        // with the single codestream component addressed by the PDF palette.
+        self.palette.clear();
+        self.channels.clear();
+        self.definitions.clear();
+        self.color = Some(JpxColorSpace::Unknown);
+        self.indexed = true;
+        self.validate(grid)
+    }
+
     pub(super) fn validate(&mut self, grid: &Grid) -> NovaResult<()> {
         let count = grid.components.len();
         if let Some((h, w, n, p)) = self.header {
@@ -281,7 +298,13 @@ impl Mapping {
                     let index =
                         (sy - bounds.y0) as usize * bounds.width() + (sx - bounds.x0) as usize;
                     let sample = (samples[index].round() as i64).clamp(-bias, bias - 1);
-                    let value = if let Some(table) = palette {
+                    let value = if self.indexed {
+                        if p.signed {
+                            sample.max(0) as u8
+                        } else {
+                            (sample + bias) as u8
+                        }
+                    } else if let Some(table) = palette {
                         let idx = if p.signed { sample } else { sample + bias };
                         table[idx.clamp(0, table.len() as i64 - 1) as usize]
                     } else {

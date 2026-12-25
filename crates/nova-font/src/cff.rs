@@ -1202,7 +1202,7 @@ impl<'a> Type2State<'a> {
                 4 => {
                     let has_width = self.stack.len() > 1;
                     self.consume_optional_width(priv_dict, has_width);
-                    if let Some(&dy) = self.stack.first() {
+                    if let Some(&dy) = self.stack.last() {
                         self.move_rel(0.0, dy);
                     }
                     self.stack.clear();
@@ -1322,9 +1322,10 @@ impl<'a> Type2State<'a> {
                 21 => {
                     let has_width = self.stack.len() > 2;
                     self.consume_optional_width(priv_dict, has_width);
-                    if self.stack.len() >= 2 {
-                        let dx = self.stack[0];
-                        let dy = self.stack[1];
+                    let n = self.stack.len();
+                    if n >= 2 {
+                        let dx = self.stack[n - 2];
+                        let dy = self.stack[n - 1];
                         self.move_rel(dx, dy);
                     }
                     self.stack.clear();
@@ -1334,7 +1335,7 @@ impl<'a> Type2State<'a> {
                 22 => {
                     let has_width = self.stack.len() > 1;
                     self.consume_optional_width(priv_dict, has_width);
-                    if let Some(&dx) = self.stack.first() {
+                    if let Some(&dx) = self.stack.last() {
                         self.move_rel(dx, 0.0);
                     }
                     self.stack.clear();

@@ -1,6 +1,6 @@
 //! PDF Color Spaces per ISO 32000-1 §8.6.
 
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 
 use nova_core::{Budget, NovaError, NovaResult};
 use nova_ps::PdfFunction;
@@ -103,66 +103,81 @@ pub fn linear_to_srgb(c: f64) -> f64 {
     }
 }
 
+/// Inverse of [`linear_to_srgb`].
+#[inline]
+pub fn srgb_to_linear(c: f64) -> f64 {
+    let c = clamp01(c);
+    if c <= 0.04045 {
+        c / 12.92
+    } else {
+        ((c + 0.055) / 1.055).powf(2.4)
+    }
+}
+
 #[inline]
 fn clamp01(v: f64) -> f64 {
     if v.is_nan() { 0.0 } else { v.clamp(0.0, 1.0) }
 }
 
-const fn swop_rgb(r: u8, g: u8, b: u8) -> [f64; 3] {
-    [r as f64 / 255.0, g as f64 / 255.0, b as f64 / 255.0]
-}
-
-/// US Web Coated (SWOP) v2 16-corner sRGB primaries indexed by `c + 2*m + 4*y + 8*k`.
-const SWOP_CORNERS_SRGB: [[f64; 3]; 16] = [
-    swop_rgb(255, 255, 255), // 0000 W
-    swop_rgb(0, 174, 239),   // 1000 C
-    swop_rgb(236, 0, 140),   // 0100 M
-    swop_rgb(46, 49, 146),   // 1100 CM
-    swop_rgb(255, 242, 0),   // 0010 Y
-    swop_rgb(0, 166, 81),    // 1010 CY
-    swop_rgb(237, 28, 36),   // 0110 MY
-    swop_rgb(54, 54, 57),    // 1110 CMY
-    swop_rgb(35, 31, 32),    // 0001 K
-    swop_rgb(0, 27, 38),     // 1001 CK
-    swop_rgb(37, 0, 19),     // 0101 MK
-    swop_rgb(10, 7, 25),     // 1101 CMK
-    swop_rgb(39, 34, 0),     // 0011 YK
-    swop_rgb(0, 28, 12),     // 1011 CYK
-    swop_rgb(39, 4, 5),      // 0111 MYK
-    swop_rgb(0, 0, 0),       // 1111 CMYK
+/// Colours in sRGB (0 to 255) of paper covered by each combination of solid US Web Coated (SWOP) v2
+/// inks, indexed by `c + 2*m + 4*y + 8*k`.
+///
+/// Solid cyan and the inks printed over it are more saturated than what sRGB can show, and that
+/// matters for their tints, which are inside. Those channels are negative, as they come out of the
+/// CIELAB coordinates of the inks relative to the paper (ISO 12647-2) before clipping.
+const SWOP_SOLIDS: [[f64; 3]; 16] = [
+    [255.0, 255.0, 255.0],  // 0000 W
+    [-120.0, 174.0, 239.0], // 1000 C
+    [236.0, 0.0, 140.0],    // 0100 M
+    [46.0, 49.0, 146.0],    // 1100 CM
+    [255.0, 242.0, -20.0],  // 0010 Y
+    [-87.0, 166.0, 81.0],   // 1010 CY
+    [237.0, 28.0, 36.0],    // 0110 MY
+    [54.0, 54.0, 57.0],     // 1110 CMY
+    [35.0, 31.0, 32.0],     // 0001 K
+    [0.0, 27.0, 38.0],      // 1001 CK
+    [37.0, 0.0, 19.0],      // 0101 MK
+    [10.0, 7.0, 25.0],      // 1101 CMK
+    [39.0, 34.0, 0.0],      // 0011 YK
+    [0.0, 28.0, 12.0],      // 1011 CYK
+    [39.0, 4.0, 5.0],       // 0111 MYK
+    [0.0, 0.0, 0.0],        // 1111 CMYK
 ];
 
-/// Converts `DeviceCMYK` `(c, m, y, k)` in `[0.0, 1.0]` to sRGB `[r, g, b]` using a
-/// US Web Coated (SWOP) v2 16-corner Neugebauer ink model with standard web-offset dot gain.
+/// [`SWOP_SOLIDS`] in linear light, where the light reflected by the dots of a tint adds up.
+static SWOP_SOLIDS_LINEAR: LazyLock<[[f64; 3]; 16]> = LazyLock::new(|| {
+    SWOP_SOLIDS.map(|color| color.map(|v| srgb_to_linear(v.abs() / 255.0).copysign(v)))
+});
+
+/// Area that an ink covers on paper for a nominal `tint` in `[0.0, 1.0]`. The dots of a web offset
+/// press spread, most of all in the midtones: a tint of 50 % covers 68 %.
+#[inline]
+pub fn swop_ink_coverage(tint: f64) -> f64 {
+    let t = clamp01(tint);
+    t + 0.72 * t * (1.0 - t)
+}
+
+/// Linear light, in the primaries of sRGB, reflected by paper with cyan, magenta, yellow and black
+/// inks that cover the areas given by [`swop_ink_coverage`]. Each combination of inks takes the
+/// area it has when the dots of the four are placed independently (Neugebauer equations).
+#[inline]
+pub fn swop_inks_to_linear(coverage: [f64; 4]) -> [f64; 3] {
+    // One ink at a time: each step halves the combinations that are left.
+    let mut colors = *SWOP_SOLIDS_LINEAR;
+    for (left, ink) in [8, 4, 2, 1].into_iter().zip(coverage) {
+        for i in 0..left {
+            let (without, with) = (colors[2 * i], colors[2 * i + 1]);
+            colors[i] = std::array::from_fn(|c| without[c] * (1.0 - ink) + with[c] * ink);
+        }
+    }
+    colors[0].map(clamp01)
+}
+
+/// Converts `DeviceCMYK` `(c, m, y, k)` in `[0.0, 1.0]` to sRGB `[r, g, b]` as US Web Coated
+/// (SWOP) v2 inks, with a Neugebauer model of their 16 combinations and the dot gain of web offset.
 #[inline]
 pub fn cmyk_to_srgb_swop(c: f64, m: f64, y: f64, k: f64) -> [f64; 3] {
-    #[inline]
-    fn dot_gain(t: f64) -> f64 {
-        let t = clamp01(t);
-        t + 0.15 * t * (1.0 - t)
-    }
-
-    let c = dot_gain(c);
-    let m = dot_gain(m);
-    let y = dot_gain(y);
-    let k = dot_gain(k);
-
-    let c0 = 1.0 - c;
-    let m0 = 1.0 - m;
-    let y0 = 1.0 - y;
-    let k0 = 1.0 - k;
-
-    let mut rgb = [0.0; 3];
-    for (idx, corner) in SWOP_CORNERS_SRGB.iter().enumerate() {
-        let w = if idx & 1 != 0 { c } else { c0 }
-            * if idx & 2 != 0 { m } else { m0 }
-            * if idx & 4 != 0 { y } else { y0 }
-            * if idx & 8 != 0 { k } else { k0 };
-        rgb[0] += w * corner[0];
-        rgb[1] += w * corner[1];
-        rgb[2] += w * corner[2];
-    }
-    [clamp01(rgb[0]), clamp01(rgb[1]), clamp01(rgb[2])]
+    swop_inks_to_linear([c, m, y, k].map(swop_ink_coverage)).map(linear_to_srgb)
 }
 
 /// PDF Color Spaces (ISO 32000-1 §8.6).
@@ -173,6 +188,7 @@ pub enum ColorSpace {
     /// 3 components `(R, G, B)` in `[0, 1]`.
     DeviceRGB,
     /// 4 components `(C, M, Y, K)` in `[0, 1]`. Initial color is `(0, 0, 0, 1)` (black).
+    /// Without a profile, they are taken as US Web Coated (SWOP) v2 inks.
     DeviceCMYK,
     /// Indexed palette lookup into a `base` color space (§8.6.6.3).
     Indexed {
@@ -458,14 +474,12 @@ impl ColorSpace {
                 clamp01(components[1]),
                 clamp01(components[2]),
             ]),
-            Self::DeviceCMYK => {
-                let c = clamp01(components[0]);
-                let m = clamp01(components[1]);
-                let y = clamp01(components[2]);
-                let k = clamp01(components[3]);
-                let inv_k = 1.0 - k;
-                Ok([(1.0 - c) * inv_k, (1.0 - m) * inv_k, (1.0 - y) * inv_k])
-            }
+            Self::DeviceCMYK => Ok(cmyk_to_srgb_swop(
+                components[0],
+                components[1],
+                components[2],
+                components[3],
+            )),
             Self::Indexed { hival, .. } => {
                 let rounded = components[0].round();
                 let clamped = rounded.clamp(0.0, f64::from(*hival)) as u8;

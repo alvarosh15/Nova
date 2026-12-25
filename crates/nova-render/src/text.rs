@@ -129,21 +129,21 @@ fn standard_encoding(name: &PdfObj) -> Option<StandardEncodingKind> {
     StandardEncodingKind::from_pdf_name(&text_of(name.as_name()?))
 }
 
-/// `/Widths` by code, `default` outside `/FirstChar` to `/LastChar`. `None` without `/Widths`.
+/// `/Widths` by code. The ones outside `/FirstChar` to `/LastChar` and those that are not numbers
+/// are `None`, and so is everything without `/Widths`.
 fn read_widths(
     loader: &ResourceLoader<'_>,
     dict: &PdfDict,
-    default: f64,
-) -> NovaResult<Option<Vec<f64>>> {
+) -> NovaResult<Option<Vec<Option<f64>>>> {
     let widths = loader.doc.dict_get(dict, "Widths")?;
     let Some(items) = widths.as_array() else {
         return Ok(None);
     };
     let first = loader.integer(dict, "FirstChar").unwrap_or(0);
-    let mut table = vec![default; 256];
+    let mut table = vec![None; 256];
     for (code, item) in (first..256).zip(items) {
         if let Ok(code) = usize::try_from(code) {
-            table[code] = loader.doc.resolve(item)?.as_f64().unwrap_or(default);
+            table[code] = loader.doc.resolve(item)?.as_f64();
         }
     }
     Ok(Some(table))
@@ -190,7 +190,7 @@ impl Type3Font {
         let procedures = (0..=255u8)
             .filter_map(|code| Some((code, procs.get(encoding.glyph_name(code)?)?.clone())))
             .collect();
-        let widths = read_widths(loader, dict, 0.0)?.unwrap_or_else(|| vec![0.0; 256]);
+        let widths = read_widths(loader, dict)?.unwrap_or_else(|| vec![None; 256]);
         let resources = loader.doc.dict_get(dict, "Resources")?;
         Ok(Self {
             matrix,
@@ -199,7 +199,7 @@ impl Type3Font {
                 .map(|r| Rc::new(Resources::new(r.clone()))),
             procedures,
             // Widths are in glyph space, unlike those of any other font.
-            widths: widths.iter().map(|w| w * matrix.a).collect(),
+            widths: widths.iter().map(|w| w.unwrap_or(0.0) * matrix.a).collect(),
             decoded: RefCell::new(WeightedCache::new(PROCEDURE_CACHE_BYTES)),
         })
     }
@@ -283,8 +283,6 @@ pub(crate) struct OutlineFont {
     program: Option<Arc<EmbeddedFont>>,
     /// True when `program` comes from system font substitution rather than an embedded stream.
     substituted: bool,
-    /// True when the PDF dictionary explicitly provided `/Widths` (used to fit substituted widths).
-    has_pdf_widths: bool,
     codes: Codes,
     outlines: RefCell<KnownOutlines>,
     /// Why the embedded font program is not used.
@@ -335,6 +333,8 @@ struct SimpleChar {
     gid: Option<u16>,
     unicode: Option<char>,
     width: f64,
+    /// Whether `width` is that of the glyph of the original font. `/MissingWidth` is not.
+    is_known: bool,
 }
 
 struct CompositeCodes {
@@ -356,6 +356,29 @@ impl OutlineFont {
         let empty = PdfDict::new();
         let descriptor = descriptor.as_dict().unwrap_or(&empty);
         let (embedded, note) = embedded_program(loader, descriptor, false);
+        let Some(embedded) = embedded else {
+            return Self::simple_with(loader, dict, descriptor, None, note);
+        };
+        let font = Self::simple_with(loader, dict, descriptor, Some(embedded), note)?;
+        let Codes::Simple(chars) = &font.codes else {
+            return Ok(font);
+        };
+        if chars.iter().any(|c| c.gid.is_some()) {
+            return Ok(font);
+        }
+        // Its tables may be damaged in a way that only shows when no character has a glyph.
+        let note = Some("embedded font not used: no character has a glyph in it".into());
+        Self::simple_with(loader, dict, descriptor, None, note)
+    }
+
+    /// Simple font drawn with `embedded` or, without it, with a font of the system.
+    fn simple_with(
+        loader: &ResourceLoader<'_>,
+        dict: &PdfDict,
+        descriptor: &PdfDict,
+        embedded: Option<EmbeddedFont>,
+        note: Option<String>,
+    ) -> NovaResult<Self> {
         let has_embedded = embedded.is_some();
         let flags = loader.integer(descriptor, "Flags").unwrap_or(0);
         let (symbolic, nonsymbolic) = (flags & 4 != 0, flags & 32 != 0);
@@ -414,8 +437,7 @@ impl OutlineFont {
             None
         };
         let missing = loader.number(descriptor, "MissingWidth").unwrap_or(0.0);
-        let widths = read_widths(loader, dict, missing)?;
-        let has_pdf_widths = widths.is_some();
+        let widths = read_widths(loader, dict)?;
         let own_width = |gid: Option<u16>, unicode: Option<char>| match (&program, gid) {
             (Some(program), Some(gid)) => program
                 .glyph_outline(gid, &loader.budget)
@@ -426,21 +448,22 @@ impl OutlineFont {
         let chars = (0..=255u8)
             .map(|code| {
                 let (gid, unicode) = (glyph_id(code), encoding.to_char(code));
-                let width = match &widths {
-                    Some(widths) => widths[usize::from(code)],
+                let given = widths.as_ref().map(|widths| widths[usize::from(code)]);
+                let width = match given {
+                    Some(width) => width.unwrap_or(missing),
                     None => own_width(gid, unicode),
                 };
                 SimpleChar {
                     gid,
                     unicode,
                     width: width / 1000.0,
+                    is_known: given.is_none_or(|width| width.is_some()),
                 }
             })
             .collect();
         Ok(Self {
             program,
             substituted,
-            has_pdf_widths,
             codes: Codes::Simple(chars),
             outlines: RefCell::default(),
             note,
@@ -506,7 +529,6 @@ impl OutlineFont {
         Ok(Self {
             program,
             substituted,
-            has_pdf_widths: false,
             codes: Codes::Composite(Box::new(CompositeCodes {
                 cmap,
                 to_unicode,
@@ -545,10 +567,11 @@ impl OutlineFont {
     }
 
     fn build_outline(&self, glyph: Glyph, budget: &Budget) -> NovaResult<Option<Rc<Outline>>> {
+        // Substitution glyphs are condensed or expanded to the width of the original, if known.
         let (gid, unicode, width) = match &self.codes {
             Codes::Simple(chars) => {
                 let c = chars[glyph.id as usize & 0xFF];
-                (c.gid, c.unicode, c.width)
+                (c.gid, c.unicode, c.is_known.then_some(c.width))
             }
             Codes::Composite(c) => {
                 let u = c.unicode(glyph);
@@ -564,19 +587,17 @@ impl OutlineFont {
                         c.glyph_id(p, glyph.id)
                     }
                 });
-                (g, u, c.width(glyph.id))
+                (g, u, Some(c.width(glyph.id)))
             }
         };
         let path = match (&self.program, gid) {
             (Some(program), Some(gid)) => {
                 let outline = program.glyph_outline(gid, budget)?;
                 let mut m = outline.effective_matrix();
-                if self.substituted && self.has_pdf_widths {
+                if self.substituted && matches!(self.codes, Codes::Simple(_)) {
                     let own = outline.advance_width / outline.units_per_em;
-                    if width > 0.0 && own > 0.0 {
-                        let fit = (width / own).clamp(0.5, 2.0);
-                        m = m.concat(Matrix::new(fit, 0.0, 0.0, 1.0, 0.0, 0.0));
-                    }
+                    let fit = fit_width(width, own).clamp(0.5, 2.0);
+                    m = m.concat(Matrix::new(fit, 0.0, 0.0, 1.0, 0.0, 0.0));
                 }
                 outline.path.transform(m)
             }
@@ -587,19 +608,21 @@ impl OutlineFont {
                     return Ok(None);
                 };
                 let outline = fallback_glyph_outline(ch, budget);
-                // Substitution glyphs are condensed or expanded to the width of the original.
                 let own = outline.advance_width / outline.units_per_em;
-                let fit = if width > 0.0 && own > 0.0 {
-                    width / own
-                } else {
-                    1.0
-                };
-                let scale = Matrix::new(fit, 0.0, 0.0, 1.0, 0.0, 0.0);
+                let scale = Matrix::new(fit_width(width, own), 0.0, 0.0, 1.0, 0.0, 0.0);
                 orient_polygons(&outline.path, budget)?
                     .transform(outline.effective_matrix().concat(scale))
             }
         };
         Ok(Outline::new(path).map(Rc::new))
+    }
+}
+
+/// Horizontal scale of a substitution glyph `own` wide to be as wide as the original, if known.
+fn fit_width(original: Option<f64>, own: f64) -> f64 {
+    match original {
+        Some(width) if width > 0.0 && own > 0.0 => width / own,
+        _ => 1.0,
     }
 }
 
