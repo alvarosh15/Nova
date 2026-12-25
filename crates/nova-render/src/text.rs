@@ -1,0 +1,688 @@
+//! Fonts (ISO 32000-1 §9.5 to §9.9): from the bytes of a string to glyph outlines and widths.
+//!
+//! Every font other than Type 3 ends up as an [`OutlineFont`], which draws with the embedded font
+//! program or, without a usable one, with the substitution glyphs of `nova-font`.
+
+use crate::raster::{IRect, Winding, orient_polygons, rasterize_mask};
+use crate::resources::{ResourceLoader, Resources, WeightedCache};
+use nova_core::path::{FillRule, Path};
+use nova_core::{Budget, Matrix, NovaError, NovaResult, Point, Rect};
+use nova_font::{
+    CMap, CffFont, EmbeddedFont, Encoding, StandardEncodingKind, TrueTypeFont, Type1Font,
+    fallback_advance_width, fallback_glyph_outline, glyph_name_to_char,
+};
+use nova_parse::{ObjRef, PdfDict, PdfObj};
+use std::cell::{OnceCell, RefCell};
+use std::collections::{BTreeMap, HashMap};
+use std::rc::Rc;
+
+/// Bytes of decoded glyph procedures that each Type 3 font keeps.
+const PROCEDURE_CACHE_BYTES: usize = 64 << 20;
+/// Nesting limit of `/UseCMap`.
+const MAX_CMAP_DEPTH: usize = 8;
+
+fn bad(message: &str) -> NovaError {
+    NovaError::Font(message.into())
+}
+
+fn text_of(name: &[u8]) -> String {
+    String::from_utf8_lossy(name).into_owned()
+}
+
+/// A glyph selected by a string.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct Glyph {
+    /// Character code in simple fonts and CID in composite ones.
+    pub(crate) id: u32,
+    code: (u32, u8),
+    /// Displacement in text space for a font size of 1: horizontal, or vertical in vertical mode.
+    pub(crate) advance: f64,
+    /// Position of the vertical origin relative to the horizontal one.
+    pub(crate) origin: Point,
+    /// Single-byte code 32, the only one that word spacing applies to (§9.3.3).
+    pub(crate) is_space: bool,
+}
+
+pub(crate) enum Font {
+    Type3(Type3Font),
+    Outline(Box<OutlineFont>),
+}
+
+impl Font {
+    pub(crate) fn load(loader: &ResourceLoader<'_>, obj: &PdfObj) -> NovaResult<Self> {
+        let object = loader.doc.resolve(obj)?;
+        let dict = object
+            .as_dict()
+            .ok_or_else(|| bad("font is not a dictionary"))?;
+        let subtype = loader.doc.dict_get(dict, "Subtype")?;
+        Ok(match subtype.as_name() {
+            Some(b"Type3") => Self::Type3(Type3Font::load(loader, dict)?),
+            Some(b"Type0") => Self::Outline(Box::new(OutlineFont::composite(loader, dict)?)),
+            _ => Self::Outline(Box::new(OutlineFont::simple(loader, dict)?)),
+        })
+    }
+
+    pub(crate) fn is_vertical(&self) -> bool {
+        matches!(self, Self::Outline(f) if f.is_vertical())
+    }
+
+    /// Glyphs shown by a string.
+    pub(crate) fn decode(&self, bytes: &[u8]) -> Vec<Glyph> {
+        let simple = |width: &dyn Fn(u8) -> f64| {
+            let glyph = |&b: &u8| Glyph {
+                id: u32::from(b),
+                code: (u32::from(b), 1),
+                advance: width(b),
+                origin: Point::new(0.0, 0.0),
+                is_space: b == b' ',
+            };
+            bytes.iter().map(glyph).collect()
+        };
+        match self {
+            Self::Type3(f) => simple(&|b| f.widths[usize::from(b)]),
+            Self::Outline(f) => match &f.codes {
+                Codes::Simple(chars) => simple(&|b| chars[usize::from(b)].width),
+                Codes::Composite(c) => c.decode(bytes),
+            },
+        }
+    }
+}
+
+/// Differences of an `/Encoding` dictionary, applied over `encoding`.
+fn read_differences(
+    loader: &ResourceLoader<'_>,
+    dict: &PdfDict,
+    encoding: &mut Encoding,
+) -> NovaResult<()> {
+    let differences = loader.doc.dict_get(dict, "Differences")?;
+    let mut code = 0i64;
+    for item in differences.as_array().unwrap_or_default() {
+        match loader.doc.resolve(item)? {
+            PdfObj::Name(name) => {
+                if let Ok(code) = u8::try_from(code) {
+                    encoding.set_difference(code, text_of(&name));
+                }
+                code = code.saturating_add(1);
+            }
+            other => code = other.as_i64().unwrap_or(code),
+        }
+    }
+    Ok(())
+}
+
+fn standard_encoding(name: &PdfObj) -> Option<StandardEncodingKind> {
+    StandardEncodingKind::from_pdf_name(&text_of(name.as_name()?))
+}
+
+/// `/Widths` by code, `default` outside `/FirstChar` to `/LastChar`. `None` without `/Widths`.
+fn read_widths(
+    loader: &ResourceLoader<'_>,
+    dict: &PdfDict,
+    default: f64,
+) -> NovaResult<Option<Vec<f64>>> {
+    let widths = loader.doc.dict_get(dict, "Widths")?;
+    let Some(items) = widths.as_array() else {
+        return Ok(None);
+    };
+    let first = loader.integer(dict, "FirstChar").unwrap_or(0);
+    let mut table = vec![default; 256];
+    for (code, item) in (first..256).zip(items) {
+        if let Ok(code) = usize::try_from(code) {
+            table[code] = loader.doc.resolve(item)?.as_f64().unwrap_or(default);
+        }
+    }
+    Ok(Some(table))
+}
+
+// ---- Type 3 ---------------------------------------------------------------------------------------
+
+/// Font whose glyphs are content streams (§9.6.5).
+pub(crate) struct Type3Font {
+    /// Glyph space to text space.
+    pub(crate) matrix: Matrix,
+    /// Without its own resources, the glyphs use those of the content that shows them.
+    pub(crate) resources: Option<Rc<Resources>>,
+    procedures: HashMap<u8, PdfObj>,
+    widths: Vec<f64>,
+    decoded: RefCell<WeightedCache<u8, Rc<Vec<u8>>>>,
+}
+
+/// Content stream that draws a glyph of a Type 3 font.
+pub(crate) struct Procedure {
+    pub(crate) key: Option<ObjRef>,
+    pub(crate) content: Rc<Vec<u8>>,
+}
+
+impl Type3Font {
+    fn load(loader: &ResourceLoader<'_>, dict: &PdfDict) -> NovaResult<Self> {
+        let matrix = loader.numbers(dict, "FontMatrix");
+        let matrix = match matrix.as_deref() {
+            Some(&[a, b, c, d, e, f]) => Matrix::new(a, b, c, d, e, f),
+            _ => Matrix::new(0.001, 0.0, 0.0, 0.001, 0.0, 0.0),
+        };
+        let mut encoding = Encoding::default();
+        let value = loader.doc.dict_get(dict, "Encoding")?;
+        if let Some(d) = value.as_dict() {
+            encoding.base = standard_encoding(&loader.doc.dict_get(d, "BaseEncoding")?);
+            read_differences(loader, d, &mut encoding)?;
+        } else {
+            encoding.base = standard_encoding(&value);
+        }
+        let procs = loader.doc.dict_get(dict, "CharProcs")?;
+        let procs = procs
+            .as_dict()
+            .ok_or_else(|| bad("Type 3 font without /CharProcs"))?;
+        let procedures = (0..=255u8)
+            .filter_map(|code| Some((code, procs.get(encoding.glyph_name(code)?)?.clone())))
+            .collect();
+        let widths = read_widths(loader, dict, 0.0)?.unwrap_or_else(|| vec![0.0; 256]);
+        let resources = loader.doc.dict_get(dict, "Resources")?;
+        Ok(Self {
+            matrix,
+            resources: resources
+                .as_dict()
+                .map(|r| Rc::new(Resources::new(r.clone()))),
+            procedures,
+            // Widths are in glyph space, unlike those of any other font.
+            widths: widths.iter().map(|w| w * matrix.a).collect(),
+            decoded: RefCell::new(WeightedCache::new(PROCEDURE_CACHE_BYTES)),
+        })
+    }
+
+    /// `None` for codes without a glyph.
+    pub(crate) fn procedure(
+        &self,
+        loader: &ResourceLoader<'_>,
+        glyph: Glyph,
+    ) -> NovaResult<Option<Procedure>> {
+        let code = glyph.id as u8;
+        let Some(object) = self.procedures.get(&code) else {
+            return Ok(None);
+        };
+        let key = object.as_ref();
+        if let Some(done) = self.decoded.borrow().get(&code) {
+            return Ok(Some(Procedure { key, content: done }));
+        }
+        let PdfObj::Stream(stream) = loader.doc.resolve(object)? else {
+            return Err(bad("glyph procedure is not a stream"));
+        };
+        let content = Rc::new(loader.doc.stream_decoded_bytes(&stream)?);
+        let weight = content.len();
+        let mut cache = self.decoded.borrow_mut();
+        cache.insert(code, Rc::clone(&content), weight);
+        Ok(Some(Procedure { key, content }))
+    }
+}
+
+// ---- Fonts with outlines --------------------------------------------------------------------------
+
+/// Shape of a glyph in text space for a font size of 1, to be filled with the nonzero winding
+/// number rule.
+pub(crate) struct Outline {
+    pub(crate) path: Path,
+    pub(crate) bounds: Rect,
+    area: OnceCell<f64>,
+}
+
+impl Outline {
+    /// `None` for paths without area.
+    fn new(path: Path) -> Option<Self> {
+        let bounds = path.bounds()?;
+        Some(Self {
+            path,
+            bounds,
+            area: OnceCell::new(),
+        })
+    }
+
+    /// Area of the filled shape.
+    pub(crate) fn area(&self, budget: &Budget) -> NovaResult<f64> {
+        if let Some(area) = self.area.get() {
+            return Ok(*area);
+        }
+        const SIDE: i32 = 64;
+        let (w, h) = (
+            self.bounds.x1 - self.bounds.x0,
+            self.bounds.y1 - self.bounds.y0,
+        );
+        let mut area = 0.0;
+        if w > 0.0 && h > 0.0 {
+            let (sx, sy) = (f64::from(SIDE) / w, f64::from(SIDE) / h);
+            let to_grid = Matrix::new(sx, 0.0, 0.0, sy, -self.bounds.x0 * sx, -self.bounds.y0 * sy);
+            let mask = rasterize_mask(
+                &self.path.transform(to_grid),
+                &[Point::new(0.0, 0.0)],
+                Winding::Fill(FillRule::NonZero),
+                IRect::new(0, 0, SIDE, SIDE),
+                budget,
+            )?;
+            let covered: f64 = mask.alpha.iter().map(|a| f64::from(*a)).sum();
+            area = covered / (sx * sy);
+        }
+        Ok(*self.area.get_or_init(|| area))
+    }
+}
+
+/// Simple or composite font drawn with outlines.
+pub(crate) struct OutlineFont {
+    program: Option<EmbeddedFont>,
+    codes: Codes,
+    outlines: RefCell<HashMap<u32, Option<Rc<Outline>>>>,
+    /// Why the embedded font program is not used.
+    pub(crate) note: Option<String>,
+}
+
+enum Codes {
+    /// By character code.
+    Simple(Vec<SimpleChar>),
+    Composite(Box<CompositeCodes>),
+}
+
+#[derive(Clone, Copy)]
+struct SimpleChar {
+    gid: Option<u16>,
+    unicode: Option<char>,
+    width: f64,
+}
+
+struct CompositeCodes {
+    cmap: CMap,
+    to_unicode: Option<CMap>,
+    widths: CidTable<1>,
+    default_width: f64,
+    /// Advance and origin: `[w1y, vx, vy]`.
+    vertical: CidTable<3>,
+    /// `[vy, w1y]`
+    default_vertical: [f64; 2],
+    /// Stream of two-byte glyph indices by CID. `None` is the identity.
+    cid_to_gid: Option<Vec<u8>>,
+}
+
+impl OutlineFont {
+    fn simple(loader: &ResourceLoader<'_>, dict: &PdfDict) -> NovaResult<Self> {
+        let descriptor = loader.doc.dict_get(dict, "FontDescriptor")?;
+        let empty = PdfDict::new();
+        let descriptor = descriptor.as_dict().unwrap_or(&empty);
+        let (program, note) = embedded_program(loader, descriptor, false);
+        let is_truetype = matches!(program, Some(EmbeddedFont::TrueType(_)));
+        let flags = loader.integer(descriptor, "Flags").unwrap_or(0);
+        let (symbolic, nonsymbolic) = (flags & 4 != 0, flags & 32 != 0);
+        let base_font = loader.doc.dict_get(dict, "BaseFont")?;
+        let base_font = text_of(base_font.as_name().unwrap_or_default());
+
+        let mut encoding = Encoding::default();
+        let value = loader.doc.dict_get(dict, "Encoding")?;
+        if let Some(d) = value.as_dict() {
+            encoding.base = standard_encoding(&loader.doc.dict_get(d, "BaseEncoding")?);
+            read_differences(loader, d, &mut encoding)?;
+            if encoding.base.is_none() && is_truetype && !symbolic {
+                encoding.base = Some(StandardEncodingKind::Standard);
+            }
+        } else {
+            encoding.base = standard_encoding(&value);
+        }
+        // Embedded programs bring their own encoding (Table 114).
+        if encoding.base.is_none() && program.is_none() {
+            let subtype = loader.doc.dict_get(dict, "Subtype")?;
+            encoding.base = Some(if base_font.contains("Symbol") {
+                StandardEncodingKind::Symbol
+            } else if base_font.contains("Dingbats") {
+                StandardEncodingKind::ZapfDingbats
+            } else if subtype.as_name() == Some(b"TrueType") {
+                StandardEncodingKind::WinAnsi
+            } else {
+                StandardEncodingKind::Standard
+            });
+        }
+
+        let glyph_id = |code: u8| -> Option<u16> {
+            let program = program.as_ref()?;
+            if let EmbeddedFont::TrueType(f) = program {
+                let direct = truetype_glyph(f, code, &encoding, symbolic && !nonsymbolic);
+                if direct.is_some() {
+                    return direct;
+                }
+            }
+            program.glyph_id_for_code(code, Some(&encoding))
+        };
+        let missing = loader.number(descriptor, "MissingWidth").unwrap_or(0.0);
+        let widths = read_widths(loader, dict, missing)?;
+        let own_width = |gid: Option<u16>, unicode: Option<char>| match (&program, gid) {
+            (Some(program), Some(gid)) => program
+                .glyph_outline(gid, &loader.budget)
+                .map_or(0.0, |o| o.advance_width_1000()),
+            _ if base_font.contains("Courier") => 600.0,
+            _ => unicode.map_or(0.0, fallback_advance_width),
+        };
+        let chars = (0..=255u8)
+            .map(|code| {
+                let (gid, unicode) = (glyph_id(code), encoding.to_char(code));
+                let width = match &widths {
+                    Some(widths) => widths[usize::from(code)],
+                    None => own_width(gid, unicode),
+                };
+                SimpleChar {
+                    gid,
+                    unicode,
+                    width: width / 1000.0,
+                }
+            })
+            .collect();
+        Ok(Self {
+            program,
+            codes: Codes::Simple(chars),
+            outlines: RefCell::default(),
+            note,
+        })
+    }
+
+    fn composite(loader: &ResourceLoader<'_>, dict: &PdfDict) -> NovaResult<Self> {
+        let descendants = loader.doc.dict_get(dict, "DescendantFonts")?;
+        let descendant = match descendants.as_array().and_then(<[PdfObj]>::first) {
+            Some(first) => loader.doc.resolve(first)?,
+            None => descendants, // seen in real files: the font without its array
+        };
+        let descendant = descendant
+            .as_dict()
+            .ok_or_else(|| bad("composite font without a descendant"))?;
+        let descriptor = loader.doc.dict_get(descendant, "FontDescriptor")?;
+        let empty = PdfDict::new();
+        let descriptor = descriptor.as_dict().unwrap_or(&empty);
+        let (program, mut note) = embedded_program(loader, descriptor, true);
+
+        let encoding = dict.get("Encoding").cloned().unwrap_or_default();
+        let cmap = match read_cmap(loader, &encoding, 0) {
+            Ok(cmap) => cmap,
+            Err(e) => {
+                note.get_or_insert(e.to_string());
+                let name = loader.doc.resolve(&encoding)?;
+                match name.as_name() {
+                    Some(name) if name.ends_with(b"V") => CMap::identity_v(),
+                    _ => CMap::identity_h(),
+                }
+            }
+        };
+        let to_unicode = dict.get("ToUnicode");
+        let to_unicode = to_unicode.and_then(|t| read_cmap(loader, t, 0).ok());
+        let cid_to_gid = match loader.doc.dict_get(descendant, "CIDToGIDMap")? {
+            PdfObj::Stream(map) => Some(loader.doc.stream_decoded_bytes(&map)?),
+            _ => None,
+        };
+        let default_vertical = loader.numbers(descendant, "DW2");
+        let default_vertical = default_vertical.and_then(|v| v.try_into().ok());
+        Ok(Self {
+            program,
+            codes: Codes::Composite(Box::new(CompositeCodes {
+                cmap,
+                to_unicode,
+                widths: CidTable::read(loader, descendant, "W")?,
+                default_width: loader.number(descendant, "DW").unwrap_or(1000.0),
+                vertical: CidTable::read(loader, descendant, "W2")?,
+                default_vertical: default_vertical.unwrap_or([880.0, -1000.0]),
+                cid_to_gid,
+            })),
+            outlines: RefCell::default(),
+            note,
+        })
+    }
+
+    fn is_vertical(&self) -> bool {
+        matches!(&self.codes, Codes::Composite(c) if c.cmap.is_vertical())
+    }
+
+    /// `None` for glyphs without marks.
+    pub(crate) fn outline(&self, glyph: Glyph, budget: &Budget) -> NovaResult<Option<Rc<Outline>>> {
+        if let Some(known) = self.outlines.borrow().get(&glyph.id) {
+            return Ok(known.clone());
+        }
+        let built = self.build_outline(glyph, budget);
+        let known = built.as_ref().ok().cloned().flatten();
+        self.outlines.borrow_mut().insert(glyph.id, known);
+        built
+    }
+
+    fn build_outline(&self, glyph: Glyph, budget: &Budget) -> NovaResult<Option<Rc<Outline>>> {
+        let (gid, unicode, width) = match &self.codes {
+            Codes::Simple(chars) => {
+                let c = chars[glyph.id as usize & 0xFF];
+                (c.gid, c.unicode, c.width)
+            }
+            Codes::Composite(c) => (
+                self.program.as_ref().and_then(|p| c.glyph_id(p, glyph.id)),
+                c.unicode(glyph),
+                c.width(glyph.id),
+            ),
+        };
+        let path = match (&self.program, gid) {
+            (Some(program), Some(gid)) => {
+                let outline = program.glyph_outline(gid, budget)?;
+                outline.path.transform(outline.effective_matrix())
+            }
+            // The font lacks this glyph. Often it is a space left out of a subset.
+            (Some(_), None) => return Ok(None),
+            (None, _) => {
+                let Some(ch) = unicode.filter(|c| !c.is_whitespace() && !c.is_control()) else {
+                    return Ok(None);
+                };
+                let outline = fallback_glyph_outline(ch, budget);
+                // Substitution glyphs are condensed or expanded to the width of the original.
+                let own = outline.advance_width / outline.units_per_em;
+                let fit = if width > 0.0 && own > 0.0 {
+                    width / own
+                } else {
+                    1.0
+                };
+                let scale = Matrix::new(fit, 0.0, 0.0, 1.0, 0.0, 0.0);
+                orient_polygons(&outline.path, budget)?
+                    .transform(outline.effective_matrix().concat(scale))
+            }
+        };
+        Ok(Outline::new(path).map(Rc::new))
+    }
+}
+
+/// Glyph of a TrueType font through its `cmap` table (§9.6.6.4). Glyph names, which come from a
+/// `post` table that may be wrong, are left as a last resort.
+fn truetype_glyph(
+    font: &TrueTypeFont,
+    code: u8,
+    encoding: &Encoding,
+    symbolic: bool,
+) -> Option<u16> {
+    if symbolic {
+        // Symbolic fonts select glyphs by code, without `/Encoding`.
+        let direct = font.glyph_id_for_symbol_code(code);
+        return direct.or_else(|| font.glyph_id_for_mac_roman(code));
+    }
+    let name = encoding.glyph_name(code)?;
+    let by_unicode = glyph_name_to_char(name).and_then(|c| font.glyph_id_for_unicode(c));
+    by_unicode.or_else(|| {
+        let code = StandardEncodingKind::MacRoman.code_for_glyph_name(name)?;
+        font.glyph_id_for_mac_roman(code)
+    })
+}
+
+/// Font program of a descriptor (Table 126). The second value tells why there is none, if there
+/// should be one.
+fn embedded_program(
+    loader: &ResourceLoader<'_>,
+    descriptor: &PdfDict,
+    composite: bool,
+) -> (Option<EmbeddedFont>, Option<String>) {
+    for key in ["FontFile", "FontFile2", "FontFile3"] {
+        if !descriptor.contains_key(key) {
+            continue;
+        }
+        let program = || -> NovaResult<EmbeddedFont> {
+            let PdfObj::Stream(stream) = loader.doc.dict_get(descriptor, key)? else {
+                return Err(bad("font program is not a stream"));
+            };
+            let data = loader.doc.stream_decoded_bytes(&stream)?;
+            // CIDs select glyphs through the charset of the `CFF ` table, not by glyph index.
+            if composite
+                && let Some(cff) = sfnt_table(&data, b"CFF ")
+                && let Ok(cff) = CffFont::parse(cff)
+            {
+                return Ok(EmbeddedFont::Cff(cff));
+            }
+            if key == "FontFile" {
+                // The lengths separate the encrypted portion from the zeros that follow it.
+                let length = |key: &str| {
+                    let length = loader.integer(&stream.dict, key);
+                    length.and_then(|l| usize::try_from(l).ok()).unwrap_or(0)
+                };
+                let (clear, encrypted) = (length("Length1"), length("Length2"));
+                if clear > 0
+                    && encrypted > 0
+                    && let Ok(font) = Type1Font::parse_with_lengths(&data, clear, encrypted, 0)
+                {
+                    return Ok(EmbeddedFont::Type1(font));
+                }
+            }
+            EmbeddedFont::parse(&data)
+        };
+        return match program() {
+            Ok(program) => (Some(program), None),
+            Err(e) => (None, Some(format!("embedded font not used: {e}"))),
+        };
+    }
+    (None, None)
+}
+
+/// Table of an OpenType font with CFF outlines.
+fn sfnt_table<'d>(data: &'d [u8], tag: &[u8; 4]) -> Option<&'d [u8]> {
+    if !data.starts_with(b"OTTO") {
+        return None;
+    }
+    let count = u16::from_be_bytes([*data.get(4)?, *data.get(5)?]);
+    let mut records = data.get(12..)?.chunks_exact(16).take(usize::from(count));
+    let record = records.find(|r| r.starts_with(tag))?;
+    let word =
+        |i: usize| u32::from_be_bytes([record[i], record[i + 1], record[i + 2], record[i + 3]]);
+    let start = word(8) as usize;
+    data.get(start..start.checked_add(word(12) as usize)?)
+}
+
+/// CMap given by name or as a stream, with the one it is based on.
+fn read_cmap(loader: &ResourceLoader<'_>, obj: &PdfObj, depth: usize) -> NovaResult<CMap> {
+    if depth > MAX_CMAP_DEPTH {
+        return Err(bad("CMaps nested too deep"));
+    }
+    match loader.doc.resolve(obj)? {
+        PdfObj::Name(name) => CMap::from_predefined(&text_of(&name)).ok_or_else(|| {
+            let name = text_of(&name);
+            NovaError::Unsupported(format!("predefined CMap /{name}"))
+        }),
+        PdfObj::Stream(stream) => {
+            let data = loader.doc.stream_decoded_bytes(&stream)?;
+            let mut cmap = CMap::parse(&data, &loader.budget)?;
+            if let Some(mode) = loader.integer(&stream.dict, "WMode") {
+                cmap.wmode = u8::from(mode == 1);
+            }
+            if let Some(base) = stream.dict.get("UseCMap") {
+                cmap.set_base(read_cmap(loader, base, depth + 1)?);
+            }
+            Ok(cmap)
+        }
+        _ => Err(bad("missing CMap")),
+    }
+}
+
+impl CompositeCodes {
+    fn decode(&self, mut bytes: &[u8]) -> Vec<Glyph> {
+        let mut glyphs = Vec::with_capacity(bytes.len() / 2);
+        while let Some((code, length)) = self.cmap.next_code(bytes) {
+            bytes = bytes.get(usize::from(length.max(1))..).unwrap_or_default();
+            let cid = self.cmap.lookup_cid(code, length).unwrap_or(0);
+            let width = self.width(cid);
+            let (advance, origin) = if self.cmap.is_vertical() {
+                let [advance, x, y] = self.vertical.get(cid).unwrap_or([
+                    self.default_vertical[1],
+                    width * 500.0,
+                    self.default_vertical[0],
+                ]);
+                (advance / 1000.0, Point::new(x / 1000.0, y / 1000.0))
+            } else {
+                (width, Point::new(0.0, 0.0))
+            };
+            glyphs.push(Glyph {
+                id: cid,
+                code: (code, length),
+                advance,
+                origin,
+                is_space: (code, length) == (32, 1),
+            });
+        }
+        glyphs
+    }
+
+    fn width(&self, cid: u32) -> f64 {
+        self.widths.get(cid).map_or(self.default_width, |[w]| w) / 1000.0
+    }
+
+    fn glyph_id(&self, program: &EmbeddedFont, cid: u32) -> Option<u16> {
+        if let Some(map) = &self.cid_to_gid {
+            let at = cid as usize * 2;
+            return Some(u16::from_be_bytes([*map.get(at)?, *map.get(at + 1)?]));
+        }
+        program.glyph_id_for_cid(u16::try_from(cid).ok()?)
+    }
+
+    fn unicode(&self, glyph: Glyph) -> Option<char> {
+        let (code, length) = glyph.code;
+        let text = self.to_unicode.as_ref()?.lookup_unicode(code, length)?;
+        text.chars().next()
+    }
+}
+
+/// Metrics by ranges of CIDs: arrays `/W` and `/W2` (§9.7.4.3).
+struct CidTable<const N: usize>(BTreeMap<u32, (u32, [f64; N])>);
+
+impl<const N: usize> CidTable<N> {
+    fn read(loader: &ResourceLoader<'_>, dict: &PdfDict, key: &str) -> NovaResult<Self> {
+        let mut table = BTreeMap::new();
+        let array = loader.doc.dict_get(dict, key)?;
+        let mut items = array.as_array().unwrap_or_default().iter();
+        // `first [metrics of each]` or `first last metrics`. Stops at the first malformed entry.
+        while let Some(first) = items.next() {
+            let Some(first) = cid(&loader.doc.resolve(first)?) else {
+                break;
+            };
+            match items.next().map(|i| loader.doc.resolve(i)).transpose()? {
+                Some(PdfObj::Array(list)) => {
+                    let mut values = Vec::with_capacity(list.len());
+                    for v in &list {
+                        values.push(loader.doc.resolve(v)?.as_f64().unwrap_or(0.0));
+                    }
+                    for (c, metrics) in (first..=u32::MAX).zip(values.chunks_exact(N)) {
+                        let mut row = [0.0; N];
+                        row.copy_from_slice(metrics);
+                        table.insert(c, (c, row));
+                    }
+                }
+                Some(last) => {
+                    let Some(last) = cid(&last) else {
+                        break;
+                    };
+                    let mut row = [0.0; N];
+                    for value in &mut row {
+                        let item = items.next().map(|i| loader.doc.resolve(i)).transpose()?;
+                        *value = item.and_then(|i| i.as_f64()).unwrap_or(0.0);
+                    }
+                    table.insert(first, (last, row));
+                }
+                None => break,
+            }
+        }
+        Ok(Self(table))
+    }
+
+    fn get(&self, cid: u32) -> Option<[f64; N]> {
+        let (_, (last, metrics)) = self.0.range(..=cid).next_back()?;
+        (cid <= *last).then_some(*metrics)
+    }
+}
+
+fn cid(obj: &PdfObj) -> Option<u32> {
+    u32::try_from(obj.as_i64()?).ok()
+}

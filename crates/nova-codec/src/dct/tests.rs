@@ -1,0 +1,296 @@
+use super::*;
+use crate::{Budget, FilterSpec, NovaError, decode_filter};
+
+struct Jpeg(Vec<u8>);
+impl Jpeg {
+    fn segment(&mut self, code: u8, data: &[u8]) {
+        self.0.extend([255, code]);
+        self.0.extend(((data.len() + 2) as u16).to_be_bytes());
+        self.0.extend(data);
+    }
+    fn new(frame: u8, w: u16, h: u16, sampling: &[u8]) -> Self {
+        let mut j = Self(vec![255, 216]);
+        let mut sof = vec![8];
+        sof.extend(h.to_be_bytes());
+        sof.extend(w.to_be_bytes());
+        sof.push(sampling.len() as u8);
+        for (i, &hv) in sampling.iter().enumerate() {
+            sof.extend([i as u8 + 1, hv, 0]);
+        }
+        j.segment(frame, &sof);
+        j
+    }
+    fn tables(&mut self) {
+        let mut q = [8; 65];
+        q[0] = 0;
+        self.segment(0xdb, &q);
+        // DC categories 0..11 use four bits. AC symbols use three bits.
+        let mut table = vec![0; 17];
+        table[4] = 12;
+        table.extend(0..12);
+        let mut ac = [0; 17];
+        ac[0] = 16;
+        ac[3] = 6;
+        table.extend(ac);
+        table.extend([0, 1, 0x10, 0xf0, 0x11, 2]);
+        self.segment(0xc4, &table);
+    }
+    fn scan(&mut self, ids: &[u8], band: [u8; 3], data: &str) {
+        let mut header = vec![ids.len() as u8];
+        for &id in ids {
+            header.extend([id, 0]);
+        }
+        header.extend(band);
+        self.segment(0xda, &header);
+        self.bits(data);
+    }
+    fn bits(&mut self, data: &str) {
+        let mut byte = 0;
+        let mut n = 0;
+        for bit in data
+            .bytes()
+            .filter(|&b| b != b' ')
+            .chain(std::iter::repeat_n(b'1', 7))
+        {
+            byte = (byte << 1) | (bit - b'0');
+            n += 1;
+            if n == 8 {
+                self.0.push(byte);
+                if byte == 255 {
+                    self.0.push(0);
+                }
+                n = 0;
+            }
+        }
+    }
+    fn finish(&self) -> Vec<u8> {
+        let mut bytes = self.0.clone();
+        bytes.extend([255, 217]);
+        bytes
+    }
+    fn image(&self) -> DecodedJpeg {
+        decode_dct_image(&self.finish(), &DctParams::default(), 1 << 20).unwrap()
+    }
+}
+
+#[test]
+fn gray_sequential_and_exact_storage_budget() {
+    for mode in [0xc0, 0xc1] {
+        let mut j = Jpeg::new(mode, 8, 8, &[0x11]);
+        j.tables();
+        j.scan(&[1], [0, 63, 0], "0011 001 000"); // DC -6
+        let image = j.image();
+        assert_eq!((image.width, image.height, image.components), (8, 8, 1));
+        assert_eq!(image.data, [122; 64]);
+        let p = DctParams::default();
+        assert!(matches!(
+            decode_dct(&j.finish(), &p, 191),
+            Err(NovaError::LimitExceeded(_))
+        ));
+        assert_eq!(decode_dct(&j.finish(), &p, 192).unwrap(), [122; 64]);
+        let b = Budget {
+            max_image_pixels: 63,
+            ..Default::default()
+        };
+        assert!(matches!(
+            decode_filter(&j.finish(), &FilterSpec::Dct(p), &b),
+            Err(NovaError::LimitExceeded(_))
+        ));
+    }
+}
+
+#[test]
+fn sampled_color_with_restarts_and_raw_transform() {
+    for sampling in [0x22, 0x21, 0x12, 0x11, 0x31] {
+        let nx = sampling >> 4;
+        let ny = sampling & 15;
+        let mut j = Jpeg::new(
+            0xc0,
+            u16::from(nx) * 8 * 10 - 1,
+            u16::from(ny) * 8 - 1,
+            &[sampling, 0x11, 0x11],
+        );
+        j.tables();
+        j.segment(0xdd, &[0, 1]);
+        let mcu = format!(
+            "0101 10000 000 {} 0100 0111 000 0100 1000 000",
+            "0000 000 ".repeat((nx * ny - 1) as usize)
+        );
+        j.scan(&[1, 2, 3], [0, 63, 0], &mcu);
+        for rst in 0..9 {
+            j.0.extend([255, 0xd0 + rst % 8]);
+            j.bits(&mcu);
+        }
+        let image = j.image();
+        assert_eq!(
+            image.data,
+            [155, 141, 130].repeat((image.width * image.height) as usize)
+        );
+        let p = DctParams {
+            color_transform: Some(0),
+        };
+        assert!(
+            decode_dct(&j.finish(), &p, 1 << 20)
+                .unwrap()
+                .chunks_exact(3)
+                .all(|p| p == [144, 120, 136])
+        );
+    }
+}
+
+#[test]
+fn progressive_new_negative_ac_correction_and_trailing_eobrun() {
+    let mut j = Jpeg::new(0xc2, 16, 8, &[0x11]);
+    j.tables();
+    j.scan(&[1], [0, 0, 1], "0001 1 0000");
+    assert_eq!(j.image().data, [130; 128]);
+    j.scan(&[1], [1, 5, 1], "001 1 000 001 0 000"); // +/-2
+    assert_eq!(
+        &j.image().data[..16],
+        &[
+            133, 132, 132, 131, 129, 128, 128, 127, 127, 128, 128, 129, 131, 132, 132, 133
+        ]
+    );
+    j.scan(&[1], [0, 0, 0x10], "10");
+    assert_eq!(&j.image().data[..2], &[134, 133]);
+    // New -1 at index 2, correct +2 to +3, EOB for both blocks,
+    // and finally correct -2 to -3 in the second block.
+    j.scan(&[1], [1, 5, 0x10], "001 0 1 010 0 1");
+    let image = j.image();
+    assert_eq!(
+        &image.data[..16],
+        &[
+            134, 133, 132, 130, 129, 127, 126, 125, 126, 126, 128, 129, 131, 132, 134, 134
+        ]
+    );
+    assert_eq!(
+        &image.data[112..120],
+        &[137, 136, 135, 133, 132, 130, 129, 128]
+    );
+}
+
+#[test]
+fn progressive_restart_stuffing_and_first_eobrun() {
+    let mut j = Jpeg::new(0xc2, 32, 1, &[0x11]);
+    j.tables();
+    j.segment(0xdd, &[0, 2]);
+    for (band, bits) in [
+        ([0, 0, 1], "0001 0 0000"),
+        ([1, 63, 1], "010 0"),
+        ([0, 0, 0x10], "11"),
+        ([1, 63, 0x10], "010 0"),
+    ] {
+        j.scan(&[1], band, bits);
+        j.0.extend([255, 208]);
+        j.bits(bits);
+    }
+    assert!(j.0.windows(2).any(|s| s == [255, 0]));
+    assert_eq!(j.image().data, [127; 32]);
+}
+
+#[test]
+fn adobe_ycck_and_cmyk() {
+    for adobe in [None, Some(0), Some(2)] {
+        let mut j = Jpeg::new(0xc0, 1, 1, &[0x11; 4]);
+        j.tables();
+        if let Some(t) = adobe {
+            let mut app = b"Adobe\x00\x64\x00\x00\x00\x00".to_vec();
+            app.push(t);
+            j.segment(0xee, &app);
+        }
+        j.scan(
+            &[1, 2, 3, 4],
+            [0, 63, 0],
+            "0101 10000 000 0100 0111 000 0100 1000 000 0001 1 000",
+        );
+        let raw = [144, 120, 136, 129];
+        let cmyk = [100, 114, 125, 129];
+        assert_eq!(j.image().data, if adobe == Some(2) { cmyk } else { raw });
+        if adobe.is_none() {
+            assert_eq!(
+                decode_dct(
+                    &j.finish(),
+                    &DctParams {
+                        color_transform: Some(1)
+                    },
+                    4096
+                )
+                .unwrap(),
+                cmyk
+            );
+        }
+    }
+}
+
+#[test]
+fn missing_tables_duplicate_scans_and_huge_frame() {
+    let p = DctParams::default();
+    for missing in [0xc4, 0xdb] {
+        let mut j = Jpeg::new(0xc0, 1, 1, &[0x11]);
+        j.tables();
+        let k = j.0.windows(2).position(|s| s == [255, missing]).unwrap();
+        j.0[k + 1] = 0xfe;
+        j.scan(&[1], [0, 63, 0], "0000 000");
+        assert!(matches!(
+            decode_dct(&j.finish(), &p, 4096),
+            Err(NovaError::Codec(_))
+        ));
+    }
+    let huge = Jpeg::new(0xc2, 32767, 32767, &[0x11; 4]);
+    assert!(matches!(
+        decode_dct(&huge.0, &p, 1 << 30),
+        Err(NovaError::LimitExceeded(_))
+    ));
+    let mut j = Jpeg::new(0xc2, 1, 1, &[0x11]);
+    j.tables();
+    j.scan(&[1], [0, 0, 0], "0000");
+    j.scan(&[1], [0, 0, 0], "0000");
+    assert!(matches!(
+        decode_dct(&j.finish(), &p, 4096),
+        Err(NovaError::Codec(_))
+    ));
+}
+
+#[test]
+fn progressive_separate_ac_grid_omits_interleaved_padding() {
+    // 17×9 at 4:2:0 gives two MCUs, each containing four Y blocks.
+    // The Y-only AC scan sends just the visible 3×2 block rectangle.
+    let mut j = Jpeg::new(0xc2, 17, 9, &[0x22, 0x11, 0x11]);
+    j.tables();
+    j.scan(&[1, 2, 3], [0, 0, 0], &"0000 ".repeat(12));
+    j.scan(&[1], [1, 1, 0], "001 1 001 0 001 1 001 0 001 1 001 0");
+    let image = j.image();
+    for (y, ys) in [(0, [129, 127, 129]), (8, [127, 129, 127])] {
+        for (x, value) in [0, 8, 16].into_iter().zip(ys) {
+            let at = (17 * y + x) * 3;
+            assert_eq!(image.data[at..at + 3], [value; 3]);
+        }
+    }
+    let bytes = j.finish();
+    for end in 0..bytes.len() {
+        assert!(decode_dct(&bytes[..end], &DctParams::default(), 4096).is_err());
+    }
+}
+
+#[test]
+fn rejects_broken_restart_and_excess_eobrun() {
+    let mut j = Jpeg::new(0xc2, 16, 8, &[0x11]);
+    j.tables();
+    j.segment(0xdd, &[0, 1]);
+    j.scan(&[1], [0, 0, 0], "0000");
+    let rst = j.0.len() + 1;
+    j.0.extend([255, 209]);
+    j.bits("0000");
+    assert!(matches!(
+        decode_dct(&j.finish(), &DctParams::default(), 4096),
+        Err(NovaError::Codec(_))
+    ));
+    j.0[rst] = 208;
+    j.scan(&[1], [1, 63, 0], "010 0");
+    j.0.extend([255, 208]);
+    j.bits("000");
+    assert!(matches!(
+        decode_dct(&j.finish(), &DctParams::default(), 4096),
+        Err(NovaError::Codec(_))
+    ));
+}

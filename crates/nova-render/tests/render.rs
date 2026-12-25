@@ -1,0 +1,897 @@
+//! End-to-end rendering of synthetic documents. Expected colours come from the formulas of
+//! ISO 32000-1.
+
+mod support;
+
+use support::*;
+
+// ---- Paths ------------------------------------------------------------------------------------
+
+#[test]
+fn fill_rules_and_coverage() {
+    // Two squares with the same orientation, one inside the other.
+    let squares = "10 10 40 40 re 20 20 20 20 re";
+    let nonzero = Doc::new().render(format!("1 0 0 rg {squares} f"));
+    nonzero.check((30, 30), RED, 0);
+    nonzero.check((12, 30), RED, 0);
+    nonzero.check((60, 30), WHITE, 0);
+    let evenodd = Doc::new().render(format!("1 0 0 rg {squares} f*"));
+    evenodd.check((30, 30), WHITE, 0);
+    evenodd.check((12, 30), RED, 0);
+
+    // Edges in the middle of a pixel cover it in proportion.
+    let half = Doc::new().render("0 g 10.5 10.25 5 5 re f");
+    half.check((10, 12), [128; 3], 1);
+    half.check((12, 10), [64; 3], 1);
+    half.check((10, 10), [159; 3], 1);
+    half.check((12, 12), BLACK, 0);
+}
+
+#[test]
+fn curves_enclose_their_area() {
+    // Circle of radius 40 made of four curves.
+    let k = 40.0 * 0.552_284_749_8;
+    let (a, b) = (50.0 - k, 50.0 + k);
+    let circle = format!(
+        "90 50 m 90 {b} {b} 90 50 90 c {a} 90 10 {b} 10 50 c 10 {a} {a} 10 50 10 c {b} 10 90 {a} 90 50 c f"
+    );
+    let area = Doc::new().render(circle).ink();
+    assert!((area - std::f64::consts::PI * 1600.0).abs() < 5.0, "{area}");
+}
+
+#[test]
+fn current_transformation_matrix_is_stacked() {
+    let picture =
+        Doc::new().render("q 1 0 0 1 50 0 cm 2 0 0 2 0 0 cm 0 0 5 5 re f Q 0 90 5 5 re f");
+    picture.check((55, 5), BLACK, 0);
+    picture.check((61, 5), WHITE, 0);
+    picture.check((2, 92), BLACK, 0);
+}
+
+#[test]
+fn clip_applies_after_the_painting_operator() {
+    let content = "0 1 0 rg 10 10 30 30 re W f q 50 50 10 10 re W n 1 0 0 rg 0 0 100 100 re f Q \
+                   0 0 1 rg 20 20 100 100 re f";
+    let picture = Doc::new().render(content);
+    picture.check((12, 12), GREEN, 0);
+    picture.check((30, 30), BLUE, 0);
+    picture.check((60, 60), WHITE, 0);
+    picture.check((55, 55), WHITE, 0);
+}
+
+// ---- Strokes ----------------------------------------------------------------------------------
+
+#[test]
+fn joins() {
+    // Right angle with its corner at (50, 50).
+    let corner = |join: &str| Doc::new().render(format!("20 w {join} 10 50 m 50 50 l 50 10 l S"));
+    let (miter, round, bevel) = (corner("0 j"), corner("1 j"), corner("2 j"));
+    miter.check((59, 59), BLACK, 0);
+    round.check((59, 59), WHITE, 0);
+    round.check((56, 56), BLACK, 0);
+    bevel.check((56, 56), WHITE, 0);
+    bevel.check((53, 53), BLACK, 0);
+    // A miter over the limit becomes a bevel.
+    let limited = corner("0 j 1 M");
+    limited.check((56, 56), WHITE, 0);
+    limited.check((53, 53), BLACK, 0);
+    // The outline of a joint has no holes.
+    for picture in [&miter, &round, &bevel] {
+        picture.check((50, 50), BLACK, 0);
+        picture.check((45, 45), BLACK, 0);
+    }
+}
+
+#[test]
+fn caps_and_dots() {
+    let line = |cap: &str| Doc::new().render(format!("20 w {cap} 30 50 m 70 50 l S"));
+    let (butt, round, square) = (line("0 J"), line("1 J"), line("2 J"));
+    butt.check((28, 50), WHITE, 0);
+    butt.check((31, 58), BLACK, 0);
+    round.check((22, 50), BLACK, 0);
+    round.check((21, 58), WHITE, 0);
+    square.check((21, 58), BLACK, 0);
+    square.check((19, 50), WHITE, 0);
+
+    // Subpaths without length are only painted by round caps (§8.5.3.2).
+    let ink = |content: &str| Doc::new().render(format!("20 w {content} S")).ink();
+    for dot in [
+        "1 J 50 50 m 50 50 l",
+        "1 J 50 50 m h",
+        "1 J 50 50 m h 90 90 m",
+    ] {
+        let round = ink(dot);
+        assert!((round - 314.16).abs() < 1.5, "{dot}: {round}");
+    }
+    for nothing in ["0 J 50 50 m 50 50 l", "2 J 50 50 m 50 50 l", "1 J 50 50 m"] {
+        assert_eq!(ink(nothing), 0.0, "{nothing}");
+    }
+}
+
+#[test]
+fn segments_after_a_closed_subpath_start_where_it_began() {
+    let picture =
+        Doc::new().render("4 w 10 10 m 90 10 l 90 50 l h 10 90 l S 20 60 20 20 re 60 80 l B");
+    picture.check((10, 50), BLACK, 0);
+    let filled = Doc::new().render("20 20 40 40 re 80 20 l 80 80 l f");
+    filled.check((70, 40), BLACK, 0);
+    filled.check((30, 50), BLACK, 0);
+    filled.check((70, 90), WHITE, 0);
+}
+
+#[test]
+fn dashes() {
+    let picture = Doc::new().render("10 w [10 5] 5 d 0 50 m 100 50 l S");
+    for (x, color) in [
+        (2, BLACK),
+        (7, WHITE),
+        (12, BLACK),
+        (18, BLACK),
+        (22, WHITE),
+    ] {
+        picture.check((x, 50), color, 0);
+    }
+    // Dots of a dash without length, including the one at the start.
+    let dots = Doc::new().render("10 w 1 J [0 20] 0 d 10 50 m 90 50 l S");
+    for x in [10, 30, 50, 70] {
+        dots.check((x, 50), BLACK, 0);
+        dots.check((x + 10, 50), WHITE, 0);
+    }
+    // Only the visible part of an endless line has to be dashed.
+    let endless = Doc::new().render("10 w [10 10] 0 d -100000000000 50 m 100000000000 50 l S");
+    endless.check((5, 50), BLACK, 0);
+    endless.check((15, 50), WHITE, 0);
+    endless.check((85, 50), BLACK, 0);
+}
+
+#[test]
+fn thinnest_line_measures_one_pixel() {
+    let ink = Doc::new().render("0 w 10 50.5 m 90 50.5 l S").ink();
+    assert!((ink - 80.0).abs() < 0.5, "{ink}");
+    let scaled = Doc::new()
+        .render("0.01 0 0 0.01 0 0 cm 0 w 1000 5050 m 9000 5050 l S")
+        .ink();
+    assert!((scaled - 80.0).abs() < 0.5, "{scaled}");
+}
+
+// ---- Streams ----------------------------------------------------------------------------------
+
+/// zlib stream made of stored blocks.
+fn flate(data: &[u8]) -> Vec<u8> {
+    let mut out = vec![0x78, 0x01];
+    let mut chunks = data.chunks(0xFFFF).peekable();
+    while let Some(chunk) = chunks.next() {
+        let length = chunk.len() as u16;
+        out.push(u8::from(chunks.peek().is_none()));
+        out.extend(length.to_le_bytes());
+        out.extend((!length).to_le_bytes());
+        out.extend(chunk);
+    }
+    let (mut a, mut b) = (1u32, 0u32);
+    for byte in data {
+        a = (a + u32::from(*byte)) % 65521;
+        b = (b + a) % 65521;
+    }
+    out.extend((b << 16 | a).to_be_bytes());
+    out
+}
+
+fn ascii85(data: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    for chunk in data.chunks(4) {
+        let mut group = [0; 4];
+        group[..chunk.len()].copy_from_slice(chunk);
+        let mut value = u32::from_be_bytes(group);
+        let mut digits = [0; 5];
+        for digit in digits.iter_mut().rev() {
+            *digit = b'!' + (value % 85) as u8;
+            value /= 85;
+        }
+        match chunk.len() {
+            4 if digits == *b"!!!!!" => out.push(b'z'),
+            n => out.extend(&digits[..=n]),
+        }
+    }
+    out.extend(b"~>");
+    out
+}
+
+fn run_length(data: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    for chunk in data.chunks(128) {
+        out.push(chunk.len() as u8 - 1);
+        out.extend(chunk);
+    }
+    out.push(128);
+    out
+}
+
+/// LZW with 9-bit codes only, clearing the table before it grows.
+fn lzw(data: &[u8]) -> Vec<u8> {
+    let mut codes = Vec::new();
+    for chunk in data.chunks(200) {
+        codes.push(256);
+        codes.extend(chunk.iter().map(|b| u16::from(*b)));
+    }
+    codes.push(257);
+    let bits: Vec<u8> = codes
+        .iter()
+        .flat_map(|code| (0..9).rev().map(move |i| (code >> i & 1) as u8))
+        .collect();
+    let byte = |c: &[u8]| (0..8).fold(0, |v, i| v << 1 | c.get(i).copied().unwrap_or(0));
+    bits.chunks(8).map(byte).collect()
+}
+
+#[test]
+fn content_filters() {
+    let content = b"0 0 1 rg 10 10 80 80 re f";
+    let plain = Doc::new().render(content);
+    plain.check((50, 50), BLUE, 0);
+    let hex: Vec<u8> = content
+        .iter()
+        .flat_map(|b| format!("{b:02X}").into_bytes())
+        .collect();
+    for (filter, data) in [
+        ("/FlateDecode", flate(content)),
+        ("/ASCII85Decode", ascii85(content)),
+        ("/ASCIIHexDecode", [&hex[..], b">"].concat()),
+        ("/RunLengthDecode", run_length(content)),
+        ("/LZWDecode", lzw(content)),
+        ("[/ASCII85Decode /FlateDecode]", ascii85(&flate(content))),
+        (
+            "[/A85 /LZW /RL /Fl]",
+            ascii85(&lzw(&run_length(&flate(content)))),
+        ),
+    ] {
+        let file = Doc::new().with_content(stream(&format!("/Filter {filter}"), &data));
+        let (page, warnings) = render(file).unwrap();
+        assert_eq!(warnings, Vec::<String>::new(), "{filter}");
+        assert!(page.pixmap.rgb == plain.0.pixmap.rgb, "{filter}");
+    }
+}
+
+#[test]
+fn content_split_in_several_streams() {
+    // Streams are joined with white space between them (Table 30).
+    let doc = Doc::new()
+        .object(4, "[5 0 R 6 0 R]")
+        .stream(5, "", "1 0 0 rg 10 10 80")
+        .stream(6, "", "80 re f");
+    let file = doc.with_content(b"[5 0 R 6 0 R]".to_vec());
+    let (page, warnings) = render(file).unwrap();
+    assert!(warnings.is_empty());
+    Picture(page).check((50, 50), RED, 0);
+}
+
+// ---- Colour -----------------------------------------------------------------------------------
+
+#[test]
+fn colour_spaces() {
+    let doc = Doc::new()
+        .resources(
+            "/ColorSpace << /Sep [/Separation /Spot /DeviceRGB 10 0 R] \
+             /Two [/DeviceN [/A /B] /DeviceRGB 11 0 R] \
+             /Ind [/Indexed /DeviceRGB 2 <FF000000FF000000FF>] \
+             /Lab [/Lab << /WhitePoint [0.9505 1 1.089] /Range [-128 127 -128 127] >>] \
+             /Icc [/ICCBased 12 0 R] /None [/Separation /None /DeviceGray 13 0 R] >>",
+        )
+        .object(
+            10,
+            "<< /FunctionType 2 /Domain [0 1] /C0 [1 1 1] /C1 [1 0.5 0] /N 1 >>",
+        )
+        .stream(
+            11,
+            "/FunctionType 4 /Domain [0 1 0 1] /Range [0 1 0 1 0 1]",
+            "{ 0 3 1 roll }",
+        )
+        .stream(12, "/N 3 /Alternate /DeviceRGB", "")
+        .object(
+            13,
+            "<< /FunctionType 2 /Domain [0 1] /C0 [1] /C1 [0] /N 1 >>",
+        );
+    let square = |setup: &str| doc.render(format!("{setup} 20 20 60 60 re f")).at(50, 50);
+    assert_eq!(square("/Sep cs 1 scn"), [255, 128, 0]);
+    assert_eq!(square("/Sep cs 0.5 scn"), [255, 191, 128]);
+    // The initial tint is full (§8.6.6.4).
+    assert_eq!(square("/Sep cs"), [255, 128, 0]);
+    assert_eq!(square("/Two cs 0.2 0.6 scn"), [0, 51, 153]);
+    assert_eq!(square("/Ind cs 1 sc"), GREEN);
+    // Indices are clamped to the table.
+    assert_eq!(square("/Ind cs 7 sc"), BLUE);
+    assert_eq!(square("/Icc cs 0 0.6 1 scn"), [0, 153, 255]);
+    assert_eq!(square("/None cs 1 scn"), WHITE);
+    assert_eq!(square("0.4 g"), [102; 3]);
+    assert_eq!(square("0 0 0 1 k"), square("/DeviceCMYK cs"));
+    let lab = square("/Lab cs 100 0 0 scn");
+    assert!(lab.iter().all(|v| *v >= 253), "{lab:?}");
+    let lab = square("/Lab cs 50 0 0 scn");
+    assert!(lab.iter().all(|v| v.abs_diff(119) <= 2), "{lab:?}");
+    let red = square("/Lab cs 53.24 80.09 67.2 scn");
+    assert!(red[0] >= 250 && red[1] <= 12 && red[2] <= 12, "{red:?}");
+}
+
+// ---- Shadings ---------------------------------------------------------------------------------
+
+const RED_TO_BLUE: &str = "<< /FunctionType 2 /Domain [0 1] /C0 [1 0 0] /C1 [0 0 1] /N 1 >>";
+
+fn shading(dict: &str) -> Doc {
+    Doc::new().resources(&format!(
+        "/Shading << /S << /ColorSpace /DeviceRGB {dict} >> >>"
+    ))
+}
+
+#[test]
+fn axial_shading() {
+    let coords = "/ShadingType 2 /Coords [20 0 80 0]";
+    let bare = shading(&format!("{coords} /Function {RED_TO_BLUE}")).render("/S sh");
+    bare.check((10, 50), WHITE, 0);
+    bare.check((90, 50), WHITE, 0);
+    bare.check((20, 50), [253, 0, 2], 1);
+    bare.check((50, 10), [125, 0, 130], 3);
+    let extended = format!("{coords} /Extend [true false] /Function {RED_TO_BLUE}");
+    let extended = shading(&extended).render("/S sh");
+    extended.check((10, 50), RED, 0);
+    extended.check((90, 50), WHITE, 0);
+}
+
+#[test]
+fn radial_shading() {
+    let dict = format!("/ShadingType 3 /Coords [50 50 0 50 50 40] /Function {RED_TO_BLUE}");
+    let picture = shading(&dict).render("/S sh");
+    picture.check((50, 50), [251, 0, 4], 2);
+    picture.check((70, 50), [125, 0, 130], 4);
+    picture.check((95, 50), WHITE, 0);
+}
+
+#[test]
+fn function_shading() {
+    let doc =
+        shading("/ShadingType 1 /Domain [0 1 0 1] /Matrix [100 0 0 100 0 0] /Function 10 0 R")
+            .stream(
+                10,
+                "/FunctionType 4 /Domain [0 1 0 1] /Range [0 1 0 1 0 1]",
+                "{ 0 }",
+            );
+    let picture = doc.render("/S sh");
+    picture.check((20, 70), [52, 180, 0], 1);
+    picture.check((99, 0), [254, 1, 0], 1);
+}
+
+/// Bytes of mesh vertices with 8 bits per value, on a page of 255 units.
+fn mesh(kind: &str, data: &[u8]) -> Doc {
+    Doc::new()
+        .media_box("[0 0 255 255]")
+        .resources("/Shading << /S 10 0 R >>")
+        .stream(
+            10,
+            &format!(
+                "{kind} /ColorSpace /DeviceRGB /BitsPerCoordinate 8 /BitsPerComponent 8 \
+                 /Decode [0 255 0 255 0 1 0 1 0 1]"
+            ),
+            data,
+        )
+}
+
+#[test]
+fn triangle_meshes() {
+    #[rustfmt::skip]
+    let free = [
+        0, 0, 0, 255, 0, 0,
+        0, 255, 0, 0, 255, 0,
+        0, 0, 255, 0, 0, 255,
+    ];
+    let picture = mesh("/ShadingType 4 /BitsPerFlag 8", &free).render("/S sh");
+    picture.check((99, 99), WHITE, 0);
+    picture.check((1, 1), [250, 4, 4], 3);
+    // The colour is the average of the vertices at the centroid.
+    picture.check((33, 33), [84, 85, 85], 3);
+
+    #[rustfmt::skip]
+    let lattice = [
+        0, 0, 255, 0, 0,
+        255, 0, 255, 0, 0,
+        0, 255, 0, 0, 255,
+        255, 255, 0, 0, 255,
+    ];
+    let picture = mesh("/ShadingType 5 /VerticesPerRow 2", &lattice).render("/S sh");
+    picture.check((50, 1), [251, 0, 4], 2);
+    picture.check((20, 50), [126, 0, 129], 2);
+    picture.check((80, 50), [126, 0, 129], 2);
+}
+
+#[test]
+fn patch_meshes() {
+    // Boundary of the square, counterclockwise in `u` and `v` from the lower-left corner.
+    #[rustfmt::skip]
+    let boundary = [
+        0, 0, 0, 85, 0, 170, 0, 255,
+        85, 255, 170, 255, 255, 255,
+        255, 170, 255, 85, 255, 0,
+        170, 0, 85, 0,
+    ];
+    #[rustfmt::skip]
+    let colors = [
+        255, 0, 0,
+        255, 0, 0,
+        0, 0, 255,
+        0, 0, 255,
+    ];
+    let interior = [85, 85, 85, 170, 170, 170, 170, 85];
+    let coons = [&[0][..], &boundary, &colors].concat();
+    let tensor = [&[0][..], &boundary, &interior, &colors].concat();
+    for (kind, data) in [("/ShadingType 6", coons), ("/ShadingType 7", tensor)] {
+        let picture = mesh(&format!("{kind} /BitsPerFlag 8"), &data).render("/S sh");
+        picture.check((2, 50), [249, 0, 6], 3);
+        picture.check((50, 50), [126, 0, 129], 3);
+        picture.check((97, 20), [6, 0, 249], 3);
+    }
+}
+
+// ---- Transparency -----------------------------------------------------------------------------
+
+#[test]
+fn alpha_and_blend_modes() {
+    let doc = Doc::new().resources(
+        "/ExtGState << /Half << /ca 0.5 /CA 0.25 >> /Mul << /BM /Multiply >> \
+         /List << /BM [/Unknown /Screen] >> /Lum << /BM /Luminosity >> >>",
+    );
+    let half = doc.render("/Half gs 1 0 0 rg 10 10 40 80 re f 20 w 0 G 80 0 m 80 100 l S");
+    half.check((30, 50), [255, 128, 128], 1);
+    half.check((80, 50), [191; 3], 1);
+
+    let over = |state: &str| {
+        let content =
+            format!("0.8 0.6 0.4 rg 0 0 100 100 re f {state} 0.5 0.5 1 rg 20 20 60 60 re f");
+        doc.render(content)
+    };
+    over("/Mul gs").check((50, 50), [102, 77, 102], 1);
+    over("/List gs").check((50, 50), [230, 204, 255], 1);
+    // Luminosity: SetLum(backdrop, Lum(source)), where Lum = 0.3 R + 0.59 G + 0.11 B.
+    let shift = (0.3 * 0.5 + 0.59 * 0.5 + 0.11) - (0.3 * 0.8 + 0.59 * 0.6 + 0.11 * 0.4);
+    let expected = [0.8, 0.6, 0.4].map(|c: f64| ((c + shift) * 255.0).round() as u8);
+    over("/Lum gs").check((50, 50), expected, 1);
+}
+
+#[test]
+fn fill_and_stroke_do_not_show_through_each_other() {
+    let doc = Doc::new().resources("/ExtGState << /Half << /ca 0.5 /CA 0.5 >> >>");
+    let picture = doc.render("/Half gs 1 0 0 rg 0 0 1 RG 20 w 30 30 40 40 re B");
+    picture.check((50, 50), [255, 128, 128], 1);
+    // Over both the interior and the exterior of the path.
+    picture.check((35, 50), [128, 128, 255], 1);
+    picture.check((25, 50), [128, 128, 255], 1);
+}
+
+fn group(flags: &str, content: &str) -> Doc {
+    Doc::new()
+        .resources(
+            "/XObject << /G 10 0 R >> /ExtGState << /Mul << /BM /Multiply >> /Half << /ca 0.5 >> \
+             /Thin << /CA 0.1 >> >>",
+        )
+        .stream(
+            10,
+            &format!(
+                "/Type /XObject /Subtype /Form /BBox [0 0 100 100] \
+                 /Group << /S /Transparency {flags} >> \
+                 /Resources << /ExtGState << /Mul << /BM /Multiply >> /Half << /ca 0.5 >> >> >>"
+            ),
+            content,
+        )
+}
+
+#[test]
+fn isolated_groups_ignore_the_backdrop() {
+    let content = "/Mul gs 0 1 1 rg 20 20 60 60 re f";
+    let page = "1 1 0 rg 0 0 100 100 re f /G Do";
+    group("/I false", content)
+        .render(page)
+        .check((50, 50), GREEN, 0);
+    group("/I true", content)
+        .render(page)
+        .check((50, 50), [0, 255, 255], 0);
+}
+
+#[test]
+fn knockout_groups_keep_the_last_element() {
+    let content = "/Half gs 1 0 0 rg 0 0 60 100 re f 0 0 1 rg 40 0 60 100 re f";
+    let page = "/G Do";
+    let knockout = group("/I true /K true", content).render(page);
+    knockout.check((20, 50), [255, 128, 128], 1);
+    knockout.check((50, 50), [128, 128, 255], 1);
+    let plain = group("/I true /K false", content).render(page);
+    plain.check((50, 50), [128, 64, 191], 1);
+    // Without isolation each element is composited with the initial backdrop.
+    let over = group("/K true", content).render("0 1 0 rg 0 0 100 100 re f /G Do");
+    over.check((50, 50), [0, 128, 128], 1);
+}
+
+#[test]
+fn group_opacity_applies_to_the_result() {
+    let content = "1 0 0 rg 0 0 60 100 re f 0 0 1 rg 40 0 60 100 re f";
+    let picture = group("", content).render("/Half gs /G Do");
+    picture.check((20, 50), [255, 128, 128], 1);
+    picture.check((50, 50), [128, 128, 255], 1);
+}
+
+#[test]
+fn group_parameters_start_from_their_initial_values() {
+    // The group is opaque inside whatever the parameters outside are (§11.6.6).
+    let doc = group("", "0 G 20 w 0 50 m 100 50 l S");
+    doc.render("/Thin gs /G Do").check((50, 50), BLACK, 0);
+}
+
+fn soft_mask(mask: &str, content: &str) -> Doc {
+    Doc::new()
+        .resources(&format!(
+            "/ExtGState << /M << /SMask << /Type /Mask /G 10 0 R {mask} >> >> \
+             /Off << /SMask /None >> >>"
+        ))
+        .stream(
+            10,
+            "/Type /XObject /Subtype /Form /BBox [0 0 50 100] /Resources << >> \
+             /Group << /S /Transparency /I true /CS /DeviceGray >>",
+            content,
+        )
+        .object(
+            11,
+            "<< /FunctionType 2 /Domain [0 1] /C0 [1] /C1 [0] /N 1 >>",
+        )
+}
+
+#[test]
+fn soft_masks() {
+    let page = "/M gs 0 g 0 0 100 50 re f /Off gs 0 50 100 50 re f";
+    let content = "0.4 g 0 0 25 100 re f";
+    let luminosity = soft_mask("/S /Luminosity", content).render(page);
+    luminosity.check((10, 20), [153; 3], 1);
+    // Without `/BC` the backdrop is black, inside the group and outside its box.
+    luminosity.check((40, 20), WHITE, 0);
+    luminosity.check((80, 20), WHITE, 0);
+    luminosity.check((80, 70), BLACK, 0);
+
+    let backdrop = soft_mask("/S /Luminosity /BC [0.8]", content).render(page);
+    backdrop.check((10, 20), [153; 3], 1);
+    backdrop.check((40, 20), [51; 3], 1);
+    backdrop.check((80, 20), [51; 3], 1);
+
+    let inverted = soft_mask("/S /Luminosity /TR 11 0 R", content).render(page);
+    inverted.check((10, 20), [102; 3], 1);
+    inverted.check((80, 20), BLACK, 0);
+
+    let alpha = soft_mask("/S /Alpha", content).render(page);
+    alpha.check((10, 20), BLACK, 0);
+    alpha.check((40, 20), WHITE, 0);
+}
+
+// ---- Patterns, forms and fonts ----------------------------------------------------------------
+
+#[test]
+fn tiling_patterns() {
+    let dict = |paint: u8| {
+        format!(
+            "/Type /Pattern /PatternType 1 /PaintType {paint} /TilingType 1 /BBox [0 0 10 10] \
+             /XStep 20 /YStep 20 /Resources << >>"
+        )
+    };
+    let doc = Doc::new()
+        .resources(
+            "/Pattern << /Colored 10 0 R /Stencil 11 0 R /Axial 12 0 R >> \
+             /ColorSpace << /P [/Pattern /DeviceRGB] >>",
+        )
+        .stream(10, &dict(1), "0 1 0 rg 0 0 5 10 re f")
+        .stream(11, &dict(2), "0 0 10 10 re f")
+        .object(
+            12,
+            &format!(
+                "<< /PatternType 2 /Matrix [0.5 0 0 1 0 0] /Shading << /ShadingType 2 \
+                 /ColorSpace /DeviceRGB /Coords [0 0 200 0] /Function {RED_TO_BLUE} >> >>"
+            ),
+        );
+    let colored = doc.render("/Pattern cs /Colored scn 20 20 70 70 re f");
+    colored.check((22, 22), GREEN, 0);
+    colored.check((27, 22), WHITE, 0);
+    colored.check((62, 42), GREEN, 0);
+    colored.check((2, 2), WHITE, 0);
+    let stencil = doc.render("/P cs 0 0 1 /Stencil scn 0 0 100 100 re f");
+    stencil.check((27, 22), BLUE, 0);
+    stencil.check((32, 22), WHITE, 0);
+    // The pattern matrix maps to the default space of the page, not to the current one.
+    let axial = doc.render("/Pattern cs /Axial scn 1 0 0 1 50 0 cm 0 0 50 100 re f");
+    axial.check((75, 50), [62, 0, 193], 3);
+    axial.check((25, 50), WHITE, 0);
+}
+
+#[test]
+fn form_xobjects() {
+    let doc = Doc::new().resources("/XObject << /F 10 0 R >>").stream(
+        10,
+        "/Type /XObject /Subtype /Form /BBox [0 0 10 10] /Matrix [2 0 0 2 10 10] \
+             /Resources << >>",
+        "1 0 0 rg 0 0 100 100 re f",
+    );
+    let picture = doc.render("0 0 1 rg q /F Do Q 50 50 10 10 re f");
+    picture.check((12, 12), RED, 0);
+    picture.check((28, 28), RED, 0);
+    picture.check((31, 31), WHITE, 0);
+    // The form does not change the state of the page.
+    picture.check((55, 55), BLUE, 0);
+}
+
+#[test]
+fn type_3_fonts() {
+    let doc = Doc::new()
+        .resources("/Font << /F 10 0 R >>")
+        .object(
+            10,
+            "<< /Type /Font /Subtype /Type3 /FontBBox [0 0 1000 1000] \
+             /FontMatrix [0.001 0 0 0.001 0 0] /FirstChar 97 /LastChar 98 /Widths [1000 500] \
+             /Encoding << /Type /Encoding /Differences [97 /square /own] >> \
+             /CharProcs << /square 11 0 R /own 12 0 R >> /Resources << >> >>",
+        )
+        .stream(11, "", "1000 0 0 0 1000 1000 d1 1 0 0 rg 0 0 800 800 re f")
+        .stream(12, "", "500 0 d0 1 0 0 rg 0 0 400 800 re f");
+    let picture = doc.render("0 0 1 rg BT /F 20 Tf 10 10 Td (aba) Tj ET");
+    // `d1` glyphs take the colour of the text and `d0` glyphs bring their own.
+    picture.check((12, 12), BLUE, 0);
+    picture.check((27, 12), WHITE, 0);
+    picture.check((32, 12), RED, 0);
+    picture.check((42, 12), BLUE, 0);
+    picture.check((60, 12), WHITE, 0);
+}
+
+#[test]
+fn text_without_an_embedded_font() {
+    let doc = Doc::new()
+        .resources("/Font << /F << /Type /Font /Subtype /Type1 /BaseFont /Helvetica >> >>");
+    let ink = |content: &str| doc.render(content).ink();
+    let filled = ink("BT /F 40 Tf 10 30 Td (HI) Tj ET");
+    assert!((100.0..1200.0).contains(&filled), "{filled}");
+    assert_eq!(ink("BT /F 40 Tf 10 30 Td 3 Tr (HI) Tj ET"), 0.0);
+    assert_eq!(ink("BT /F 40 Tf 10 30 Td (  ) Tj ET"), 0.0);
+    // Half of the size is a quarter of the area.
+    let small = ink("BT /F 20 Tf 10 30 Td (HI) Tj ET");
+    assert!((filled / small - 4.0).abs() < 0.1, "{filled} {small}");
+    // As a clip, the text lets through the same area.
+    let clip = ink("BT /F 40 Tf 10 30 Td 7 Tr (HI) Tj ET 0 0 100 100 re f");
+    assert!((clip - filled).abs() < 1.0, "{clip} {filled}");
+}
+
+#[test]
+fn composite_fonts_place_glyphs_by_their_metrics() {
+    let font = |cmap: &str| {
+        Doc::new()
+            .resources("/Font << /F 10 0 R >>")
+            .object(
+                10,
+                &format!(
+                    "<< /Type /Font /Subtype /Type0 /BaseFont /None /Encoding /{cmap} \
+                     /DescendantFonts [11 0 R] /ToUnicode 12 0 R >>"
+                ),
+            )
+            .object(
+                11,
+                "<< /Type /Font /Subtype /CIDFontType2 /BaseFont /None /DW 1000 /W [1 [3000] 2 2 500] \
+                 /CIDSystemInfo << /Registry (Adobe) /Ordering (Identity) /Supplement 0 >> >>",
+            )
+            .stream(
+                12,
+                "",
+                "begincmap 1 begincodespacerange <0000> <FFFF> endcodespacerange \
+                 1 beginbfrange <0001> <0002> <0048> endbfrange endcmap",
+            )
+    };
+    // Darkness of the area to the right of `x` and above `y`.
+    let ink = |picture: &Picture, x: u32, y: u32| {
+        let pixels = (x..100).flat_map(|x| (y..100).map(move |y| (x, y)));
+        pixels
+            .map(|(x, y)| 255 - u32::from(picture.at(x, y)[0]))
+            .sum::<u32>()
+    };
+    let content = "BT /F 20 Tf 10 50 Td <00010002> Tj ET";
+    // The first glyph takes three times the size of the font and the second one half of it.
+    let horizontal = font("Identity-H").render(content);
+    let (all, second) = (ink(&horizontal, 0, 0), ink(&horizontal, 70, 0));
+    assert!(second > 0 && second < all);
+    assert_eq!(ink(&horizontal, 80, 0), 0);
+    // In vertical writing each glyph goes below the previous one (§9.7.4.3).
+    let vertical = font("Identity-V").render(content);
+    let (all, first) = (ink(&vertical, 0, 0), ink(&vertical, 0, 32));
+    assert!(first > 0 && first < all);
+    assert_eq!(ink(&vertical, 45, 0), 0);
+}
+
+#[test]
+fn tiny_glyphs_add_up_to_their_area() {
+    let doc = Doc::new()
+        .resources("/Font << /F << /Type /Font /Subtype /Type1 /BaseFont /Helvetica >> >>");
+    let large = doc.render("BT /F 50 Tf 10 30 Td (o) Tj ET").ink();
+    // Each glyph is 1000 times smaller; 40 000 of them fall on the edge between four pixels.
+    let line = "(oooooooooooooooooooo) Tj 0 0 Td ".repeat(2000);
+    let small = doc
+        .render(format!("BT /F 0.05 Tf 50 50 Td {line} ET"))
+        .ink();
+    let covered = 40_000.0 * large / 1e6;
+    assert!(small > 0.5 && small < covered, "{small} {covered}");
+}
+
+// ---- Images -----------------------------------------------------------------------------------
+
+#[test]
+fn image_xobjects_and_masks() {
+    let image = "/Type /XObject /Subtype /Image /Width 2 /Height 2 /BitsPerComponent 8 \
+                 /ColorSpace /DeviceRGB";
+    let pixels = [RED, GREEN, BLUE, BLACK].concat();
+    let mask = "/Type /XObject /Subtype /Image /ColorSpace /DeviceGray /BitsPerComponent 8";
+    let doc = Doc::new()
+        .resources("/XObject << /I 10 0 R /Soft 11 0 R /Key 13 0 R /Hole 14 0 R /Stencil 15 0 R >>")
+        .stream(10, image, &pixels)
+        .stream(11, &format!("{image} /SMask 12 0 R"), &pixels)
+        .stream(
+            12,
+            &format!("{mask} /Width 1 /Height 4"),
+            [255, 255, 128, 0],
+        )
+        .stream(13, &format!("{image} /Mask [0 10 250 255 0 10]"), &pixels)
+        .stream(14, &format!("{image} /Mask 15 0 R"), &pixels)
+        .stream(
+            15,
+            "/Type /XObject /Subtype /Image /ImageMask true /Width 2 /Height 1 /BitsPerComponent 1",
+            [0b0100_0000],
+        );
+    let show = |name: &str| doc.render(format!("0 1 0 rg q 80 0 0 80 10 10 cm /{name} Do Q"));
+    let plain = show("I");
+    // The first row of samples is at the top.
+    for (at, color) in [
+        ((20, 80), RED),
+        ((80, 80), GREEN),
+        ((20, 20), BLUE),
+        ((80, 20), BLACK),
+    ] {
+        plain.check(at, color, 0);
+    }
+    plain.check((5, 5), WHITE, 0);
+    // A mask of other dimensions covers the same unit square.
+    let soft = show("Soft");
+    soft.check((20, 80), RED, 0);
+    soft.check((20, 40), [127, 127, 255], 1);
+    soft.check((20, 15), WHITE, 0);
+    let key = show("Key");
+    key.check((20, 80), RED, 0);
+    key.check((80, 80), WHITE, 0);
+    let hole = show("Hole");
+    hole.check((20, 20), BLUE, 0);
+    hole.check((80, 20), WHITE, 0);
+    let stencil = show("Stencil");
+    stencil.check((20, 20), GREEN, 0);
+    stencil.check((80, 20), WHITE, 0);
+}
+
+#[test]
+fn image_decode_and_depths() {
+    let show = |entries: &str, data: &[u8]| {
+        Doc::new()
+            .resources("/XObject << /I 10 0 R >>")
+            .stream(10, &format!("/Subtype /Image /Height 1 {entries}"), data)
+            .render("100 0 0 100 0 0 cm /I Do")
+    };
+    let gray = "/ColorSpace /DeviceGray";
+    let bits = show(
+        &format!("/Width 2 /BitsPerComponent 1 {gray}"),
+        &[0b0100_0000],
+    );
+    bits.check((20, 50), BLACK, 0);
+    bits.check((80, 50), WHITE, 0);
+    let inverted = format!("/Width 2 /BitsPerComponent 1 {gray} /Decode [1 0]");
+    show(&inverted, &[0b0100_0000]).check((20, 50), WHITE, 0);
+    let deep = show(&format!("/Width 1 /BitsPerComponent 16 {gray}"), &[0x80, 0]);
+    deep.check((50, 50), [128; 3], 1);
+    let indexed = "/Width 4 /BitsPerComponent 2 /ColorSpace [/Indexed /DeviceRGB 3 \
+                   <FF000000FF000000FF000000>]";
+    let indexed = show(indexed, &[0b0001_1011]);
+    for (x, color) in [(12, RED), (37, GREEN), (62, BLUE), (87, BLACK)] {
+        indexed.check((x, 50), color, 0);
+    }
+}
+
+#[test]
+fn inline_images() {
+    // The data contain `EI` surrounded by white space.
+    let mut content = b"q 80 0 0 80 10 10 cm BI /W 4 /H 2 /BPC 8 /CS /G ID ".to_vec();
+    content.extend(b"\0 EI \xFF\xFF\0\nEI Q 1 0 0 rg 0 0 5 5 re f");
+    let picture = Doc::new().render(content);
+    picture.check((15, 80), BLACK, 0);
+    picture.check((40, 80), [b' '; 3], 0);
+    picture.check((60, 20), WHITE, 0);
+    picture.check((2, 2), RED, 0);
+    // Encoded data end where the filter says.
+    let content = "q 80 0 0 80 10 10 cm BI /W 1 /H 1 /BPC 8 /CS /RGB /F /AHx ID 0000FF> EI Q";
+    Doc::new().render(content).check((50, 50), BLUE, 0);
+}
+
+// ---- Document ---------------------------------------------------------------------------------
+
+#[test]
+fn optional_content() {
+    let doc = Doc::new()
+        .catalog("/OCProperties << /OCGs [10 0 R 11 0 R] /D << /BaseState /ON /OFF [11 0 R] >> >>")
+        .resources(
+            "/Properties << /On 10 0 R /Off 11 0 R /Any 12 0 R /All 13 0 R /Not 14 0 R \
+             /Both 15 0 R >> /XObject << /F 16 0 R >>",
+        )
+        .object(10, "<< /Type /OCG /Name (on) >>")
+        .object(11, "<< /Type /OCG /Name (off) >>")
+        .object(12, "<< /Type /OCMD /OCGs [10 0 R 11 0 R] >>")
+        .object(13, "<< /Type /OCMD /OCGs [10 0 R 11 0 R] /P /AllOn >>")
+        .object(
+            14,
+            "<< /Type /OCMD /OCGs 10 0 R /P /AllOff /VE [/Not 11 0 R] >>",
+        )
+        .object(
+            15,
+            "<< /Type /OCMD /VE [/And 10 0 R [/Or 11 0 R [/Not 10 0 R]]] >>",
+        )
+        .stream(
+            16,
+            "/Subtype /Form /BBox [0 0 100 100] /OC 11 0 R",
+            "0 0 100 100 re f",
+        );
+    let shown = |name: &str| {
+        let content =
+            format!("/OC /{name} BDC /Span BMC 0 0 50 50 re f EMC EMC 1 0 0 rg 50 50 9 9 re f");
+        let picture = doc.render(content);
+        picture.check((55, 55), RED, 0);
+        picture.at(20, 20) == BLACK
+    };
+    assert!(shown("On") && shown("Any") && shown("Not"));
+    assert!(!shown("Off") && !shown("All") && !shown("Both"));
+    assert_eq!(doc.render("/F Do").ink(), 0.0);
+    // Hidden content still changes the graphics state.
+    let moved = doc.render("/OC /Off BDC 1 0 0 1 50 0 cm EMC 0 0 10 10 re f");
+    moved.check((55, 5), BLACK, 0);
+}
+
+#[test]
+fn annotations_show_their_appearance() {
+    let form = "/Type /XObject /Subtype /Form /BBox [0 0 10 10] /Resources << >>";
+    let doc = Doc::new()
+        .page(
+            "/Annots [<< /Subtype /Stamp /Rect [20 20 60 40] /F 4 /AP << /N 10 0 R >> >> \
+             << /Subtype /Stamp /Rect [70 70 90 90] /F 2 /AP << /N 10 0 R >> >> \
+             << /Subtype /Widget /Rect [70 10 80 20] /AS /Yes /AP << /N << /Yes 11 0 R /No 10 0 R \
+             >> >> >>]",
+        )
+        .stream(10, form, "1 0 0 rg 0 0 5 10 re f")
+        .stream(11, form, "0 1 0 rg 0 0 10 10 re f");
+    let picture = doc.render("");
+    // The box of the appearance is stretched to the rectangle of the annotation (§12.5.5).
+    picture.check((38, 38), RED, 0);
+    picture.check((42, 38), WHITE, 0);
+    picture.check((72, 80), WHITE, 0);
+    picture.check((75, 15), GREEN, 0);
+}
+
+#[test]
+fn crop_box_and_rotation() {
+    let doc = |rotate: i32| {
+        Doc::new()
+            .media_box("[0 0 200 100]")
+            .page(&format!("/CropBox [50 0 150 50] /Rotate {rotate}"))
+    };
+    // Lower-left corner of the visible page.
+    let content = "1 0 0 rg 50 0 10 10 re f 0 g 0 0 45 100 re f";
+    for (rotate, size, corner) in [
+        (0, (100, 50), (5, 5)),
+        (90, (50, 100), (5, 95)),
+        (180, (100, 50), (95, 45)),
+        (270, (50, 100), (45, 5)),
+        (-90, (50, 100), (45, 5)),
+    ] {
+        let picture = doc(rotate).render(content);
+        let pixmap = &picture.0.pixmap;
+        assert_eq!((pixmap.width, pixmap.height), size, "{rotate}");
+        let points = (picture.0.width_pt, picture.0.height_pt);
+        assert_eq!(points, (f64::from(size.0), f64::from(size.1)), "{rotate}");
+        picture.check(corner, RED, 0);
+        assert!((picture.ink() * 3.0 - 200.0).abs() < 1.0, "{rotate}");
+    }
+}

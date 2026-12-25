@@ -1,0 +1,872 @@
+//! Interpretation of resource dictionaries: functions (ISO 32000-1 §7.10), colour spaces (§8.6),
+//! shadings (§8.7.4.5) and graphics state parameter dictionaries (§8.4.5).
+
+use crate::pattern::Pattern;
+use crate::shading::{Shading, ShadingKind};
+use crate::text::Font;
+use crate::transparency::SoftMaskKind;
+use nova_color::{BlendMode, ColorSpace};
+use nova_core::path::{LineCap, LineJoin};
+use nova_core::{Budget, Matrix, NovaError, NovaResult, Rect};
+use nova_parse::{ObjRef, PdfDict, PdfDoc, PdfObj, PdfStream};
+use nova_ps::{
+    ExponentialFunction, PdfFunction, PostScriptFunction, SampledFunction, StitchingFunction,
+};
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::hash::Hash;
+use std::rc::Rc;
+use std::sync::Arc;
+
+/// Nesting limit of colour spaces. Legitimate ones stop at three or four levels.
+const MAX_COLOR_SPACE_DEPTH: usize = 12;
+
+fn bad(message: impl Into<String>) -> NovaError {
+    NovaError::Render(message.into())
+}
+
+/// Values already built from the entries of one resource category, by name.
+struct ByName<T>(RefCell<HashMap<Vec<u8>, T>>);
+
+impl<T> Default for ByName<T> {
+    fn default() -> Self {
+        Self(RefCell::new(HashMap::new()))
+    }
+}
+
+impl<T: Clone> ByName<T> {
+    fn get_or(&self, name: &[u8], build: impl FnOnce() -> NovaResult<T>) -> NovaResult<T> {
+        if let Some(found) = self.0.borrow().get(name) {
+            return Ok(found.clone());
+        }
+        let built = build()?;
+        self.0.borrow_mut().insert(name.to_vec(), built.clone());
+        Ok(built)
+    }
+}
+
+/// A resource dictionary (§7.8.3) with the values built from it so far.
+#[derive(Default)]
+pub struct Resources {
+    dict: PdfDict,
+    color_spaces: ByName<Arc<ColorSpace>>,
+    ext_gstates: ByName<Rc<ExtGState>>,
+    shadings: ByName<Rc<Shading>>,
+    patterns: ByName<Rc<Pattern>>,
+    fonts: ByName<Rc<Font>>,
+}
+
+impl Resources {
+    pub fn new(dict: PdfDict) -> Self {
+        Self {
+            dict,
+            ..Self::default()
+        }
+    }
+
+    /// Entry `name` of a category such as `XObject`, without following references.
+    pub fn entry(&self, doc: &PdfDoc, category: &str, name: &[u8]) -> NovaResult<PdfObj> {
+        let dict = doc.dict_get(&self.dict, category)?;
+        dict.as_dict()
+            .and_then(|d| d.get(name))
+            .cloned()
+            .ok_or_else(|| {
+                bad(format!(
+                    "/{} is not in the /{category} resources",
+                    String::from_utf8_lossy(name)
+                ))
+            })
+    }
+
+    /// Whether nothing reachable from here can select a blend mode, so that content using these
+    /// resources gives the same result over any backdrop. Conservative.
+    pub(crate) fn is_plain(&self) -> bool {
+        ["ExtGState", "XObject", "Pattern", "Font"]
+            .iter()
+            .all(|category| !self.dict.contains_key(category))
+    }
+}
+
+/// Soft mask dictionary (§11.6.5.2).
+#[derive(Debug, Clone)]
+pub struct SoftMaskDict {
+    pub kind: SoftMaskKind,
+    /// Identity of `group`, used to recognize recursion and repeated use.
+    pub group_ref: Option<ObjRef>,
+    pub group: PdfStream,
+    pub transfer: Option<Arc<PdfFunction>>,
+}
+
+/// Graphics state parameter dictionary (Table 58). Absent parameters are `None`.
+#[derive(Debug, Clone, Default)]
+pub struct ExtGState {
+    pub line_width: Option<f64>,
+    pub line_cap: Option<LineCap>,
+    pub line_join: Option<LineJoin>,
+    pub miter_limit: Option<f64>,
+    pub dash: Option<(Vec<f64>, f64)>,
+    pub font: Option<(PdfObj, f64)>,
+    pub overprint_stroke: Option<bool>,
+    pub overprint_fill: Option<bool>,
+    pub overprint_mode: Option<i64>,
+    pub stroke_alpha: Option<f64>,
+    pub fill_alpha: Option<f64>,
+    pub alpha_is_shape: Option<bool>,
+    pub blend_mode: Option<BlendMode>,
+    /// `Some(None)` is `/SMask /None`, which removes the current mask.
+    pub soft_mask: Option<Option<Rc<SoftMaskDict>>>,
+}
+
+/// Builds typed resources from PDF objects, sharing functions reached through references.
+pub struct ResourceLoader<'a> {
+    pub doc: &'a PdfDoc,
+    pub budget: Budget,
+    functions: RefCell<HashMap<ObjRef, Arc<PdfFunction>>>,
+    fonts: RefCell<HashMap<ObjRef, Rc<Font>>>,
+}
+
+impl<'a> ResourceLoader<'a> {
+    pub fn new(doc: &'a PdfDoc, budget: Budget) -> Self {
+        Self {
+            doc,
+            budget,
+            functions: RefCell::default(),
+            fonts: RefCell::default(),
+        }
+    }
+
+    // ---- Basic values -------------------------------------------------------------------------
+
+    /// Numbers of an array; `None` if the entry is absent, not an array or has other values.
+    pub fn numbers(&self, dict: &PdfDict, key: &str) -> Option<Vec<f64>> {
+        let value = self.doc.dict_get(dict, key).ok()?;
+        self.number_array(&value)
+    }
+
+    fn number_array(&self, value: &PdfObj) -> Option<Vec<f64>> {
+        value
+            .as_array()?
+            .iter()
+            .map(|v| match v {
+                PdfObj::Ref(_) => self.doc.resolve(v).ok()?.as_f64(),
+                direct => direct.as_f64(),
+            })
+            .collect()
+    }
+
+    fn fixed<const N: usize>(&self, dict: &PdfDict, key: &str) -> Option<[f64; N]> {
+        self.numbers(dict, key)?.get(..N)?.try_into().ok()
+    }
+
+    pub fn rect(&self, dict: &PdfDict, key: &str) -> Option<Rect> {
+        self.fixed(dict, key)
+            .map(|[x0, y0, x1, y1]| Rect::new(x0, y0, x1, y1))
+    }
+
+    /// Matrix entry, identity when absent or malformed.
+    pub fn matrix(&self, dict: &PdfDict, key: &str) -> Matrix {
+        self.fixed(dict, key)
+            .map_or(Matrix::IDENTITY, |[a, b, c, d, e, f]| {
+                Matrix::new(a, b, c, d, e, f)
+            })
+    }
+
+    pub fn number(&self, dict: &PdfDict, key: &str) -> Option<f64> {
+        self.doc.dict_get(dict, key).ok()?.as_f64()
+    }
+
+    pub fn integer(&self, dict: &PdfDict, key: &str) -> Option<i64> {
+        self.doc.dict_get(dict, key).ok()?.as_i64()
+    }
+
+    pub fn boolean(&self, dict: &PdfDict, key: &str) -> Option<bool> {
+        self.doc.dict_get(dict, key).ok()?.as_bool()
+    }
+
+    fn pairs(&self, dict: &PdfDict, key: &str) -> Option<Vec<(f64, f64)>> {
+        let values = self.numbers(dict, key)?;
+        Some(values.chunks_exact(2).map(|p| (p[0], p[1])).collect())
+    }
+
+    // ---- Functions ----------------------------------------------------------------------------
+
+    pub fn function(&self, obj: &PdfObj) -> NovaResult<Arc<PdfFunction>> {
+        self.function_at(obj, &mut Vec::new(), 0)
+    }
+
+    /// `/Function` of a shading: one function, or an array with one function per component.
+    fn function_list(&self, obj: &PdfObj) -> NovaResult<Vec<Arc<PdfFunction>>> {
+        match self.doc.resolve(obj)? {
+            PdfObj::Array(items) => items.iter().map(|f| self.function(f)).collect(),
+            _ => Ok(vec![self.function(obj)?]),
+        }
+    }
+
+    /// `open` holds the functions being built, to detect cycles. Finished ones are shared, so a
+    /// tree that references the same children many times is built once per distinct child.
+    fn function_at(
+        &self,
+        obj: &PdfObj,
+        open: &mut Vec<ObjRef>,
+        depth: usize,
+    ) -> NovaResult<Arc<PdfFunction>> {
+        if depth >= self.budget.max_recursion_depth {
+            return Err(NovaError::LimitExceeded("functions nested too deep".into()));
+        }
+        let key = obj.as_ref();
+        if let Some(r) = key {
+            if let Some(done) = self.functions.borrow().get(&r) {
+                return Ok(Arc::clone(done));
+            }
+            if open.contains(&r) {
+                return Err(NovaError::Function(format!("function {r} contains itself")));
+            }
+            open.push(r);
+        }
+        let object = self.doc.resolve(obj)?;
+        let function = Arc::new(self.build_function(&object, open, depth)?);
+        if let Some(r) = key {
+            open.pop();
+            self.functions.borrow_mut().insert(r, Arc::clone(&function));
+        }
+        Ok(function)
+    }
+
+    fn build_function(
+        &self,
+        object: &PdfObj,
+        open: &mut Vec<ObjRef>,
+        depth: usize,
+    ) -> NovaResult<PdfFunction> {
+        let invalid = |what: &str| NovaError::Function(format!("function: {what}"));
+        let dict = object
+            .as_dict()
+            .ok_or_else(|| invalid("not a dictionary"))?;
+        let domain = self
+            .pairs(dict, "Domain")
+            .filter(|d| !d.is_empty())
+            .ok_or_else(|| invalid("missing /Domain"))?;
+        let range = self.pairs(dict, "Range");
+        let data = || {
+            let stream = object.as_stream().ok_or_else(|| invalid("not a stream"))?;
+            self.doc.stream_decoded_bytes(stream)
+        };
+        match self.integer(dict, "FunctionType") {
+            Some(0) => {
+                let size = self
+                    .numbers(dict, "Size")
+                    .ok_or_else(|| invalid("missing /Size"))?
+                    .iter()
+                    .map(|s| *s as u32)
+                    .collect();
+                Ok(PdfFunction::Sampled(SampledFunction::new(
+                    domain,
+                    range.ok_or_else(|| invalid("missing /Range"))?,
+                    size,
+                    self.integer(dict, "BitsPerSample")
+                        .and_then(|b| u8::try_from(b).ok())
+                        .unwrap_or(0),
+                    // Cubic interpolation is optional and any other order is an error of the file.
+                    if self.integer(dict, "Order") == Some(3) {
+                        3
+                    } else {
+                        1
+                    },
+                    self.pairs(dict, "Encode"),
+                    self.pairs(dict, "Decode"),
+                    data()?,
+                )?))
+            }
+            Some(2) => Ok(PdfFunction::Exponential(ExponentialFunction::new(
+                domain[0],
+                range,
+                self.numbers(dict, "C0").unwrap_or_else(|| vec![0.0]),
+                self.numbers(dict, "C1").unwrap_or_else(|| vec![1.0]),
+                self.number(dict, "N")
+                    .ok_or_else(|| invalid("missing /N"))?,
+            )?)),
+            Some(3) => {
+                let children = self.doc.dict_get(dict, "Functions")?;
+                let children = children
+                    .as_array()
+                    .ok_or_else(|| invalid("missing /Functions"))?
+                    .iter()
+                    .map(|f| self.function_at(f, open, depth + 1))
+                    .collect::<NovaResult<Vec<_>>>()?;
+                Ok(PdfFunction::Stitching(StitchingFunction::new(
+                    domain[0],
+                    range,
+                    children,
+                    self.numbers(dict, "Bounds").unwrap_or_default(),
+                    self.pairs(dict, "Encode").unwrap_or_default(),
+                )?))
+            }
+            Some(4) => Ok(PdfFunction::PostScript(PostScriptFunction::parse(
+                domain,
+                range.ok_or_else(|| invalid("missing /Range"))?,
+                &data()?,
+            )?)),
+            _ => Err(invalid("unknown /FunctionType")),
+        }
+    }
+
+    // ---- Colour spaces ------------------------------------------------------------------------
+
+    /// Operand of `cs`/`CS` or value of an image's `/ColorSpace`.
+    pub fn color_space(
+        &self,
+        obj: &PdfObj,
+        resources: Option<&Resources>,
+    ) -> NovaResult<Arc<ColorSpace>> {
+        if let (PdfObj::Name(name), Some(resources)) = (obj, resources)
+            && device_space(name).is_none()
+        {
+            return resources.color_spaces.get_or(name, || {
+                Ok(Arc::new(self.space(obj, Some(resources), 0)?))
+            });
+        }
+        Ok(Arc::new(self.space(obj, resources, 0)?))
+    }
+
+    fn space(
+        &self,
+        obj: &PdfObj,
+        resources: Option<&Resources>,
+        depth: usize,
+    ) -> NovaResult<ColorSpace> {
+        let invalid = |what: &str| NovaError::Color(format!("colour space: {what}"));
+        // Every level has a single parent space, so a depth limit also ends cycles.
+        if depth >= MAX_COLOR_SPACE_DEPTH {
+            return Err(invalid("nested too deep or defined by itself"));
+        }
+        let object = self.doc.resolve(obj)?;
+        let items = match &object {
+            PdfObj::Name(name) => {
+                if let Some(device) = device_space(name) {
+                    return Ok(device);
+                }
+                let named = resources.map(|r| r.entry(self.doc, "ColorSpace", name));
+                if let Some(Ok(value)) = named {
+                    return self.space(&value, resources, depth + 1);
+                }
+                return abbreviated_space(name).ok_or_else(|| {
+                    invalid(&format!("unknown name /{}", String::from_utf8_lossy(name)))
+                });
+            }
+            PdfObj::Array(items) => items,
+            // Seen in real files: the profile stream itself instead of its array.
+            PdfObj::Stream(stream) => return self.icc_space(stream, resources, depth),
+            _ => return Err(invalid("neither a name nor an array")),
+        };
+        let family = items.first().map(|f| self.doc.resolve(f)).transpose()?;
+        let family = family
+            .as_ref()
+            .and_then(PdfObj::as_name)
+            .ok_or_else(|| invalid("array without a family name"))?;
+        let item = |i: usize| items.get(i).ok_or_else(|| invalid("array too short"));
+        let nested = |i: usize| self.space(item(i)?, resources, depth + 1);
+        let params = || -> NovaResult<PdfDict> {
+            let value = self.doc.resolve(item(1)?)?;
+            let dict = value.as_dict().cloned();
+            dict.ok_or_else(|| invalid("missing dictionary"))
+        };
+        let white = |dict: &PdfDict| {
+            self.fixed(dict, "WhitePoint")
+                .unwrap_or([0.9505, 1.0, 1.089])
+        };
+        let black = |dict: &PdfDict| self.fixed(dict, "BlackPoint").unwrap_or([0.0; 3]);
+        match family {
+            b"Indexed" | b"I" => {
+                let base = nested(1)?;
+                if matches!(
+                    base,
+                    ColorSpace::Indexed { .. } | ColorSpace::Pattern { .. }
+                ) {
+                    return Err(invalid("invalid base of /Indexed"));
+                }
+                let hival = self.doc.resolve(item(2)?)?.as_f64().unwrap_or(0.0);
+                let hival = hival.clamp(0.0, 255.0) as u8;
+                let mut lookup = match self.doc.resolve(item(3)?)? {
+                    PdfObj::String(bytes) => bytes,
+                    PdfObj::Stream(stream) => self.doc.stream_decoded_bytes(&stream)?,
+                    _ => return Err(invalid("invalid lookup table")),
+                };
+                // A short table leaves the last entries at the minimum of each component.
+                lookup.resize((usize::from(hival) + 1) * base.num_components(), 0);
+                Ok(ColorSpace::Indexed {
+                    base: Box::new(base),
+                    hival,
+                    lookup,
+                })
+            }
+            b"Separation" => {
+                let name = self.doc.resolve(item(1)?)?;
+                let name = name.as_name().ok_or_else(|| invalid("missing colorant"))?;
+                let alternate = nested(2)?;
+                let tint_transform = self.function(item(3)?)?;
+                check_tint(&tint_transform, 1, &alternate)?;
+                Ok(ColorSpace::Separation {
+                    name: name.to_vec(),
+                    alternate: Box::new(alternate),
+                    tint_transform,
+                })
+            }
+            b"DeviceN" => {
+                let names = self.doc.resolve(item(1)?)?;
+                let names = names
+                    .as_array()
+                    .ok_or_else(|| invalid("missing colorants"))?
+                    .iter()
+                    .map(|n| {
+                        let name = self.doc.resolve(n)?;
+                        let name = name.as_name().map(<[u8]>::to_vec);
+                        name.ok_or_else(|| invalid("invalid colorant"))
+                    })
+                    .collect::<NovaResult<Vec<_>>>()?;
+                let alternate = nested(2)?;
+                let tint_transform = self.function(item(3)?)?;
+                check_tint(&tint_transform, names.len(), &alternate)?;
+                Ok(ColorSpace::DeviceN {
+                    names,
+                    alternate: Box::new(alternate),
+                    tint_transform,
+                })
+            }
+            b"Lab" => {
+                let dict = params()?;
+                Ok(ColorSpace::Lab {
+                    white_point: white(&dict),
+                    black_point: black(&dict),
+                    range: self
+                        .fixed(&dict, "Range")
+                        .unwrap_or([-100.0, 100.0, -100.0, 100.0]),
+                })
+            }
+            b"CalGray" => {
+                let dict = params()?;
+                Ok(ColorSpace::CalGray {
+                    white_point: white(&dict),
+                    black_point: black(&dict),
+                    gamma: self.number(&dict, "Gamma").unwrap_or(1.0),
+                })
+            }
+            b"CalRGB" => {
+                let dict = params()?;
+                Ok(ColorSpace::CalRGB {
+                    white_point: white(&dict),
+                    black_point: black(&dict),
+                    gamma: self.fixed(&dict, "Gamma").unwrap_or([1.0; 3]),
+                    matrix: self
+                        .fixed(&dict, "Matrix")
+                        .unwrap_or([1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0]),
+                })
+            }
+            b"ICCBased" => match self.doc.resolve(item(1)?)? {
+                PdfObj::Stream(stream) => self.icc_space(&stream, resources, depth),
+                _ => Err(invalid("missing ICC profile")),
+            },
+            b"Pattern" => Ok(ColorSpace::Pattern {
+                underlying: match items.get(1) {
+                    Some(base) => match self.space(base, resources, depth + 1)? {
+                        ColorSpace::Pattern { .. } => {
+                            return Err(invalid("invalid underlying space of /Pattern"));
+                        }
+                        base => Some(Box::new(base)),
+                    },
+                    None => None,
+                },
+            }),
+            // `[/DeviceRGB]`, and the obsolete `[/CalCMYK dict]` that §8.6.5.1 equates to CMYK.
+            b"CalCMYK" => Ok(ColorSpace::DeviceCMYK),
+            other => device_space(other)
+                .or_else(|| abbreviated_space(other))
+                .ok_or_else(|| {
+                    let name = String::from_utf8_lossy(other);
+                    NovaError::Unsupported(format!("colour space /{name}"))
+                }),
+        }
+    }
+
+    /// The profile itself is not interpreted: `/Alternate`, or the device space with the same
+    /// number of components, stands for it (Table 66).
+    fn icc_space(
+        &self,
+        stream: &PdfStream,
+        resources: Option<&Resources>,
+        depth: usize,
+    ) -> NovaResult<ColorSpace> {
+        let n = self.integer(&stream.dict, "N").unwrap_or(0);
+        let alternate = stream
+            .dict
+            .get("Alternate")
+            .and_then(|a| self.space(a, resources, depth + 1).ok())
+            .filter(|a| !matches!(a, ColorSpace::Pattern { .. }))
+            .filter(|a| n <= 0 || a.num_components() as i64 == n);
+        let n = match &alternate {
+            Some(a) => a.num_components() as i64,
+            None => n,
+        };
+        ColorSpace::icc_based(u8::try_from(n).unwrap_or(0), alternate)
+    }
+
+    // ---- Shadings -----------------------------------------------------------------------------
+
+    pub fn named_shading(&self, resources: &Resources, name: &[u8]) -> NovaResult<Rc<Shading>> {
+        resources.shadings.get_or(name, || {
+            let obj = resources.entry(self.doc, "Shading", name)?;
+            Ok(Rc::new(self.shading(&obj, Some(resources))?))
+        })
+    }
+
+    pub fn shading(&self, obj: &PdfObj, resources: Option<&Resources>) -> NovaResult<Shading> {
+        let object = self.doc.resolve(obj)?;
+        let dict = object
+            .as_dict()
+            .ok_or_else(|| bad("shading is not a dictionary"))?;
+        let missing = |key: &str| bad(format!("shading without a valid /{key}"));
+        let color_space = dict
+            .get("ColorSpace")
+            .ok_or_else(|| missing("ColorSpace"))?;
+        let color_space = self.color_space(color_space, resources)?;
+        if matches!(*color_space, ColorSpace::Pattern { .. }) {
+            return Err(missing("ColorSpace"));
+        }
+        let components = color_space.num_components();
+        let functions = match dict.get("Function") {
+            Some(f) => self.function_list(f)?,
+            None => Vec::new(),
+        };
+        let kind = self.integer(dict, "ShadingType").unwrap_or(0);
+        let inputs = if kind == 1 { 2 } else { 1 };
+        let outputs_fit = match functions.as_slice() {
+            [] => kind >= 4,
+            [single] => single.num_outputs() == components,
+            several => several.len() == components && several.iter().all(|f| f.num_outputs() == 1),
+        };
+        if !outputs_fit || functions.iter().any(|f| f.num_inputs() != inputs) {
+            return Err(missing("Function"));
+        }
+
+        let domain = self.fixed(dict, "Domain").unwrap_or([0.0, 1.0]);
+        let extend = self.doc.dict_get(dict, "Extend")?;
+        let extend = [0, 1].map(|i| {
+            let value = extend.as_array().and_then(|a| a.get(i));
+            value.and_then(|v| self.doc.resolve(v).ok()?.as_bool()) == Some(true)
+        });
+        let bits = |key: &str| {
+            let value = self.integer(dict, key).and_then(|v| u8::try_from(v).ok());
+            value.ok_or_else(|| missing(key))
+        };
+        let decode = || {
+            self.numbers(dict, "Decode")
+                .ok_or_else(|| missing("Decode"))
+        };
+        let data = || {
+            let stream = object.as_stream();
+            let stream = stream.ok_or_else(|| bad("mesh shading is not a stream"))?;
+            self.doc.stream_decoded_bytes(stream)
+        };
+        let kind = match kind {
+            1 => ShadingKind::FunctionBased {
+                domain: self.fixed(dict, "Domain").unwrap_or([0.0, 1.0, 0.0, 1.0]),
+                matrix: self.matrix(dict, "Matrix"),
+                functions,
+            },
+            2 => ShadingKind::Axial {
+                coords: self
+                    .fixed(dict, "Coords")
+                    .ok_or_else(|| missing("Coords"))?,
+                domain,
+                extend,
+                functions,
+            },
+            3 => {
+                let coords: [f64; 6] = self
+                    .fixed(dict, "Coords")
+                    .ok_or_else(|| missing("Coords"))?;
+                if coords[2] < 0.0 || coords[5] < 0.0 {
+                    return Err(missing("Coords"));
+                }
+                ShadingKind::Radial {
+                    coords,
+                    domain,
+                    extend,
+                    functions,
+                }
+            }
+            4 => ShadingKind::FreeFormGouraud {
+                bits_per_coordinate: bits("BitsPerCoordinate")?,
+                bits_per_component: bits("BitsPerComponent")?,
+                bits_per_flag: bits("BitsPerFlag")?,
+                decode: decode()?,
+                functions,
+                data: data()?,
+            },
+            5 => ShadingKind::LatticeGouraud {
+                bits_per_coordinate: bits("BitsPerCoordinate")?,
+                bits_per_component: bits("BitsPerComponent")?,
+                vertices_per_row: self
+                    .integer(dict, "VerticesPerRow")
+                    .and_then(|v| u32::try_from(v).ok())
+                    .ok_or_else(|| missing("VerticesPerRow"))?,
+                decode: decode()?,
+                functions,
+                data: data()?,
+            },
+            6 => ShadingKind::CoonsPatch {
+                bits_per_coordinate: bits("BitsPerCoordinate")?,
+                bits_per_component: bits("BitsPerComponent")?,
+                bits_per_flag: bits("BitsPerFlag")?,
+                decode: decode()?,
+                functions,
+                data: data()?,
+            },
+            7 => ShadingKind::TensorPatch {
+                bits_per_coordinate: bits("BitsPerCoordinate")?,
+                bits_per_component: bits("BitsPerComponent")?,
+                bits_per_flag: bits("BitsPerFlag")?,
+                decode: decode()?,
+                functions,
+                data: data()?,
+            },
+            _ => return Err(missing("ShadingType")),
+        };
+        Ok(Shading {
+            background: self
+                .numbers(dict, "Background")
+                .filter(|b| b.len() == components),
+            bbox: self.rect(dict, "BBox"),
+            color_space: (*color_space).clone(),
+            kind,
+        })
+    }
+
+    // ---- Patterns and fonts -------------------------------------------------------------------
+
+    pub(crate) fn named_pattern(
+        &self,
+        resources: &Resources,
+        name: &[u8],
+    ) -> NovaResult<Rc<Pattern>> {
+        resources.patterns.get_or(name, || {
+            let obj = resources.entry(self.doc, "Pattern", name)?;
+            Ok(Rc::new(Pattern::load(self, &obj, resources)?))
+        })
+    }
+
+    pub(crate) fn named_font(&self, resources: &Resources, name: &[u8]) -> NovaResult<Rc<Font>> {
+        resources.fonts.get_or(name, || {
+            self.font(&resources.entry(self.doc, "Font", name)?)
+        })
+    }
+
+    /// Font dictionary, usually given by reference. Several resource dictionaries often share one.
+    pub(crate) fn font(&self, obj: &PdfObj) -> NovaResult<Rc<Font>> {
+        let key = obj.as_ref();
+        if let Some(known) = key.and_then(|k| self.fonts.borrow().get(&k).cloned()) {
+            return Ok(known);
+        }
+        let font = Rc::new(Font::load(self, obj)?);
+        if let Some(key) = key {
+            self.fonts.borrow_mut().insert(key, Rc::clone(&font));
+        }
+        Ok(font)
+    }
+
+    // ---- Graphics state parameter dictionaries --------------------------------------------------
+
+    pub fn named_ext_gstate(
+        &self,
+        resources: &Resources,
+        name: &[u8],
+    ) -> NovaResult<Rc<ExtGState>> {
+        resources.ext_gstates.get_or(name, || {
+            let obj = self
+                .doc
+                .resolve(&resources.entry(self.doc, "ExtGState", name)?)?;
+            let dict = obj
+                .as_dict()
+                .ok_or_else(|| bad("/ExtGState entry is not a dictionary"))?;
+            Ok(Rc::new(self.ext_gstate(dict, Some(resources))?))
+        })
+    }
+
+    pub fn ext_gstate(
+        &self,
+        dict: &PdfDict,
+        resources: Option<&Resources>,
+    ) -> NovaResult<ExtGState> {
+        let array = |key: &str| self.doc.dict_get(dict, key).unwrap_or_default();
+        let alpha = |key: &str| self.number(dict, key).map(|a| a.clamp(0.0, 1.0));
+        let dash = array("D");
+        let dash = dash.as_array().and_then(|d| {
+            let pattern = self.number_array(&self.doc.resolve(d.first()?).ok()?)?;
+            let phase = d.get(1).and_then(|p| self.doc.resolve(p).ok()?.as_f64());
+            Some((pattern, phase.unwrap_or(0.0)))
+        });
+        let font = array("Font");
+        let font = font.as_array().and_then(|f| {
+            let size = self.doc.resolve(f.get(1)?).ok()?.as_f64()?;
+            Some((f[0].clone(), size))
+        });
+        let overprint_stroke = self.boolean(dict, "OP");
+        Ok(ExtGState {
+            line_width: self.number(dict, "LW"),
+            line_cap: self.integer(dict, "LC").map(LineCap::from_pdf),
+            line_join: self.integer(dict, "LJ").map(LineJoin::from_pdf),
+            miter_limit: self.number(dict, "ML"),
+            dash,
+            font,
+            overprint_stroke,
+            // `/OP` sets both parameters unless `/op` is also present.
+            overprint_fill: self.boolean(dict, "op").or(overprint_stroke),
+            overprint_mode: self.integer(dict, "OPM"),
+            stroke_alpha: alpha("CA"),
+            fill_alpha: alpha("ca"),
+            alpha_is_shape: self.boolean(dict, "AIS"),
+            blend_mode: self.blend_mode(&array("BM")),
+            soft_mask: self.soft_mask(dict, resources)?,
+        })
+    }
+
+    /// `/BM`: a name, or an array whose first recognized name is used. Unrecognized modes fall
+    /// back to `Normal`.
+    fn blend_mode(&self, value: &PdfObj) -> Option<BlendMode> {
+        match value {
+            PdfObj::Name(name) => Some(BlendMode::from_name(name).unwrap_or_default()),
+            PdfObj::Array(names) => Some(
+                names
+                    .iter()
+                    .find_map(|n| BlendMode::from_name(self.doc.resolve(n).ok()?.as_name()?))
+                    .unwrap_or_default(),
+            ),
+            _ => None,
+        }
+    }
+
+    fn soft_mask(
+        &self,
+        dict: &PdfDict,
+        resources: Option<&Resources>,
+    ) -> NovaResult<Option<Option<Rc<SoftMaskDict>>>> {
+        let value = self.doc.dict_get(dict, "SMask")?;
+        let mask = match &value {
+            PdfObj::Null => return Ok(None),
+            PdfObj::Dict(mask) => mask,
+            _ => return Ok(Some(None)), // `/None`
+        };
+        let group_ref = mask.get("G").and_then(PdfObj::as_ref);
+        let PdfObj::Stream(group) = self.doc.dict_get(mask, "G")? else {
+            return Err(bad("soft mask without a group"));
+        };
+        let transfer = match mask.get("TR") {
+            None => None,
+            Some(tr) => match self.doc.resolve(tr)? {
+                PdfObj::Name(_) | PdfObj::Null => None, // `/Identity`
+                _ => Some(self.function(tr)?),
+            },
+        };
+        if let Some(f) = &transfer
+            && (f.num_inputs(), f.num_outputs()) != (1, 1)
+        {
+            return Err(bad("transfer function of a soft mask is not 1-in 1-out"));
+        }
+        let backdrop = match self.numbers(mask, "BC") {
+            Some(components) => {
+                // `/BC` is expressed in the colour space of the group.
+                let attrs = self.doc.dict_get(&group.dict, "Group")?;
+                let space = attrs
+                    .as_dict()
+                    .and_then(|a| a.get("CS"))
+                    .and_then(|cs| self.color_space(cs, resources).ok());
+                Some(match space {
+                    Some(cs) if cs.num_components() == components.len() => {
+                        cs.to_rgb(&components, &self.budget)?
+                    }
+                    _ => {
+                        let device = match components.len() {
+                            1 => ColorSpace::DeviceGray,
+                            3 => ColorSpace::DeviceRGB,
+                            4 => ColorSpace::DeviceCMYK,
+                            _ => return Err(bad("invalid /BC in a soft mask")),
+                        };
+                        device.to_rgb(&components, &self.budget)?
+                    }
+                })
+            }
+            None => None,
+        };
+        let kind = match self.doc.dict_get(mask, "S")?.as_name() {
+            Some(b"Alpha") => SoftMaskKind::Alpha,
+            _ => SoftMaskKind::Luminosity {
+                backdrop: backdrop.unwrap_or([0.0; 3]),
+            },
+        };
+        Ok(Some(Some(Rc::new(SoftMaskDict {
+            kind,
+            group_ref,
+            group,
+            transfer,
+        }))))
+    }
+}
+
+fn check_tint(f: &PdfFunction, inputs: usize, alternate: &ColorSpace) -> NovaResult<()> {
+    if matches!(alternate, ColorSpace::Pattern { .. })
+        || (f.num_inputs(), f.num_outputs()) != (inputs, alternate.num_components())
+    {
+        return Err(NovaError::Color(
+            "tint transform does not match its colour spaces".into(),
+        ));
+    }
+    Ok(())
+}
+
+pub(crate) fn device_space(name: &[u8]) -> Option<ColorSpace> {
+    match name {
+        b"DeviceGray" => Some(ColorSpace::DeviceGray),
+        b"DeviceRGB" => Some(ColorSpace::DeviceRGB),
+        b"DeviceCMYK" => Some(ColorSpace::DeviceCMYK),
+        b"Pattern" => Some(ColorSpace::Pattern { underlying: None }),
+        _ => None,
+    }
+}
+
+/// Names that inline images may use (Table 93). Resources with the same name go first.
+fn abbreviated_space(name: &[u8]) -> Option<ColorSpace> {
+    match name {
+        b"G" | b"CalGray" => Some(ColorSpace::DeviceGray),
+        b"RGB" | b"CalRGB" => Some(ColorSpace::DeviceRGB),
+        b"CMYK" | b"CalCMYK" => Some(ColorSpace::DeviceCMYK),
+        _ => None,
+    }
+}
+
+/// Cache with a limit on the total weight of its values. What does not fit is simply not kept.
+pub(crate) struct WeightedCache<K, V> {
+    entries: HashMap<K, V>,
+    weight: usize,
+    limit: usize,
+}
+
+impl<K: Eq + Hash, V: Clone> WeightedCache<K, V> {
+    pub(crate) fn new(limit: usize) -> Self {
+        Self {
+            entries: HashMap::new(),
+            weight: 0,
+            limit,
+        }
+    }
+
+    pub(crate) fn get(&self, key: &K) -> Option<V> {
+        self.entries.get(key).cloned()
+    }
+
+    pub(crate) fn insert(&mut self, key: K, value: V, weight: usize) {
+        let total = self.weight.saturating_add(weight);
+        if total <= self.limit {
+            self.weight = total;
+            self.entries.insert(key, value);
+        }
+    }
+}

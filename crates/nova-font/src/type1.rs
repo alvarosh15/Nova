@@ -1,0 +1,1480 @@
+//! Adobe Type 1 (PFB / PFA / PDF FontFile) parser and Type 1 Charstring interpreter
+//! per the Adobe Type 1 Font Format specification.
+//!
+//! Hostile safety guarantees:
+//! - Strict bounds checks on PFB segments, eexec sections, `/Subrs`, and `/CharStrings`
+//!   so truncated Type 1 streams never read past buffer bounds or panic.
+//! - Cycle detection and depth cap on `seac` composite characters (`NovaError::Font`).
+//! - Subroutine recursion depth cap (16) and total op execution budget (`max_ops`, default 100_000).
+
+use crate::GlyphOutline;
+use crate::encoding::{Encoding, StandardEncodingKind};
+use nova_core::path::Path;
+use nova_core::{Budget, Matrix, NovaError, NovaResult, Point};
+use std::collections::HashMap;
+
+const MAX_T1_SUBRS: usize = 65_536;
+const MAX_T1_CHARSTRINGS: usize = 65_536;
+const MAX_T1_SUBR_DEPTH: usize = 16;
+const MAX_T1_SEAC_DEPTH: usize = 8;
+const MAX_T1_STACK: usize = 64;
+const MAX_T1_DEFAULT_OPS: usize = 100_000;
+const MAX_T1_VERBS: usize = 100_000;
+
+const EEXEC_KEY: u16 = 55665;
+const CHARSTRING_KEY: u16 = 4330;
+const C1: u16 = 52845;
+const C2: u16 = 22719;
+
+/// Parsed Adobe Type 1 font (PFB, PFA, or raw PDF `FontFile` stream).
+#[derive(Debug, Clone)]
+pub struct Type1Font {
+    pub font_name: Option<String>,
+    pub font_matrix: Matrix,
+    pub font_bbox: [f64; 4],
+    pub encoding: Encoding,
+    pub len_iv: usize,
+    subrs: Vec<Option<Vec<u8>>>,
+    charstrings: HashMap<String, Vec<u8>>,
+    /// Deterministic glyph list for GID-style indexing (0 = `.notdef` if present).
+    glyph_order: Vec<String>,
+    name_to_gid: HashMap<String, u16>,
+}
+
+impl Type1Font {
+    /// Parses a Type 1 font from PFB, PFA, or raw PDF FontFile bytes.
+    pub fn parse(data: &[u8]) -> NovaResult<Self> {
+        if data.is_empty() {
+            return Err(NovaError::Font("empty Type 1 font stream".into()));
+        }
+
+        let (ascii_header, eexec_bytes, is_raw_binary_eexec) = if data[0] == 0x80 {
+            unpack_pfb(data)?
+        } else {
+            split_pfa_or_pdf(data)?
+        };
+
+        Self::parse_parts(&ascii_header, &eexec_bytes, is_raw_binary_eexec)
+    }
+
+    /// Parses a PDF `/FontFile` stream with explicit `/Length1`, `/Length2`, `/Length3` values.
+    pub fn parse_with_lengths(
+        data: &[u8],
+        len1: usize,
+        len2: usize,
+        _len3: usize,
+    ) -> NovaResult<Self> {
+        if data.is_empty() {
+            return Err(NovaError::Font("empty Type 1 font stream".into()));
+        }
+        if data[0] == 0x80 {
+            return Self::parse(data);
+        }
+        if len1 == 0 || len1 > data.len() {
+            return Self::parse(data);
+        }
+        let header = &data[..len1];
+        let eexec_end = len1.saturating_add(len2).min(data.len());
+        let eexec_raw = &data[len1..eexec_end];
+        let is_hex = looks_like_hex_eexec(eexec_raw);
+        let eexec_bytes = if is_hex {
+            decode_hex_bytes(eexec_raw)
+        } else {
+            eexec_raw.to_vec()
+        };
+        Self::parse_parts(header, &eexec_bytes, !is_hex)
+    }
+
+    fn parse_parts(
+        ascii_header: &[u8],
+        eexec_raw: &[u8],
+        already_binary: bool,
+    ) -> NovaResult<Self> {
+        let header_info = parse_ascii_header(ascii_header);
+
+        let cipher = if already_binary {
+            eexec_raw.to_vec()
+        } else if looks_like_hex_eexec(eexec_raw) {
+            decode_hex_bytes(eexec_raw)
+        } else {
+            eexec_raw.to_vec()
+        };
+
+        if cipher.len() < 4 {
+            return Err(NovaError::Font(
+                "truncated Type 1 eexec stream (< 4 bytes)".into(),
+            ));
+        }
+
+        let decrypted = decrypt_type1(&cipher, EEXEC_KEY);
+        if decrypted.len() <= 4 {
+            return Err(NovaError::Font("empty decrypted Type 1 private section".into()));
+        }
+        let private_plain = &decrypted[4..];
+
+        let (len_iv, subrs, charstrings) = parse_private_section(private_plain)?;
+        if charstrings.is_empty() {
+            return Err(NovaError::Font(
+                "Type 1 font contains no CharStrings (possibly truncated)".into(),
+            ));
+        }
+
+        // Build deterministic glyph ordering (`.notdef` at GID 0 if present).
+        let mut names: Vec<String> = charstrings.keys().cloned().collect();
+        names.sort();
+        if let Some(pos) = names.iter().position(|n| n == ".notdef") {
+            let nd = names.remove(pos);
+            names.insert(0, nd);
+        }
+        let mut name_to_gid = HashMap::with_capacity(names.len());
+        for (i, n) in names.iter().enumerate() {
+            if let Ok(g16) = u16::try_from(i) {
+                name_to_gid.insert(n.clone(), g16);
+            }
+        }
+
+        Ok(Self {
+            font_name: header_info.font_name,
+            font_matrix: header_info
+                .font_matrix
+                .unwrap_or_else(|| Matrix::new(0.001, 0.0, 0.0, 0.001, 0.0, 0.0)),
+            font_bbox: header_info.font_bbox,
+            encoding: header_info.encoding,
+            len_iv,
+            subrs,
+            charstrings,
+            glyph_order: names,
+            name_to_gid,
+        })
+    }
+
+    /// Number of glyphs in `/CharStrings`.
+    pub fn num_glyphs(&self) -> usize {
+        self.glyph_order.len()
+    }
+
+    /// Effective `units_per_em` derived from `/FontMatrix`.
+    pub fn units_per_em(&self) -> f64 {
+        let sx = self.font_matrix.a.abs();
+        if sx > 1e-12 && sx.is_finite() {
+            1.0 / sx
+        } else {
+            1000.0
+        }
+    }
+
+    /// Looks up a glyph ID by glyph name.
+    pub fn glyph_id_for_name(&self, name: &str) -> Option<u16> {
+        self.name_to_gid.get(name).copied()
+    }
+
+    /// Looks up a glyph name by 8-bit character code using the font's internal `/Encoding`.
+    pub fn glyph_name_for_code(&self, code: u8) -> Option<&str> {
+        self.encoding.glyph_name(code)
+    }
+
+    /// Looks up a glyph ID by 8-bit character code using the font's internal `/Encoding`.
+    pub fn glyph_id_for_code(&self, code: u8) -> Option<u16> {
+        let name = self.encoding.glyph_name(code)?;
+        self.glyph_id_for_name(name)
+    }
+
+    /// Returns glyph name for a GID.
+    pub fn glyph_name(&self, gid: u16) -> Option<&str> {
+        self.glyph_order.get(usize::from(gid)).map(String::as_str)
+    }
+
+    /// Extracts the outline and advance width for glyph `name`.
+    pub fn glyph_outline_by_name(&self, name: &str, budget: &Budget) -> NovaResult<GlyphOutline> {
+        let cs = self
+            .charstrings
+            .get(name)
+            .ok_or_else(|| NovaError::Font(format!("Type 1 glyph `{name}` not found")))?;
+
+        let mut path = Path::new();
+        let mut state = Type1State {
+            font: self,
+            path: &mut path,
+            stack: Vec::with_capacity(32),
+            ps_stack: Vec::with_capacity(16),
+            cur_x: 0.0,
+            cur_y: 0.0,
+            sbx: 0.0,
+            advance_width: 0.0,
+            offset_x: 0.0,
+            offset_y: 0.0,
+            in_flex: false,
+            flex_points: Vec::new(),
+            ops_used: 0,
+            max_ops: budget.max_ps_ops.min(MAX_T1_DEFAULT_OPS),
+            subr_depth: 0,
+            seac_depth: 0,
+            visited_seac: vec![name.to_string()],
+        };
+
+        state.exec_charstring(cs)?;
+        let advance_width = state.advance_width;
+
+        Ok(GlyphOutline {
+            path,
+            advance_width,
+            units_per_em: self.units_per_em(),
+            font_matrix: Some(self.font_matrix),
+        })
+    }
+
+    /// Extracts the outline and advance width for `gid`.
+    pub fn glyph_outline(&self, gid: u16, budget: &Budget) -> NovaResult<GlyphOutline> {
+        let name = self
+            .glyph_name(gid)
+            .ok_or_else(|| NovaError::Font(format!("Type 1 glyph id {gid} out of range")))?;
+        self.glyph_outline_by_name(name, budget)
+    }
+}
+
+// ============================================================================
+// PFB / PFA / eexec Unpacking & Decryption
+// ============================================================================
+
+fn unpack_pfb(data: &[u8]) -> NovaResult<(Vec<u8>, Vec<u8>, bool)> {
+    let mut ascii = Vec::new();
+    let mut binary = Vec::new();
+    let mut pos = 0usize;
+
+    while pos < data.len() {
+        if data[pos] != 0x80 {
+            return Err(NovaError::Font("invalid PFB segment marker".into()));
+        }
+        if pos + 2 > data.len() {
+            return Err(NovaError::Font("truncated PFB segment header".into()));
+        }
+        let seg_type = data[pos + 1];
+        if seg_type == 3 {
+            break; // EOF segment
+        }
+        if pos + 6 > data.len() {
+            return Err(NovaError::Font("truncated PFB segment length".into()));
+        }
+        let len = u32::from_le_bytes([data[pos + 2], data[pos + 3], data[pos + 4], data[pos + 5]])
+            as usize;
+        pos += 6;
+        let end = pos
+            .checked_add(len)
+            .ok_or_else(|| NovaError::Font("PFB segment length overflow".into()))?;
+        if end > data.len() {
+            return Err(NovaError::Font(format!(
+                "truncated PFB segment: need {len} bytes, have {}",
+                data.len() - pos
+            )));
+        }
+        match seg_type {
+            1 => {
+                if binary.is_empty() {
+                    ascii.extend_from_slice(&data[pos..end]);
+                }
+            }
+            2 => binary.extend_from_slice(&data[pos..end]),
+            _ => {
+                return Err(NovaError::Font(format!("unknown PFB segment type {seg_type}")));
+            }
+        }
+        pos = end;
+    }
+
+    if binary.is_empty() {
+        // Fallback: maybe eexec is hex inside ASCII segment.
+        return split_pfa_or_pdf(&ascii);
+    }
+    Ok((ascii, binary, true))
+}
+
+fn split_pfa_or_pdf(data: &[u8]) -> NovaResult<(Vec<u8>, Vec<u8>, bool)> {
+    let eexec_pos = find_keyword(data, b"eexec")
+        .ok_or_else(|| NovaError::Font("Type 1 font missing `eexec` operator".into()))?;
+    let header = data[..eexec_pos].to_vec();
+    let mut after = eexec_pos + b"eexec".len();
+    if after >= data.len() {
+        return Err(NovaError::Font("truncated Type 1 stream after `eexec`".into()));
+    }
+
+    // Check whether the encrypted payload is ASCII hex or raw binary.
+    let rest = &data[after..];
+    if looks_like_hex_eexec(rest) {
+        return Ok((header, decode_hex_bytes(rest), true));
+    }
+
+    // Binary eexec: skip exactly one whitespace separator (or CR+LF pair).
+    if data[after] == b'\r' && after + 1 < data.len() && data[after + 1] == b'\n' {
+        after += 2;
+    } else if data[after].is_ascii_whitespace() {
+        after += 1;
+    }
+
+    Ok((header, data[after..].to_vec(), true))
+}
+
+fn find_keyword(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    if needle.is_empty() || haystack.len() < needle.len() {
+        return None;
+    }
+    for i in 0..=haystack.len() - needle.len() {
+        if &haystack[i..i + needle.len()] == needle {
+            let before_ok = i == 0 || is_t1_delim(haystack[i - 1]);
+            let after_ok = i + needle.len() == haystack.len()
+                || is_t1_delim(haystack[i + needle.len()]);
+            if before_ok && after_ok {
+                return Some(i);
+            }
+        }
+    }
+    None
+}
+
+fn looks_like_hex_eexec(data: &[u8]) -> bool {
+    let mut checked = 0usize;
+    for &b in data {
+        if b.is_ascii_whitespace() {
+            continue;
+        }
+        if !b.is_ascii_hexdigit() {
+            return false;
+        }
+        checked += 1;
+        if checked >= 8 {
+            return true;
+        }
+    }
+    checked >= 4
+}
+
+fn decode_hex_bytes(data: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(data.len() / 2);
+    let mut hi: Option<u8> = None;
+    for &b in data {
+        if b.is_ascii_whitespace() {
+            continue;
+        }
+        let Some(nib) = hex_nibble(b) else {
+            break;
+        };
+        if let Some(h) = hi.take() {
+            out.push((h << 4) | nib);
+        } else {
+            hi = Some(nib);
+        }
+    }
+    out
+}
+
+#[inline]
+fn hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+/// Adobe Type 1 decryption cipher (Type 1 spec §7.2).
+pub(crate) fn decrypt_type1(cipher: &[u8], initial_r: u16) -> Vec<u8> {
+    let mut r = initial_r;
+    let mut plain = Vec::with_capacity(cipher.len());
+    for &c in cipher {
+        let p = c ^ ((r >> 8) as u8);
+        r = u16::from(c)
+            .wrapping_add(r)
+            .wrapping_mul(C1)
+            .wrapping_add(C2);
+        plain.push(p);
+    }
+    plain
+}
+
+// ============================================================================
+// ASCII Header & Decrypted Private Section Parsers
+// ============================================================================
+
+struct HeaderInfo {
+    font_name: Option<String>,
+    font_matrix: Option<Matrix>,
+    font_bbox: [f64; 4],
+    encoding: Encoding,
+}
+
+fn parse_ascii_header(header: &[u8]) -> HeaderInfo {
+    let mut info = HeaderInfo {
+        font_name: None,
+        font_matrix: None,
+        font_bbox: [0.0; 4],
+        encoding: Encoding::from_base(StandardEncodingKind::Standard),
+    };
+
+    let tokens = tokenize_ascii_tokens(header);
+    let mut i = 0usize;
+    while i < tokens.len() {
+        match tokens[i].as_str() {
+            "/FontName" if i + 1 < tokens.len() => {
+                if let Some(name) = tokens[i + 1].strip_prefix('/') {
+                    info.font_name = Some(name.to_string());
+                }
+                i += 2;
+            }
+            "/FontMatrix" => {
+                if let Some((nums, next_i)) = read_number_array(&tokens, i + 1, 6) {
+                    info.font_matrix =
+                        Some(Matrix::new(nums[0], nums[1], nums[2], nums[3], nums[4], nums[5]));
+                    i = next_i;
+                } else {
+                    i += 1;
+                }
+            }
+            "/FontBBox" => {
+                if let Some((nums, next_i)) = read_number_array(&tokens, i + 1, 4) {
+                    info.font_bbox = [nums[0], nums[1], nums[2], nums[3]];
+                    i = next_i;
+                } else {
+                    i += 1;
+                }
+            }
+            "/Encoding" if i + 1 < tokens.len() => {
+                if tokens[i + 1] == "StandardEncoding" {
+                    info.encoding = Encoding::from_base(StandardEncodingKind::Standard);
+                    i += 2;
+                } else {
+                    let mut custom = Encoding::default();
+                    let mut j = i + 1;
+                    while j < tokens.len() {
+                        if tokens[j] == "def" || tokens[j] == "readonly" {
+                            break;
+                        }
+                        if tokens[j] == "dup"
+                            && j + 3 < tokens.len()
+                            && tokens[j + 3] == "put"
+                            && let Ok(code) = tokens[j + 1].parse::<u8>()
+                            && let Some(gname) = tokens[j + 2].strip_prefix('/')
+                        {
+                            custom.set_difference(code, gname);
+                            j += 4;
+                            continue;
+                        }
+                        j += 1;
+                    }
+                    info.encoding = custom;
+                    i = j + 1;
+                }
+            }
+            _ => i += 1,
+        }
+    }
+
+    info
+}
+
+fn read_number_array(tokens: &[String], start: usize, expected: usize) -> Option<(Vec<f64>, usize)> {
+    if start >= tokens.len() {
+        return None;
+    }
+    let open = tokens[start].as_str();
+    if open != "[" && open != "{" {
+        return None;
+    }
+    let close = if open == "[" { "]" } else { "}" };
+    let mut vals = Vec::with_capacity(expected);
+    let mut idx = start + 1;
+    while idx < tokens.len() {
+        if tokens[idx] == close {
+            if vals.len() >= expected {
+                return Some((vals, idx + 1));
+            }
+            return None;
+        }
+        if let Ok(v) = tokens[idx].parse::<f64>() {
+            vals.push(v);
+        }
+        idx += 1;
+    }
+    None
+}
+
+fn tokenize_ascii_tokens(data: &[u8]) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut pos = 0usize;
+    while pos < data.len() && out.len() < 100_000 {
+        let b = data[pos];
+        if b == b'%' {
+            while pos < data.len() && data[pos] != b'\n' && data[pos] != b'\r' {
+                pos += 1;
+            }
+            continue;
+        }
+        if b.is_ascii_whitespace() {
+            pos += 1;
+            continue;
+        }
+        if matches!(b, b'[' | b']' | b'{' | b'}' | b')' | b'<' | b'>') {
+            out.push((b as char).to_string());
+            pos += 1;
+            continue;
+        }
+        if b == b'(' {
+            pos += 1;
+            let mut depth = 1usize;
+            while pos < data.len() && depth > 0 {
+                match data[pos] {
+                    b'\\' => pos = (pos + 2).min(data.len()),
+                    b'(' => {
+                        depth += 1;
+                        pos += 1;
+                    }
+                    b')' => {
+                        depth -= 1;
+                        pos += 1;
+                    }
+                    _ => pos += 1,
+                }
+            }
+            continue;
+        }
+        let start = pos;
+        if b == b'/' {
+            pos += 1;
+        }
+        while pos < data.len() && !is_t1_delim(data[pos]) {
+            pos += 1;
+        }
+        if pos == start {
+            pos += 1;
+        }
+        out.push(String::from_utf8_lossy(&data[start..pos]).into_owned());
+    }
+    out
+}
+
+#[allow(clippy::type_complexity)]
+fn parse_private_section(
+    data: &[u8],
+) -> NovaResult<(usize, Vec<Option<Vec<u8>>>, HashMap<String, Vec<u8>>)> {
+    let mut len_iv: usize = 4;
+    let mut subrs: Vec<Option<Vec<u8>>> = Vec::new();
+    let mut charstrings: HashMap<String, Vec<u8>> = HashMap::new();
+
+    let mut pos = 0usize;
+    while let Some(tok) = next_private_token(data, &mut pos) {
+        match tok.as_str() {
+            "/lenIV" => {
+                if let Some(num_tok) = next_private_token(data, &mut pos)
+                    && let Ok(v) = num_tok.parse::<i32>()
+                    && (0..=64).contains(&v)
+                {
+                    len_iv = v as usize;
+                }
+            }
+            "/Subrs" => {
+                let Some(cnt_tok) = next_private_token(data, &mut pos) else {
+                    break;
+                };
+                let declared = cnt_tok.parse::<usize>().unwrap_or(0).min(MAX_T1_SUBRS);
+                subrs.resize(declared, None);
+                // Advance until `array`
+                while let Some(t) = next_private_token(data, &mut pos) {
+                    if t == "array" {
+                        break;
+                    }
+                }
+                // Parse `dup <idx> <len> <RD|-|> <binary bytes>`
+                while let Some(t) = next_private_token(data, &mut pos) {
+                    if t == "ND" || t == "|-" || t == "def" || t == "noaccess" || t == "/CharStrings"
+                    {
+                        if t == "/CharStrings" {
+                            // Rewind slightly so outer loop catches `/CharStrings`
+                            pos = pos.saturating_sub(t.len());
+                        }
+                        break;
+                    }
+                    if t == "dup" {
+                        let Some(idx_s) = next_private_token(data, &mut pos) else {
+                            return Err(NovaError::Font("truncated Type 1 Subr index".into()));
+                        };
+                        let Some(len_s) = next_private_token(data, &mut pos) else {
+                            return Err(NovaError::Font("truncated Type 1 Subr length".into()));
+                        };
+                        let Some(_rd_op) = next_private_token(data, &mut pos) else {
+                            return Err(NovaError::Font("truncated Type 1 Subr RD".into()));
+                        };
+                        let idx = idx_s.parse::<usize>().map_err(|_| {
+                            NovaError::Font(format!("invalid Type 1 Subr index `{idx_s}`"))
+                        })?;
+                        let blen = len_s.parse::<usize>().map_err(|_| {
+                            NovaError::Font(format!("invalid Type 1 Subr length `{len_s}`"))
+                        })?;
+                        let raw = read_rd_binary(data, &mut pos, blen)?;
+                        let dec = decrypt_charstring(&raw, len_iv)?;
+                        if idx < MAX_T1_SUBRS {
+                            if idx >= subrs.len() {
+                                subrs.resize(idx + 1, None);
+                            }
+                            subrs[idx] = Some(dec);
+                        }
+                    }
+                }
+            }
+            "/CharStrings" => {
+                // Skip `<count> dict dup begin`
+                while let Some(t) = next_private_token(data, &mut pos) {
+                    if t == "begin" {
+                        break;
+                    }
+                }
+                while let Some(t) = next_private_token(data, &mut pos) {
+                    if t == "end" {
+                        break;
+                    }
+                    if let Some(gname) = t.strip_prefix('/') {
+                        let Some(len_s) = next_private_token(data, &mut pos) else {
+                            return Err(NovaError::Font(
+                                "truncated Type 1 CharString length".into(),
+                            ));
+                        };
+                        let Some(_rd_op) = next_private_token(data, &mut pos) else {
+                            return Err(NovaError::Font("truncated Type 1 CharString RD".into()));
+                        };
+                        let blen = len_s.parse::<usize>().map_err(|_| {
+                            NovaError::Font(format!("invalid Type 1 CharString length `{len_s}`"))
+                        })?;
+                        let raw = read_rd_binary(data, &mut pos, blen)?;
+                        let dec = decrypt_charstring(&raw, len_iv)?;
+                        if charstrings.len() < MAX_T1_CHARSTRINGS {
+                            charstrings.insert(gname.to_string(), dec);
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    Ok((len_iv, subrs, charstrings))
+}
+
+fn read_rd_binary(data: &[u8], pos: &mut usize, len: usize) -> NovaResult<Vec<u8>> {
+    // Exactly one whitespace separator follows `RD` or `-|`.
+    if *pos < data.len() && data[*pos].is_ascii_whitespace() {
+        *pos += 1;
+    }
+    let end = pos
+        .checked_add(len)
+        .ok_or_else(|| NovaError::Font("Type 1 RD length overflow".into()))?;
+    if end > data.len() {
+        return Err(NovaError::Font(format!(
+            "truncated Type 1 binary block: declared {len} bytes, only {} available",
+            data.len() - *pos
+        )));
+    }
+    let slice = data[*pos..end].to_vec();
+    *pos = end;
+    Ok(slice)
+}
+
+fn decrypt_charstring(cipher: &[u8], len_iv: usize) -> NovaResult<Vec<u8>> {
+    if len_iv == 0 {
+        return Ok(cipher.to_vec());
+    }
+    if cipher.len() < len_iv {
+        return Err(NovaError::Font(
+            "truncated Type 1 charstring shorter than lenIV".into(),
+        ));
+    }
+    let dec = decrypt_type1(cipher, CHARSTRING_KEY);
+    Ok(dec[len_iv..].to_vec())
+}
+
+fn next_private_token(data: &[u8], pos: &mut usize) -> Option<String> {
+    while *pos < data.len() {
+        let b = data[*pos];
+        if b == b'%' {
+            while *pos < data.len() && data[*pos] != b'\n' && data[*pos] != b'\r' {
+                *pos += 1;
+            }
+            continue;
+        }
+        if b.is_ascii_whitespace() {
+            *pos += 1;
+            continue;
+        }
+        break;
+    }
+    if *pos >= data.len() {
+        return None;
+    }
+    let b = data[*pos];
+    if matches!(b, b'[' | b']' | b'{' | b'}' | b')' | b'<' | b'>') {
+        *pos += 1;
+        return Some((b as char).to_string());
+    }
+    if b == b'(' {
+        let start = *pos;
+        *pos += 1;
+        let mut depth = 1usize;
+        while *pos < data.len() && depth > 0 {
+            match data[*pos] {
+                b'\\' => *pos = (*pos + 2).min(data.len()),
+                b'(' => {
+                    depth += 1;
+                    *pos += 1;
+                }
+                b')' => {
+                    depth -= 1;
+                    *pos += 1;
+                }
+                _ => *pos += 1,
+            }
+        }
+        return Some(String::from_utf8_lossy(&data[start..(*pos).min(start + 256)]).into_owned());
+    }
+    let start = *pos;
+    if b == b'/' {
+        *pos += 1;
+    }
+    while *pos < data.len() && !is_t1_delim(data[*pos]) && *pos - start < 256 {
+        *pos += 1;
+    }
+    if *pos == start {
+        *pos += 1;
+    }
+    Some(String::from_utf8_lossy(&data[start..*pos]).into_owned())
+}
+
+#[inline]
+fn is_t1_delim(b: u8) -> bool {
+    b.is_ascii_whitespace()
+        || matches!(
+            b,
+            b'(' | b')' | b'<' | b'>' | b'[' | b']' | b'{' | b'}' | b'/' | b'%'
+        )
+}
+
+// ============================================================================
+// Type 1 Charstring Interpreter (Adobe Type 1 Spec §6)
+// ============================================================================
+
+struct Type1State<'a> {
+    font: &'a Type1Font,
+    path: &'a mut Path,
+    stack: Vec<f64>,
+    ps_stack: Vec<f64>,
+    cur_x: f64,
+    cur_y: f64,
+    sbx: f64,
+    advance_width: f64,
+    offset_x: f64,
+    offset_y: f64,
+    in_flex: bool,
+    flex_points: Vec<Point>,
+    ops_used: usize,
+    max_ops: usize,
+    subr_depth: usize,
+    seac_depth: usize,
+    visited_seac: Vec<String>,
+}
+
+impl<'a> Type1State<'a> {
+    fn tick_op(&mut self) -> NovaResult<()> {
+        self.ops_used += 1;
+        if self.ops_used > self.max_ops {
+            return Err(NovaError::LimitExceeded(
+                "Type 1 charstring execution op budget exceeded".into(),
+            ));
+        }
+        if self.path.verbs.len() > MAX_T1_VERBS {
+            return Err(NovaError::LimitExceeded(
+                "Type 1 glyph path verb count exceeded budget".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    fn push(&mut self, v: f64) -> NovaResult<()> {
+        if self.stack.len() >= MAX_T1_STACK {
+            return Err(NovaError::LimitExceeded(
+                "Type 1 charstring operand stack overflow".into(),
+            ));
+        }
+        self.stack.push(v);
+        Ok(())
+    }
+
+    fn pop(&mut self) -> NovaResult<f64> {
+        self.stack
+            .pop()
+            .ok_or_else(|| NovaError::Font("Type 1 charstring operand stack underflow".into()))
+    }
+
+    fn move_rel(&mut self, dx: f64, dy: f64) {
+        self.cur_x += dx;
+        self.cur_y += dy;
+        if self.in_flex {
+            if self.flex_points.len() < 16 {
+                self.flex_points.push(Point::new(self.cur_x, self.cur_y));
+            }
+        } else {
+            self.path
+                .move_to(self.cur_x + self.offset_x, self.cur_y + self.offset_y);
+        }
+    }
+
+    fn line_rel(&mut self, dx: f64, dy: f64) {
+        self.cur_x += dx;
+        self.cur_y += dy;
+        self.path
+            .line_to(self.cur_x + self.offset_x, self.cur_y + self.offset_y);
+    }
+
+    fn curve_rel(&mut self, dx1: f64, dy1: f64, dx2: f64, dy2: f64, dx3: f64, dy3: f64) {
+        let x1 = self.cur_x + dx1;
+        let y1 = self.cur_y + dy1;
+        let x2 = x1 + dx2;
+        let y2 = y1 + dy2;
+        let x3 = x2 + dx3;
+        let y3 = y2 + dy3;
+        self.cur_x = x3;
+        self.cur_y = y3;
+        self.path.cubic_to(
+            x1 + self.offset_x,
+            y1 + self.offset_y,
+            x2 + self.offset_x,
+            y2 + self.offset_y,
+            x3 + self.offset_x,
+            y3 + self.offset_y,
+        );
+    }
+
+    fn exec_charstring(&mut self, code: &[u8]) -> NovaResult<bool> {
+        let mut pos = 0usize;
+        while pos < code.len() {
+            self.tick_op()?;
+            let b0 = code[pos];
+            pos += 1;
+
+            match b0 {
+                // Numbers (Type 1 spec §6.1: 255 is 4-byte signed i32, NOT 16.16 fixed!)
+                32..=246 => {
+                    self.push(f64::from(i32::from(b0) - 139))?;
+                }
+                247..=250 => {
+                    if pos >= code.len() {
+                        return Err(NovaError::Font("truncated Type 1 positive operand".into()));
+                    }
+                    let b1 = code[pos];
+                    pos += 1;
+                    self.push(f64::from((i32::from(b0) - 247) * 256 + i32::from(b1) + 108))?;
+                }
+                251..=254 => {
+                    if pos >= code.len() {
+                        return Err(NovaError::Font("truncated Type 1 negative operand".into()));
+                    }
+                    let b1 = code[pos];
+                    pos += 1;
+                    self.push(f64::from(
+                        -(i32::from(b0) - 251) * 256 - i32::from(b1) - 108,
+                    ))?;
+                }
+                255 => {
+                    if pos + 4 > code.len() {
+                        return Err(NovaError::Font("truncated Type 1 32-bit operand".into()));
+                    }
+                    let raw =
+                        i32::from_be_bytes([code[pos], code[pos + 1], code[pos + 2], code[pos + 3]]);
+                    pos += 4;
+                    self.push(f64::from(raw))?;
+                }
+
+                // hstem (1), vstem (3)
+                1 | 3 => {
+                    self.stack.clear();
+                }
+
+                // vmoveto (4)
+                4 => {
+                    if let Some(&dy) = self.stack.first() {
+                        self.move_rel(0.0, dy);
+                    }
+                    self.stack.clear();
+                }
+
+                // rlineto (5)
+                5 => {
+                    if self.stack.len() >= 2 {
+                        let dx = self.stack[0];
+                        let dy = self.stack[1];
+                        self.line_rel(dx, dy);
+                    }
+                    self.stack.clear();
+                }
+
+                // hlineto (6)
+                6 => {
+                    if let Some(&dx) = self.stack.first() {
+                        self.line_rel(dx, 0.0);
+                    }
+                    self.stack.clear();
+                }
+
+                // vlineto (7)
+                7 => {
+                    if let Some(&dy) = self.stack.first() {
+                        self.line_rel(0.0, dy);
+                    }
+                    self.stack.clear();
+                }
+
+                // rrcurveto (8)
+                8 => {
+                    if self.stack.len() >= 6 {
+                        let (a, b, c, d, e, f) = (
+                            self.stack[0],
+                            self.stack[1],
+                            self.stack[2],
+                            self.stack[3],
+                            self.stack[4],
+                            self.stack[5],
+                        );
+                        self.curve_rel(a, b, c, d, e, f);
+                    }
+                    self.stack.clear();
+                }
+
+                // closepath (9): closes subpath WITHOUT changing current point (Type 1 spec §6.2!)
+                9 => {
+                    self.path.close();
+                    self.stack.clear();
+                }
+
+                // callsubr (10)
+                10 => {
+                    let subr_idx = self.pop()? as isize;
+                    if self.subr_depth >= MAX_T1_SUBR_DEPTH {
+                        return Err(NovaError::LimitExceeded(
+                            "Type 1 subr recursion depth exceeded".into(),
+                        ));
+                    }
+                    if subr_idx < 0 {
+                        return Err(NovaError::Font("negative Type 1 subr index".into()));
+                    }
+                    let subr = self
+                        .font
+                        .subrs
+                        .get(subr_idx as usize)
+                        .and_then(Option::as_deref)
+                        .ok_or_else(|| {
+                            NovaError::Font(format!("Type 1 subr {subr_idx} not found"))
+                        })?;
+                    self.subr_depth += 1;
+                    let ended = self.exec_charstring(subr)?;
+                    self.subr_depth -= 1;
+                    if ended {
+                        return Ok(true);
+                    }
+                }
+
+                // return (11)
+                11 => {
+                    return Ok(false);
+                }
+
+                // escape (12 xx)
+                12 => {
+                    if pos >= code.len() {
+                        return Err(NovaError::Font("truncated Type 1 escape operator".into()));
+                    }
+                    let b1 = code[pos];
+                    pos += 1;
+                    if self.exec_escape_op(b1)? {
+                        return Ok(true);
+                    }
+                }
+
+                // hsbw (13): sbx wx
+                13 => {
+                    if self.stack.len() >= 2 {
+                        let sbx = self.stack[0];
+                        let wx = self.stack[1];
+                        self.cur_x = sbx;
+                        self.cur_y = 0.0;
+                        if self.seac_depth == 0 {
+                            self.sbx = sbx;
+                            self.advance_width = wx;
+                        }
+                    }
+                    self.stack.clear();
+                }
+
+                // endchar (14)
+                14 => {
+                    self.stack.clear();
+                    return Ok(true);
+                }
+
+                // rmoveto (21)
+                21 => {
+                    if self.stack.len() >= 2 {
+                        let dx = self.stack[0];
+                        let dy = self.stack[1];
+                        self.move_rel(dx, dy);
+                    }
+                    self.stack.clear();
+                }
+
+                // hmoveto (22)
+                22 => {
+                    if let Some(&dx) = self.stack.first() {
+                        self.move_rel(dx, 0.0);
+                    }
+                    self.stack.clear();
+                }
+
+                // vhcurveto (30): dy1 dx2 dy2 dx3
+                30 => {
+                    if self.stack.len() >= 4 {
+                        let (dy1, dx2, dy2, dx3) =
+                            (self.stack[0], self.stack[1], self.stack[2], self.stack[3]);
+                        self.curve_rel(0.0, dy1, dx2, dy2, dx3, 0.0);
+                    }
+                    self.stack.clear();
+                }
+
+                // hvcurveto (31): dx1 dx2 dy2 dy3
+                31 => {
+                    if self.stack.len() >= 4 {
+                        let (dx1, dx2, dy2, dy3) =
+                            (self.stack[0], self.stack[1], self.stack[2], self.stack[3]);
+                        self.curve_rel(dx1, 0.0, dx2, dy2, 0.0, dy3);
+                    }
+                    self.stack.clear();
+                }
+
+                _ => {
+                    self.stack.clear();
+                }
+            }
+        }
+        Ok(false)
+    }
+
+    fn exec_escape_op(&mut self, b1: u8) -> NovaResult<bool> {
+        match b1 {
+            // dotsection (0), vstem3 (1), hstem3 (2)
+            0..=2 => {
+                self.stack.clear();
+            }
+            // seac (6): asb adx ady bchar achar
+            6 => {
+                if self.stack.len() < 5 {
+                    return Err(NovaError::Font("Type 1 seac expects 5 operands".into()));
+                }
+                let asb = self.stack[0];
+                let adx = self.stack[1];
+                let ady = self.stack[2];
+                let bchar = self.stack[3] as u8;
+                let achar = self.stack[4] as u8;
+                self.stack.clear();
+                self.exec_seac(asb, adx, ady, bchar, achar)?;
+                return Ok(true);
+            }
+            // sbw (7): sbx sby wx wy
+            7 => {
+                if self.stack.len() >= 4 {
+                    let sbx = self.stack[0];
+                    let sby = self.stack[1];
+                    let wx = self.stack[2];
+                    self.cur_x = sbx;
+                    self.cur_y = sby;
+                    if self.seac_depth == 0 {
+                        self.sbx = sbx;
+                        self.advance_width = wx;
+                    }
+                }
+                self.stack.clear();
+            }
+            // div (12): num1 num2
+            12 => {
+                let num2 = self.pop()?;
+                let num1 = self.pop()?;
+                self.push(if num2.abs() > 1e-30 {
+                    num1 / num2
+                } else {
+                    0.0
+                })?;
+            }
+            // callothersubr (16): arg1..argN n othersubr#
+            16 => {
+                let othersubr_num = self.pop()? as i32;
+                let n = (self.pop()? as isize).max(0) as usize;
+                let mut args = Vec::with_capacity(n.min(MAX_T1_STACK));
+                for _ in 0..n {
+                    let v = self.pop()?;
+                    args.push(v);
+                }
+                // `args` is now [argN, ..., arg1] so pushing onto ps_stack makes pop() return arg1 first
+                // Wait: Type 1 spec: callothersubr pops n args from charstring stack onto PS stack
+                // in reverse order, so popping from PS stack yields arg1, arg2, ...
+                match othersubr_num {
+                    // Flex start
+                    1 => {
+                        self.in_flex = true;
+                        self.flex_points.clear();
+                    }
+                    // Flex point collection (point recorded on next rmoveto)
+                    2 => {}
+                    // Flex end: args = [y_final, x_final, flex_height] (popped from stack)
+                    0 => {
+                        self.in_flex = false;
+                        // flex_points[0] = reference point, [1..=6] = two cubic curves!
+                        if self.flex_points.len() >= 7 {
+                            let p = &self.flex_points;
+                            self.path.cubic_to(
+                                p[1].x + self.offset_x,
+                                p[1].y + self.offset_y,
+                                p[2].x + self.offset_x,
+                                p[2].y + self.offset_y,
+                                p[3].x + self.offset_x,
+                                p[3].y + self.offset_y,
+                            );
+                            self.path.cubic_to(
+                                p[4].x + self.offset_x,
+                                p[4].y + self.offset_y,
+                                p[5].x + self.offset_x,
+                                p[5].y + self.offset_y,
+                                p[6].x + self.offset_x,
+                                p[6].y + self.offset_y,
+                            );
+                            self.cur_x = p[6].x;
+                            self.cur_y = p[6].y;
+                        }
+                        self.flex_points.clear();
+                        // Standard OtherSubr 0 leaves final (x, y) on PS stack for 2 pops + setcurrentpoint.
+                        // args was popped as [y_final, x_final, flex_height] (or [fd, x, y] reversed).
+                        if args.len() >= 2 {
+                            // Push y then x? Type 1 flex ends with: pop pop setcurrentpoint (expects x, y).
+                            // In charstring: `fd x y 3 0 callothersubr pop pop setcurrentpoint`
+                            // `args` popped from top: [y, x, fd].
+                            // First `pop` -> pushes x, second `pop` -> pushes y -> stack is [x, y].
+                            self.push_ps(args[0])?; // y (popped second)
+                            self.push_ps(args[1])?; // x (popped first)
+                        }
+                    }
+                    // Hint replacement (3): leaves arg on PS stack for pop -> callsubr
+                    3 => {
+                        for &a in &args {
+                            self.push_ps(a)?;
+                        }
+                    }
+                    _ => {
+                        for &a in &args {
+                            self.push_ps(a)?;
+                        }
+                    }
+                }
+            }
+            // pop (17)
+            17 => {
+                let v = self.ps_stack.pop().unwrap_or(0.0);
+                self.push(v)?;
+            }
+            // setcurrentpoint (33): x y
+            33 => {
+                if self.stack.len() >= 2 {
+                    self.cur_x = self.stack[0];
+                    self.cur_y = self.stack[1];
+                }
+                self.stack.clear();
+            }
+            _ => {
+                self.stack.clear();
+            }
+        }
+        Ok(false)
+    }
+
+    fn push_ps(&mut self, v: f64) -> NovaResult<()> {
+        if self.ps_stack.len() >= MAX_T1_STACK {
+            return Err(NovaError::LimitExceeded(
+                "Type 1 PostScript stack overflow".into(),
+            ));
+        }
+        self.ps_stack.push(v);
+        Ok(())
+    }
+
+    fn exec_seac(
+        &mut self,
+        asb: f64,
+        adx: f64,
+        ady: f64,
+        bchar: u8,
+        achar: u8,
+    ) -> NovaResult<()> {
+        if self.seac_depth >= MAX_T1_SEAC_DEPTH {
+            return Err(NovaError::LimitExceeded(
+                "Type 1 seac recursion depth exceeded".into(),
+            ));
+        }
+        let base_name = StandardEncodingKind::Standard
+            .glyph_name(bchar)
+            .ok_or_else(|| NovaError::Font(format!("Type 1 seac invalid bchar {bchar}")))?;
+        let accent_name = StandardEncodingKind::Standard
+            .glyph_name(achar)
+            .ok_or_else(|| NovaError::Font(format!("Type 1 seac invalid achar {achar}")))?;
+
+        // Cycle detection (hostile seac loop guard!)
+        if self.visited_seac.iter().any(|n| n == base_name)
+            || self.visited_seac.iter().any(|n| n == accent_name)
+        {
+            return Err(NovaError::Font(format!(
+                "cyclic Type 1 seac reference ({base_name} / {accent_name})"
+            )));
+        }
+
+        let base_cs = self
+            .font
+            .charstrings
+            .get(base_name)
+            .ok_or_else(|| NovaError::Font(format!("Type 1 seac missing base `{base_name}`")))?;
+        let accent_cs = self.font.charstrings.get(accent_name).ok_or_else(|| {
+            NovaError::Font(format!("Type 1 seac missing accent `{accent_name}`"))
+        })?;
+
+        let saved_ox = self.offset_x;
+        let saved_oy = self.offset_y;
+        let base_sbx = self.sbx;
+        self.seac_depth += 1;
+
+        // Render base glyph at current origin
+        self.visited_seac.push(base_name.to_string());
+        self.cur_x = 0.0;
+        self.cur_y = 0.0;
+        self.exec_charstring(base_cs)?;
+        self.visited_seac.pop();
+
+        // Render accent glyph shifted by (base_sbx + adx - asb, ady) per Type 1 spec §6.2
+        self.visited_seac.push(accent_name.to_string());
+        self.offset_x = saved_ox + base_sbx + adx - asb;
+        self.offset_y = saved_oy + ady;
+        self.cur_x = 0.0;
+        self.cur_y = 0.0;
+        self.exec_charstring(accent_cs)?;
+        self.visited_seac.pop();
+
+        self.offset_x = saved_ox;
+        self.offset_y = saved_oy;
+        self.seac_depth -= 1;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn encrypt_type1(plain: &[u8], initial_r: u16) -> Vec<u8> {
+        let mut r = initial_r;
+        let mut cipher = Vec::with_capacity(plain.len());
+        for &p in plain {
+            let c = p ^ ((r >> 8) as u8);
+            r = u16::from(c)
+                .wrapping_add(r)
+                .wrapping_mul(C1)
+                .wrapping_add(C2);
+            cipher.push(c);
+        }
+        cipher
+    }
+
+    fn enc_cs(ops: &[u8]) -> Vec<u8> {
+        let mut plain = vec![0xAA, 0xBB, 0xCC, 0xDD]; // 4 random lenIV bytes
+        plain.extend_from_slice(ops);
+        encrypt_type1(&plain, CHARSTRING_KEY)
+    }
+
+    fn t1_int(n: i32) -> Vec<u8> {
+        if (-107..=107).contains(&n) {
+            vec![(n + 139) as u8]
+        } else if (108..=1131).contains(&n) {
+            let v = n - 108;
+            vec![(v / 256 + 247) as u8, (v % 256) as u8]
+        } else if (-1131..=-108).contains(&n) {
+            let v = -n - 108;
+            vec![(v / 256 + 251) as u8, (v % 256) as u8]
+        } else {
+            let mut out = vec![255];
+            out.extend_from_slice(&n.to_be_bytes());
+            out
+        }
+    }
+
+    fn build_synthetic_type1(charstrings: &[(&str, &[u8])]) -> Vec<u8> {
+        let header = b"%!PS-AdobeFont-1.0: TestT1 001.000\n\
+11 dict begin\n\
+/FontName /TestT1 def\n\
+/FontMatrix [0.001 0 0 0.001 0 0] readonly def\n\
+/FontBBox {0 0 1000 1000} readonly def\n\
+/Encoding StandardEncoding def\n\
+currentdict end\n\
+currentfile eexec\n";
+
+        let mut priv_plain = vec![0x11, 0x22, 0x33, 0x44]; // 4 random eexec bytes
+        priv_plain.extend_from_slice(b"dup /Private 8 dict dup begin\n/lenIV 4 def\n");
+        priv_plain.extend_from_slice(
+            format!("2 index /CharStrings {} dict dup begin\n", charstrings.len()).as_bytes(),
+        );
+        for (name, ops) in charstrings {
+            let enc = enc_cs(ops);
+            priv_plain.extend_from_slice(format!("/{name} {} RD ", enc.len()).as_bytes());
+            priv_plain.extend_from_slice(&enc);
+            priv_plain.extend_from_slice(b" ND\n");
+        }
+        priv_plain.extend_from_slice(b"end\nend\nreadonly put\nnoaccess put\nmark currentfile closefile\n");
+
+        let eexec_bin = encrypt_type1(&priv_plain, EEXEC_KEY);
+        // Emit as hex PFA so header + eexec is cleanly separated.
+        let mut out = header.to_vec();
+        for b in eexec_bin {
+            out.extend_from_slice(format!("{b:02X}").as_bytes());
+        }
+        out.extend_from_slice(b"\ncleartomark\n");
+        out
+    }
+
+    #[test]
+    fn parses_encrypted_type1_and_extracts_glyph_outline() {
+        // Glyph "A": hsbw(50, 600), rmoveto(0, 0), hlineto(400), vlineto(700), hlineto(-400), closepath, endchar
+        let mut cs_a = Vec::new();
+        cs_a.extend_from_slice(&t1_int(50));
+        cs_a.extend_from_slice(&t1_int(600));
+        cs_a.push(13); // hsbw
+        cs_a.extend_from_slice(&t1_int(0));
+        cs_a.extend_from_slice(&t1_int(0));
+        cs_a.push(21); // rmoveto
+        cs_a.extend_from_slice(&t1_int(400));
+        cs_a.push(6); // hlineto
+        cs_a.extend_from_slice(&t1_int(700));
+        cs_a.push(7); // vlineto
+        cs_a.extend_from_slice(&t1_int(-400));
+        cs_a.push(6); // hlineto
+        cs_a.push(9); // closepath
+        cs_a.push(14); // endchar
+
+        let notdef = [139u8, 139, 13, 14]; // hsbw(0, 0) endchar
+        let font_bytes = build_synthetic_type1(&[(".notdef", &notdef), ("A", &cs_a)]);
+        let font = Type1Font::parse(&font_bytes).unwrap();
+
+        assert_eq!(font.font_name.as_deref(), Some("TestT1"));
+        let outline = font.glyph_outline_by_name("A", &Budget::default()).unwrap();
+        assert!((outline.advance_width - 600.0).abs() < 1e-6);
+        let b = outline.path.bounds().unwrap();
+        assert!((b.x0 - 50.0).abs() < 1e-6);
+        assert!((b.x1 - 450.0).abs() < 1e-6);
+        assert!((b.y0 - 0.0).abs() < 1e-6);
+        assert!((b.y1 - 700.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn hostile_seac_cycle_returns_font_error() {
+        // Glyph "A" (0x41 in StandardEncoding) calls seac referencing "A" (0x41) + "acute" (0xC2)
+        // -> direct self-cycle!
+        let mut cs_a = Vec::new();
+        cs_a.extend_from_slice(&t1_int(0)); // sbx
+        cs_a.extend_from_slice(&t1_int(500)); // wx
+        cs_a.push(13); // hsbw
+        cs_a.extend_from_slice(&t1_int(0)); // asb
+        cs_a.extend_from_slice(&t1_int(100)); // adx
+        cs_a.extend_from_slice(&t1_int(200)); // ady
+        cs_a.extend_from_slice(&t1_int(0x41)); // bchar = 'A' (self!)
+        cs_a.extend_from_slice(&t1_int(0xC2)); // achar = acute
+        cs_a.push(12);
+        cs_a.push(6); // seac
+
+        let cs_acute = [139u8, 139, 13, 14];
+        let font_bytes = build_synthetic_type1(&[("A", &cs_a), ("acute", &cs_acute)]);
+        let font = Type1Font::parse(&font_bytes).unwrap();
+        let err = font.glyph_outline_by_name("A", &Budget::default());
+        assert!(matches!(err, Err(NovaError::Font(_))));
+    }
+
+    #[test]
+    fn hostile_truncated_type1_stream_returns_clean_error() {
+        let cs_a = [139u8, 139, 13, 14];
+        let full = build_synthetic_type1(&[("A", &cs_a)]);
+        // Truncate right in the middle of the encrypted CharStrings section.
+        for cut in [0, 5, full.len() / 2, full.len() - 20, full.len() - 45] {
+            if cut < full.len() {
+                let res = Type1Font::parse(&full[..cut]);
+                // Must NEVER panic; truncated stream must either fail cleanly or parse safely.
+                if let Ok(f) = res {
+                    let _ = f.glyph_outline(0, &Budget::default());
+                }
+            }
+        }
+        // Specifically truncate inside RD payload so declared length exceeds available bytes:
+        let header = b"%!PS-AdobeFont-1.0: TruncT1\n/Encoding StandardEncoding def\ncurrentfile eexec\n";
+        let mut priv_plain = vec![1, 2, 3, 4];
+        priv_plain.extend_from_slice(b"/CharStrings 1 dict dup begin\n/A 500 RD short");
+        let enc = encrypt_type1(&priv_plain, EEXEC_KEY);
+        let mut trunc = header.to_vec();
+        for b in enc {
+            trunc.extend_from_slice(format!("{b:02X}").as_bytes());
+        }
+        let err = Type1Font::parse(&trunc);
+        assert!(matches!(err, Err(NovaError::Font(_))));
+    }
+
+    #[test]
+    fn parses_pfb_binary_container_and_indirect_seac_cycle() {
+        // Mutual seac cycle: A (0x41) -> B (0x42), B (0x42) -> A (0x41)
+        let make_seac = |bchar: i32, achar: i32| {
+            let mut cs = Vec::new();
+            cs.extend_from_slice(&t1_int(0));
+            cs.extend_from_slice(&t1_int(500));
+            cs.push(13); // hsbw
+            cs.extend_from_slice(&t1_int(0));
+            cs.extend_from_slice(&t1_int(0));
+            cs.extend_from_slice(&t1_int(0));
+            cs.extend_from_slice(&t1_int(bchar));
+            cs.extend_from_slice(&t1_int(achar));
+            cs.push(12);
+            cs.push(6); // seac
+            cs
+        };
+        let cs_a = make_seac(0x42, 0xC2);
+        let cs_b = make_seac(0x41, 0xC2);
+        let cs_acute = [139u8, 139, 13, 14];
+
+        let header = b"%!PS-AdobeFont-1.0: PfbT1\n/Encoding StandardEncoding def\ncurrentfile eexec\n";
+        let mut priv_plain = vec![0x01, 0x02, 0x03, 0x04];
+        priv_plain.extend_from_slice(b"/CharStrings 3 dict dup begin\n");
+        for (name, ops) in [("A", cs_a.as_slice()), ("B", cs_b.as_slice()), ("acute", cs_acute.as_slice())] {
+            let enc = enc_cs(ops);
+            priv_plain.extend_from_slice(format!("/{name} {} RD ", enc.len()).as_bytes());
+            priv_plain.extend_from_slice(&enc);
+            priv_plain.extend_from_slice(b" ND\n");
+        }
+        priv_plain.extend_from_slice(b"end\n");
+        let eexec_bin = encrypt_type1(&priv_plain, EEXEC_KEY);
+
+        // Wrap in genuine PFB segments (0x80 0x01 ASCII, 0x80 0x02 binary, 0x80 0x03 EOF)
+        let mut pfb = Vec::new();
+        pfb.extend_from_slice(&[0x80, 0x01]);
+        pfb.extend_from_slice(&(header.len() as u32).to_le_bytes());
+        pfb.extend_from_slice(header);
+        pfb.extend_from_slice(&[0x80, 0x02]);
+        pfb.extend_from_slice(&(eexec_bin.len() as u32).to_le_bytes());
+        pfb.extend_from_slice(&eexec_bin);
+        pfb.extend_from_slice(&[0x80, 0x03]);
+
+        let font = Type1Font::parse(&pfb).unwrap();
+        assert!(matches!(
+            font.glyph_outline_by_name("A", &Budget::default()),
+            Err(NovaError::Font(_))
+        ));
+    }
+}

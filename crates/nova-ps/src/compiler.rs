@@ -1,0 +1,7959 @@
+//! General, exact optimizing compiler for ISO 32000-1 §7.10.5 Type 4 PostScript functions.
+//!
+//! Architecture (4 passes, 100% pure Rust `std`, `#![forbid(unsafe_code)]`, bit-for-bit exact):
+//! - **Pass 1**: Symbolic stack-to-register lowering into a typed SSA register IR (`RegOp`/`Stmt`),
+//!   with exact constant folding, exact boolean comparison inversion, exact IEEE-754 unary/additive
+//!   canonicalization, and dead code elimination. Dynamic stack depth (`copy`/`index`/`roll` with
+//!   non-constant arguments, or unbalanced `if`/`ifelse` branches) falls back cleanly to the
+//!   reference stack interpreter.
+//! - **Pass 2**: O(N) repeated-block loop folding using structural fingerprints and alpha-equivalence
+//!   matching. Folds consecutive identical blocks (`>= 4` repetitions) into `RepeatLoop` and
+//!   varying-constant / varying-opcode blocks into `ParamLoop`, followed by register compaction.
+//! - **Pass 3**: Exact bit-identical cycle detection (Brent's algorithm) in `RepeatLoop`. Identifies
+//!   read-isolated pure linear counters (e.g., `iter = iter + 1`) and detects bit-exact (`to_bits()`)
+//!   fixed points / periodic orbits on non-counter state registers, advancing linear counters by
+//!   exact `skips * period_delta` only when guaranteed exact with zero rounding error.
+//! - **Pass 4**: Static interval/range analysis and exact integer-lane specialization (`FastIntKernel`)
+//!   with precomputed Granlund-Montgomery / Barrett constant-modulus reduction (zero hardware
+//!   division) and 8-wide batched evaluation (`[i64; 8]` / `[f64; 8]`) for LLVM NEON auto-vectorization.
+
+use std::collections::HashMap;
+
+use nova_core::{Budget, NovaError};
+
+use crate::ps::{
+    PsInstr, PsOp, PsProgram, ps_atan, ps_bitshift, ps_cos, ps_round, ps_sin, safe_pow,
+};
+
+/// Maximum symbolic stack depth allowed during compilation before falling back.
+const MAX_COMPILE_STACK: usize = 4096;
+/// Minimum consecutive repetitions required to fold a loop in Pass 2.
+const MIN_LOOP_REPS: usize = 4;
+/// Maximum straight-line loop body length (in IR statements) searched by Pass 2.
+const MAX_STRAIGHT_LOOP_PERIOD: usize = 192;
+/// Maximum `f64` magnitude for exact integer counter skipping (`2^52`).
+const MAX_EXACT_F64_INT: f64 = 4_503_599_627_370_496.0;
+/// Stack-allocated register file threshold (avoids heap allocation on every `eval`).
+const INLINE_REGS: usize = 64;
+/// Maximum local kernel registers for `FastIntKernel`.
+const MAX_KERNEL_REGS: usize = 32;
+
+pub(crate) type RegId = u32;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) enum RegType {
+    Real,
+    Int,
+    Bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum ConstVal {
+    Int(i32),
+    Real(f64),
+    Bool(bool),
+}
+
+impl ConstVal {
+    #[inline]
+    fn same_bits(self, other: Self) -> bool {
+        match (self, other) {
+            (Self::Int(a), Self::Int(b)) => a == b,
+            (Self::Real(a), Self::Real(b)) => a.to_bits() == b.to_bits(),
+            (Self::Bool(a), Self::Bool(b)) => a == b,
+            _ => false,
+        }
+    }
+
+    #[inline]
+    fn reg_type(self) -> RegType {
+        match self {
+            Self::Int(_) => RegType::Int,
+            Self::Real(_) => RegType::Real,
+            Self::Bool(_) => RegType::Bool,
+        }
+    }
+}
+
+/// Varying binary integer operator tag stored in `ParamLoop::param_ops`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub(crate) enum VarBinOpKind {
+    AddI = 0,
+    SubI = 1,
+    MulI = 2,
+    BitAnd = 3,
+    BitOr = 4,
+    BitXor = 5,
+    ModI = 6,
+    IdivI = 7,
+    BitShift = 8,
+}
+
+impl VarBinOpKind {
+    #[inline]
+    fn from_u8(v: u8) -> Self {
+        match v {
+            0 => Self::AddI,
+            1 => Self::SubI,
+            2 => Self::MulI,
+            3 => Self::BitAnd,
+            4 => Self::BitOr,
+            5 => Self::BitXor,
+            6 => Self::ModI,
+            7 => Self::IdivI,
+            _ => Self::BitShift,
+        }
+    }
+
+    #[inline]
+    fn from_reg_op(op: RegOp) -> Option<(Self, RegId, RegId)> {
+        match op {
+            RegOp::AddIGuard(a, b) | RegOp::AddIExact(a, b) => Some((Self::AddI, a, b)),
+            RegOp::SubIGuard(a, b) | RegOp::SubIExact(a, b) => Some((Self::SubI, a, b)),
+            RegOp::MulIGuard(a, b) | RegOp::MulIExact(a, b) => Some((Self::MulI, a, b)),
+            RegOp::BitAnd(a, b) => Some((Self::BitAnd, a, b)),
+            RegOp::BitOr(a, b) => Some((Self::BitOr, a, b)),
+            RegOp::BitXor(a, b) => Some((Self::BitXor, a, b)),
+            RegOp::ModI(a, b) => Some((Self::ModI, a, b)),
+            RegOp::IdivI(a, b) => Some((Self::IdivI, a, b)),
+            RegOp::BitShift(a, b) => Some((Self::BitShift, a, b)),
+            _ => None,
+        }
+    }
+}
+
+/// Flat typed register IR instruction.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) enum RegOp {
+    ConstInt(i32),
+    ConstReal(f64),
+    ConstBool(bool),
+    Move(RegId),
+    IntToReal(RegId),
+
+    // Real arithmetic
+    AddR(RegId, RegId),
+    SubR(RegId, RegId),
+    MulR(RegId, RegId),
+    DivR(RegId, RegId),
+    NegR(RegId),
+    /// Exact `-(a - b)` preserving IEEE-754 signed zero.
+    NegSubR(RegId, RegId),
+    AbsR(RegId),
+    SqrtR(RegId),
+    SinDeg(RegId),
+    CosDeg(RegId),
+    AtanDeg(RegId, RegId),
+    ExpR(RegId, RegId),
+    LnR(RegId),
+    LogR(RegId),
+    FloorR(RegId),
+    CeilR(RegId),
+    RoundR(RegId),
+    TruncR(RegId),
+    CviR(RegId),
+
+    // Integer arithmetic (Guard = bailout to reference VM on i32 overflow; Exact = statically proven)
+    AddIGuard(RegId, RegId),
+    AddIExact(RegId, RegId),
+    SubIGuard(RegId, RegId),
+    SubIExact(RegId, RegId),
+    MulIGuard(RegId, RegId),
+    MulIExact(RegId, RegId),
+    NegIGuard(RegId),
+    NegIExact(RegId),
+    AbsIGuard(RegId),
+    AbsIExact(RegId),
+    IdivI(RegId, RegId),
+    ModI(RegId, RegId),
+    BitAnd(RegId, RegId),
+    BitOr(RegId, RegId),
+    BitXor(RegId, RegId),
+    BitNot(RegId),
+    BitShift(RegId, RegId),
+
+    // Boolean logic
+    BoolAnd(RegId, RegId),
+    BoolOr(RegId, RegId),
+    BoolXor(RegId, RegId),
+    BoolNot(RegId),
+
+    // Comparisons
+    EqR(RegId, RegId),
+    NeR(RegId, RegId),
+    LtR(RegId, RegId),
+    LeR(RegId, RegId),
+    GtR(RegId, RegId),
+    GeR(RegId, RegId),
+    EqI(RegId, RegId),
+    NeI(RegId, RegId),
+    LtI(RegId, RegId),
+    LeI(RegId, RegId),
+    GtI(RegId, RegId),
+    GeI(RegId, RegId),
+    EqB(RegId, RegId),
+    NeB(RegId, RegId),
+
+    // Parameterized loop instructions (only inside ParamLoop bodies)
+    ParamInt(u16),
+    ParamReal(u16),
+    VarBinI {
+        a: RegId,
+        b: RegId,
+        op_col: u16,
+    },
+}
+
+impl RegOp {
+    #[inline]
+    fn operands(&self) -> (Option<RegId>, Option<RegId>) {
+        match *self {
+            Self::ConstInt(_)
+            | Self::ConstReal(_)
+            | Self::ConstBool(_)
+            | Self::ParamInt(_)
+            | Self::ParamReal(_) => (None, None),
+            Self::Move(a)
+            | Self::IntToReal(a)
+            | Self::NegR(a)
+            | Self::AbsR(a)
+            | Self::SqrtR(a)
+            | Self::SinDeg(a)
+            | Self::CosDeg(a)
+            | Self::LnR(a)
+            | Self::LogR(a)
+            | Self::FloorR(a)
+            | Self::CeilR(a)
+            | Self::RoundR(a)
+            | Self::TruncR(a)
+            | Self::CviR(a)
+            | Self::NegIGuard(a)
+            | Self::NegIExact(a)
+            | Self::AbsIGuard(a)
+            | Self::AbsIExact(a)
+            | Self::BitNot(a)
+            | Self::BoolNot(a) => (Some(a), None),
+            Self::AddR(a, b)
+            | Self::SubR(a, b)
+            | Self::MulR(a, b)
+            | Self::DivR(a, b)
+            | Self::NegSubR(a, b)
+            | Self::AtanDeg(a, b)
+            | Self::ExpR(a, b)
+            | Self::AddIGuard(a, b)
+            | Self::AddIExact(a, b)
+            | Self::SubIGuard(a, b)
+            | Self::SubIExact(a, b)
+            | Self::MulIGuard(a, b)
+            | Self::MulIExact(a, b)
+            | Self::IdivI(a, b)
+            | Self::ModI(a, b)
+            | Self::BitAnd(a, b)
+            | Self::BitOr(a, b)
+            | Self::BitXor(a, b)
+            | Self::BitShift(a, b)
+            | Self::BoolAnd(a, b)
+            | Self::BoolOr(a, b)
+            | Self::BoolXor(a, b)
+            | Self::EqR(a, b)
+            | Self::NeR(a, b)
+            | Self::LtR(a, b)
+            | Self::LeR(a, b)
+            | Self::GtR(a, b)
+            | Self::GeR(a, b)
+            | Self::EqI(a, b)
+            | Self::NeI(a, b)
+            | Self::LtI(a, b)
+            | Self::LeI(a, b)
+            | Self::GtI(a, b)
+            | Self::GeI(a, b)
+            | Self::EqB(a, b)
+            | Self::NeB(a, b)
+            | Self::VarBinI { a, b, .. } => (Some(a), Some(b)),
+        }
+    }
+
+    #[inline]
+    fn map_operands(&self, mut f: impl FnMut(RegId) -> RegId) -> Self {
+        match *self {
+            Self::ConstInt(v) => Self::ConstInt(v),
+            Self::ConstReal(v) => Self::ConstReal(v),
+            Self::ConstBool(v) => Self::ConstBool(v),
+            Self::ParamInt(c) => Self::ParamInt(c),
+            Self::ParamReal(c) => Self::ParamReal(c),
+            Self::Move(a) => Self::Move(f(a)),
+            Self::IntToReal(a) => Self::IntToReal(f(a)),
+            Self::AddR(a, b) => Self::AddR(f(a), f(b)),
+            Self::SubR(a, b) => Self::SubR(f(a), f(b)),
+            Self::MulR(a, b) => Self::MulR(f(a), f(b)),
+            Self::DivR(a, b) => Self::DivR(f(a), f(b)),
+            Self::NegR(a) => Self::NegR(f(a)),
+            Self::NegSubR(a, b) => Self::NegSubR(f(a), f(b)),
+            Self::AbsR(a) => Self::AbsR(f(a)),
+            Self::SqrtR(a) => Self::SqrtR(f(a)),
+            Self::SinDeg(a) => Self::SinDeg(f(a)),
+            Self::CosDeg(a) => Self::CosDeg(f(a)),
+            Self::AtanDeg(a, b) => Self::AtanDeg(f(a), f(b)),
+            Self::ExpR(a, b) => Self::ExpR(f(a), f(b)),
+            Self::LnR(a) => Self::LnR(f(a)),
+            Self::LogR(a) => Self::LogR(f(a)),
+            Self::FloorR(a) => Self::FloorR(f(a)),
+            Self::CeilR(a) => Self::CeilR(f(a)),
+            Self::RoundR(a) => Self::RoundR(f(a)),
+            Self::TruncR(a) => Self::TruncR(f(a)),
+            Self::CviR(a) => Self::CviR(f(a)),
+            Self::AddIGuard(a, b) => Self::AddIGuard(f(a), f(b)),
+            Self::AddIExact(a, b) => Self::AddIExact(f(a), f(b)),
+            Self::SubIGuard(a, b) => Self::SubIGuard(f(a), f(b)),
+            Self::SubIExact(a, b) => Self::SubIExact(f(a), f(b)),
+            Self::MulIGuard(a, b) => Self::MulIGuard(f(a), f(b)),
+            Self::MulIExact(a, b) => Self::MulIExact(f(a), f(b)),
+            Self::NegIGuard(a) => Self::NegIGuard(f(a)),
+            Self::NegIExact(a) => Self::NegIExact(f(a)),
+            Self::AbsIGuard(a) => Self::AbsIGuard(f(a)),
+            Self::AbsIExact(a) => Self::AbsIExact(f(a)),
+            Self::IdivI(a, b) => Self::IdivI(f(a), f(b)),
+            Self::ModI(a, b) => Self::ModI(f(a), f(b)),
+            Self::BitAnd(a, b) => Self::BitAnd(f(a), f(b)),
+            Self::BitOr(a, b) => Self::BitOr(f(a), f(b)),
+            Self::BitXor(a, b) => Self::BitXor(f(a), f(b)),
+            Self::BitNot(a) => Self::BitNot(f(a)),
+            Self::BitShift(a, b) => Self::BitShift(f(a), f(b)),
+            Self::BoolAnd(a, b) => Self::BoolAnd(f(a), f(b)),
+            Self::BoolOr(a, b) => Self::BoolOr(f(a), f(b)),
+            Self::BoolXor(a, b) => Self::BoolXor(f(a), f(b)),
+            Self::BoolNot(a) => Self::BoolNot(f(a)),
+            Self::EqR(a, b) => Self::EqR(f(a), f(b)),
+            Self::NeR(a, b) => Self::NeR(f(a), f(b)),
+            Self::LtR(a, b) => Self::LtR(f(a), f(b)),
+            Self::LeR(a, b) => Self::LeR(f(a), f(b)),
+            Self::GtR(a, b) => Self::GtR(f(a), f(b)),
+            Self::GeR(a, b) => Self::GeR(f(a), f(b)),
+            Self::EqI(a, b) => Self::EqI(f(a), f(b)),
+            Self::NeI(a, b) => Self::NeI(f(a), f(b)),
+            Self::LtI(a, b) => Self::LtI(f(a), f(b)),
+            Self::LeI(a, b) => Self::LeI(f(a), f(b)),
+            Self::GtI(a, b) => Self::GtI(f(a), f(b)),
+            Self::GeI(a, b) => Self::GeI(f(a), f(b)),
+            Self::EqB(a, b) => Self::EqB(f(a), f(b)),
+            Self::NeB(a, b) => Self::NeB(f(a), f(b)),
+            Self::VarBinI { a, b, op_col } => Self::VarBinI {
+                a: f(a),
+                b: f(b),
+                op_col,
+            },
+        }
+    }
+
+    /// True if this op can never return `Err` or `Bailout` given valid finite inputs.
+    #[inline]
+    fn is_infallible(&self) -> bool {
+        matches!(
+            self,
+            Self::ConstInt(_)
+                | Self::ConstReal(_)
+                | Self::ConstBool(_)
+                | Self::Move(_)
+                | Self::IntToReal(_)
+                | Self::NegR(_)
+                | Self::AbsR(_)
+                | Self::FloorR(_)
+                | Self::CeilR(_)
+                | Self::RoundR(_)
+                | Self::TruncR(_)
+                | Self::AddIExact(_, _)
+                | Self::SubIExact(_, _)
+                | Self::MulIExact(_, _)
+                | Self::NegIExact(_)
+                | Self::AbsIExact(_)
+                | Self::BitAnd(_, _)
+                | Self::BitOr(_, _)
+                | Self::BitXor(_, _)
+                | Self::BitNot(_)
+                | Self::BitShift(_, _)
+                | Self::BoolAnd(_, _)
+                | Self::BoolOr(_, _)
+                | Self::BoolXor(_, _)
+                | Self::BoolNot(_)
+                | Self::EqR(_, _)
+                | Self::NeR(_, _)
+                | Self::LtR(_, _)
+                | Self::LeR(_, _)
+                | Self::GtR(_, _)
+                | Self::GeR(_, _)
+                | Self::EqI(_, _)
+                | Self::NeI(_, _)
+                | Self::LtI(_, _)
+                | Self::LeI(_, _)
+                | Self::GtI(_, _)
+                | Self::GeI(_, _)
+                | Self::EqB(_, _)
+                | Self::NeB(_, _)
+                | Self::ParamInt(_)
+                | Self::ParamReal(_)
+        )
+    }
+
+    #[inline]
+    fn same_exact_op(&self, other: &Self) -> bool {
+        match (*self, *other) {
+            (Self::ConstInt(a), Self::ConstInt(b)) => a == b,
+            (Self::ConstReal(a), Self::ConstReal(b)) => a.to_bits() == b.to_bits(),
+            (Self::ConstBool(a), Self::ConstBool(b)) => a == b,
+            _ => std::mem::discriminant(self) == std::mem::discriminant(other),
+        }
+    }
+
+    /// Structural skeleton tag for O(N) Pass 2 candidate loop period detection.
+    #[inline]
+    fn skeleton_tag(&self) -> u64 {
+        match self {
+            Self::ConstInt(_) | Self::ParamInt(_) => 1,
+            Self::ConstReal(_) | Self::ParamReal(_) => 2,
+            Self::ConstBool(b) => 3 + u64::from(*b),
+            Self::Move(_) => 5,
+            Self::IntToReal(_) => 6,
+            Self::AddR(_, _) => 10,
+            Self::SubR(_, _) => 11,
+            Self::MulR(_, _) => 12,
+            Self::DivR(_, _) => 13,
+            Self::NegR(_) => 14,
+            Self::NegSubR(_, _) => 15,
+            Self::AbsR(_) => 16,
+            Self::SqrtR(_) => 17,
+            Self::SinDeg(_) => 18,
+            Self::CosDeg(_) => 19,
+            Self::AtanDeg(_, _) => 20,
+            Self::ExpR(_, _) => 21,
+            Self::LnR(_) => 22,
+            Self::LogR(_) => 23,
+            Self::FloorR(_) => 24,
+            Self::CeilR(_) => 25,
+            Self::RoundR(_) => 26,
+            Self::TruncR(_) => 27,
+            Self::CviR(_) => 28,
+            // Group all binary integer ops into one skeleton class so mixed add/xor & and/mod fold!
+            Self::AddIGuard(_, _)
+            | Self::AddIExact(_, _)
+            | Self::SubIGuard(_, _)
+            | Self::SubIExact(_, _)
+            | Self::MulIGuard(_, _)
+            | Self::MulIExact(_, _)
+            | Self::IdivI(_, _)
+            | Self::ModI(_, _)
+            | Self::BitAnd(_, _)
+            | Self::BitOr(_, _)
+            | Self::BitXor(_, _)
+            | Self::BitShift(_, _)
+            | Self::VarBinI { .. } => 40,
+            Self::NegIGuard(_) | Self::NegIExact(_) => 41,
+            Self::AbsIGuard(_) | Self::AbsIExact(_) => 42,
+            Self::BitNot(_) => 43,
+            Self::BoolAnd(_, _) => 50,
+            Self::BoolOr(_, _) => 51,
+            Self::BoolXor(_, _) => 52,
+            Self::BoolNot(_) => 53,
+            Self::EqR(_, _) => 60,
+            Self::NeR(_, _) => 61,
+            Self::LtR(_, _) => 62,
+            Self::LeR(_, _) => 63,
+            Self::GtR(_, _) => 64,
+            Self::GeR(_, _) => 65,
+            Self::EqI(_, _) => 66,
+            Self::NeI(_, _) => 67,
+            Self::LtI(_, _) => 68,
+            Self::LeI(_, _) => 69,
+            Self::GtI(_, _) => 70,
+            Self::GeI(_, _) => 71,
+            Self::EqB(_, _) => 72,
+            Self::NeB(_, _) => 73,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct LinearCounter {
+    /// Index into `RepeatLoop::state_in_regs`.
+    pub(crate) slot_idx: usize,
+    pub(crate) ty: RegType,
+    /// Upper bound on `|delta|` per single iteration.
+    pub(crate) max_step_abs: i64,
+    /// True if any update path used `NegSubR(ConstReal(-d), r)` (requires non-zero crossing check).
+    pub(crate) uses_neg_sub: bool,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct RepeatLoop {
+    pub(crate) count: usize,
+    pub(crate) init_regs: Vec<RegId>,
+    pub(crate) state_in_regs: Vec<RegId>,
+    pub(crate) state_out_regs: Vec<RegId>,
+    pub(crate) exit_regs: Vec<RegId>,
+    pub(crate) final_extras: Vec<(RegId, RegId)>,
+    pub(crate) body: Vec<Stmt>,
+    pub(crate) body_base_ps_ops: usize,
+    pub(crate) body_peak_stack: usize,
+    pub(crate) brent_state_slots: Vec<usize>,
+    pub(crate) linear_counters: Vec<LinearCounter>,
+}
+
+/// Exact integer micro-op for Pass 4 `FastIntKernel`.
+#[derive(Debug, Clone)]
+pub(crate) enum FastIntOp {
+    LoadParam {
+        dst: u8,
+        col: u8,
+    },
+    Const {
+        dst: u8,
+        val: i32,
+    },
+    Move {
+        dst: u8,
+        src: u8,
+    },
+    Add {
+        dst: u8,
+        a: u8,
+        b: u8,
+    },
+    AddParam {
+        dst: u8,
+        a: u8,
+        col: u8,
+    },
+    Sub {
+        dst: u8,
+        a: u8,
+        b: u8,
+    },
+    Mul {
+        dst: u8,
+        a: u8,
+        b: u8,
+    },
+    MulParam {
+        dst: u8,
+        a: u8,
+        col: u8,
+    },
+    And {
+        dst: u8,
+        a: u8,
+        b: u8,
+    },
+    AndParam {
+        dst: u8,
+        a: u8,
+        col: u8,
+    },
+    Or {
+        dst: u8,
+        a: u8,
+        b: u8,
+    },
+    Xor {
+        dst: u8,
+        a: u8,
+        b: u8,
+    },
+    XorParam {
+        dst: u8,
+        a: u8,
+        col: u8,
+    },
+    Not {
+        dst: u8,
+        a: u8,
+    },
+    Neg {
+        dst: u8,
+        a: u8,
+    },
+    Abs {
+        dst: u8,
+        a: u8,
+    },
+    /// `x % p` with `p >= 3` non-power-of-two constant, `x` proven `>= 0` (exact 32-bit Barrett `umull`).
+    ModConstPos {
+        dst: u8,
+        a: u8,
+        p: u32,
+        magic: u32,
+        shift: u32,
+    },
+    /// `x % p` with `p >= 2` constant, `x` arbitrary `i32` (exact signed Barrett).
+    ModConstSigned {
+        dst: u8,
+        a: u8,
+        p: u32,
+        magic: u32,
+        shift: u32,
+    },
+    /// `x % p` with `p = 2^k` and `x` proven `>= 0` (`x & (p - 1)`).
+    ModPow2Pos {
+        dst: u8,
+        a: u8,
+        mask: i32,
+    },
+    /// `x % b` where `b` is proven `>= 1` at runtime.
+    ModVar {
+        dst: u8,
+        a: u8,
+        b: u8,
+    },
+    /// `x % param[col]` with precomputed Barrett table per iteration (for varying positive moduli).
+    ModParamPos {
+        dst: u8,
+        a: u8,
+        col: u8,
+        barrett_idx: u8,
+    },
+    /// `x / b` where `b` is proven `>= 1` at runtime.
+    IdivVar {
+        dst: u8,
+        a: u8,
+        b: u8,
+    },
+    BitShift {
+        dst: u8,
+        a: u8,
+        b: u8,
+    },
+    BitShiftConst {
+        dst: u8,
+        a: u8,
+        shift: i32,
+    },
+    /// Varying binary integer op selected by `param_ops[iter * op_cols + op_col]`.
+    VarBin {
+        dst: u8,
+        a: u8,
+        b: u8,
+        op_col: u8,
+    },
+    /// Fused varying binary integer op with second operand from `param_ints[iter * int_cols + param_col]`,
+    /// with optional precomputed Barrett table for `ModI` iterations.
+    VarBinParam {
+        dst: u8,
+        a: u8,
+        param_col: u8,
+        op_col: u8,
+        non_neg_a: bool,
+        barrett_idx: Option<u8>,
+    },
+}
+
+/// Precomputed 32-bit Barrett constants per iteration for varying positive moduli (`magic == 0` -> power of 2).
+#[derive(Debug, Clone)]
+pub(crate) struct VarBarrettTable {
+    pub(crate) magic: Vec<u32>,
+    pub(crate) shift: Vec<u8>,
+}
+
+/// Specialized exact `i64` kernel for an integer-only `ParamLoop` (no overflow, no division).
+#[derive(Debug, Clone)]
+pub(crate) struct FastIntKernel {
+    /// Maps `(outer_reg, kreg)` for loop-invariant registers loaded once before the loop.
+    pub(crate) invariant_loads: Vec<(RegId, u8)>,
+    /// `kreg` indices for `state_in` (len = K).
+    pub(crate) state_in_kregs: Vec<u8>,
+    /// `kreg` indices for `state_out` (len = K).
+    pub(crate) state_out_kregs: Vec<u8>,
+    /// Extra final-iteration outputs `(kreg, outer_exit_reg)`.
+    pub(crate) final_extra_kregs: Vec<(u8, RegId)>,
+    pub(crate) ops: Vec<FastIntOp>,
+    pub(crate) barrett_tables: Vec<VarBarrettTable>,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct ParamLoop {
+    pub(crate) count: usize,
+    pub(crate) init_regs: Vec<RegId>,
+    pub(crate) state_in_regs: Vec<RegId>,
+    pub(crate) state_out_regs: Vec<RegId>,
+    pub(crate) exit_regs: Vec<RegId>,
+    pub(crate) final_extras: Vec<(RegId, RegId)>,
+    pub(crate) body: Vec<Stmt>,
+    pub(crate) param_ints: Vec<i32>,
+    pub(crate) int_param_cols: usize,
+    pub(crate) param_reals: Vec<f64>,
+    pub(crate) real_param_cols: usize,
+    pub(crate) param_ops: Vec<u8>,
+    pub(crate) op_param_cols: usize,
+    pub(crate) body_base_ps_ops: usize,
+    pub(crate) body_max_ps_ops: usize,
+    pub(crate) body_peak_stack: usize,
+    pub(crate) fast_int_kernel: Option<FastIntKernel>,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) enum Stmt {
+    Op {
+        dst: RegId,
+        op: RegOp,
+    },
+    IfElse {
+        cond: RegId,
+        then_body: Vec<Stmt>,
+        else_body: Vec<Stmt>,
+        merges: Vec<(RegId, RegId, RegId)>,
+        then_ps_ops: usize,
+        else_ps_ops: usize,
+        then_peak_stack: usize,
+        else_peak_stack: usize,
+    },
+    RepeatLoop(Box<RepeatLoop>),
+    ParamLoop(Box<ParamLoop>),
+}
+
+/// Summary statistics of a compiled Type 4 PostScript function (useful for diagnostics & tests).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CompileStats {
+    pub is_compiled: bool,
+    pub num_regs: usize,
+    pub num_repeat_loops: usize,
+    pub num_param_loops: usize,
+    pub num_fast_int_kernels: usize,
+    pub num_linear_counters: usize,
+    pub max_ps_ops: usize,
+    pub max_ps_stack: usize,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct CompiledFn {
+    pub(crate) num_inputs: usize,
+    pub(crate) output_regs: Vec<(RegId, RegType)>,
+    pub(crate) reg_types: Vec<RegType>,
+    pub(crate) body: Vec<Stmt>,
+    /// Base PS ops outside `IfElse` / loops in top-level body.
+    pub(crate) base_ps_ops: usize,
+    /// Worst-case PS ops across all paths in the entire function.
+    pub(crate) max_ps_ops: usize,
+    /// Worst-case PS operand stack depth across all paths in the entire function.
+    pub(crate) max_ps_stack: usize,
+    /// Top-level peak stack outside loops/branches.
+    pub(crate) base_peak_stack: usize,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) enum CompiledProgram {
+    Compiled(Box<CompiledFn>),
+    Fallback,
+}
+
+impl CompiledProgram {
+    /// Compiles a parsed `PsProgram` through all 4 optimization passes.
+    pub(crate) fn compile(
+        program: &PsProgram,
+        domain: &[(f64, f64)],
+        range: &[(f64, f64)],
+    ) -> Self {
+        let Some(p1) = pass1_lower(program, domain, range) else {
+            return Self::Fallback;
+        };
+        let mut compiled = pass2_fold_and_compact_fn(p1);
+        pass3_analyze_repeat_loops(&mut compiled);
+        pass4_specialize(&mut compiled, domain);
+        Self::Compiled(Box::new(compiled))
+    }
+
+    /// Returns diagnostic statistics for the compiled program.
+    pub(crate) fn stats(&self) -> CompileStats {
+        match self {
+            Self::Fallback => CompileStats {
+                is_compiled: false,
+                num_regs: 0,
+                num_repeat_loops: 0,
+                num_param_loops: 0,
+                num_fast_int_kernels: 0,
+                num_linear_counters: 0,
+                max_ps_ops: 0,
+                max_ps_stack: 0,
+            },
+            Self::Compiled(f) => {
+                let mut st = CompileStats {
+                    is_compiled: true,
+                    num_regs: f.reg_types.len(),
+                    num_repeat_loops: 0,
+                    num_param_loops: 0,
+                    num_fast_int_kernels: 0,
+                    num_linear_counters: 0,
+                    max_ps_ops: f.max_ps_ops,
+                    max_ps_stack: f.max_ps_stack,
+                };
+                collect_stats(&f.body, &mut st);
+                st
+            }
+        }
+    }
+}
+
+fn collect_stats(stmts: &[Stmt], st: &mut CompileStats) {
+    for stmt in stmts {
+        match stmt {
+            Stmt::Op { .. } => {}
+            Stmt::IfElse {
+                then_body,
+                else_body,
+                ..
+            } => {
+                collect_stats(then_body, st);
+                collect_stats(else_body, st);
+            }
+            Stmt::RepeatLoop(lp) => {
+                st.num_repeat_loops += 1;
+                st.num_linear_counters += lp.linear_counters.len();
+                collect_stats(&lp.body, st);
+            }
+            Stmt::ParamLoop(lp) => {
+                st.num_param_loops += 1;
+                if lp.fast_int_kernel.is_some() {
+                    st.num_fast_int_kernels += 1;
+                }
+                collect_stats(&lp.body, st);
+            }
+        }
+    }
+}
+
+// ============================================================================
+// Exact Barrett / Granlund-Montgomery Constant-Modulus Precomputation
+// ============================================================================
+
+/// Computes exact `(magic, shift)` for unsigned division by `p` (`2 <= p <= i32::MAX`)
+/// valid for ALL `0 <= x <= 2^31` (covering every `i32` including `i32::MIN.unsigned_abs()`):
+/// `floor(x / p) == ((x as u64).wrapping_mul(magic)) >> shift`.
+#[inline]
+pub(crate) fn compute_barrett(p: u64) -> (u64, u32) {
+    debug_assert!((2..=(i32::MAX as u64)).contains(&p));
+    let shift = 32 + p.ilog2();
+    let pow2 = 1u64 << shift;
+    let magic = pow2.div_ceil(p);
+    (magic, shift)
+}
+
+/// Exact 32-bit Barrett remainder for `0 <= x <= i32::MAX` and non-power-of-two `p` (`magic: u32`).
+/// Compiles to ARM64 NEON `umull.2d` + `ushr.2d` + `mls.4s` across `[i32; 8]`!
+#[inline]
+fn barrett_rem_pos_u32(x: u32, p: u32, magic: u32, shift: u32) -> u32 {
+    let q = ((u64::from(x) * u64::from(magic)) >> shift) as u32;
+    x.wrapping_sub(q.wrapping_mul(p))
+}
+
+#[inline]
+fn barrett_rem_signed_i32(x: i32, p: u32, magic: u32, shift: u32) -> i32 {
+    let ax = x.unsigned_abs();
+    let r = if magic == 0 {
+        (ax & (p - 1)) as i32
+    } else {
+        barrett_rem_pos_u32(ax, p, magic, shift) as i32
+    };
+    if x < 0 { -r } else { r }
+}
+
+#[inline]
+#[cfg(test)]
+fn barrett_rem_pos(x: u64, p: u64, magic: u64, shift: u32) -> u64 {
+    let q = x.wrapping_mul(magic) >> shift;
+    x.wrapping_sub(q.wrapping_mul(p))
+}
+
+#[inline]
+#[cfg(test)]
+fn barrett_rem_signed(x: i64, p: u64, magic: u64, shift: u32) -> i64 {
+    let ax = x.unsigned_abs();
+    let r = barrett_rem_pos(ax, p, magic, shift) as i64;
+    if x < 0 { -r } else { r }
+}
+
+// ============================================================================
+// Pass 1: Symbolic Stack-to-Register Lowering & Exact Algebraic Canonicalization
+// ============================================================================
+
+#[derive(Clone, Copy, Debug)]
+struct SymSlot {
+    reg: Option<RegId>,
+    ty: RegType,
+    konst: Option<ConstVal>,
+}
+
+/// Statement accompanied by exact PS op-count and peak-stack metadata during Pass 1/2.
+#[derive(Debug, Clone)]
+struct MetaStmt {
+    stmt: Stmt,
+    ps_ops: usize,
+    max_ps_ops: usize,
+    peak_stack: usize,
+}
+
+struct LoweredBlock {
+    stmts: Vec<MetaStmt>,
+    trailing_ops: usize,
+    trailing_peak: usize,
+    total_base_ops: usize,
+    total_max_ops: usize,
+    max_peak_stack: usize,
+}
+
+struct LowerCtx {
+    reg_types: Vec<RegType>,
+    /// Defining `RegOp` for each `RegId` (for local peephole canonicalization).
+    def_ops: Vec<Option<RegOp>>,
+}
+
+impl LowerCtx {
+    fn new(num_inputs: usize) -> Self {
+        Self {
+            reg_types: vec![RegType::Real; num_inputs],
+            def_ops: vec![None; num_inputs],
+        }
+    }
+
+    #[inline]
+    fn alloc_reg(&mut self, ty: RegType, def_op: Option<RegOp>) -> RegId {
+        let id = self.reg_types.len() as RegId;
+        self.reg_types.push(ty);
+        self.def_ops.push(def_op);
+        id
+    }
+
+    #[inline]
+    fn materialize(
+        &mut self,
+        slot: SymSlot,
+        out: &mut Vec<MetaStmt>,
+        pending_ops: &mut usize,
+        pending_peak: &mut usize,
+    ) -> RegId {
+        if let Some(r) = slot.reg {
+            return r;
+        }
+        let k = slot.konst.expect("unmaterialized slot must have ConstVal");
+        let op = match k {
+            ConstVal::Int(i) => RegOp::ConstInt(i),
+            ConstVal::Real(r) => RegOp::ConstReal(r),
+            ConstVal::Bool(b) => RegOp::ConstBool(b),
+        };
+        let dst = self.alloc_reg(slot.ty, Some(op));
+        out.push(MetaStmt {
+            stmt: Stmt::Op { dst, op },
+            ps_ops: *pending_ops,
+            max_ps_ops: *pending_ops,
+            peak_stack: *pending_peak,
+        });
+        *pending_ops = 0;
+        *pending_peak = 0;
+        dst
+    }
+
+    #[inline]
+    fn emit_op(
+        &mut self,
+        ty: RegType,
+        op: RegOp,
+        out: &mut Vec<MetaStmt>,
+        pending_ops: &mut usize,
+        pending_peak: &mut usize,
+    ) -> SymSlot {
+        let dst = self.alloc_reg(ty, Some(op));
+        out.push(MetaStmt {
+            stmt: Stmt::Op { dst, op },
+            ps_ops: *pending_ops,
+            max_ps_ops: *pending_ops,
+            peak_stack: *pending_peak,
+        });
+        *pending_ops = 0;
+        *pending_peak = 0;
+        SymSlot {
+            reg: Some(dst),
+            ty,
+            konst: None,
+        }
+    }
+
+    #[inline]
+    fn as_real(
+        &mut self,
+        slot: SymSlot,
+        out: &mut Vec<MetaStmt>,
+        pending_ops: &mut usize,
+        pending_peak: &mut usize,
+    ) -> Option<RegId> {
+        match slot.ty {
+            RegType::Real => Some(self.materialize(slot, out, pending_ops, pending_peak)),
+            RegType::Int => {
+                if let Some(ConstVal::Int(i)) = slot.konst {
+                    let real_slot = SymSlot {
+                        reg: None,
+                        ty: RegType::Real,
+                        konst: Some(ConstVal::Real(f64::from(i))),
+                    };
+                    Some(self.materialize(real_slot, out, pending_ops, pending_peak))
+                } else {
+                    let r = self.materialize(slot, out, pending_ops, pending_peak);
+                    let promoted = self.emit_op(
+                        RegType::Real,
+                        RegOp::IntToReal(r),
+                        out,
+                        pending_ops,
+                        pending_peak,
+                    );
+                    promoted.reg
+                }
+            }
+            RegType::Bool => None,
+        }
+    }
+
+    fn lower_block(
+        &mut self,
+        instrs: &[PsInstr],
+        stack: &mut Vec<SymSlot>,
+    ) -> Option<LoweredBlock> {
+        let mut out: Vec<MetaStmt> = Vec::with_capacity(instrs.len());
+        let mut pending_ops: usize = 0;
+        let mut pending_peak: usize = stack.len();
+        let mut max_peak_stack: usize = stack.len();
+        let mut total_base_ops: usize = 0;
+        let mut total_max_ops: usize = 0;
+
+        for instr in instrs {
+            pending_ops = pending_ops.saturating_add(1);
+            total_base_ops = total_base_ops.saturating_add(1);
+            total_max_ops = total_max_ops.saturating_add(1);
+
+            match instr {
+                PsInstr::PushInt(i) => {
+                    if stack.len() >= MAX_COMPILE_STACK {
+                        return None;
+                    }
+                    stack.push(SymSlot {
+                        reg: None,
+                        ty: RegType::Int,
+                        konst: Some(ConstVal::Int(*i)),
+                    });
+                    let d = stack.len();
+                    pending_peak = pending_peak.max(d);
+                    max_peak_stack = max_peak_stack.max(d);
+                }
+                PsInstr::PushReal(r) => {
+                    if stack.len() >= MAX_COMPILE_STACK {
+                        return None;
+                    }
+                    stack.push(SymSlot {
+                        reg: None,
+                        ty: RegType::Real,
+                        konst: Some(ConstVal::Real(*r)),
+                    });
+                    let d = stack.len();
+                    pending_peak = pending_peak.max(d);
+                    max_peak_stack = max_peak_stack.max(d);
+                }
+                PsInstr::PushBool(b) => {
+                    if stack.len() >= MAX_COMPILE_STACK {
+                        return None;
+                    }
+                    stack.push(SymSlot {
+                        reg: None,
+                        ty: RegType::Bool,
+                        konst: Some(ConstVal::Bool(*b)),
+                    });
+                    let d = stack.len();
+                    pending_peak = pending_peak.max(d);
+                    max_peak_stack = max_peak_stack.max(d);
+                }
+                PsInstr::If(then_branch) => {
+                    self.lower_if_else(
+                        then_branch,
+                        &[],
+                        stack,
+                        &mut out,
+                        &mut pending_ops,
+                        &mut pending_peak,
+                        &mut total_base_ops,
+                        &mut total_max_ops,
+                        &mut max_peak_stack,
+                    )?;
+                }
+                PsInstr::IfElse {
+                    then_branch,
+                    else_branch,
+                } => {
+                    self.lower_if_else(
+                        then_branch,
+                        else_branch,
+                        stack,
+                        &mut out,
+                        &mut pending_ops,
+                        &mut pending_peak,
+                        &mut total_base_ops,
+                        &mut total_max_ops,
+                        &mut max_peak_stack,
+                    )?;
+                }
+                PsInstr::Op(op) => {
+                    self.lower_op(
+                        *op,
+                        stack,
+                        &mut out,
+                        &mut pending_ops,
+                        &mut pending_peak,
+                        &mut total_base_ops,
+                        &mut total_max_ops,
+                        &mut max_peak_stack,
+                    )?;
+                }
+            }
+        }
+
+        Some(LoweredBlock {
+            stmts: out,
+            trailing_ops: pending_ops,
+            trailing_peak: pending_peak,
+            total_base_ops,
+            total_max_ops,
+            max_peak_stack,
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn lower_if_else(
+        &mut self,
+        then_branch: &[PsInstr],
+        else_branch: &[PsInstr],
+        stack: &mut Vec<SymSlot>,
+        out: &mut Vec<MetaStmt>,
+        pending_ops: &mut usize,
+        pending_peak: &mut usize,
+        total_base_ops: &mut usize,
+        total_max_ops: &mut usize,
+        max_peak_stack: &mut usize,
+    ) -> Option<()> {
+        let cond_slot = stack.pop()?;
+        if cond_slot.ty != RegType::Bool {
+            return None;
+        }
+
+        // Constant-fold statically known branch condition!
+        if let Some(ConstVal::Bool(b)) = cond_slot.konst {
+            let taken = if b { then_branch } else { else_branch };
+            let sub = self.lower_block(taken, stack)?;
+            *total_base_ops = total_base_ops.saturating_add(sub.total_base_ops);
+            *total_max_ops = total_max_ops.saturating_add(sub.total_max_ops);
+            *max_peak_stack = (*max_peak_stack).max(sub.max_peak_stack);
+            if let Some(first) = sub.stmts.first() {
+                let mut first_owned = first.clone();
+                first_owned.ps_ops = first_owned.ps_ops.saturating_add(*pending_ops);
+                first_owned.max_ps_ops = first_owned.max_ps_ops.saturating_add(*pending_ops);
+                first_owned.peak_stack = first_owned.peak_stack.max(*pending_peak);
+                *pending_ops = sub.trailing_ops;
+                *pending_peak = sub.trailing_peak;
+                out.push(first_owned);
+                out.extend_from_slice(&sub.stmts[1..]);
+            } else {
+                *pending_ops = pending_ops.saturating_add(sub.trailing_ops);
+                *pending_peak = (*pending_peak).max(sub.trailing_peak);
+            }
+            return Some(());
+        }
+
+        let cond_reg = self.materialize(cond_slot, out, pending_ops, pending_peak);
+
+        let pre_stack = stack.clone();
+        let mut then_stack = pre_stack.clone();
+        let mut else_stack = pre_stack.clone();
+
+        let mut then_lb = self.lower_block(then_branch, &mut then_stack)?;
+        let mut else_lb = self.lower_block(else_branch, &mut else_stack)?;
+
+        if then_stack.len() != else_stack.len() {
+            // Unbalanced branch stack effect -> fall back to reference stack interpreter.
+            return None;
+        }
+
+        let mut merges: Vec<(RegId, RegId, RegId)> = Vec::new();
+        let mut merged_stack: Vec<SymSlot> = Vec::with_capacity(then_stack.len());
+        let mut dummy_ops = 0usize;
+        let mut dummy_peak = 0usize;
+
+        for (idx, (&t_slot, &e_slot)) in then_stack.iter().zip(else_stack.iter()).enumerate() {
+            // Identical register or identical constant -> no merge needed!
+            if t_slot.reg.is_some() && t_slot.reg == e_slot.reg && t_slot.ty == e_slot.ty {
+                merged_stack.push(t_slot);
+                continue;
+            }
+            if let (Some(tk), Some(ek)) = (t_slot.konst, e_slot.konst)
+                && tk.same_bits(ek)
+                && t_slot.ty == e_slot.ty
+            {
+                merged_stack.push(t_slot);
+                continue;
+            }
+
+            let merged_ty = match (t_slot.ty, e_slot.ty) {
+                (a, b) if a == b => a,
+                (RegType::Int, RegType::Real) | (RegType::Real, RegType::Int) => RegType::Real,
+                _ => return None,
+            };
+
+            // If either side matches an unmaterialized constant from `pre_stack`, materialize it
+            // in the parent block so an empty `else` branch stays empty!
+            let t_reg = if t_slot.reg.is_none()
+                && idx < pre_stack.len()
+                && pre_stack[idx].reg.is_none()
+                && pre_stack[idx].konst == t_slot.konst
+                && merged_ty == t_slot.ty
+            {
+                self.materialize(t_slot, out, pending_ops, pending_peak)
+            } else if merged_ty == RegType::Real && t_slot.ty == RegType::Int {
+                self.as_real(t_slot, &mut then_lb.stmts, &mut dummy_ops, &mut dummy_peak)?
+            } else {
+                self.materialize(t_slot, &mut then_lb.stmts, &mut dummy_ops, &mut dummy_peak)
+            };
+
+            let e_reg = if e_slot.reg.is_none()
+                && idx < pre_stack.len()
+                && pre_stack[idx].reg.is_none()
+                && pre_stack[idx].konst == e_slot.konst
+                && merged_ty == e_slot.ty
+            {
+                self.materialize(e_slot, out, pending_ops, pending_peak)
+            } else if merged_ty == RegType::Real && e_slot.ty == RegType::Int {
+                self.as_real(e_slot, &mut else_lb.stmts, &mut dummy_ops, &mut dummy_peak)?
+            } else {
+                self.materialize(e_slot, &mut else_lb.stmts, &mut dummy_ops, &mut dummy_peak)
+            };
+
+            let dst = self.alloc_reg(merged_ty, None);
+            merges.push((t_reg, e_reg, dst));
+            merged_stack.push(SymSlot {
+                reg: Some(dst),
+                ty: merged_ty,
+                konst: None,
+            });
+        }
+
+        let then_stmts: Vec<Stmt> = then_lb.stmts.into_iter().map(|m| m.stmt).collect();
+        let else_stmts: Vec<Stmt> = else_lb.stmts.into_iter().map(|m| m.stmt).collect();
+        let branch_max_ops = then_lb.total_max_ops.max(else_lb.total_max_ops);
+        let branch_peak = then_lb.max_peak_stack.max(else_lb.max_peak_stack);
+
+        *total_max_ops = total_max_ops.saturating_add(branch_max_ops);
+        *max_peak_stack = (*max_peak_stack).max(branch_peak);
+
+        let stmt_ps_ops = *pending_ops;
+        let stmt_max_ops = stmt_ps_ops.saturating_add(branch_max_ops);
+        let stmt_peak = (*pending_peak).max(branch_peak);
+        *pending_ops = 0;
+        *pending_peak = 0;
+
+        out.push(MetaStmt {
+            stmt: Stmt::IfElse {
+                cond: cond_reg,
+                then_body: then_stmts,
+                else_body: else_stmts,
+                merges,
+                then_ps_ops: then_lb.total_base_ops,
+                else_ps_ops: else_lb.total_base_ops,
+                then_peak_stack: then_lb.max_peak_stack,
+                else_peak_stack: else_lb.max_peak_stack,
+            },
+            ps_ops: stmt_ps_ops,
+            max_ps_ops: stmt_max_ops,
+            peak_stack: stmt_peak,
+        });
+
+        *stack = merged_stack;
+        Some(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn lower_op(
+        &mut self,
+        op: PsOp,
+        stack: &mut Vec<SymSlot>,
+        out: &mut Vec<MetaStmt>,
+        pending_ops: &mut usize,
+        pending_peak: &mut usize,
+        total_base_ops: &mut usize,
+        total_max_ops: &mut usize,
+        max_peak_stack: &mut usize,
+    ) -> Option<()> {
+        match op {
+            // ---------------- Stack ops (ZERO runtime instructions!) ----------------
+            PsOp::Pop => {
+                stack.pop()?;
+            }
+            PsOp::Dup => {
+                if stack.len() >= MAX_COMPILE_STACK {
+                    return None;
+                }
+                let top = *stack.last()?;
+                stack.push(top);
+                let d = stack.len();
+                *pending_peak = (*pending_peak).max(d);
+                *max_peak_stack = (*max_peak_stack).max(d);
+            }
+            PsOp::Exch => {
+                let len = stack.len();
+                if len < 2 {
+                    return None;
+                }
+                stack.swap(len - 1, len - 2);
+            }
+            PsOp::Copy => {
+                let n_slot = stack.pop()?;
+                let ConstVal::Int(n) = n_slot.konst? else {
+                    return None;
+                };
+                if n < 0 {
+                    return None;
+                }
+                let nu = n as usize;
+                if nu > stack.len() || stack.len().saturating_add(nu) > MAX_COMPILE_STACK {
+                    return None;
+                }
+                *pending_ops = pending_ops.saturating_add(nu);
+                *total_base_ops = total_base_ops.saturating_add(nu);
+                *total_max_ops = total_max_ops.saturating_add(nu);
+                let start = stack.len() - nu;
+                stack.extend_from_within(start..);
+                let d = stack.len();
+                *pending_peak = (*pending_peak).max(d);
+                *max_peak_stack = (*max_peak_stack).max(d);
+            }
+            PsOp::Index => {
+                let idx_slot = stack.pop()?;
+                let ConstVal::Int(idx) = idx_slot.konst? else {
+                    return None;
+                };
+                if idx < 0 {
+                    return None;
+                }
+                let iu = idx as usize;
+                if iu >= stack.len() || stack.len() >= MAX_COMPILE_STACK {
+                    return None;
+                }
+                let val = stack[stack.len() - 1 - iu];
+                stack.push(val);
+                let d = stack.len();
+                *pending_peak = (*pending_peak).max(d);
+                *max_peak_stack = (*max_peak_stack).max(d);
+            }
+            PsOp::Roll => {
+                let j_slot = stack.pop()?;
+                let n_slot = stack.pop()?;
+                let (Some(ConstVal::Int(j)), Some(ConstVal::Int(n))) = (j_slot.konst, n_slot.konst)
+                else {
+                    return None;
+                };
+                if n < 0 {
+                    return None;
+                }
+                let nu = n as usize;
+                if nu > stack.len() {
+                    return None;
+                }
+                if nu > 1 {
+                    *pending_ops = pending_ops.saturating_add(nu);
+                    *total_base_ops = total_base_ops.saturating_add(nu);
+                    *total_max_ops = total_max_ops.saturating_add(nu);
+                    let shift = i64::from(j).rem_euclid(nu as i64) as usize;
+                    if shift != 0 {
+                        let start = stack.len() - nu;
+                        stack[start..].rotate_right(shift);
+                    }
+                }
+            }
+
+            // ---------------- Arithmetic ----------------
+            PsOp::Abs => {
+                let a = stack.pop()?;
+                match a.ty {
+                    RegType::Int => {
+                        if let Some(ConstVal::Int(i)) = a.konst {
+                            let c = match i.checked_abs() {
+                                Some(r) => ConstVal::Int(r),
+                                None => ConstVal::Real(f64::from(i).abs()),
+                            };
+                            stack.push(SymSlot {
+                                reg: None,
+                                ty: c.reg_type(),
+                                konst: Some(c),
+                            });
+                        } else {
+                            let ar = self.materialize(a, out, pending_ops, pending_peak);
+                            let s = self.emit_op(
+                                RegType::Int,
+                                RegOp::AbsIGuard(ar),
+                                out,
+                                pending_ops,
+                                pending_peak,
+                            );
+                            stack.push(s);
+                        }
+                    }
+                    RegType::Real => {
+                        if let Some(ConstVal::Real(r)) = a.konst {
+                            stack.push(SymSlot {
+                                reg: None,
+                                ty: RegType::Real,
+                                konst: Some(ConstVal::Real(r.abs())),
+                            });
+                        } else {
+                            let ar = self.materialize(a, out, pending_ops, pending_peak);
+                            let s = self.emit_op(
+                                RegType::Real,
+                                RegOp::AbsR(ar),
+                                out,
+                                pending_ops,
+                                pending_peak,
+                            );
+                            stack.push(s);
+                        }
+                    }
+                    RegType::Bool => return None,
+                }
+            }
+            PsOp::Neg => {
+                let a = stack.pop()?;
+                match a.ty {
+                    RegType::Int => {
+                        if let Some(ConstVal::Int(i)) = a.konst {
+                            let c = match i.checked_neg() {
+                                Some(r) => ConstVal::Int(r),
+                                None => ConstVal::Real(-f64::from(i)),
+                            };
+                            stack.push(SymSlot {
+                                reg: None,
+                                ty: c.reg_type(),
+                                konst: Some(c),
+                            });
+                        } else {
+                            let ar = self.materialize(a, out, pending_ops, pending_peak);
+                            let s = self.emit_op(
+                                RegType::Int,
+                                RegOp::NegIGuard(ar),
+                                out,
+                                pending_ops,
+                                pending_peak,
+                            );
+                            stack.push(s);
+                        }
+                    }
+                    RegType::Real => {
+                        if let Some(ConstVal::Real(r)) = a.konst {
+                            stack.push(SymSlot {
+                                reg: None,
+                                ty: RegType::Real,
+                                konst: Some(ConstVal::Real(-r)),
+                            });
+                        } else {
+                            let ar = self.materialize(a, out, pending_ops, pending_peak);
+                            // Exact IEEE-754 algebraic canonicalizations:
+                            // 1) NegR(NegR(x)) == x (bit-identical including ±0.0)
+                            // 2) NegR(SubR(x, y)) -> fused NegSubR(x, y) (bit-identical including -0.0)
+                            if let Some(RegOp::NegR(inner)) = self.def_ops[ar as usize] {
+                                stack.push(SymSlot {
+                                    reg: Some(inner),
+                                    ty: RegType::Real,
+                                    konst: None,
+                                });
+                            } else if let Some(RegOp::SubR(x, y)) = self.def_ops[ar as usize] {
+                                let s = self.emit_op(
+                                    RegType::Real,
+                                    RegOp::NegSubR(x, y),
+                                    out,
+                                    pending_ops,
+                                    pending_peak,
+                                );
+                                stack.push(s);
+                            } else {
+                                let s = self.emit_op(
+                                    RegType::Real,
+                                    RegOp::NegR(ar),
+                                    out,
+                                    pending_ops,
+                                    pending_peak,
+                                );
+                                stack.push(s);
+                            }
+                        }
+                    }
+                    RegType::Bool => return None,
+                }
+            }
+            PsOp::Add => {
+                let b = stack.pop()?;
+                let a = stack.pop()?;
+                if a.ty == RegType::Bool || b.ty == RegType::Bool {
+                    return None;
+                }
+                if a.ty == RegType::Int && b.ty == RegType::Int {
+                    if let (Some(ConstVal::Int(x)), Some(ConstVal::Int(y))) = (a.konst, b.konst) {
+                        let c = match x.checked_add(y) {
+                            Some(r) => ConstVal::Int(r),
+                            None => ConstVal::Real(f64::from(x) + f64::from(y)),
+                        };
+                        stack.push(SymSlot {
+                            reg: None,
+                            ty: c.reg_type(),
+                            konst: Some(c),
+                        });
+                    } else {
+                        let ar = self.materialize(a, out, pending_ops, pending_peak);
+                        let br = self.materialize(b, out, pending_ops, pending_peak);
+                        let s = self.emit_op(
+                            RegType::Int,
+                            RegOp::AddIGuard(ar, br),
+                            out,
+                            pending_ops,
+                            pending_peak,
+                        );
+                        stack.push(s);
+                    }
+                } else {
+                    if let (Some(ka), Some(kb)) = (const_as_f64(a.konst), const_as_f64(b.konst)) {
+                        let v = ka + kb;
+                        if v.is_finite() {
+                            stack.push(SymSlot {
+                                reg: None,
+                                ty: RegType::Real,
+                                konst: Some(ConstVal::Real(v)),
+                            });
+                            return Some(());
+                        }
+                    }
+                    let ar = self.as_real(a, out, pending_ops, pending_peak)?;
+                    // Exact IEEE-754: AddR(x, NegR(y)) == SubR(x, y)
+                    if b.ty == RegType::Real
+                        && let Some(br_existing) = b.reg
+                        && let Some(RegOp::NegR(y)) = self.def_ops[br_existing as usize]
+                    {
+                        let s = self.emit_op(
+                            RegType::Real,
+                            RegOp::SubR(ar, y),
+                            out,
+                            pending_ops,
+                            pending_peak,
+                        );
+                        stack.push(s);
+                        return Some(());
+                    }
+                    let br = self.as_real(b, out, pending_ops, pending_peak)?;
+                    let s = self.emit_op(
+                        RegType::Real,
+                        RegOp::AddR(ar, br),
+                        out,
+                        pending_ops,
+                        pending_peak,
+                    );
+                    stack.push(s);
+                }
+            }
+            PsOp::Sub => {
+                let b = stack.pop()?;
+                let a = stack.pop()?;
+                if a.ty == RegType::Bool || b.ty == RegType::Bool {
+                    return None;
+                }
+                if a.ty == RegType::Int && b.ty == RegType::Int {
+                    if let (Some(ConstVal::Int(x)), Some(ConstVal::Int(y))) = (a.konst, b.konst) {
+                        let c = match x.checked_sub(y) {
+                            Some(r) => ConstVal::Int(r),
+                            None => ConstVal::Real(f64::from(x) - f64::from(y)),
+                        };
+                        stack.push(SymSlot {
+                            reg: None,
+                            ty: c.reg_type(),
+                            konst: Some(c),
+                        });
+                    } else if let Some(ConstVal::Int(c)) = b.konst
+                        && c != i32::MIN
+                        && c < 0
+                    {
+                        // Exact canonicalization: `x - (-c)` -> `x + c` (Pluma-style `-1 sub` -> `1 add`)
+                        let ar = self.materialize(a, out, pending_ops, pending_peak);
+                        let pos_slot = SymSlot {
+                            reg: None,
+                            ty: RegType::Int,
+                            konst: Some(ConstVal::Int(-c)),
+                        };
+                        let cr = self.materialize(pos_slot, out, pending_ops, pending_peak);
+                        let s = self.emit_op(
+                            RegType::Int,
+                            RegOp::AddIGuard(ar, cr),
+                            out,
+                            pending_ops,
+                            pending_peak,
+                        );
+                        stack.push(s);
+                    } else {
+                        let ar = self.materialize(a, out, pending_ops, pending_peak);
+                        let br = self.materialize(b, out, pending_ops, pending_peak);
+                        let s = self.emit_op(
+                            RegType::Int,
+                            RegOp::SubIGuard(ar, br),
+                            out,
+                            pending_ops,
+                            pending_peak,
+                        );
+                        stack.push(s);
+                    }
+                } else {
+                    if let (Some(ka), Some(kb)) = (const_as_f64(a.konst), const_as_f64(b.konst)) {
+                        let v = ka - kb;
+                        if v.is_finite() {
+                            stack.push(SymSlot {
+                                reg: None,
+                                ty: RegType::Real,
+                                konst: Some(ConstVal::Real(v)),
+                            });
+                            return Some(());
+                        }
+                    }
+                    // Exact IEEE-754: `(-0.0) - x` == `-x` (bit-identical for all finite x).
+                    if let Some(ka) = const_as_f64(a.konst)
+                        && ka.to_bits() == (-0.0_f64).to_bits()
+                    {
+                        let br = self.as_real(b, out, pending_ops, pending_peak)?;
+                        let s = self.emit_op(
+                            RegType::Real,
+                            RegOp::NegR(br),
+                            out,
+                            pending_ops,
+                            pending_peak,
+                        );
+                        stack.push(s);
+                        return Some(());
+                    }
+                    // Exact IEEE-754: `x - (-c)` == `x + c` (including `-1.0 sub` -> `+ 1.0`).
+                    if let Some(kb) = const_as_f64(b.konst)
+                        && kb.is_sign_negative()
+                    {
+                        let ar = self.as_real(a, out, pending_ops, pending_peak)?;
+                        let pos_slot = SymSlot {
+                            reg: None,
+                            ty: RegType::Real,
+                            konst: Some(ConstVal::Real(-kb)),
+                        };
+                        let cr = self.materialize(pos_slot, out, pending_ops, pending_peak);
+                        let s = self.emit_op(
+                            RegType::Real,
+                            RegOp::AddR(ar, cr),
+                            out,
+                            pending_ops,
+                            pending_peak,
+                        );
+                        stack.push(s);
+                        return Some(());
+                    }
+                    // Exact IEEE-754: `x - (-y)` == `x + y`.
+                    if b.ty == RegType::Real
+                        && let Some(br_existing) = b.reg
+                        && let Some(RegOp::NegR(y)) = self.def_ops[br_existing as usize]
+                    {
+                        let ar = self.as_real(a, out, pending_ops, pending_peak)?;
+                        let s = self.emit_op(
+                            RegType::Real,
+                            RegOp::AddR(ar, y),
+                            out,
+                            pending_ops,
+                            pending_peak,
+                        );
+                        stack.push(s);
+                        return Some(());
+                    }
+                    let ar = self.as_real(a, out, pending_ops, pending_peak)?;
+                    let br = self.as_real(b, out, pending_ops, pending_peak)?;
+                    let s = self.emit_op(
+                        RegType::Real,
+                        RegOp::SubR(ar, br),
+                        out,
+                        pending_ops,
+                        pending_peak,
+                    );
+                    stack.push(s);
+                }
+            }
+            PsOp::Mul => {
+                let b = stack.pop()?;
+                let a = stack.pop()?;
+                if a.ty == RegType::Bool || b.ty == RegType::Bool {
+                    return None;
+                }
+                if a.ty == RegType::Int && b.ty == RegType::Int {
+                    if let (Some(ConstVal::Int(x)), Some(ConstVal::Int(y))) = (a.konst, b.konst) {
+                        let c = match x.checked_mul(y) {
+                            Some(r) => ConstVal::Int(r),
+                            None => ConstVal::Real(f64::from(x) * f64::from(y)),
+                        };
+                        stack.push(SymSlot {
+                            reg: None,
+                            ty: c.reg_type(),
+                            konst: Some(c),
+                        });
+                    } else {
+                        let ar = self.materialize(a, out, pending_ops, pending_peak);
+                        let br = self.materialize(b, out, pending_ops, pending_peak);
+                        let s = self.emit_op(
+                            RegType::Int,
+                            RegOp::MulIGuard(ar, br),
+                            out,
+                            pending_ops,
+                            pending_peak,
+                        );
+                        stack.push(s);
+                    }
+                } else {
+                    if let (Some(ka), Some(kb)) = (const_as_f64(a.konst), const_as_f64(b.konst)) {
+                        let v = ka * kb;
+                        if v.is_finite() {
+                            stack.push(SymSlot {
+                                reg: None,
+                                ty: RegType::Real,
+                                konst: Some(ConstVal::Real(v)),
+                            });
+                            return Some(());
+                        }
+                    }
+                    let ar = self.as_real(a, out, pending_ops, pending_peak)?;
+                    let br = self.as_real(b, out, pending_ops, pending_peak)?;
+                    let s = self.emit_op(
+                        RegType::Real,
+                        RegOp::MulR(ar, br),
+                        out,
+                        pending_ops,
+                        pending_peak,
+                    );
+                    stack.push(s);
+                }
+            }
+            PsOp::Div => {
+                let b = stack.pop()?;
+                let a = stack.pop()?;
+                if let (Some(ka), Some(kb)) = (const_as_f64(a.konst), const_as_f64(b.konst))
+                    && kb != 0.0
+                {
+                    let v = ka / kb;
+                    if v.is_finite() {
+                        stack.push(SymSlot {
+                            reg: None,
+                            ty: RegType::Real,
+                            konst: Some(ConstVal::Real(v)),
+                        });
+                        return Some(());
+                    }
+                }
+                let ar = self.as_real(a, out, pending_ops, pending_peak)?;
+                let br = self.as_real(b, out, pending_ops, pending_peak)?;
+                let s = self.emit_op(
+                    RegType::Real,
+                    RegOp::DivR(ar, br),
+                    out,
+                    pending_ops,
+                    pending_peak,
+                );
+                stack.push(s);
+            }
+            PsOp::Idiv => {
+                let b = stack.pop()?;
+                let a = stack.pop()?;
+                if a.ty != RegType::Int || b.ty != RegType::Int {
+                    return None;
+                }
+                if let (Some(ConstVal::Int(x)), Some(ConstVal::Int(y))) = (a.konst, b.konst)
+                    && y != 0
+                    && let Some(q) = x.checked_div(y)
+                {
+                    stack.push(SymSlot {
+                        reg: None,
+                        ty: RegType::Int,
+                        konst: Some(ConstVal::Int(q)),
+                    });
+                    return Some(());
+                }
+                let ar = self.materialize(a, out, pending_ops, pending_peak);
+                let br = self.materialize(b, out, pending_ops, pending_peak);
+                let s = self.emit_op(
+                    RegType::Int,
+                    RegOp::IdivI(ar, br),
+                    out,
+                    pending_ops,
+                    pending_peak,
+                );
+                stack.push(s);
+            }
+            PsOp::Mod => {
+                let b = stack.pop()?;
+                let a = stack.pop()?;
+                if a.ty != RegType::Int || b.ty != RegType::Int {
+                    return None;
+                }
+                if let (Some(ConstVal::Int(x)), Some(ConstVal::Int(y))) = (a.konst, b.konst)
+                    && y != 0
+                {
+                    let r = if x == i32::MIN && y == -1 { 0 } else { x % y };
+                    stack.push(SymSlot {
+                        reg: None,
+                        ty: RegType::Int,
+                        konst: Some(ConstVal::Int(r)),
+                    });
+                    return Some(());
+                }
+                let ar = self.materialize(a, out, pending_ops, pending_peak);
+                let br = self.materialize(b, out, pending_ops, pending_peak);
+                let s = self.emit_op(
+                    RegType::Int,
+                    RegOp::ModI(ar, br),
+                    out,
+                    pending_ops,
+                    pending_peak,
+                );
+                stack.push(s);
+            }
+            PsOp::Atan => {
+                let den = stack.pop()?;
+                let num = stack.pop()?;
+                if let (Some(kn), Some(kd)) = (const_as_f64(num.konst), const_as_f64(den.konst))
+                    && let Ok(v) = ps_atan(kn, kd)
+                {
+                    stack.push(SymSlot {
+                        reg: None,
+                        ty: RegType::Real,
+                        konst: Some(ConstVal::Real(v)),
+                    });
+                    return Some(());
+                }
+                let nr = self.as_real(num, out, pending_ops, pending_peak)?;
+                let dr = self.as_real(den, out, pending_ops, pending_peak)?;
+                let s = self.emit_op(
+                    RegType::Real,
+                    RegOp::AtanDeg(nr, dr),
+                    out,
+                    pending_ops,
+                    pending_peak,
+                );
+                stack.push(s);
+            }
+            PsOp::Sin => {
+                let a = stack.pop()?;
+                if let Some(ka) = const_as_f64(a.konst) {
+                    let v = ps_sin(ka);
+                    if v.is_finite() {
+                        stack.push(SymSlot {
+                            reg: None,
+                            ty: RegType::Real,
+                            konst: Some(ConstVal::Real(v)),
+                        });
+                        return Some(());
+                    }
+                }
+                let ar = self.as_real(a, out, pending_ops, pending_peak)?;
+                let s = self.emit_op(
+                    RegType::Real,
+                    RegOp::SinDeg(ar),
+                    out,
+                    pending_ops,
+                    pending_peak,
+                );
+                stack.push(s);
+            }
+            PsOp::Cos => {
+                let a = stack.pop()?;
+                if let Some(ka) = const_as_f64(a.konst) {
+                    let v = ps_cos(ka);
+                    if v.is_finite() {
+                        stack.push(SymSlot {
+                            reg: None,
+                            ty: RegType::Real,
+                            konst: Some(ConstVal::Real(v)),
+                        });
+                        return Some(());
+                    }
+                }
+                let ar = self.as_real(a, out, pending_ops, pending_peak)?;
+                let s = self.emit_op(
+                    RegType::Real,
+                    RegOp::CosDeg(ar),
+                    out,
+                    pending_ops,
+                    pending_peak,
+                );
+                stack.push(s);
+            }
+            PsOp::Ceiling | PsOp::Floor | PsOp::Round | PsOp::Truncate => {
+                let a = stack.pop()?;
+                match a.ty {
+                    RegType::Int => stack.push(a),
+                    RegType::Real => {
+                        if let Some(ConstVal::Real(r)) = a.konst {
+                            let v = match op {
+                                PsOp::Ceiling => r.ceil(),
+                                PsOp::Floor => r.floor(),
+                                PsOp::Round => ps_round(r),
+                                PsOp::Truncate => r.trunc(),
+                                _ => unreachable!(),
+                            };
+                            stack.push(SymSlot {
+                                reg: None,
+                                ty: RegType::Real,
+                                konst: Some(ConstVal::Real(v)),
+                            });
+                        } else {
+                            let ar = self.materialize(a, out, pending_ops, pending_peak);
+                            let rop = match op {
+                                PsOp::Ceiling => RegOp::CeilR(ar),
+                                PsOp::Floor => RegOp::FloorR(ar),
+                                PsOp::Round => RegOp::RoundR(ar),
+                                PsOp::Truncate => RegOp::TruncR(ar),
+                                _ => unreachable!(),
+                            };
+                            let s = self.emit_op(
+                                RegType::Real,
+                                rop,
+                                out,
+                                pending_ops,
+                                pending_peak,
+                            );
+                            stack.push(s);
+                        }
+                    }
+                    RegType::Bool => return None,
+                }
+            }
+            PsOp::Cvi => {
+                let a = stack.pop()?;
+                match a.ty {
+                    RegType::Int => stack.push(a),
+                    RegType::Real => {
+                        if let Some(ConstVal::Real(r)) = a.konst {
+                            let t = r.trunc();
+                            if t.is_finite() && t >= f64::from(i32::MIN) && t <= f64::from(i32::MAX)
+                            {
+                                stack.push(SymSlot {
+                                    reg: None,
+                                    ty: RegType::Int,
+                                    konst: Some(ConstVal::Int(t as i32)),
+                                });
+                                return Some(());
+                            }
+                        }
+                        let ar = self.materialize(a, out, pending_ops, pending_peak);
+                        let s = self.emit_op(
+                            RegType::Int,
+                            RegOp::CviR(ar),
+                            out,
+                            pending_ops,
+                            pending_peak,
+                        );
+                        stack.push(s);
+                    }
+                    RegType::Bool => return None,
+                }
+            }
+            PsOp::Cvr => {
+                let a = stack.pop()?;
+                match a.ty {
+                    RegType::Real => stack.push(a),
+                    RegType::Int => {
+                        if let Some(ConstVal::Int(i)) = a.konst {
+                            stack.push(SymSlot {
+                                reg: None,
+                                ty: RegType::Real,
+                                konst: Some(ConstVal::Real(f64::from(i))),
+                            });
+                        } else {
+                            let ar = self.materialize(a, out, pending_ops, pending_peak);
+                            let s = self.emit_op(
+                                RegType::Real,
+                                RegOp::IntToReal(ar),
+                                out,
+                                pending_ops,
+                                pending_peak,
+                            );
+                            stack.push(s);
+                        }
+                    }
+                    RegType::Bool => return None,
+                }
+            }
+            PsOp::Exp => {
+                let exp_slot = stack.pop()?;
+                let base_slot = stack.pop()?;
+                if let (Some(kb), Some(ke)) =
+                    (const_as_f64(base_slot.konst), const_as_f64(exp_slot.konst))
+                    && let Ok(v) = safe_pow(kb, ke)
+                {
+                    stack.push(SymSlot {
+                        reg: None,
+                        ty: RegType::Real,
+                        konst: Some(ConstVal::Real(v)),
+                    });
+                    return Some(());
+                }
+                let br = self.as_real(base_slot, out, pending_ops, pending_peak)?;
+                let er = self.as_real(exp_slot, out, pending_ops, pending_peak)?;
+                let s = self.emit_op(
+                    RegType::Real,
+                    RegOp::ExpR(br, er),
+                    out,
+                    pending_ops,
+                    pending_peak,
+                );
+                stack.push(s);
+            }
+            PsOp::Ln => {
+                let a = stack.pop()?;
+                if let Some(ka) = const_as_f64(a.konst)
+                    && ka > 0.0
+                {
+                    let v = ka.ln();
+                    if v.is_finite() {
+                        stack.push(SymSlot {
+                            reg: None,
+                            ty: RegType::Real,
+                            konst: Some(ConstVal::Real(v)),
+                        });
+                        return Some(());
+                    }
+                }
+                let ar = self.as_real(a, out, pending_ops, pending_peak)?;
+                let s = self.emit_op(
+                    RegType::Real,
+                    RegOp::LnR(ar),
+                    out,
+                    pending_ops,
+                    pending_peak,
+                );
+                stack.push(s);
+            }
+            PsOp::Log => {
+                let a = stack.pop()?;
+                if let Some(ka) = const_as_f64(a.konst)
+                    && ka > 0.0
+                {
+                    let v = ka.log10();
+                    if v.is_finite() {
+                        stack.push(SymSlot {
+                            reg: None,
+                            ty: RegType::Real,
+                            konst: Some(ConstVal::Real(v)),
+                        });
+                        return Some(());
+                    }
+                }
+                let ar = self.as_real(a, out, pending_ops, pending_peak)?;
+                let s = self.emit_op(
+                    RegType::Real,
+                    RegOp::LogR(ar),
+                    out,
+                    pending_ops,
+                    pending_peak,
+                );
+                stack.push(s);
+            }
+            PsOp::Sqrt => {
+                let a = stack.pop()?;
+                if let Some(ka) = const_as_f64(a.konst)
+                    && ka >= 0.0
+                {
+                    let v = ka.sqrt();
+                    if v.is_finite() {
+                        stack.push(SymSlot {
+                            reg: None,
+                            ty: RegType::Real,
+                            konst: Some(ConstVal::Real(v)),
+                        });
+                        return Some(());
+                    }
+                }
+                let ar = self.as_real(a, out, pending_ops, pending_peak)?;
+                let s = self.emit_op(
+                    RegType::Real,
+                    RegOp::SqrtR(ar),
+                    out,
+                    pending_ops,
+                    pending_peak,
+                );
+                stack.push(s);
+            }
+
+            // ---------------- Relational / Boolean / Bitwise ----------------
+            PsOp::And | PsOp::Or | PsOp::Xor => {
+                let b = stack.pop()?;
+                let a = stack.pop()?;
+                match (a.ty, b.ty) {
+                    (RegType::Bool, RegType::Bool) => {
+                        if let (Some(ConstVal::Bool(x)), Some(ConstVal::Bool(y))) =
+                            (a.konst, b.konst)
+                        {
+                            let v = match op {
+                                PsOp::And => x && y,
+                                PsOp::Or => x || y,
+                                PsOp::Xor => x ^ y,
+                                _ => unreachable!(),
+                            };
+                            stack.push(SymSlot {
+                                reg: None,
+                                ty: RegType::Bool,
+                                konst: Some(ConstVal::Bool(v)),
+                            });
+                        } else {
+                            let ar = self.materialize(a, out, pending_ops, pending_peak);
+                            let br = self.materialize(b, out, pending_ops, pending_peak);
+                            let rop = match op {
+                                PsOp::And => RegOp::BoolAnd(ar, br),
+                                PsOp::Or => RegOp::BoolOr(ar, br),
+                                PsOp::Xor => RegOp::BoolXor(ar, br),
+                                _ => unreachable!(),
+                            };
+                            let s = self.emit_op(
+                                RegType::Bool,
+                                rop,
+                                out,
+                                pending_ops,
+                                pending_peak,
+                            );
+                            stack.push(s);
+                        }
+                    }
+                    (RegType::Int, RegType::Int) => {
+                        if let (Some(ConstVal::Int(x)), Some(ConstVal::Int(y))) =
+                            (a.konst, b.konst)
+                        {
+                            let v = match op {
+                                PsOp::And => x & y,
+                                PsOp::Or => x | y,
+                                PsOp::Xor => x ^ y,
+                                _ => unreachable!(),
+                            };
+                            stack.push(SymSlot {
+                                reg: None,
+                                ty: RegType::Int,
+                                konst: Some(ConstVal::Int(v)),
+                            });
+                        } else {
+                            let ar = self.materialize(a, out, pending_ops, pending_peak);
+                            let br = self.materialize(b, out, pending_ops, pending_peak);
+                            let rop = match op {
+                                PsOp::And => RegOp::BitAnd(ar, br),
+                                PsOp::Or => RegOp::BitOr(ar, br),
+                                PsOp::Xor => RegOp::BitXor(ar, br),
+                                _ => unreachable!(),
+                            };
+                            let s = self.emit_op(
+                                RegType::Int,
+                                rop,
+                                out,
+                                pending_ops,
+                                pending_peak,
+                            );
+                            stack.push(s);
+                        }
+                    }
+                    _ => return None,
+                }
+            }
+            PsOp::Not => {
+                let a = stack.pop()?;
+                match a.ty {
+                    RegType::Bool => {
+                        if let Some(ConstVal::Bool(x)) = a.konst {
+                            stack.push(SymSlot {
+                                reg: None,
+                                ty: RegType::Bool,
+                                konst: Some(ConstVal::Bool(!x)),
+                            });
+                        } else {
+                            let ar = self.materialize(a, out, pending_ops, pending_peak);
+                            // Exact boolean simplification: invert comparisons or cancel double `not`!
+                            // All Real values in Type 4 PS are strictly finite (no NaNs), so
+                            // !(a > b) == (a <= b), !(a >= b) == (a < b), etc. are 100% exact.
+                            if let Some(def) = self.def_ops[ar as usize] {
+                                if let RegOp::BoolNot(inner) = def {
+                                    stack.push(SymSlot {
+                                        reg: Some(inner),
+                                        ty: RegType::Bool,
+                                        konst: None,
+                                    });
+                                    return Some(());
+                                }
+                                if let Some(flipped) = invert_comparison(def) {
+                                    let s = self.emit_op(
+                                        RegType::Bool,
+                                        flipped,
+                                        out,
+                                        pending_ops,
+                                        pending_peak,
+                                    );
+                                    stack.push(s);
+                                    return Some(());
+                                }
+                            }
+                            let s = self.emit_op(
+                                RegType::Bool,
+                                RegOp::BoolNot(ar),
+                                out,
+                                pending_ops,
+                                pending_peak,
+                            );
+                            stack.push(s);
+                        }
+                    }
+                    RegType::Int => {
+                        if let Some(ConstVal::Int(x)) = a.konst {
+                            stack.push(SymSlot {
+                                reg: None,
+                                ty: RegType::Int,
+                                konst: Some(ConstVal::Int(!x)),
+                            });
+                        } else {
+                            let ar = self.materialize(a, out, pending_ops, pending_peak);
+                            if let Some(RegOp::BitNot(inner)) = self.def_ops[ar as usize] {
+                                stack.push(SymSlot {
+                                    reg: Some(inner),
+                                    ty: RegType::Int,
+                                    konst: None,
+                                });
+                            } else {
+                                let s = self.emit_op(
+                                    RegType::Int,
+                                    RegOp::BitNot(ar),
+                                    out,
+                                    pending_ops,
+                                    pending_peak,
+                                );
+                                stack.push(s);
+                            }
+                        }
+                    }
+                    RegType::Real => return None,
+                }
+            }
+            PsOp::Bitshift => {
+                let shift = stack.pop()?;
+                let val = stack.pop()?;
+                if val.ty != RegType::Int || shift.ty != RegType::Int {
+                    return None;
+                }
+                if let (Some(ConstVal::Int(v)), Some(ConstVal::Int(s))) = (val.konst, shift.konst) {
+                    stack.push(SymSlot {
+                        reg: None,
+                        ty: RegType::Int,
+                        konst: Some(ConstVal::Int(ps_bitshift(v, s))),
+                    });
+                } else {
+                    let vr = self.materialize(val, out, pending_ops, pending_peak);
+                    let sr = self.materialize(shift, out, pending_ops, pending_peak);
+                    let s = self.emit_op(
+                        RegType::Int,
+                        RegOp::BitShift(vr, sr),
+                        out,
+                        pending_ops,
+                        pending_peak,
+                    );
+                    stack.push(s);
+                }
+            }
+            PsOp::Eq | PsOp::Ne => {
+                let b = stack.pop()?;
+                let a = stack.pop()?;
+                let is_ne = matches!(op, PsOp::Ne);
+                match (a.ty, b.ty) {
+                    (RegType::Bool, RegType::Bool) => {
+                        if let (Some(ConstVal::Bool(x)), Some(ConstVal::Bool(y))) =
+                            (a.konst, b.konst)
+                        {
+                            let eq = x == y;
+                            stack.push(SymSlot {
+                                reg: None,
+                                ty: RegType::Bool,
+                                konst: Some(ConstVal::Bool(if is_ne { !eq } else { eq })),
+                            });
+                        } else {
+                            let ar = self.materialize(a, out, pending_ops, pending_peak);
+                            let br = self.materialize(b, out, pending_ops, pending_peak);
+                            let rop = if is_ne {
+                                RegOp::NeB(ar, br)
+                            } else {
+                                RegOp::EqB(ar, br)
+                            };
+                            let s = self.emit_op(
+                                RegType::Bool,
+                                rop,
+                                out,
+                                pending_ops,
+                                pending_peak,
+                            );
+                            stack.push(s);
+                        }
+                    }
+                    (RegType::Bool, _) | (_, RegType::Bool) => {
+                        // In PS, Bool never equals Int/Real.
+                        stack.push(SymSlot {
+                            reg: None,
+                            ty: RegType::Bool,
+                            konst: Some(ConstVal::Bool(is_ne)),
+                        });
+                    }
+                    (RegType::Int, RegType::Int) => {
+                        if let (Some(ConstVal::Int(x)), Some(ConstVal::Int(y))) =
+                            (a.konst, b.konst)
+                        {
+                            let eq = x == y;
+                            stack.push(SymSlot {
+                                reg: None,
+                                ty: RegType::Bool,
+                                konst: Some(ConstVal::Bool(if is_ne { !eq } else { eq })),
+                            });
+                        } else {
+                            let ar = self.materialize(a, out, pending_ops, pending_peak);
+                            let br = self.materialize(b, out, pending_ops, pending_peak);
+                            let rop = if is_ne {
+                                RegOp::NeI(ar, br)
+                            } else {
+                                RegOp::EqI(ar, br)
+                            };
+                            let s = self.emit_op(
+                                RegType::Bool,
+                                rop,
+                                out,
+                                pending_ops,
+                                pending_peak,
+                            );
+                            stack.push(s);
+                        }
+                    }
+                    _ => {
+                        if let (Some(ka), Some(kb)) = (const_as_f64(a.konst), const_as_f64(b.konst))
+                        {
+                            let eq = ka == kb;
+                            stack.push(SymSlot {
+                                reg: None,
+                                ty: RegType::Bool,
+                                konst: Some(ConstVal::Bool(if is_ne { !eq } else { eq })),
+                            });
+                        } else {
+                            let ar = self.as_real(a, out, pending_ops, pending_peak)?;
+                            let br = self.as_real(b, out, pending_ops, pending_peak)?;
+                            let rop = if is_ne {
+                                RegOp::NeR(ar, br)
+                            } else {
+                                RegOp::EqR(ar, br)
+                            };
+                            let s = self.emit_op(
+                                RegType::Bool,
+                                rop,
+                                out,
+                                pending_ops,
+                                pending_peak,
+                            );
+                            stack.push(s);
+                        }
+                    }
+                }
+            }
+            PsOp::Ge | PsOp::Gt | PsOp::Le | PsOp::Lt => {
+                let b = stack.pop()?;
+                let a = stack.pop()?;
+                if a.ty == RegType::Bool || b.ty == RegType::Bool {
+                    return None;
+                }
+                if a.ty == RegType::Int && b.ty == RegType::Int {
+                    if let (Some(ConstVal::Int(x)), Some(ConstVal::Int(y))) = (a.konst, b.konst) {
+                        let v = match op {
+                            PsOp::Ge => x >= y,
+                            PsOp::Gt => x > y,
+                            PsOp::Le => x <= y,
+                            PsOp::Lt => x < y,
+                            _ => unreachable!(),
+                        };
+                        stack.push(SymSlot {
+                            reg: None,
+                            ty: RegType::Bool,
+                            konst: Some(ConstVal::Bool(v)),
+                        });
+                    } else {
+                        let ar = self.materialize(a, out, pending_ops, pending_peak);
+                        let br = self.materialize(b, out, pending_ops, pending_peak);
+                        let rop = match op {
+                            PsOp::Ge => RegOp::GeI(ar, br),
+                            PsOp::Gt => RegOp::GtI(ar, br),
+                            PsOp::Le => RegOp::LeI(ar, br),
+                            PsOp::Lt => RegOp::LtI(ar, br),
+                            _ => unreachable!(),
+                        };
+                        let s = self.emit_op(RegType::Bool, rop, out, pending_ops, pending_peak);
+                        stack.push(s);
+                    }
+                } else if let (Some(ka), Some(kb)) = (const_as_f64(a.konst), const_as_f64(b.konst))
+                {
+                    let v = match op {
+                        PsOp::Ge => ka >= kb,
+                        PsOp::Gt => ka > kb,
+                        PsOp::Le => ka <= kb,
+                        PsOp::Lt => ka < kb,
+                        _ => unreachable!(),
+                    };
+                    stack.push(SymSlot {
+                        reg: None,
+                        ty: RegType::Bool,
+                        konst: Some(ConstVal::Bool(v)),
+                    });
+                } else {
+                    let ar = self.as_real(a, out, pending_ops, pending_peak)?;
+                    let br = self.as_real(b, out, pending_ops, pending_peak)?;
+                    let rop = match op {
+                        PsOp::Ge => RegOp::GeR(ar, br),
+                        PsOp::Gt => RegOp::GtR(ar, br),
+                        PsOp::Le => RegOp::LeR(ar, br),
+                        PsOp::Lt => RegOp::LtR(ar, br),
+                        _ => unreachable!(),
+                    };
+                    let s = self.emit_op(RegType::Bool, rop, out, pending_ops, pending_peak);
+                    stack.push(s);
+                }
+            }
+        }
+        Some(())
+    }
+}
+
+#[inline]
+fn const_as_f64(c: Option<ConstVal>) -> Option<f64> {
+    match c {
+        Some(ConstVal::Real(r)) => Some(r),
+        Some(ConstVal::Int(i)) => Some(f64::from(i)),
+        _ => None,
+    }
+}
+
+#[inline]
+fn invert_comparison(op: RegOp) -> Option<RegOp> {
+    match op {
+        RegOp::EqR(a, b) => Some(RegOp::NeR(a, b)),
+        RegOp::NeR(a, b) => Some(RegOp::EqR(a, b)),
+        RegOp::LtR(a, b) => Some(RegOp::GeR(a, b)),
+        RegOp::LeR(a, b) => Some(RegOp::GtR(a, b)),
+        RegOp::GtR(a, b) => Some(RegOp::LeR(a, b)),
+        RegOp::GeR(a, b) => Some(RegOp::LtR(a, b)),
+        RegOp::EqI(a, b) => Some(RegOp::NeI(a, b)),
+        RegOp::NeI(a, b) => Some(RegOp::EqI(a, b)),
+        RegOp::LtI(a, b) => Some(RegOp::GeI(a, b)),
+        RegOp::LeI(a, b) => Some(RegOp::GtI(a, b)),
+        RegOp::GtI(a, b) => Some(RegOp::LeI(a, b)),
+        RegOp::GeI(a, b) => Some(RegOp::LtI(a, b)),
+        RegOp::EqB(a, b) => Some(RegOp::NeB(a, b)),
+        RegOp::NeB(a, b) => Some(RegOp::EqB(a, b)),
+        _ => None,
+    }
+}
+
+struct Pass1Output {
+    num_inputs: usize,
+    output_regs: Vec<(RegId, RegType)>,
+    reg_types: Vec<RegType>,
+    stmts: Vec<MetaStmt>,
+    trailing_ops: usize,
+    trailing_peak: usize,
+    max_ps_ops: usize,
+    max_ps_stack: usize,
+}
+
+fn pass1_lower(
+    program: &PsProgram,
+    domain: &[(f64, f64)],
+    range: &[(f64, f64)],
+) -> Option<Pass1Output> {
+    let m = domain.len();
+    let n = range.len();
+    if m > MAX_COMPILE_STACK {
+        return None;
+    }
+
+    let mut ctx = LowerCtx::new(m);
+    let mut stack: Vec<SymSlot> = (0..m)
+        .map(|i| SymSlot {
+            reg: Some(i as RegId),
+            ty: RegType::Real,
+            konst: None,
+        })
+        .collect();
+
+    let mut lb = ctx.lower_block(&program.body, &mut stack)?;
+    if stack.len() < n {
+        return None;
+    }
+
+    let mut dummy_ops = 0usize;
+    let mut dummy_peak = 0usize;
+    let mut output_regs = Vec::with_capacity(n);
+    let start = stack.len() - n;
+    for &slot in &stack[start..] {
+        if slot.ty == RegType::Bool {
+            return None;
+        }
+        let r = ctx.materialize(slot, &mut lb.stmts, &mut dummy_ops, &mut dummy_peak);
+        output_regs.push((r, slot.ty));
+    }
+
+    // Dead-code elimination of unused infallible instructions (preserving ps_ops & peak_stack!).
+    dce_meta_stmts(&mut lb.stmts, &output_regs, &mut lb.trailing_ops, &mut lb.trailing_peak);
+
+    Some(Pass1Output {
+        num_inputs: m,
+        output_regs,
+        reg_types: ctx.reg_types,
+        stmts: lb.stmts,
+        trailing_ops: lb.trailing_ops,
+        trailing_peak: lb.trailing_peak,
+        max_ps_ops: lb.total_max_ops,
+        max_ps_stack: lb.max_peak_stack,
+    })
+}
+
+fn dce_meta_stmts(
+    stmts: &mut Vec<MetaStmt>,
+    output_regs: &[(RegId, RegType)],
+    trailing_ops: &mut usize,
+    trailing_peak: &mut usize,
+) {
+    let mut max_reg = 0usize;
+    for &(r, _) in output_regs {
+        max_reg = max_reg.max(r as usize + 1);
+    }
+    for m in stmts.iter() {
+        max_reg = max_reg.max(stmt_max_reg(&m.stmt) as usize + 1);
+    }
+    let mut live = vec![false; max_reg];
+    for &(r, _) in output_regs {
+        live[r as usize] = true;
+    }
+
+    let mut keep = vec![true; stmts.len()];
+    for i in (0..stmts.len()).rev() {
+        match &stmts[i].stmt {
+            Stmt::Op { dst, op } => {
+                if !live[*dst as usize] && op.is_infallible() {
+                    keep[i] = false;
+                } else {
+                    let (a, b) = op.operands();
+                    if let Some(ra) = a {
+                        live[ra as usize] = true;
+                    }
+                    if let Some(rb) = b {
+                        live[rb as usize] = true;
+                    }
+                }
+            }
+            stmt => {
+                mark_stmt_reads_live(stmt, &mut live);
+            }
+        }
+    }
+
+    if keep.iter().all(|&k| k) {
+        return;
+    }
+
+    let mut carried_ops = 0usize;
+    let mut carried_peak = 0usize;
+    let mut new_stmts = Vec::with_capacity(stmts.len());
+    for (mut m, k) in stmts.drain(..).zip(keep) {
+        if k {
+            m.ps_ops = m.ps_ops.saturating_add(carried_ops);
+            m.max_ps_ops = m.max_ps_ops.saturating_add(carried_ops);
+            m.peak_stack = m.peak_stack.max(carried_peak);
+            carried_ops = 0;
+            carried_peak = 0;
+            new_stmts.push(m);
+        } else {
+            carried_ops = carried_ops.saturating_add(m.ps_ops);
+            carried_peak = carried_peak.max(m.peak_stack);
+        }
+    }
+    *trailing_ops = trailing_ops.saturating_add(carried_ops);
+    *trailing_peak = (*trailing_peak).max(carried_peak);
+    *stmts = new_stmts;
+}
+
+fn stmt_max_reg(stmt: &Stmt) -> RegId {
+    match stmt {
+        Stmt::Op { dst, op } => {
+            let mut m = *dst;
+            let (a, b) = op.operands();
+            if let Some(r) = a {
+                m = m.max(r);
+            }
+            if let Some(r) = b {
+                m = m.max(r);
+            }
+            m
+        }
+        Stmt::IfElse {
+            cond,
+            then_body,
+            else_body,
+            merges,
+            ..
+        } => {
+            let mut m = *cond;
+            for s in then_body {
+                m = m.max(stmt_max_reg(s));
+            }
+            for s in else_body {
+                m = m.max(stmt_max_reg(s));
+            }
+            for &(t, e, d) in merges {
+                m = m.max(t).max(e).max(d);
+            }
+            m
+        }
+        Stmt::RepeatLoop(lp) => {
+            let mut m = 0;
+            for &r in lp
+                .init_regs
+                .iter()
+                .chain(&lp.state_in_regs)
+                .chain(&lp.state_out_regs)
+                .chain(&lp.exit_regs)
+            {
+                m = m.max(r);
+            }
+            for &(b, e) in &lp.final_extras {
+                m = m.max(b).max(e);
+            }
+            for s in &lp.body {
+                m = m.max(stmt_max_reg(s));
+            }
+            m
+        }
+        Stmt::ParamLoop(lp) => {
+            let mut m = 0;
+            for &r in lp
+                .init_regs
+                .iter()
+                .chain(&lp.state_in_regs)
+                .chain(&lp.state_out_regs)
+                .chain(&lp.exit_regs)
+            {
+                m = m.max(r);
+            }
+            for &(b, e) in &lp.final_extras {
+                m = m.max(b).max(e);
+            }
+            for s in &lp.body {
+                m = m.max(stmt_max_reg(s));
+            }
+            m
+        }
+    }
+}
+
+fn mark_stmt_reads_live(stmt: &Stmt, live: &mut [bool]) {
+    match stmt {
+        Stmt::Op { op, .. } => {
+            let (a, b) = op.operands();
+            if let Some(r) = a {
+                live[r as usize] = true;
+            }
+            if let Some(r) = b {
+                live[r as usize] = true;
+            }
+        }
+        Stmt::IfElse {
+            cond,
+            then_body,
+            else_body,
+            merges,
+            ..
+        } => {
+            live[*cond as usize] = true;
+            for s in then_body {
+                mark_stmt_reads_live(s, live);
+            }
+            for s in else_body {
+                mark_stmt_reads_live(s, live);
+            }
+            for &(t, e, _) in merges {
+                live[t as usize] = true;
+                live[e as usize] = true;
+            }
+        }
+        Stmt::RepeatLoop(lp) => {
+            for &r in &lp.init_regs {
+                live[r as usize] = true;
+            }
+            for s in &lp.body {
+                mark_stmt_reads_live(s, live);
+            }
+            for &r in &lp.state_out_regs {
+                live[r as usize] = true;
+            }
+            for &(b, _) in &lp.final_extras {
+                live[b as usize] = true;
+            }
+        }
+        Stmt::ParamLoop(lp) => {
+            for &r in &lp.init_regs {
+                live[r as usize] = true;
+            }
+            for s in &lp.body {
+                mark_stmt_reads_live(s, live);
+            }
+            for &r in &lp.state_out_regs {
+                live[r as usize] = true;
+            }
+            for &(b, _) in &lp.final_extras {
+                live[b as usize] = true;
+            }
+        }
+    }
+}
+
+// ============================================================================
+// Pass 2: O(N) Repeated-Block Loop Folding & Register Compaction
+// ============================================================================
+
+/// Returns the inclusive `(min_def, max_def)` of `RegId`s defined by `stmt`.
+fn stmt_def_range(stmt: &Stmt) -> Option<(RegId, RegId)> {
+    match stmt {
+        Stmt::Op { dst, .. } => Some((*dst, *dst)),
+        Stmt::IfElse {
+            then_body,
+            else_body,
+            merges,
+            ..
+        } => {
+            let mut lo = RegId::MAX;
+            let mut hi = 0u32;
+            let mut any = false;
+            for s in then_body.iter().chain(else_body.iter()) {
+                if let Some((a, b)) = stmt_def_range(s) {
+                    lo = lo.min(a);
+                    hi = hi.max(b);
+                    any = true;
+                }
+            }
+            for &(_, _, d) in merges {
+                lo = lo.min(d);
+                hi = hi.max(d);
+                any = true;
+            }
+            if any { Some((lo, hi)) } else { None }
+        }
+        Stmt::RepeatLoop(_) | Stmt::ParamLoop(_) => None,
+    }
+}
+
+/// Computes the half-open `[r_lo, r_hi)` range of registers defined inside a chunk.
+fn chunk_def_span(chunk: &[MetaStmt]) -> Option<(RegId, RegId)> {
+    let mut lo = RegId::MAX;
+    let mut hi = 0u32;
+    let mut any = false;
+    for m in chunk {
+        let (a, b) = stmt_def_range(&m.stmt)?;
+        lo = lo.min(a);
+        hi = hi.max(b);
+        any = true;
+    }
+    if any { Some((lo, hi + 1)) } else { None }
+}
+
+/// Structural fingerprint of a single `MetaStmt` for O(N) candidate period finding.
+fn stmt_fingerprint(m: &MetaStmt) -> u64 {
+    match &m.stmt {
+        Stmt::Op { dst, op } => {
+            let tag = op.skeleton_tag();
+            let (a, b) = op.operands();
+            let da = a.map_or(0u64, |r| {
+                let d = dst.saturating_sub(r) as u64;
+                if d <= 512 { d } else { 0xFFFF }
+            });
+            let db = b.map_or(0u64, |r| {
+                let d = dst.saturating_sub(r) as u64;
+                if d <= 512 { d } else { 0xFFFF }
+            });
+            (tag << 32) ^ (da << 16) ^ db
+        }
+        Stmt::IfElse {
+            then_body,
+            else_body,
+            merges,
+            ..
+        } => {
+            0x8000_0000_0000_0000
+                | ((then_body.len() as u64) << 32)
+                | ((else_body.len() as u64) << 16)
+                | (merges.len() as u64)
+        }
+        Stmt::RepeatLoop(_) | Stmt::ParamLoop(_) => 0xFFFF_FFFF_FFFF_FFFF,
+    }
+}
+
+/// Collects ordered unique external input registers (`< r_lo`) read by `stmts`.
+fn collect_ext_inputs(stmts: &[Stmt], r_lo: RegId, out: &mut Vec<RegId>) {
+    fn visit_reg(r: RegId, r_lo: RegId, out: &mut Vec<RegId>) {
+        if r < r_lo && !out.contains(&r) {
+            out.push(r);
+        }
+    }
+    for s in stmts {
+        match s {
+            Stmt::Op { op, .. } => {
+                let (a, b) = op.operands();
+                if let Some(ra) = a {
+                    visit_reg(ra, r_lo, out);
+                }
+                if let Some(rb) = b {
+                    visit_reg(rb, r_lo, out);
+                }
+            }
+            Stmt::IfElse {
+                cond,
+                then_body,
+                else_body,
+                merges,
+                ..
+            } => {
+                visit_reg(*cond, r_lo, out);
+                collect_ext_inputs(then_body, r_lo, out);
+                collect_ext_inputs(else_body, r_lo, out);
+                for &(t, e, _) in merges {
+                    visit_reg(t, r_lo, out);
+                    visit_reg(e, r_lo, out);
+                }
+            }
+            Stmt::RepeatLoop(_) | Stmt::ParamLoop(_) => {}
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DiffSlotKind {
+    IntConst,
+    RealConst,
+    VarBinI,
+}
+
+/// Checks whether `chunk_t` is structurally alpha-equivalent to `chunk_0` (optionally recording
+/// varying constant/op sites) and extracts `ext_in_t` corresponding 1-to-1 with `ext_in_0`.
+struct MatchTemplate {
+    r_lo_0: RegId,
+    r_hi_0: RegId,
+    ext_in_0: Vec<RegId>,
+}
+
+#[inline]
+fn check_operand(
+    r0: RegId,
+    rt: RegId,
+    r_lo_0: RegId,
+    r_lo_t: RegId,
+    ext_in_0: &[RegId],
+    ext_in_t: &mut [Option<RegId>],
+) -> bool {
+    if r0 >= r_lo_0 {
+        rt >= r_lo_t && (r0 - r_lo_0) == (rt - r_lo_t)
+    } else {
+        if rt >= r_lo_t {
+            return false;
+        }
+        let Some(slot) = ext_in_0.iter().position(|&x| x == r0) else {
+            return false;
+        };
+        match ext_in_t[slot] {
+            None => {
+                ext_in_t[slot] = Some(rt);
+                true
+            }
+            Some(prev) => prev == rt,
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn match_meta_pair(
+    s0: &Stmt,
+    st: &Stmt,
+    r_lo_0: RegId,
+    r_lo_t: RegId,
+    ext_in_0: &[RegId],
+    ext_in_t: &mut [Option<RegId>],
+    allow_param: bool,
+    site_counter: &mut usize,
+    diffs: &mut Vec<(usize, DiffSlotKind)>,
+) -> bool {
+    let site = *site_counter;
+    *site_counter += 1;
+    match (s0, st) {
+        (Stmt::Op { dst: d0, op: op0 }, Stmt::Op { dst: dt, op: opt }) => {
+            if (*d0 - r_lo_0) != (*dt - r_lo_t) {
+                return false;
+            }
+            let (a0, b0) = op0.operands();
+            let (at, bt) = opt.operands();
+            match (a0, at) {
+                (Some(x0), Some(xt)) => {
+                    if !check_operand(x0, xt, r_lo_0, r_lo_t, ext_in_0, ext_in_t) {
+                        return false;
+                    }
+                }
+                (None, None) => {}
+                _ => return false,
+            }
+            match (b0, bt) {
+                (Some(x0), Some(xt)) => {
+                    if !check_operand(x0, xt, r_lo_0, r_lo_t, ext_in_0, ext_in_t) {
+                        return false;
+                    }
+                }
+                (None, None) => {}
+                _ => return false,
+            }
+            if !op0.same_exact_op(opt) {
+                if !allow_param {
+                    return false;
+                }
+                match (*op0, *opt) {
+                    (RegOp::ConstInt(_), RegOp::ConstInt(_)) => {
+                        diffs.push((site, DiffSlotKind::IntConst));
+                    }
+                    (RegOp::ConstReal(_), RegOp::ConstReal(_)) => {
+                        diffs.push((site, DiffSlotKind::RealConst));
+                    }
+                    (a, b)
+                        if VarBinOpKind::from_reg_op(a).is_some()
+                            && VarBinOpKind::from_reg_op(b).is_some() =>
+                    {
+                        diffs.push((site, DiffSlotKind::VarBinI));
+                    }
+                    _ => return false,
+                }
+            }
+            true
+        }
+        (
+            Stmt::IfElse {
+                cond: c0,
+                then_body: tb0,
+                else_body: eb0,
+                merges: m0,
+                then_ps_ops: tpo0,
+                else_ps_ops: epo0,
+                ..
+            },
+            Stmt::IfElse {
+                cond: ct,
+                then_body: tbt,
+                else_body: ebt,
+                merges: mt,
+                then_ps_ops: tpot,
+                else_ps_ops: epot,
+                ..
+            },
+        ) => {
+            if m0.len() != mt.len() || tpo0 != tpot || epo0 != epot {
+                return false;
+            }
+            if !check_operand(*c0, *ct, r_lo_0, r_lo_t, ext_in_0, ext_in_t) {
+                return false;
+            }
+            if !match_stmt_slices(
+                tb0,
+                tbt,
+                r_lo_0,
+                r_lo_t,
+                ext_in_0,
+                ext_in_t,
+                allow_param,
+                site_counter,
+                diffs,
+            ) {
+                return false;
+            }
+            if !match_stmt_slices(
+                eb0,
+                ebt,
+                r_lo_0,
+                r_lo_t,
+                ext_in_0,
+                ext_in_t,
+                allow_param,
+                site_counter,
+                diffs,
+            ) {
+                return false;
+            }
+            for (&(t0, e0, d0), &(tt, et, dt)) in m0.iter().zip(mt.iter()) {
+                if (d0 - r_lo_0) != (dt - r_lo_t) {
+                    return false;
+                }
+                if !check_operand(t0, tt, r_lo_0, r_lo_t, ext_in_0, ext_in_t) {
+                    return false;
+                }
+                if !check_operand(e0, et, r_lo_0, r_lo_t, ext_in_0, ext_in_t) {
+                    return false;
+                }
+            }
+            true
+        }
+        _ => false,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn match_stmt_slices(
+    s0_slice: &[Stmt],
+    st_slice: &[Stmt],
+    r_lo_0: RegId,
+    r_lo_t: RegId,
+    ext_in_0: &[RegId],
+    ext_in_t: &mut [Option<RegId>],
+    allow_param: bool,
+    site_counter: &mut usize,
+    diffs: &mut Vec<(usize, DiffSlotKind)>,
+) -> bool {
+    if s0_slice.len() != st_slice.len() {
+        return false;
+    }
+    for (s0, st) in s0_slice.iter().zip(st_slice.iter()) {
+        if !match_meta_pair(
+            s0,
+            st,
+            r_lo_0,
+            r_lo_t,
+            ext_in_0,
+            ext_in_t,
+            allow_param,
+            site_counter,
+            diffs,
+        ) {
+            return false;
+        }
+    }
+    true
+}
+
+#[allow(clippy::too_many_arguments)]
+fn match_meta_slices(
+    s0_slice: &[Stmt],
+    st_meta: &[MetaStmt],
+    r_lo_0: RegId,
+    r_lo_t: RegId,
+    ext_in_0: &[RegId],
+    ext_in_t: &mut [Option<RegId>],
+    allow_param: bool,
+    site_counter: &mut usize,
+    diffs: &mut Vec<(usize, DiffSlotKind)>,
+) -> bool {
+    if s0_slice.len() != st_meta.len() {
+        return false;
+    }
+    for (s0, mt) in s0_slice.iter().zip(st_meta.iter()) {
+        if !match_meta_pair(
+            s0,
+            &mt.stmt,
+            r_lo_0,
+            r_lo_t,
+            ext_in_0,
+            ext_in_t,
+            allow_param,
+            site_counter,
+            diffs,
+        ) {
+            return false;
+        }
+    }
+    true
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SlotTransition {
+    /// Loop-invariant: always reads the exact same external `RegId`.
+    Invariant(RegId),
+    /// Reads another input slot `m` from the previous iteration (e.g. Feistel swap `x' = y`).
+    FromSlot(usize),
+    /// Reads a local register defined at offset `off = reg - r_lo(t-1)` in the previous iteration.
+    FromLocal(u32),
+}
+
+fn derive_transitions(
+    ext_in_0: &[RegId],
+    ext_in_1: &[RegId],
+    r_lo_0: RegId,
+    r_hi_0: RegId,
+) -> Option<Vec<SlotTransition>> {
+    let mut trans = Vec::with_capacity(ext_in_0.len());
+    for (j, &r1) in ext_in_1.iter().enumerate() {
+        if r1 == ext_in_0[j] {
+            trans.push(SlotTransition::Invariant(r1));
+        } else if r1 >= r_lo_0 && r1 < r_hi_0 {
+            trans.push(SlotTransition::FromLocal(r1 - r_lo_0));
+        } else if let Some(m) = ext_in_0.iter().position(|&x| x == r1) {
+            trans.push(SlotTransition::FromSlot(m));
+        } else {
+            return None;
+        }
+    }
+    Some(trans)
+}
+
+fn verify_transitions(
+    trans: &[SlotTransition],
+    ext_in_prev: &[RegId],
+    ext_in_curr: &[RegId],
+    r_lo_prev: RegId,
+) -> bool {
+    for (j, &tr) in trans.iter().enumerate() {
+        let expected = match tr {
+            SlotTransition::Invariant(r) => r,
+            SlotTransition::FromSlot(m) => ext_in_prev[m],
+            SlotTransition::FromLocal(off) => r_lo_prev + off,
+        };
+        if ext_in_curr[j] != expected {
+            return false;
+        }
+    }
+    true
+}
+
+type PrevAbsorbResult = (Vec<RegId>, RegId, RegId, Vec<(usize, DiffSlotKind)>);
+
+/// Checks if a chunk `prev_chunk` immediately before `chunk_0` can be absorbed as iteration -1.
+fn can_absorb_prev(
+    prev_chunk: &[MetaStmt],
+    chunk_0: &[MetaStmt],
+    tmpl: &MatchTemplate,
+    trans: &[SlotTransition],
+    allow_param: bool,
+) -> Option<PrevAbsorbResult> {
+    let (r_lo_p, r_hi_p) = chunk_def_span(prev_chunk)?;
+    if (r_hi_p - r_lo_p) != (tmpl.r_hi_0 - tmpl.r_lo_0) {
+        return None;
+    }
+    let s0_vec: Vec<Stmt> = chunk_0.iter().map(|m| m.stmt.clone()).collect();
+    let sp_vec: Vec<Stmt> = prev_chunk.iter().map(|m| m.stmt.clone()).collect();
+    let mut ext_in_p_opt = vec![None; tmpl.ext_in_0.len()];
+    let mut site_counter = 0usize;
+    let mut diffs = Vec::new();
+    if !match_stmt_slices(
+        &s0_vec,
+        &sp_vec,
+        tmpl.r_lo_0,
+        r_lo_p,
+        &tmpl.ext_in_0,
+        &mut ext_in_p_opt,
+        allow_param,
+        &mut site_counter,
+        &mut diffs,
+    ) {
+        return None;
+    }
+    let ext_in_p: Vec<RegId> = ext_in_p_opt.into_iter().collect::<Option<Vec<_>>>()?;
+    if !verify_transitions(trans, &ext_in_p, &tmpl.ext_in_0, r_lo_p) {
+        return None;
+    }
+    Some((ext_in_p, r_lo_p, r_hi_p, diffs))
+}
+
+fn find_candidate_period(stmts: &[MetaStmt], fps: &[u64], pos: usize) -> Option<usize> {
+    let n = stmts.len();
+    if pos + MIN_LOOP_REPS > n {
+        return None;
+    }
+
+    // Fast path 1: If there is an `IfElse` nearby, distance to the next matching `IfElse` gives
+    // the exact loop period immediately (even for large bodies > MAX_STRAIGHT_LOOP_PERIOD!).
+    let search_if_end = (pos + 512).min(n);
+    if let Some(rel_if0) = stmts[pos..search_if_end]
+        .iter()
+        .position(|m| matches!(m.stmt, Stmt::IfElse { .. }))
+    {
+        let if0 = pos + rel_if0;
+        let search_if1_end = (if0 + 1 + 512).min(n);
+        for if1 in (if0 + 1)..search_if1_end {
+            if matches!(stmts[if1].stmt, Stmt::IfElse { .. }) && fps[if1] == fps[if0] {
+                let period = if1 - if0;
+                if if0 + 1 >= period
+                    && if0 + 1 - period == pos
+                    && pos + 3 * period <= n
+                    && fps[if0 + 2 * period] == fps[if0]
+                {
+                    return Some(period);
+                }
+            }
+        }
+    }
+
+    // Fast path 2: Straight-line O(1)-amortized period search using fingerprints.
+    let fp0 = fps[pos];
+    let max_l = MAX_STRAIGHT_LOOP_PERIOD.min((n - pos) / 3);
+    for l in 1..=max_l {
+        if fps[pos + l] == fp0 && fps[pos + 2 * l] == fp0 {
+            // Confirm middle and end of chunk also match fingerprint before full structural check.
+            let mid = l / 2;
+            let last = l - 1;
+            if fps[pos + mid] == fps[pos + l + mid]
+                && fps[pos + last] == fps[pos + l + last]
+                && fps[pos + last] == fps[pos + 2 * l + last]
+            {
+                return Some(l);
+            }
+        }
+    }
+    None
+}
+
+fn pass2_fold_and_compact(p1: &mut Pass1Output) {
+    // Compute last statement index that reads each register (usize::MAX if live at exit).
+    let n_stmts = p1.stmts.len();
+    let mut last_use = vec![0usize; p1.reg_types.len()];
+    for (idx, m) in p1.stmts.iter().enumerate() {
+        record_last_use(&m.stmt, idx, &mut last_use);
+    }
+    for &(r, _) in &p1.output_regs {
+        if (r as usize) < last_use.len() {
+            last_use[r as usize] = usize::MAX;
+        }
+    }
+
+    let fps: Vec<u64> = p1.stmts.iter().map(stmt_fingerprint).collect();
+    let mut out_stmts: Vec<MetaStmt> = Vec::with_capacity(n_stmts);
+    let mut remap: HashMap<RegId, RegId> = HashMap::new();
+    let mut pos = 0usize;
+
+    while pos < n_stmts {
+        if let Some(period) = find_candidate_period(&p1.stmts, &fps, pos)
+            && let Some(folded) = try_fold_at(
+                &p1.stmts,
+                pos,
+                period,
+                &last_use,
+                &out_stmts,
+                &mut p1.reg_types,
+            )
+        {
+            // If we absorbed 1 previous iteration from `out_stmts`, pop those `period` stmts!
+            if folded.absorbed_prev {
+                for _ in 0..period {
+                    out_stmts.pop();
+                }
+            }
+            for (old_r, new_r) in folded.exit_remaps {
+                remap.insert(old_r, new_r);
+            }
+            p1.trailing_ops = p1.trailing_ops.saturating_add(folded.extra_base_ops);
+            out_stmts.push(folded.meta_stmt);
+            pos = folded.next_pos;
+            continue;
+        }
+        out_stmts.push(p1.stmts[pos].clone());
+        pos += 1;
+    }
+
+    // Apply exit remaps to all remaining statements and output_regs.
+    if !remap.is_empty() {
+        for m in &mut out_stmts {
+            apply_remap_stmt(&mut m.stmt, &remap);
+        }
+        for (r, _) in &mut p1.output_regs {
+            if let Some(&nr) = remap.get(r) {
+                *r = nr;
+            }
+        }
+    }
+
+    p1.stmts = out_stmts;
+}
+
+struct FoldResult {
+    meta_stmt: MetaStmt,
+    next_pos: usize,
+    absorbed_prev: bool,
+    exit_remaps: Vec<(RegId, RegId)>,
+    extra_base_ops: usize,
+}
+
+fn try_fold_at(
+    stmts: &[MetaStmt],
+    pos: usize,
+    period: usize,
+    last_use: &[usize],
+    out_stmts: &[MetaStmt],
+    reg_types: &mut Vec<RegType>,
+) -> Option<FoldResult> {
+    let n = stmts.len();
+    if pos + 3 * period > n {
+        return None;
+    }
+
+    let chunk_0 = &stmts[pos..pos + period];
+    let (r_lo_0, r_hi_0) = chunk_def_span(chunk_0)?;
+    let span_len = r_hi_0 - r_lo_0;
+    let s0_vec: Vec<Stmt> = chunk_0.iter().map(|m| m.stmt.clone()).collect();
+    let has_if_else = s0_vec.iter().any(|s| matches!(s, Stmt::IfElse { .. }));
+
+    let mut ext_in_0 = Vec::new();
+    collect_ext_inputs(&s0_vec, r_lo_0, &mut ext_in_0);
+
+    // Match chunk_1 to derive state transitions.
+    let chunk_1 = &stmts[pos + period..pos + 2 * period];
+    let (r_lo_1, r_hi_1) = chunk_def_span(chunk_1)?;
+    if (r_hi_1 - r_lo_1) != span_len {
+        return None;
+    }
+    let s1_vec: Vec<Stmt> = chunk_1.iter().map(|m| m.stmt.clone()).collect();
+    let mut ext_in_1_opt = vec![None; ext_in_0.len()];
+    let mut site_counter = 0usize;
+    let mut all_varying_map: HashMap<usize, DiffSlotKind> = HashMap::new();
+    let mut diffs_1 = Vec::new();
+    let allow_param = !has_if_else;
+
+    if !match_stmt_slices(
+        &s0_vec,
+        &s1_vec,
+        r_lo_0,
+        r_lo_1,
+        &ext_in_0,
+        &mut ext_in_1_opt,
+        allow_param,
+        &mut site_counter,
+        &mut diffs_1,
+    ) {
+        return None;
+    }
+    let ext_in_1: Vec<RegId> = ext_in_1_opt.into_iter().collect::<Option<Vec<_>>>()?;
+    let trans = derive_transitions(&ext_in_0, &ext_in_1, r_lo_0, r_hi_0)?;
+    for (site, kind) in diffs_1 {
+        all_varying_map.insert(site, kind);
+    }
+
+    // Extend forward as far as possible with ZERO per-iteration cloning/allocation!
+    let mut first_r_lo = r_lo_0;
+    let mut first_ext_in = ext_in_0.clone();
+    let mut last_r_lo = r_lo_1;
+    let mut last_r_hi = r_hi_1;
+    let mut last_ext_in = ext_in_1;
+    let mut count = 2usize;
+
+    let mut reuse_ext_opt: Vec<Option<RegId>> = vec![None; ext_in_0.len()];
+    let mut reuse_ext_vals: Vec<RegId> = vec![0; ext_in_0.len()];
+    let mut reuse_diffs: Vec<(usize, DiffSlotKind)> = Vec::new();
+
+    while pos + (count + 1) * period <= n {
+        let chunk_t = &stmts[pos + count * period..pos + (count + 1) * period];
+        let Some((r_lo_t, r_hi_t)) = chunk_def_span(chunk_t) else {
+            break;
+        };
+        if (r_hi_t - r_lo_t) != span_len {
+            break;
+        }
+        reuse_ext_opt.fill(None);
+        reuse_diffs.clear();
+        let mut sc = 0usize;
+        if !match_meta_slices(
+            &s0_vec,
+            chunk_t,
+            r_lo_0,
+            r_lo_t,
+            &ext_in_0,
+            &mut reuse_ext_opt,
+            allow_param,
+            &mut sc,
+            &mut reuse_diffs,
+        ) {
+            break;
+        }
+        let mut all_some = true;
+        for (slot, opt) in reuse_ext_opt.iter().enumerate() {
+            if let Some(r) = *opt {
+                reuse_ext_vals[slot] = r;
+            } else {
+                all_some = false;
+                break;
+            }
+        }
+        if !all_some {
+            break;
+        }
+        if !verify_transitions(&trans, &last_ext_in, &reuse_ext_vals, last_r_lo) {
+            break;
+        }
+        for &(site, kind) in &reuse_diffs {
+            all_varying_map.entry(site).or_insert(kind);
+        }
+        last_r_lo = r_lo_t;
+        last_r_hi = r_hi_t;
+        last_ext_in.copy_from_slice(&reuse_ext_vals);
+        count += 1;
+    }
+
+    // Try absorbing 1 previous iteration (e.g., Round 0 whose prologue offset didn't match fp).
+    let mut absorbed_prev = false;
+    let mut start_pos = pos;
+    if pos >= period && out_stmts.len() >= period {
+        let prev_chunk = &stmts[pos - period..pos];
+        // Make sure `out_stmts` tail actually holds those exact unfolded statements.
+        let prev_matches_out = out_stmts[out_stmts.len() - period..]
+            .iter()
+            .zip(prev_chunk.iter())
+            .all(|(a, b)| std::mem::discriminant(&a.stmt) == std::mem::discriminant(&b.stmt));
+        if prev_matches_out {
+            let tmpl = MatchTemplate {
+                r_lo_0,
+                r_hi_0,
+                ext_in_0: ext_in_0.clone(),
+            };
+            if let Some((ext_in_p, r_lo_p, _r_hi_p, prev_diffs)) =
+                can_absorb_prev(prev_chunk, chunk_0, &tmpl, &trans, allow_param)
+            {
+                for (site, kind) in prev_diffs {
+                    all_varying_map.entry(site).or_insert(kind);
+                }
+                first_r_lo = r_lo_p;
+                first_ext_in = ext_in_p;
+                count += 1;
+                start_pos -= period;
+                absorbed_prev = true;
+            }
+        }
+    }
+
+    if count < MIN_LOOP_REPS {
+        return None;
+    }
+
+    let end_pos = start_pos + count * period;
+
+    // Separate loop-invariant slots from loop-carried state slots.
+    let mut state_slots: Vec<usize> = Vec::new();
+    for (j, &tr) in trans.iter().enumerate() {
+        if !matches!(tr, SlotTransition::Invariant(_)) {
+            state_slots.push(j);
+        }
+    }
+
+    // Determine which old `RegId` corresponds to each state slot AFTER the final iteration!
+    let final_state_old_regs: Vec<RegId> = state_slots
+        .iter()
+        .map(|&j| match trans[j] {
+            SlotTransition::Invariant(r) => r,
+            SlotTransition::FromSlot(m) => last_ext_in[m],
+            SlotTransition::FromLocal(off) => last_r_lo + off,
+        })
+        .collect();
+
+    // Soundness check: verify NO register defined inside `[first_r_lo, last_r_hi)` is used after
+    // `end_pos` UNLESS it is one of `final_state_old_regs` or a local of the final iteration!
+    let mut extra_final_offsets: Vec<(u32, RegId)> = Vec::new();
+    for r in first_r_lo..last_r_hi {
+        if last_use[r as usize] >= end_pos {
+            if final_state_old_regs.contains(&r) {
+                continue;
+            }
+            if r >= last_r_lo && r < last_r_hi {
+                extra_final_offsets.push((r - last_r_lo, r));
+            } else {
+                // External code references a value from an intermediate iteration that was
+                // overwritten -> refuse to fold this range to guarantee 100% soundness.
+                return None;
+            }
+        }
+    }
+
+    // Allocate fresh `state_in_regs` and `exit_regs` for loop-carried state slots.
+    let first_chunk = &stmts[start_pos..start_pos + period];
+    let first_ext = &first_ext_in;
+    let mut init_regs = Vec::with_capacity(state_slots.len());
+    let mut state_in_regs = Vec::with_capacity(state_slots.len());
+    let mut exit_regs = Vec::with_capacity(state_slots.len());
+
+    for &j in &state_slots {
+        let init_r = first_ext[j];
+        let ty = reg_types[init_r as usize];
+        let in_r = reg_types.len() as RegId;
+        reg_types.push(ty);
+        let ex_r = reg_types.len() as RegId;
+        reg_types.push(ty);
+        init_regs.push(init_r);
+        state_in_regs.push(in_r);
+        exit_regs.push(ex_r);
+    }
+
+    // Always build `body` from `s0_vec` (`chunk_0`) using exact slot-based remapping!
+    // Because `ext_in_0` has strictly distinct `RegId`s per slot, this cleanly separates
+    // loop-carried state slots from loop-invariant slots even when `iter 0` initializes
+    // a state slot from an invariant register (e.g. `zr = x` while `c_r = x`).
+    let mut slot_to_reg: Vec<RegId> = Vec::with_capacity(trans.len());
+    let mut state_pos = 0usize;
+    for &tr in &trans {
+        match tr {
+            SlotTransition::Invariant(r) => slot_to_reg.push(r),
+            _ => {
+                slot_to_reg.push(state_in_regs[state_pos]);
+                state_pos += 1;
+            }
+        }
+    }
+    let mut body: Vec<Stmt> = s0_vec;
+    rewrite_body_by_slots(&mut body, r_lo_0, &ext_in_0, &slot_to_reg);
+    let body_r_lo = r_lo_0;
+
+    // Compute `state_out_regs` inside `body`!
+    let mut state_out_regs = Vec::with_capacity(state_slots.len());
+    for &j in &state_slots {
+        let out_r = match trans[j] {
+            SlotTransition::Invariant(r) => r,
+            SlotTransition::FromSlot(m) => {
+                if let Some(pos_m) = state_slots.iter().position(|&s| s == m) {
+                    state_in_regs[pos_m]
+                } else {
+                    match trans[m] {
+                        SlotTransition::Invariant(r) => r,
+                        _ => unreachable!(),
+                    }
+                }
+            }
+            SlotTransition::FromLocal(off) => body_r_lo + off,
+        };
+        state_out_regs.push(out_r);
+    }
+
+    // Build exit remaps and `final_extras`.
+    let mut exit_remaps: Vec<(RegId, RegId)> = Vec::new();
+    for (idx, &old_r) in final_state_old_regs.iter().enumerate() {
+        exit_remaps.push((old_r, exit_regs[idx]));
+    }
+    let mut final_extras: Vec<(RegId, RegId)> = Vec::new();
+    for (off, old_r) in extra_final_offsets {
+        let body_r = body_r_lo + off;
+        let ty = reg_types[old_r as usize];
+        let ex_r = reg_types.len() as RegId;
+        reg_types.push(ty);
+        final_extras.push((body_r, ex_r));
+        exit_remaps.push((old_r, ex_r));
+    }
+
+    // Exact PS op-count accounting across all `count` iterations.
+    let iter1_chunk = &stmts[start_pos + period..start_pos + 2 * period];
+    let body_base_ps_ops: usize = iter1_chunk.iter().map(|m| m.ps_ops).sum();
+    let body_max_ps_ops: usize = iter1_chunk.iter().map(|m| m.max_ps_ops).sum();
+    let iter0_base_ps_ops: usize = first_chunk.iter().map(|m| m.ps_ops).sum();
+    let extra_base_ops = iter0_base_ps_ops.saturating_sub(body_base_ps_ops);
+    let body_peak_stack: usize = stmts[start_pos..end_pos]
+        .iter()
+        .map(|m| m.peak_stack)
+        .max()
+        .unwrap_or(0);
+
+    let total_base_ops = body_base_ps_ops.saturating_mul(count);
+    let total_max_ops = body_max_ps_ops.saturating_mul(count);
+
+    // Emit either `RepeatLoop` (no varying params) or `ParamLoop` (varying constants/ops)!
+    if all_varying_map.is_empty() {
+        let lp = RepeatLoop {
+            count,
+            init_regs,
+            state_in_regs,
+            state_out_regs,
+            exit_regs,
+            final_extras,
+            body,
+            body_base_ps_ops,
+            body_peak_stack,
+            brent_state_slots: Vec::new(),
+            linear_counters: Vec::new(),
+        };
+        return Some(FoldResult {
+            meta_stmt: MetaStmt {
+                stmt: Stmt::RepeatLoop(Box::new(lp)),
+                ps_ops: total_base_ops,
+                max_ps_ops: total_max_ops,
+                peak_stack: body_peak_stack,
+            },
+            next_pos: end_pos,
+            absorbed_prev,
+            exit_remaps,
+            extra_base_ops,
+        });
+    }
+
+    // Build `ParamLoop` tables!
+    let mut varying_sites: Vec<(usize, DiffSlotKind)> = all_varying_map.into_iter().collect();
+    varying_sites.sort_unstable_by_key(|&(site, _)| site);
+
+    let mut int_cols: Vec<usize> = Vec::new();
+    let mut real_cols: Vec<usize> = Vec::new();
+    let mut op_cols: Vec<usize> = Vec::new();
+    for &(site, kind) in &varying_sites {
+        match kind {
+            DiffSlotKind::IntConst => int_cols.push(site),
+            DiffSlotKind::RealConst => real_cols.push(site),
+            DiffSlotKind::VarBinI => op_cols.push(site),
+        }
+    }
+
+    if int_cols.len() > u16::MAX as usize
+        || real_cols.len() > u16::MAX as usize
+        || op_cols.len() > u16::MAX as usize
+    {
+        return None;
+    }
+
+    // Rewrite varying sites in `body` to `ParamInt`/`ParamReal`/`VarBinI`.
+    for (col_idx, &site) in int_cols.iter().enumerate() {
+        if let Stmt::Op { op, .. } = &mut body[site] {
+            *op = RegOp::ParamInt(col_idx as u16);
+        } else {
+            return None;
+        }
+    }
+    for (col_idx, &site) in real_cols.iter().enumerate() {
+        if let Stmt::Op { op, .. } = &mut body[site] {
+            *op = RegOp::ParamReal(col_idx as u16);
+        } else {
+            return None;
+        }
+    }
+    for (col_idx, &site) in op_cols.iter().enumerate() {
+        if let Stmt::Op { op, .. } = &mut body[site] {
+            let (_, a, b) = VarBinOpKind::from_reg_op(*op)?;
+            *op = RegOp::VarBinI {
+                a,
+                b,
+                op_col: col_idx as u16,
+            };
+        } else {
+            return None;
+        }
+    }
+
+    // Populate compact row-major parameter arrays across all `count` iterations.
+    let mut param_ints = Vec::with_capacity(count * int_cols.len());
+    let mut param_reals = Vec::with_capacity(count * real_cols.len());
+    let mut param_ops = Vec::with_capacity(count * op_cols.len());
+
+    for iter in 0..count {
+        let iter_base = start_pos + iter * period;
+        for &site in &int_cols {
+            if let Stmt::Op {
+                op: RegOp::ConstInt(v),
+                ..
+            } = stmts[iter_base + site].stmt
+            {
+                param_ints.push(v);
+            } else {
+                return None;
+            }
+        }
+        for &site in &real_cols {
+            if let Stmt::Op {
+                op: RegOp::ConstReal(v),
+                ..
+            } = stmts[iter_base + site].stmt
+            {
+                param_reals.push(v);
+            } else {
+                return None;
+            }
+        }
+        for &site in &op_cols {
+            if let Stmt::Op { op, .. } = stmts[iter_base + site].stmt {
+                let (kind, _, _) = VarBinOpKind::from_reg_op(op)?;
+                param_ops.push(kind as u8);
+            } else {
+                return None;
+            }
+        }
+    }
+
+    let lp = ParamLoop {
+        count,
+        init_regs,
+        state_in_regs,
+        state_out_regs,
+        exit_regs,
+        final_extras,
+        body,
+        param_ints,
+        int_param_cols: int_cols.len(),
+        param_reals,
+        real_param_cols: real_cols.len(),
+        param_ops,
+        op_param_cols: op_cols.len(),
+        body_base_ps_ops,
+        body_max_ps_ops,
+        body_peak_stack,
+        fast_int_kernel: None,
+    };
+
+    Some(FoldResult {
+        meta_stmt: MetaStmt {
+            stmt: Stmt::ParamLoop(Box::new(lp)),
+            ps_ops: total_base_ops,
+            max_ps_ops: total_max_ops,
+            peak_stack: body_peak_stack,
+        },
+        next_pos: end_pos,
+        absorbed_prev,
+        exit_remaps,
+        extra_base_ops,
+    })
+}
+
+fn rewrite_body_by_slots(
+    stmts: &mut [Stmt],
+    r_lo: RegId,
+    ext_in_0: &[RegId],
+    slot_to_reg: &[RegId],
+) {
+    let map_r = |r: RegId| -> RegId {
+        if r >= r_lo {
+            r
+        } else if let Some(slot) = ext_in_0.iter().position(|&x| x == r) {
+            slot_to_reg[slot]
+        } else {
+            r
+        }
+    };
+    for s in stmts {
+        match s {
+            Stmt::Op { op, .. } => {
+                *op = op.map_operands(map_r);
+            }
+            Stmt::IfElse {
+                cond,
+                then_body,
+                else_body,
+                merges,
+                ..
+            } => {
+                *cond = map_r(*cond);
+                rewrite_body_by_slots(then_body, r_lo, ext_in_0, slot_to_reg);
+                rewrite_body_by_slots(else_body, r_lo, ext_in_0, slot_to_reg);
+                for (t, e, _) in merges {
+                    *t = map_r(*t);
+                    *e = map_r(*e);
+                }
+            }
+            Stmt::RepeatLoop(_) | Stmt::ParamLoop(_) => {}
+        }
+    }
+}
+
+fn record_last_use(stmt: &Stmt, idx: usize, last_use: &mut [usize]) {
+    #[inline]
+    fn mark(last_use: &mut [usize], r: RegId, idx: usize) {
+        if (r as usize) < last_use.len() && last_use[r as usize] < idx {
+            last_use[r as usize] = idx;
+        }
+    }
+    match stmt {
+        Stmt::Op { op, .. } => {
+            let (a, b) = op.operands();
+            if let Some(ra) = a {
+                mark(last_use, ra, idx);
+            }
+            if let Some(rb) = b {
+                mark(last_use, rb, idx);
+            }
+        }
+        Stmt::IfElse {
+            cond,
+            then_body,
+            else_body,
+            merges,
+            ..
+        } => {
+            mark(last_use, *cond, idx);
+            for s in then_body {
+                record_last_use(s, idx, last_use);
+            }
+            for s in else_body {
+                record_last_use(s, idx, last_use);
+            }
+            for &(t, e, _) in merges {
+                mark(last_use, t, idx);
+                mark(last_use, e, idx);
+            }
+        }
+        Stmt::RepeatLoop(_) | Stmt::ParamLoop(_) => {}
+    }
+}
+
+fn apply_remap_stmts(stmts: &mut [Stmt], remap: &HashMap<RegId, RegId>) {
+    for s in stmts {
+        apply_remap_stmt(s, remap);
+    }
+}
+
+fn apply_remap_stmt(stmt: &mut Stmt, remap: &HashMap<RegId, RegId>) {
+    let m = |r: RegId| -> RegId { remap.get(&r).copied().unwrap_or(r) };
+    match stmt {
+        Stmt::Op { op, .. } => {
+            *op = op.map_operands(m);
+        }
+        Stmt::IfElse {
+            cond,
+            then_body,
+            else_body,
+            merges,
+            ..
+        } => {
+            *cond = m(*cond);
+            apply_remap_stmts(then_body, remap);
+            apply_remap_stmts(else_body, remap);
+            for (t, e, _) in merges {
+                *t = m(*t);
+                *e = m(*e);
+            }
+        }
+        Stmt::RepeatLoop(lp) => {
+            for r in &mut lp.init_regs {
+                *r = m(*r);
+            }
+            apply_remap_stmts(&mut lp.body, remap);
+            for r in &mut lp.state_out_regs {
+                *r = m(*r);
+            }
+            for (b, _) in &mut lp.final_extras {
+                *b = m(*b);
+            }
+        }
+        Stmt::ParamLoop(lp) => {
+            for r in &mut lp.init_regs {
+                *r = m(*r);
+            }
+            apply_remap_stmts(&mut lp.body, remap);
+            for r in &mut lp.state_out_regs {
+                *r = m(*r);
+            }
+            for (b, _) in &mut lp.final_extras {
+                *b = m(*b);
+            }
+        }
+    }
+}
+
+/// Compacts all live `RegId`s into dense `0..num_regs` and converts `Pass1Output` -> `CompiledFn`.
+fn compact_to_compiled_fn(p1: Pass1Output) -> CompiledFn {
+    let mut base_ps_ops = p1.trailing_ops;
+    let mut base_peak_stack = p1.trailing_peak;
+    let mut body = Vec::with_capacity(p1.stmts.len());
+    for m in p1.stmts {
+        if matches!(m.stmt, Stmt::Op { .. } | Stmt::IfElse { .. }) {
+            base_ps_ops = base_ps_ops.saturating_add(m.ps_ops);
+        }
+        if matches!(m.stmt, Stmt::Op { .. }) {
+            base_peak_stack = base_peak_stack.max(m.peak_stack);
+        }
+        body.push(m.stmt);
+    }
+
+    let mut reg_map: HashMap<RegId, RegId> = HashMap::new();
+    let mut new_reg_types: Vec<RegType> = Vec::new();
+
+    // Reserve `0..num_inputs` for function inputs so input loading is always `regs[0..m]`.
+    for i in 0..p1.num_inputs {
+        let old = i as RegId;
+        reg_map.insert(old, old);
+        new_reg_types.push(RegType::Real);
+    }
+
+    let mut intern = |old: RegId| -> RegId {
+        if let Some(&new_id) = reg_map.get(&old) {
+            new_id
+        } else {
+            let new_id = new_reg_types.len() as RegId;
+            reg_map.insert(old, new_id);
+            new_reg_types.push(p1.reg_types[old as usize]);
+            new_id
+        }
+    };
+
+    compact_stmts(&mut body, &mut intern);
+    let output_regs: Vec<(RegId, RegType)> = p1
+        .output_regs
+        .into_iter()
+        .map(|(r, ty)| (intern(r), ty))
+        .collect();
+
+    CompiledFn {
+        num_inputs: p1.num_inputs,
+        output_regs,
+        reg_types: new_reg_types,
+        body,
+        base_ps_ops,
+        max_ps_ops: p1.max_ps_ops,
+        max_ps_stack: p1.max_ps_stack,
+        base_peak_stack,
+    }
+}
+
+fn compact_stmts(stmts: &mut [Stmt], intern: &mut impl FnMut(RegId) -> RegId) {
+    for stmt in stmts {
+        match stmt {
+            Stmt::Op { dst, op } => {
+                *op = op.map_operands(&mut *intern);
+                *dst = intern(*dst);
+            }
+            Stmt::IfElse {
+                cond,
+                then_body,
+                else_body,
+                merges,
+                ..
+            } => {
+                *cond = intern(*cond);
+                compact_stmts(then_body, intern);
+                compact_stmts(else_body, intern);
+                for (t, e, d) in merges {
+                    *t = intern(*t);
+                    *e = intern(*e);
+                    *d = intern(*d);
+                }
+            }
+            Stmt::RepeatLoop(lp) => {
+                for r in &mut lp.init_regs {
+                    *r = intern(*r);
+                }
+                for r in &mut lp.state_in_regs {
+                    *r = intern(*r);
+                }
+                compact_stmts(&mut lp.body, intern);
+                for r in &mut lp.state_out_regs {
+                    *r = intern(*r);
+                }
+                for r in &mut lp.exit_regs {
+                    *r = intern(*r);
+                }
+                for (b, e) in &mut lp.final_extras {
+                    *b = intern(*b);
+                    *e = intern(*e);
+                }
+            }
+            Stmt::ParamLoop(lp) => {
+                for r in &mut lp.init_regs {
+                    *r = intern(*r);
+                }
+                for r in &mut lp.state_in_regs {
+                    *r = intern(*r);
+                }
+                compact_stmts(&mut lp.body, intern);
+                for r in &mut lp.state_out_regs {
+                    *r = intern(*r);
+                }
+                for r in &mut lp.exit_regs {
+                    *r = intern(*r);
+                }
+                for (b, e) in &mut lp.final_extras {
+                    *b = intern(*b);
+                    *e = intern(*e);
+                }
+            }
+        }
+    }
+}
+
+fn pass2_fold_and_compact_fn(p1: Pass1Output) -> CompiledFn {
+    let mut p1 = p1;
+    pass2_fold_and_compact(&mut p1);
+    compact_to_compiled_fn(p1)
+}
+
+// ============================================================================
+// Pass 3: Exact Bit-Identical Cycle Detection Analysis (Linear Counters)
+// ============================================================================
+
+fn pass3_analyze_repeat_loops(func: &mut CompiledFn) {
+    let reg_types = &func.reg_types;
+    analyze_repeat_loops_in_stmts(&mut func.body, reg_types);
+}
+
+fn analyze_repeat_loops_in_stmts(stmts: &mut [Stmt], reg_types: &[RegType]) {
+    for stmt in stmts {
+        match stmt {
+            Stmt::Op { .. } => {}
+            Stmt::IfElse {
+                then_body,
+                else_body,
+                ..
+            } => {
+                analyze_repeat_loops_in_stmts(then_body, reg_types);
+                analyze_repeat_loops_in_stmts(else_body, reg_types);
+            }
+            Stmt::RepeatLoop(lp) => {
+                analyze_repeat_loops_in_stmts(&mut lp.body, reg_types);
+                analyze_single_repeat_loop(lp, reg_types);
+            }
+            Stmt::ParamLoop(lp) => {
+                analyze_repeat_loops_in_stmts(&mut lp.body, reg_types);
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct LinearTrack {
+    max_step_abs: i64,
+    uses_neg_sub: bool,
+}
+
+fn analyze_single_repeat_loop(lp: &mut RepeatLoop, reg_types: &[RegType]) {
+    let k = lp.state_in_regs.len();
+    lp.brent_state_slots.clear();
+    lp.linear_counters.clear();
+
+    // Collect constant definitions inside `lp.body` so we know exact integer deltas.
+    let mut const_ints: HashMap<RegId, i32> = HashMap::new();
+    let mut const_reals: HashMap<RegId, f64> = HashMap::new();
+    collect_body_consts(&lp.body, &mut const_ints, &mut const_reals);
+
+    for slot_idx in 0..k {
+        let in_r = lp.state_in_regs[slot_idx];
+        let out_r = lp.state_out_regs[slot_idx];
+        let ty = reg_types[in_r as usize];
+
+        if ty == RegType::Bool {
+            lp.brent_state_slots.push(slot_idx);
+            continue;
+        }
+
+        if let Some(track) =
+            check_pure_linear_counter(lp, slot_idx, in_r, out_r, ty, &const_ints, &const_reals)
+        {
+            lp.linear_counters.push(LinearCounter {
+                slot_idx,
+                ty,
+                max_step_abs: track.max_step_abs,
+                uses_neg_sub: track.uses_neg_sub,
+            });
+        } else {
+            lp.brent_state_slots.push(slot_idx);
+        }
+    }
+}
+
+fn collect_body_consts(
+    stmts: &[Stmt],
+    const_ints: &mut HashMap<RegId, i32>,
+    const_reals: &mut HashMap<RegId, f64>,
+) {
+    for stmt in stmts {
+        match stmt {
+            Stmt::Op {
+                dst,
+                op: RegOp::ConstInt(v),
+            } => {
+                const_ints.insert(*dst, *v);
+            }
+            Stmt::Op {
+                dst,
+                op: RegOp::ConstReal(v),
+            } => {
+                const_reals.insert(*dst, *v);
+            }
+            Stmt::IfElse {
+                then_body,
+                else_body,
+                ..
+            } => {
+                collect_body_consts(then_body, const_ints, const_reals);
+                collect_body_consts(else_body, const_ints, const_reals);
+            }
+            _ => {}
+        }
+    }
+}
+
+fn is_exact_int_delta_f64(v: f64) -> Option<i64> {
+    if v.is_finite() && v.fract() == 0.0 && v.abs() <= 1e12 {
+        Some(v.abs() as i64)
+    } else {
+        None
+    }
+}
+
+fn check_pure_linear_counter(
+    lp: &RepeatLoop,
+    slot_idx: usize,
+    in_r: RegId,
+    out_r: RegId,
+    ty: RegType,
+    const_ints: &HashMap<RegId, i32>,
+    const_reals: &HashMap<RegId, f64>,
+) -> Option<LinearTrack> {
+    let mut linear_map: HashMap<RegId, LinearTrack> = HashMap::new();
+    linear_map.insert(
+        in_r,
+        LinearTrack {
+            max_step_abs: 0,
+            uses_neg_sub: false,
+        },
+    );
+
+    if !trace_linear_stmts(&lp.body, ty, const_ints, const_reals, &mut linear_map) {
+        return None;
+    }
+
+    // `out_r` must be a pure linear function of `in_r`.
+    let out_track = *linear_map.get(&out_r)?;
+
+    // Read-isolation: NO other state output or final_extra may depend on any reg in `linear_map`.
+    for (j, &other_out) in lp.state_out_regs.iter().enumerate() {
+        if j != slot_idx && linear_map.contains_key(&other_out) {
+            return None;
+        }
+    }
+    for &(extra_b, _) in &lp.final_extras {
+        if linear_map.contains_key(&extra_b) {
+            return None;
+        }
+    }
+
+    Some(out_track)
+}
+
+fn trace_linear_stmts(
+    stmts: &[Stmt],
+    ty: RegType,
+    const_ints: &HashMap<RegId, i32>,
+    const_reals: &HashMap<RegId, f64>,
+    linear_map: &mut HashMap<RegId, LinearTrack>,
+) -> bool {
+    for stmt in stmts {
+        match stmt {
+            Stmt::Op { dst, op } => {
+                let (a, b) = op.operands();
+                let a_lin = a.and_then(|r| linear_map.get(&r).copied());
+                let b_lin = b.and_then(|r| linear_map.get(&r).copied());
+                if a_lin.is_none() && b_lin.is_none() {
+                    continue;
+                }
+                // If both operands are linear, it's not a constant-delta update (e.g. `c + c`).
+                if a_lin.is_some() && b_lin.is_some() {
+                    return false;
+                }
+                match (*op, ty) {
+                    (RegOp::Move(_), _) => {
+                        linear_map.insert(*dst, a_lin.unwrap());
+                    }
+                    (RegOp::AddR(ra, rb), RegType::Real) => {
+                        let (base, other) = if let Some(t) = a_lin {
+                            (t, rb)
+                        } else {
+                            (b_lin.unwrap(), ra)
+                        };
+                        let Some(&c) = const_reals.get(&other) else {
+                            return false;
+                        };
+                        let Some(dc) = is_exact_int_delta_f64(c) else {
+                            return false;
+                        };
+                        linear_map.insert(
+                            *dst,
+                            LinearTrack {
+                                max_step_abs: base.max_step_abs.saturating_add(dc),
+                                uses_neg_sub: base.uses_neg_sub,
+                            },
+                        );
+                    }
+                    (RegOp::SubR(_, rb), RegType::Real) => {
+                        let Some(base) = a_lin else {
+                            return false;
+                        };
+                        let Some(&c) = const_reals.get(&rb) else {
+                            return false;
+                        };
+                        let Some(dc) = is_exact_int_delta_f64(c) else {
+                            return false;
+                        };
+                        linear_map.insert(
+                            *dst,
+                            LinearTrack {
+                                max_step_abs: base.max_step_abs.saturating_add(dc),
+                                uses_neg_sub: base.uses_neg_sub,
+                            },
+                        );
+                    }
+                    // `-(c - x) == x + (-c)` when not crossing 0.0
+                    (RegOp::NegSubR(ra, _), RegType::Real) => {
+                        let Some(base) = b_lin else {
+                            return false;
+                        };
+                        let Some(&c) = const_reals.get(&ra) else {
+                            return false;
+                        };
+                        let Some(dc) = is_exact_int_delta_f64(c) else {
+                            return false;
+                        };
+                        linear_map.insert(
+                            *dst,
+                            LinearTrack {
+                                max_step_abs: base.max_step_abs.saturating_add(dc),
+                                uses_neg_sub: true,
+                            },
+                        );
+                    }
+                    (RegOp::AddIGuard(ra, rb) | RegOp::AddIExact(ra, rb), RegType::Int) => {
+                        let (base, other) = if let Some(t) = a_lin {
+                            (t, rb)
+                        } else {
+                            (b_lin.unwrap(), ra)
+                        };
+                        let Some(&c) = const_ints.get(&other) else {
+                            return false;
+                        };
+                        linear_map.insert(
+                            *dst,
+                            LinearTrack {
+                                max_step_abs: base
+                                    .max_step_abs
+                                    .saturating_add(i64::from(c).abs()),
+                                uses_neg_sub: base.uses_neg_sub,
+                            },
+                        );
+                    }
+                    (RegOp::SubIGuard(_, rb) | RegOp::SubIExact(_, rb), RegType::Int) => {
+                        let Some(base) = a_lin else {
+                            return false;
+                        };
+                        let Some(&c) = const_ints.get(&rb) else {
+                            return false;
+                        };
+                        linear_map.insert(
+                            *dst,
+                            LinearTrack {
+                                max_step_abs: base
+                                    .max_step_abs
+                                    .saturating_add(i64::from(c).abs()),
+                                uses_neg_sub: base.uses_neg_sub,
+                            },
+                        );
+                    }
+                    // Any other op reading the counter (comparison, mul, div, etc.) disqualifies it!
+                    _ => return false,
+                }
+            }
+            Stmt::IfElse {
+                cond,
+                then_body,
+                else_body,
+                merges,
+                ..
+            } => {
+                // Counter must NEVER be read by a branch condition!
+                if linear_map.contains_key(cond) {
+                    return false;
+                }
+                if !trace_linear_stmts(then_body, ty, const_ints, const_reals, linear_map) {
+                    return false;
+                }
+                if !trace_linear_stmts(else_body, ty, const_ints, const_reals, linear_map) {
+                    return false;
+                }
+                for &(t, e, dst) in merges {
+                    let tl = linear_map.get(&t).copied();
+                    let el = linear_map.get(&e).copied();
+                    match (tl, el) {
+                        (None, None) => {}
+                        (Some(lt), Some(le)) => {
+                            linear_map.insert(
+                                dst,
+                                LinearTrack {
+                                    max_step_abs: lt.max_step_abs.max(le.max_step_abs),
+                                    uses_neg_sub: lt.uses_neg_sub || le.uses_neg_sub,
+                                },
+                            );
+                        }
+                        // Mixed linear and non-linear on branches -> not a pure linear counter!
+                        _ => return false,
+                    }
+                }
+            }
+            Stmt::RepeatLoop(_) | Stmt::ParamLoop(_) => {
+                // Conservative: nested loops disqualify outer counter tracking.
+                return false;
+            }
+        }
+    }
+    true
+}
+
+// ============================================================================
+// Pass 4: Static Interval Analysis & Exact Integer-Lane Fast Path (`FastIntKernel`)
+// ============================================================================
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct IntRange {
+    min: i64,
+    max: i64,
+}
+
+impl IntRange {
+    const FULL_I32: Self = Self {
+        min: i32::MIN as i64,
+        max: i32::MAX as i64,
+    };
+
+    #[inline]
+    fn exact(v: i64) -> Self {
+        Self { min: v, max: v }
+    }
+
+    #[inline]
+    fn fits_i32(self) -> bool {
+        self.min >= i32::MIN as i64 && self.max <= i32::MAX as i64
+    }
+
+    #[inline]
+    fn join(self, other: Self) -> Self {
+        Self {
+            min: self.min.min(other.min),
+            max: self.max.max(other.max),
+        }
+    }
+
+    #[inline]
+    fn is_subset_of(self, other: Self) -> bool {
+        self.min >= other.min && self.max <= other.max
+    }
+
+    #[inline]
+    fn add(self, other: Self) -> Self {
+        Self {
+            min: self.min.saturating_add(other.min),
+            max: self.max.saturating_add(other.max),
+        }
+    }
+
+    #[inline]
+    fn sub(self, other: Self) -> Self {
+        Self {
+            min: self.min.saturating_sub(other.max),
+            max: self.max.saturating_sub(other.min),
+        }
+    }
+
+    #[inline]
+    fn mul(self, other: Self) -> Self {
+        let corners = [
+            i128::from(self.min) * i128::from(other.min),
+            i128::from(self.min) * i128::from(other.max),
+            i128::from(self.max) * i128::from(other.min),
+            i128::from(self.max) * i128::from(other.max),
+        ];
+        let lo = *corners.iter().min().unwrap();
+        let hi = *corners.iter().max().unwrap();
+        Self {
+            min: lo.clamp(i128::from(i64::MIN), i128::from(i64::MAX)) as i64,
+            max: hi.clamp(i128::from(i64::MIN), i128::from(i64::MAX)) as i64,
+        }
+    }
+
+    #[inline]
+    fn bit_and(self, other: Self) -> Self {
+        if other.min >= 0 && other.max >= 0 {
+            let hi = if self.min >= 0 {
+                self.max.min(other.max)
+            } else {
+                other.max
+            };
+            return Self { min: 0, max: hi };
+        }
+        if self.min >= 0 && self.max >= 0 {
+            return Self {
+                min: 0,
+                max: self.max,
+            };
+        }
+        Self::FULL_I32
+    }
+
+    #[inline]
+    fn bit_or_or_xor(self, other: Self) -> Self {
+        if self.min >= 0 && other.min >= 0 {
+            let u = (self.max as u64) | (other.max as u64);
+            let mask = if u == 0 {
+                0
+            } else {
+                let bits = 64 - u.leading_zeros();
+                if bits >= 31 {
+                    i32::MAX as i64
+                } else {
+                    (1i64 << bits) - 1
+                }
+            };
+            return Self { min: 0, max: mask };
+        }
+        Self::FULL_I32
+    }
+
+    #[inline]
+    fn rem_pos_divisor(self, div: Self) -> Self {
+        if div.min >= 1 {
+            let max_rem = div.max - 1;
+            if self.min >= 0 {
+                Self {
+                    min: 0,
+                    max: self.max.min(max_rem),
+                }
+            } else {
+                Self {
+                    min: -max_rem,
+                    max: max_rem,
+                }
+            }
+        } else {
+            Self::FULL_I32
+        }
+    }
+
+    #[inline]
+    fn idiv_pos_divisor(self, div: Self) -> Self {
+        if div.min >= 1 {
+            Self {
+                min: if self.min < 0 {
+                    self.min / div.min
+                } else {
+                    self.min / div.max
+                },
+                max: if self.max > 0 {
+                    self.max / div.min
+                } else {
+                    self.max / div.max
+                },
+            }
+        } else {
+            Self::FULL_I32
+        }
+    }
+
+    #[inline]
+    fn bitshift(self, shift: Self) -> Self {
+        if shift.min == shift.max {
+            let s = shift.min;
+            if s <= -32 || s >= 32 {
+                return Self::exact(0);
+            }
+            if s < 0 {
+                let sh = (-s) as u32;
+                if self.min >= 0 {
+                    return Self {
+                        min: self.min >> sh,
+                        max: self.max >> sh,
+                    };
+                }
+                return Self {
+                    min: 0,
+                    max: (u32::MAX >> sh) as i64,
+                };
+            }
+            if s > 0 {
+                let sh = s as u32;
+                if self.min >= 0 && self.max <= ((i32::MAX as i64) >> sh) {
+                    return Self {
+                        min: self.min << sh,
+                        max: self.max << sh,
+                    };
+                }
+            }
+            if s == 0 {
+                return self;
+            }
+        }
+        Self::FULL_I32
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct RealRange {
+    min: f64,
+    max: f64,
+}
+
+impl RealRange {
+    fn from_pair(lo: f64, hi: f64) -> Self {
+        Self { min: lo, max: hi }
+    }
+
+    fn join(self, other: Self) -> Self {
+        Self {
+            min: self.min.min(other.min),
+            max: self.max.max(other.max),
+        }
+    }
+}
+
+fn pass4_specialize(func: &mut CompiledFn, domain: &[(f64, f64)]) {
+    let n_regs = func.reg_types.len();
+    let mut int_ranges: Vec<Option<IntRange>> = vec![None; n_regs];
+    let mut real_ranges: Vec<Option<RealRange>> = vec![None; n_regs];
+
+    for (i, &(d0, d1)) in domain.iter().enumerate() {
+        if i < n_regs {
+            real_ranges[i] = Some(RealRange::from_pair(d0, d1));
+        }
+    }
+
+    specialize_stmts(&mut func.body, &func.reg_types, &mut int_ranges, &mut real_ranges);
+}
+
+fn eval_op_ranges(
+    op: &mut RegOp,
+    int_ranges: &[Option<IntRange>],
+    real_ranges: &[Option<RealRange>],
+    param_int_ranges: &[IntRange],
+    param_op_masks: &[u16],
+) -> (Option<IntRange>, Option<RealRange>) {
+    match *op {
+        RegOp::ConstInt(v) => (Some(IntRange::exact(i64::from(v))), None),
+        RegOp::ConstReal(v) => (None, Some(RealRange::from_pair(v, v))),
+        RegOp::ParamInt(col) => (param_int_ranges.get(col as usize).copied(), None),
+        RegOp::Move(a) => (int_ranges[a as usize], real_ranges[a as usize]),
+        RegOp::IntToReal(a) => {
+            let rr = int_ranges[a as usize].map(|r| RealRange::from_pair(r.min as f64, r.max as f64));
+            (None, rr)
+        }
+        RegOp::CviR(a) => {
+            let ir = real_ranges[a as usize].map_or(IntRange::FULL_I32, |r| {
+                let lo = r.min.trunc();
+                let hi = r.max.trunc();
+                if lo >= f64::from(i32::MIN) && hi <= f64::from(i32::MAX) {
+                    IntRange {
+                        min: lo as i64,
+                        max: hi as i64,
+                    }
+                } else {
+                    IntRange::FULL_I32
+                }
+            });
+            (Some(ir), None)
+        }
+        RegOp::AddR(a, b) => {
+            let rr = match (real_ranges[a as usize], real_ranges[b as usize]) {
+                (Some(ra), Some(rb)) => {
+                    let lo = ra.min + rb.min;
+                    let hi = ra.max + rb.max;
+                    if lo.is_finite() && hi.is_finite() {
+                        Some(RealRange::from_pair(lo, hi))
+                    } else {
+                        None
+                    }
+                }
+                _ => None,
+            };
+            (None, rr)
+        }
+        RegOp::SubR(a, b) => {
+            let rr = match (real_ranges[a as usize], real_ranges[b as usize]) {
+                (Some(ra), Some(rb)) => {
+                    let lo = ra.min - rb.max;
+                    let hi = ra.max - rb.min;
+                    if lo.is_finite() && hi.is_finite() {
+                        Some(RealRange::from_pair(lo, hi))
+                    } else {
+                        None
+                    }
+                }
+                _ => None,
+            };
+            (None, rr)
+        }
+        RegOp::MulR(a, b) => {
+            let rr = match (real_ranges[a as usize], real_ranges[b as usize]) {
+                (Some(ra), Some(rb)) => {
+                    let ps = [
+                        ra.min * rb.min,
+                        ra.min * rb.max,
+                        ra.max * rb.min,
+                        ra.max * rb.max,
+                    ];
+                    if ps.iter().all(|v| v.is_finite()) {
+                        let lo = ps.iter().copied().fold(f64::INFINITY, f64::min);
+                        let hi = ps.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+                        Some(RealRange::from_pair(lo, hi))
+                    } else {
+                        None
+                    }
+                }
+                _ => None,
+            };
+            (None, rr)
+        }
+        RegOp::FloorR(a) => (
+            None,
+            real_ranges[a as usize].map(|r| RealRange::from_pair(r.min.floor(), r.max.floor())),
+        ),
+        RegOp::CeilR(a) => (
+            None,
+            real_ranges[a as usize].map(|r| RealRange::from_pair(r.min.ceil(), r.max.ceil())),
+        ),
+        RegOp::RoundR(a) => (
+            None,
+            real_ranges[a as usize]
+                .map(|r| RealRange::from_pair(ps_round(r.min), ps_round(r.max))),
+        ),
+        RegOp::TruncR(a) => (
+            None,
+            real_ranges[a as usize].map(|r| RealRange::from_pair(r.min.trunc(), r.max.trunc())),
+        ),
+        RegOp::AddIGuard(a, b) | RegOp::AddIExact(a, b) => {
+            let ra = int_ranges[a as usize].unwrap_or(IntRange::FULL_I32);
+            let rb = int_ranges[b as usize].unwrap_or(IntRange::FULL_I32);
+            let res = ra.add(rb);
+            if res.fits_i32() {
+                *op = RegOp::AddIExact(a, b);
+                (Some(res), None)
+            } else {
+                (Some(IntRange::FULL_I32), None)
+            }
+        }
+        RegOp::SubIGuard(a, b) | RegOp::SubIExact(a, b) => {
+            let ra = int_ranges[a as usize].unwrap_or(IntRange::FULL_I32);
+            let rb = int_ranges[b as usize].unwrap_or(IntRange::FULL_I32);
+            let res = ra.sub(rb);
+            if res.fits_i32() {
+                *op = RegOp::SubIExact(a, b);
+                (Some(res), None)
+            } else {
+                (Some(IntRange::FULL_I32), None)
+            }
+        }
+        RegOp::MulIGuard(a, b) | RegOp::MulIExact(a, b) => {
+            let ra = int_ranges[a as usize].unwrap_or(IntRange::FULL_I32);
+            let rb = int_ranges[b as usize].unwrap_or(IntRange::FULL_I32);
+            let res = ra.mul(rb);
+            if res.fits_i32() {
+                *op = RegOp::MulIExact(a, b);
+                (Some(res), None)
+            } else {
+                (Some(IntRange::FULL_I32), None)
+            }
+        }
+        RegOp::NegIGuard(a) | RegOp::NegIExact(a) => {
+            let ra = int_ranges[a as usize].unwrap_or(IntRange::FULL_I32);
+            let res = IntRange {
+                min: -ra.max,
+                max: -ra.min,
+            };
+            if res.fits_i32() {
+                *op = RegOp::NegIExact(a);
+                (Some(res), None)
+            } else {
+                (Some(IntRange::FULL_I32), None)
+            }
+        }
+        RegOp::AbsIGuard(a) | RegOp::AbsIExact(a) => {
+            let ra = int_ranges[a as usize].unwrap_or(IntRange::FULL_I32);
+            if ra.min > i32::MIN as i64 {
+                let hi = ra.min.abs().max(ra.max.abs());
+                let lo = if ra.min <= 0 && ra.max >= 0 {
+                    0
+                } else {
+                    ra.min.abs().min(ra.max.abs())
+                };
+                *op = RegOp::AbsIExact(a);
+                (Some(IntRange { min: lo, max: hi }), None)
+            } else {
+                (Some(IntRange::FULL_I32), None)
+            }
+        }
+        RegOp::BitAnd(a, b) => {
+            let ra = int_ranges[a as usize].unwrap_or(IntRange::FULL_I32);
+            let rb = int_ranges[b as usize].unwrap_or(IntRange::FULL_I32);
+            (Some(ra.bit_and(rb)), None)
+        }
+        RegOp::BitOr(a, b) | RegOp::BitXor(a, b) => {
+            let ra = int_ranges[a as usize].unwrap_or(IntRange::FULL_I32);
+            let rb = int_ranges[b as usize].unwrap_or(IntRange::FULL_I32);
+            (Some(ra.bit_or_or_xor(rb)), None)
+        }
+        RegOp::BitNot(_) => (Some(IntRange::FULL_I32), None),
+        RegOp::BitShift(a, b) => {
+            let ra = int_ranges[a as usize].unwrap_or(IntRange::FULL_I32);
+            let rb = int_ranges[b as usize].unwrap_or(IntRange::FULL_I32);
+            (Some(ra.bitshift(rb)), None)
+        }
+        RegOp::ModI(a, b) => {
+            let ra = int_ranges[a as usize].unwrap_or(IntRange::FULL_I32);
+            let rb = int_ranges[b as usize].unwrap_or(IntRange::FULL_I32);
+            (Some(ra.rem_pos_divisor(rb)), None)
+        }
+        RegOp::IdivI(a, b) => {
+            let ra = int_ranges[a as usize].unwrap_or(IntRange::FULL_I32);
+            let rb = int_ranges[b as usize].unwrap_or(IntRange::FULL_I32);
+            (Some(ra.idiv_pos_divisor(rb)), None)
+        }
+        RegOp::VarBinI { a, b, op_col } => {
+            let ra = int_ranges[a as usize].unwrap_or(IntRange::FULL_I32);
+            let rb = int_ranges[b as usize].unwrap_or(IntRange::FULL_I32);
+            let mask = param_op_masks.get(op_col as usize).copied().unwrap_or(0);
+            let mut acc: Option<IntRange> = None;
+            let mut push = |r: IntRange| {
+                acc = Some(match acc {
+                    Some(prev) => prev.join(r),
+                    None => r,
+                });
+            };
+            if (mask & (1 << VarBinOpKind::AddI as u8)) != 0 {
+                push(ra.add(rb));
+            }
+            if (mask & (1 << VarBinOpKind::SubI as u8)) != 0 {
+                push(ra.sub(rb));
+            }
+            if (mask & (1 << VarBinOpKind::MulI as u8)) != 0 {
+                push(ra.mul(rb));
+            }
+            if (mask & (1 << VarBinOpKind::BitAnd as u8)) != 0 {
+                push(ra.bit_and(rb));
+            }
+            if (mask & (1 << VarBinOpKind::BitOr as u8)) != 0
+                || (mask & (1 << VarBinOpKind::BitXor as u8)) != 0
+            {
+                push(ra.bit_or_or_xor(rb));
+            }
+            if (mask & (1 << VarBinOpKind::ModI as u8)) != 0 {
+                push(ra.rem_pos_divisor(rb));
+            }
+            if (mask & (1 << VarBinOpKind::IdivI as u8)) != 0 {
+                push(ra.idiv_pos_divisor(rb));
+            }
+            if (mask & (1 << VarBinOpKind::BitShift as u8)) != 0 {
+                push(ra.bitshift(rb));
+            }
+            (Some(acc.unwrap_or(IntRange::FULL_I32)), None)
+        }
+        _ => (None, None),
+    }
+}
+
+fn specialize_stmts(
+    stmts: &mut [Stmt],
+    reg_types: &[RegType],
+    int_ranges: &mut [Option<IntRange>],
+    real_ranges: &mut [Option<RealRange>],
+) {
+    for stmt in stmts {
+        match stmt {
+            Stmt::Op { dst, op } => {
+                let (ir, rr) = eval_op_ranges(op, int_ranges, real_ranges, &[], &[]);
+                int_ranges[*dst as usize] = ir;
+                real_ranges[*dst as usize] = rr;
+            }
+            Stmt::IfElse {
+                then_body,
+                else_body,
+                merges,
+                ..
+            } => {
+                let mut t_int = int_ranges.to_vec();
+                let mut t_real = real_ranges.to_vec();
+                let mut e_int = int_ranges.to_vec();
+                let mut e_real = real_ranges.to_vec();
+                specialize_stmts(then_body, reg_types, &mut t_int, &mut t_real);
+                specialize_stmts(else_body, reg_types, &mut e_int, &mut e_real);
+                for &(t, e, dst) in merges.iter() {
+                    int_ranges[dst as usize] = match (t_int[t as usize], e_int[e as usize]) {
+                        (Some(a), Some(b)) => Some(a.join(b)),
+                        _ => None,
+                    };
+                    real_ranges[dst as usize] = match (t_real[t as usize], e_real[e as usize]) {
+                        (Some(a), Some(b)) => Some(a.join(b)),
+                        _ => None,
+                    };
+                }
+            }
+            Stmt::RepeatLoop(lp) => {
+                // Propagate ranges conservatively for exit registers (could iterate).
+                for &r in &lp.exit_regs {
+                    if reg_types[r as usize] == RegType::Int {
+                        int_ranges[r as usize] = Some(IntRange::FULL_I32);
+                    }
+                }
+            }
+            Stmt::ParamLoop(lp) => {
+                specialize_param_loop(lp, reg_types, int_ranges, real_ranges);
+            }
+        }
+    }
+}
+
+fn specialize_param_loop(
+    lp: &mut ParamLoop,
+    reg_types: &[RegType],
+    int_ranges: &mut [Option<IntRange>],
+    real_ranges: &mut [Option<RealRange>],
+) {
+    // Compute exact per-column min/max for `param_ints` and exact op bitmasks for `param_ops`.
+    let mut param_int_ranges = vec![
+        IntRange {
+            min: i64::MAX,
+            max: i64::MIN,
+        };
+        lp.int_param_cols
+    ];
+    for iter in 0..lp.count {
+        let base = iter * lp.int_param_cols;
+        for (col, range) in param_int_ranges.iter_mut().enumerate() {
+            let v = i64::from(lp.param_ints[base + col]);
+            range.min = range.min.min(v);
+            range.max = range.max.max(v);
+        }
+    }
+
+    let mut param_op_masks = vec![0u16; lp.op_param_cols];
+    for iter in 0..lp.count {
+        let base = iter * lp.op_param_cols;
+        for (col, mask) in param_op_masks.iter_mut().enumerate() {
+            let kind = lp.param_ops[base + col];
+            if kind < 16 {
+                *mask |= 1u16 << kind;
+            }
+        }
+    }
+
+    // Check if body is straight-line integer-only!
+    let all_int_straight = lp.body.iter().all(|s| match s {
+        Stmt::Op { dst, .. } => reg_types[*dst as usize] == RegType::Int,
+        _ => false,
+    }) && lp
+        .state_in_regs
+        .iter()
+        .all(|&r| reg_types[r as usize] == RegType::Int);
+
+    if !all_int_straight {
+        for &r in &lp.exit_regs {
+            if reg_types[r as usize] == RegType::Int {
+                int_ranges[r as usize] = Some(IntRange::FULL_I32);
+            }
+        }
+        return;
+    }
+
+    // Fixed-point interval analysis on `lp.body`!
+    let k = lp.state_in_regs.len();
+    let mut cur_in: Vec<IntRange> = lp
+        .init_regs
+        .iter()
+        .map(|&r| int_ranges[r as usize].unwrap_or(IntRange::FULL_I32))
+        .collect();
+
+    let mut body_int_ranges = int_ranges.to_vec();
+    let mut body_real_ranges = real_ranges.to_vec();
+
+    for round in 0..6 {
+        for i in 0..k {
+            body_int_ranges[lp.state_in_regs[i] as usize] = Some(cur_in[i]);
+        }
+        for stmt in &lp.body {
+            if let Stmt::Op { dst, op } = stmt {
+                let mut op_copy = *op;
+                let (ir, _) = eval_op_ranges(
+                    &mut op_copy,
+                    &body_int_ranges,
+                    &body_real_ranges,
+                    &param_int_ranges,
+                    &param_op_masks,
+                );
+                body_int_ranges[*dst as usize] = ir;
+            }
+        }
+        let mut stable = true;
+        for i in 0..k {
+            let out_r = body_int_ranges[lp.state_out_regs[i] as usize].unwrap_or(IntRange::FULL_I32);
+            if !out_r.is_subset_of(cur_in[i]) {
+                stable = false;
+                if round >= 3 {
+                    // Widen to FULL_I32 if not converging quickly
+                    cur_in[i] = IntRange::FULL_I32;
+                } else {
+                    cur_in[i] = cur_in[i].join(out_r);
+                }
+            }
+        }
+        if stable {
+            break;
+        }
+    }
+
+    // Final pass with stabilized `cur_in` to upgrade `Guard` -> `Exact` and record final ranges!
+    for i in 0..k {
+        body_int_ranges[lp.state_in_regs[i] as usize] = Some(cur_in[i]);
+    }
+    for stmt in &mut lp.body {
+        if let Stmt::Op { dst, op } = stmt {
+            let (ir, rr) = eval_op_ranges(
+                op,
+                &body_int_ranges,
+                &body_real_ranges,
+                &param_int_ranges,
+                &param_op_masks,
+            );
+            body_int_ranges[*dst as usize] = ir;
+            body_real_ranges[*dst as usize] = rr;
+        }
+    }
+
+    // Export post-loop ranges to outer scope!
+    for i in 0..k {
+        int_ranges[lp.exit_regs[i] as usize] = body_int_ranges[lp.state_out_regs[i] as usize];
+    }
+    for &(b, e) in &lp.final_extras {
+        int_ranges[e as usize] = body_int_ranges[b as usize];
+    }
+
+    // Try compiling into a specialized `FastIntKernel`!
+    lp.fast_int_kernel = try_build_fast_int_kernel(
+        lp,
+        &body_int_ranges,
+        &param_int_ranges,
+        &param_op_masks,
+    );
+}
+
+fn try_build_fast_int_kernel(
+    lp: &ParamLoop,
+    int_ranges: &[Option<IntRange>],
+    param_int_ranges: &[IntRange],
+    param_op_masks: &[u16],
+) -> Option<FastIntKernel> {
+    // Count uses of each register in `lp.body` + `state_out_regs` + `final_extras` so we can
+    // fuse single-use `ParamInt` and `ConstInt` loads directly into binary ops!
+    let mut use_count: HashMap<RegId, usize> = HashMap::new();
+    let mut param_def: HashMap<RegId, u16> = HashMap::new();
+    let mut const_def: HashMap<RegId, i32> = HashMap::new();
+
+    for stmt in &lp.body {
+        let Stmt::Op { dst, op } = stmt else {
+            return None;
+        };
+        let (a, b) = op.operands();
+        if let Some(ra) = a {
+            *use_count.entry(ra).or_insert(0) += 1;
+        }
+        if let Some(rb) = b {
+            *use_count.entry(rb).or_insert(0) += 1;
+        }
+        match *op {
+            RegOp::ParamInt(col) => {
+                param_def.insert(*dst, col);
+            }
+            RegOp::ConstInt(v) => {
+                const_def.insert(*dst, v);
+            }
+            _ => {}
+        }
+    }
+    for &r in &lp.state_out_regs {
+        *use_count.entry(r).or_insert(0) += 1;
+    }
+    for &(b, _) in &lp.final_extras {
+        *use_count.entry(b).or_insert(0) += 1;
+    }
+
+    // Verify EVERY op in `lp.body` is proven overflow-free and infallible!
+    let mut fused_regs: HashMap<RegId, bool> = HashMap::new();
+    for stmt in &lp.body {
+        let Stmt::Op { op, .. } = stmt else {
+            return None;
+        };
+        match *op {
+            RegOp::AddIGuard(_, _)
+            | RegOp::SubIGuard(_, _)
+            | RegOp::MulIGuard(_, _)
+            | RegOp::NegIGuard(_)
+            | RegOp::AbsIGuard(_) => {
+                // Overflow not statically ruled out -> keep general checked ParamLoop.
+                return None;
+            }
+            RegOp::ModI(_, b) | RegOp::IdivI(_, b) => {
+                let rb = int_ranges[b as usize]?;
+                if rb.min < 1 {
+                    return None;
+                }
+            }
+            RegOp::VarBinI { a, b, op_col } => {
+                let ra = int_ranges[a as usize]?;
+                let rb = int_ranges[b as usize]?;
+                let mask = param_op_masks[op_col as usize];
+                if (mask & (1 << VarBinOpKind::AddI as u8)) != 0 && !ra.add(rb).fits_i32() {
+                    return None;
+                }
+                if (mask & (1 << VarBinOpKind::SubI as u8)) != 0 && !ra.sub(rb).fits_i32() {
+                    return None;
+                }
+                if (mask & (1 << VarBinOpKind::MulI as u8)) != 0 && !ra.mul(rb).fits_i32() {
+                    return None;
+                }
+                if (mask & ((1 << VarBinOpKind::ModI as u8) | (1 << VarBinOpKind::IdivI as u8)))
+                    != 0
+                {
+                    // Check divisor >= 1 specifically on every ModI / IdivI iteration!
+                    if let Some(&b_col) = param_def.get(&b) {
+                        for iter in 0..lp.count {
+                            let kind =
+                                VarBinOpKind::from_u8(lp.param_ops[iter * lp.op_param_cols + op_col as usize]);
+                            if matches!(kind, VarBinOpKind::ModI | VarBinOpKind::IdivI)
+                                && lp.param_ints[iter * lp.int_param_cols + b_col as usize] < 1
+                            {
+                                return None;
+                            }
+                        }
+                    } else if rb.min < 1 {
+                        return None;
+                    }
+                }
+            }
+            RegOp::ConstInt(_)
+            | RegOp::ParamInt(_)
+            | RegOp::Move(_)
+            | RegOp::AddIExact(_, _)
+            | RegOp::SubIExact(_, _)
+            | RegOp::MulIExact(_, _)
+            | RegOp::NegIExact(_)
+            | RegOp::AbsIExact(_)
+            | RegOp::BitAnd(_, _)
+            | RegOp::BitOr(_, _)
+            | RegOp::BitXor(_, _)
+            | RegOp::BitNot(_)
+            | RegOp::BitShift(_, _) => {}
+            _ => return None,
+        }
+    }
+
+    // Mark single-use `ParamInt` / `ConstInt` registers that will be fused into consumers!
+    for stmt in &lp.body {
+        let Stmt::Op { op, .. } = stmt else {
+            return None;
+        };
+        match *op {
+            RegOp::AddIExact(_, b)
+            | RegOp::MulIExact(_, b)
+            | RegOp::BitAnd(_, b)
+            | RegOp::BitXor(_, b) => {
+                if param_def.contains_key(&b) && use_count.get(&b) == Some(&1) {
+                    fused_regs.insert(b, true);
+                }
+            }
+            RegOp::ModI(_, b) => {
+                if (const_def.contains_key(&b) || param_def.contains_key(&b))
+                    && use_count.get(&b) == Some(&1)
+                {
+                    fused_regs.insert(b, true);
+                }
+            }
+            RegOp::BitShift(_, b) => {
+                if const_def.contains_key(&b) && use_count.get(&b) == Some(&1) {
+                    fused_regs.insert(b, true);
+                }
+            }
+            RegOp::VarBinI { b, .. } => {
+                if param_def.contains_key(&b) && use_count.get(&b) == Some(&1) {
+                    fused_regs.insert(b, true);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    // Allocate dense local `kreg` indices (0..num_kregs <= MAX_KERNEL_REGS).
+    let mut reg_to_kreg: HashMap<RegId, u8> = HashMap::new();
+    let mut next_kreg: usize = 0;
+
+    fn alloc_kreg_fn(
+        reg_to_kreg: &mut HashMap<RegId, u8>,
+        next_kreg: &mut usize,
+        r: RegId,
+    ) -> Option<u8> {
+        if let Some(&k) = reg_to_kreg.get(&r) {
+            return Some(k);
+        }
+        if *next_kreg >= MAX_KERNEL_REGS {
+            return None;
+        }
+        let k = *next_kreg as u8;
+        *next_kreg += 1;
+        reg_to_kreg.insert(r, k);
+        Some(k)
+    }
+
+    let mut state_in_kregs = Vec::with_capacity(lp.state_in_regs.len());
+    for &r in &lp.state_in_regs {
+        state_in_kregs.push(alloc_kreg_fn(&mut reg_to_kreg, &mut next_kreg, r)?);
+    }
+
+    // Collect loop-invariant external registers read by `lp.body`.
+    let mut body_defined: HashMap<RegId, bool> = HashMap::new();
+    for &r in &lp.state_in_regs {
+        body_defined.insert(r, true);
+    }
+    for stmt in &lp.body {
+        if let Stmt::Op { dst, .. } = stmt {
+            body_defined.insert(*dst, true);
+        }
+    }
+    let mut invariant_loads: Vec<(RegId, u8)> = Vec::new();
+    for stmt in &lp.body {
+        if let Stmt::Op { op, .. } = stmt {
+            let (a, b) = op.operands();
+            for r in [a, b].into_iter().flatten() {
+                if !body_defined.contains_key(&r) && !reg_to_kreg.contains_key(&r) {
+                    let k = alloc_kreg_fn(&mut reg_to_kreg, &mut next_kreg, r)?;
+                    invariant_loads.push((r, k));
+                }
+            }
+        }
+    }
+
+    let mut alloc_kreg = |r: RegId| -> Option<u8> { alloc_kreg_fn(&mut reg_to_kreg, &mut next_kreg, r) };
+
+    // Lower `lp.body` into compact `FastIntOp`s!
+    let mut ops: Vec<FastIntOp> = Vec::with_capacity(lp.body.len());
+    let mut barrett_tables: Vec<VarBarrettTable> = Vec::new();
+
+    for stmt in &lp.body {
+        let Stmt::Op { dst, op } = stmt else {
+            return None;
+        };
+        if fused_regs.contains_key(dst) {
+            continue;
+        }
+        let dk = alloc_kreg(*dst)?;
+        match *op {
+            RegOp::ConstInt(v) => ops.push(FastIntOp::Const { dst: dk, val: v }),
+            RegOp::ParamInt(col) => {
+                if col > u8::MAX as u16 {
+                    return None;
+                }
+                ops.push(FastIntOp::LoadParam {
+                    dst: dk,
+                    col: col as u8,
+                });
+            }
+            RegOp::Move(a) => ops.push(FastIntOp::Move {
+                dst: dk,
+                src: alloc_kreg(a)?,
+            }),
+            RegOp::AddIExact(a, b) => {
+                let ak = alloc_kreg(a)?;
+                if fused_regs.contains_key(&b) {
+                    let col = *param_def.get(&b)?;
+                    if col > u8::MAX as u16 {
+                        return None;
+                    }
+                    ops.push(FastIntOp::AddParam {
+                        dst: dk,
+                        a: ak,
+                        col: col as u8,
+                    });
+                } else {
+                    ops.push(FastIntOp::Add {
+                        dst: dk,
+                        a: ak,
+                        b: alloc_kreg(b)?,
+                    });
+                }
+            }
+            RegOp::SubIExact(a, b) => ops.push(FastIntOp::Sub {
+                dst: dk,
+                a: alloc_kreg(a)?,
+                b: alloc_kreg(b)?,
+            }),
+            RegOp::MulIExact(a, b) => {
+                let ak = alloc_kreg(a)?;
+                if fused_regs.contains_key(&b) {
+                    let col = *param_def.get(&b)?;
+                    if col > u8::MAX as u16 {
+                        return None;
+                    }
+                    ops.push(FastIntOp::MulParam {
+                        dst: dk,
+                        a: ak,
+                        col: col as u8,
+                    });
+                } else {
+                    ops.push(FastIntOp::Mul {
+                        dst: dk,
+                        a: ak,
+                        b: alloc_kreg(b)?,
+                    });
+                }
+            }
+            RegOp::BitAnd(a, b) => {
+                let ak = alloc_kreg(a)?;
+                if fused_regs.contains_key(&b) {
+                    let col = *param_def.get(&b)?;
+                    if col > u8::MAX as u16 {
+                        return None;
+                    }
+                    ops.push(FastIntOp::AndParam {
+                        dst: dk,
+                        a: ak,
+                        col: col as u8,
+                    });
+                } else {
+                    ops.push(FastIntOp::And {
+                        dst: dk,
+                        a: ak,
+                        b: alloc_kreg(b)?,
+                    });
+                }
+            }
+            RegOp::BitOr(a, b) => ops.push(FastIntOp::Or {
+                dst: dk,
+                a: alloc_kreg(a)?,
+                b: alloc_kreg(b)?,
+            }),
+            RegOp::BitXor(a, b) => {
+                let ak = alloc_kreg(a)?;
+                if fused_regs.contains_key(&b) {
+                    let col = *param_def.get(&b)?;
+                    if col > u8::MAX as u16 {
+                        return None;
+                    }
+                    ops.push(FastIntOp::XorParam {
+                        dst: dk,
+                        a: ak,
+                        col: col as u8,
+                    });
+                } else {
+                    ops.push(FastIntOp::Xor {
+                        dst: dk,
+                        a: ak,
+                        b: alloc_kreg(b)?,
+                    });
+                }
+            }
+            RegOp::BitNot(a) => ops.push(FastIntOp::Not {
+                dst: dk,
+                a: alloc_kreg(a)?,
+            }),
+            RegOp::NegIExact(a) => ops.push(FastIntOp::Neg {
+                dst: dk,
+                a: alloc_kreg(a)?,
+            }),
+            RegOp::AbsIExact(a) => ops.push(FastIntOp::Abs {
+                dst: dk,
+                a: alloc_kreg(a)?,
+            }),
+            RegOp::ModI(a, b) => {
+                let ak = alloc_kreg(a)?;
+                let non_neg_a = int_ranges[a as usize].is_some_and(|r| r.min >= 0);
+                if let Some(&p_i32) = const_def.get(&b) {
+                    let p = p_i32 as u32;
+                    if p == 1 {
+                        ops.push(FastIntOp::Const { dst: dk, val: 0 });
+                    } else if non_neg_a && p.is_power_of_two() {
+                        ops.push(FastIntOp::ModPow2Pos {
+                            dst: dk,
+                            a: ak,
+                            mask: (p - 1) as i32,
+                        });
+                    } else if p.is_power_of_two() {
+                        ops.push(FastIntOp::ModConstSigned {
+                            dst: dk,
+                            a: ak,
+                            p,
+                            magic: 0,
+                            shift: 0,
+                        });
+                    } else {
+                        let (magic, shift) = compute_barrett(u64::from(p));
+                        debug_assert!(magic <= u64::from(u32::MAX));
+                        if non_neg_a {
+                            ops.push(FastIntOp::ModConstPos {
+                                dst: dk,
+                                a: ak,
+                                p,
+                                magic: magic as u32,
+                                shift,
+                            });
+                        } else {
+                            ops.push(FastIntOp::ModConstSigned {
+                                dst: dk,
+                                a: ak,
+                                p,
+                                magic: magic as u32,
+                                shift,
+                            });
+                        }
+                    }
+                } else if fused_regs.contains_key(&b)
+                    && non_neg_a
+                    && let Some(&col) = param_def.get(&b)
+                    && param_int_ranges[col as usize].min >= 2
+                    && col <= u8::MAX as u16
+                    && barrett_tables.len() < u8::MAX as usize
+                {
+                    let mut magic = Vec::with_capacity(lp.count);
+                    let mut shift = Vec::with_capacity(lp.count);
+                    for iter in 0..lp.count {
+                        let p = lp.param_ints[iter * lp.int_param_cols + col as usize] as u32;
+                        if p.is_power_of_two() {
+                            magic.push(0);
+                            shift.push(0);
+                        } else {
+                            let (m, s) = compute_barrett(u64::from(p));
+                            magic.push(m as u32);
+                            shift.push(s as u8);
+                        }
+                    }
+                    let b_idx = barrett_tables.len() as u8;
+                    barrett_tables.push(VarBarrettTable { magic, shift });
+                    ops.push(FastIntOp::ModParamPos {
+                        dst: dk,
+                        a: ak,
+                        col: col as u8,
+                        barrett_idx: b_idx,
+                    });
+                } else {
+                    ops.push(FastIntOp::ModVar {
+                        dst: dk,
+                        a: ak,
+                        b: alloc_kreg(b)?,
+                    });
+                }
+            }
+            RegOp::IdivI(a, b) => ops.push(FastIntOp::IdivVar {
+                dst: dk,
+                a: alloc_kreg(a)?,
+                b: alloc_kreg(b)?,
+            }),
+            RegOp::BitShift(a, b) => {
+                let ak = alloc_kreg(a)?;
+                if let Some(&sh) = const_def.get(&b)
+                    && fused_regs.contains_key(&b)
+                {
+                    ops.push(FastIntOp::BitShiftConst {
+                        dst: dk,
+                        a: ak,
+                        shift: sh,
+                    });
+                } else {
+                    ops.push(FastIntOp::BitShift {
+                        dst: dk,
+                        a: ak,
+                        b: alloc_kreg(b)?,
+                    });
+                }
+            }
+            RegOp::VarBinI { a, b, op_col } => {
+                if op_col > u8::MAX as u16 {
+                    return None;
+                }
+                let ak = alloc_kreg(a)?;
+                let non_neg_a = int_ranges[a as usize].is_some_and(|r| r.min >= 0);
+                if fused_regs.contains_key(&b) {
+                    let p_col = *param_def.get(&b)?;
+                    if p_col > u8::MAX as u16 {
+                        return None;
+                    }
+                    let mask = param_op_masks[op_col as usize];
+                    let has_mod = (mask & (1 << VarBinOpKind::ModI as u8)) != 0;
+                    let barrett_idx = if has_mod && barrett_tables.len() < u8::MAX as usize {
+                        let mut magic = Vec::with_capacity(lp.count);
+                        let mut shift = Vec::with_capacity(lp.count);
+                        for iter in 0..lp.count {
+                            let kind = VarBinOpKind::from_u8(
+                                lp.param_ops[iter * lp.op_param_cols + op_col as usize],
+                            );
+                            let p = lp.param_ints[iter * lp.int_param_cols + p_col as usize];
+                            if kind == VarBinOpKind::ModI && p >= 2 && !(p as u32).is_power_of_two()
+                            {
+                                let (m, s) = compute_barrett(p as u64);
+                                magic.push(m as u32);
+                                shift.push(s as u8);
+                            } else {
+                                magic.push(0);
+                                shift.push(0);
+                            }
+                        }
+                        let idx = barrett_tables.len() as u8;
+                        barrett_tables.push(VarBarrettTable { magic, shift });
+                        Some(idx)
+                    } else {
+                        None
+                    };
+                    ops.push(FastIntOp::VarBinParam {
+                        dst: dk,
+                        a: ak,
+                        param_col: p_col as u8,
+                        op_col: op_col as u8,
+                        non_neg_a,
+                        barrett_idx,
+                    });
+                } else {
+                    ops.push(FastIntOp::VarBin {
+                        dst: dk,
+                        a: ak,
+                        b: alloc_kreg(b)?,
+                        op_col: op_col as u8,
+                    });
+                }
+            }
+            _ => return None,
+        }
+    }
+
+    let mut state_out_kregs = Vec::with_capacity(lp.state_out_regs.len());
+    for &r in &lp.state_out_regs {
+        state_out_kregs.push(*reg_to_kreg.get(&r)?);
+    }
+    let mut final_extra_kregs = Vec::with_capacity(lp.final_extras.len());
+    for &(b, ex) in &lp.final_extras {
+        final_extra_kregs.push((*reg_to_kreg.get(&b)?, ex));
+    }
+
+    Some(FastIntKernel {
+        invariant_loads,
+        state_in_kregs,
+        state_out_kregs,
+        final_extra_kregs,
+        ops,
+        barrett_tables,
+    })
+}
+
+// ============================================================================
+// Runtime Execution: Scalar Evaluator (with Brent Cycle Detection & Exact Budgets)
+// ============================================================================
+
+/// Outcome of compiled evaluation. `Bailout` triggers transparent fallback to reference `PsVm`.
+pub(crate) enum EvalStatus {
+    Ok,
+    Bailout,
+    Err(NovaError),
+}
+
+#[inline]
+fn get_r(regs: &[u64], r: RegId) -> f64 {
+    f64::from_bits(regs[r as usize])
+}
+
+#[inline]
+fn set_r(regs: &mut [u64], r: RegId, v: f64) {
+    regs[r as usize] = v.to_bits();
+}
+
+#[inline]
+fn get_i(regs: &[u64], r: RegId) -> i32 {
+    regs[r as usize] as u32 as i32
+}
+
+#[inline]
+fn set_i(regs: &mut [u64], r: RegId, v: i32) {
+    regs[r as usize] = v as u32 as u64;
+}
+
+#[inline]
+fn get_b(regs: &[u64], r: RegId) -> bool {
+    regs[r as usize] != 0
+}
+
+#[inline]
+fn set_b(regs: &mut [u64], r: RegId, v: bool) {
+    regs[r as usize] = u64::from(v);
+}
+
+#[inline]
+fn exec_reg_op_scalar(
+    dst: RegId,
+    op: RegOp,
+    regs: &mut [u64],
+    param_ints: &[i32],
+    param_reals: &[f64],
+    param_ops: &[u8],
+) -> EvalStatus {
+    match op {
+        RegOp::ConstInt(v) => set_i(regs, dst, v),
+        RegOp::ConstReal(v) => set_r(regs, dst, v),
+        RegOp::ConstBool(v) => set_b(regs, dst, v),
+        RegOp::Move(a) => regs[dst as usize] = regs[a as usize],
+        RegOp::IntToReal(a) => set_r(regs, dst, f64::from(get_i(regs, a))),
+
+        RegOp::AddR(a, b) => {
+            let v = get_r(regs, a) + get_r(regs, b);
+            if !v.is_finite() {
+                return EvalStatus::Err(NovaError::Function(
+                    "Type 4 PS: arithmetic produced NaN or infinity".into(),
+                ));
+            }
+            set_r(regs, dst, v);
+        }
+        RegOp::SubR(a, b) => {
+            let v = get_r(regs, a) - get_r(regs, b);
+            if !v.is_finite() {
+                return EvalStatus::Err(NovaError::Function(
+                    "Type 4 PS: arithmetic produced NaN or infinity".into(),
+                ));
+            }
+            set_r(regs, dst, v);
+        }
+        RegOp::MulR(a, b) => {
+            let v = get_r(regs, a) * get_r(regs, b);
+            if !v.is_finite() {
+                return EvalStatus::Err(NovaError::Function(
+                    "Type 4 PS: arithmetic produced NaN or infinity".into(),
+                ));
+            }
+            set_r(regs, dst, v);
+        }
+        RegOp::DivR(a, b) => {
+            let vb = get_r(regs, b);
+            if vb == 0.0 {
+                return EvalStatus::Err(NovaError::Function("Type 4 PS: division by zero".into()));
+            }
+            let v = get_r(regs, a) / vb;
+            if !v.is_finite() {
+                return EvalStatus::Err(NovaError::Function(
+                    "Type 4 PS: arithmetic produced NaN or infinity".into(),
+                ));
+            }
+            set_r(regs, dst, v);
+        }
+        RegOp::NegR(a) => set_r(regs, dst, -get_r(regs, a)),
+        RegOp::NegSubR(a, b) => {
+            let v = -(get_r(regs, a) - get_r(regs, b));
+            if !v.is_finite() {
+                return EvalStatus::Err(NovaError::Function(
+                    "Type 4 PS: arithmetic produced NaN or infinity".into(),
+                ));
+            }
+            set_r(regs, dst, v);
+        }
+        RegOp::AbsR(a) => set_r(regs, dst, get_r(regs, a).abs()),
+        RegOp::SqrtR(a) => {
+            let va = get_r(regs, a);
+            if va < 0.0 {
+                return EvalStatus::Err(NovaError::Function(
+                    "Type 4 PS: sqrt requires non-negative operand".into(),
+                ));
+            }
+            set_r(regs, dst, va.sqrt());
+        }
+        RegOp::SinDeg(a) => set_r(regs, dst, ps_sin(get_r(regs, a))),
+        RegOp::CosDeg(a) => set_r(regs, dst, ps_cos(get_r(regs, a))),
+        RegOp::AtanDeg(a, b) => match ps_atan(get_r(regs, a), get_r(regs, b)) {
+            Ok(v) => set_r(regs, dst, v),
+            Err(e) => return EvalStatus::Err(e),
+        },
+        RegOp::ExpR(a, b) => match safe_pow(get_r(regs, a), get_r(regs, b)) {
+            Ok(v) => set_r(regs, dst, v),
+            Err(e) => return EvalStatus::Err(e),
+        },
+        RegOp::LnR(a) => {
+            let va = get_r(regs, a);
+            if va <= 0.0 {
+                return EvalStatus::Err(NovaError::Function(
+                    "Type 4 PS: ln requires positive operand".into(),
+                ));
+            }
+            set_r(regs, dst, va.ln());
+        }
+        RegOp::LogR(a) => {
+            let va = get_r(regs, a);
+            if va <= 0.0 {
+                return EvalStatus::Err(NovaError::Function(
+                    "Type 4 PS: log requires positive operand".into(),
+                ));
+            }
+            set_r(regs, dst, va.log10());
+        }
+        RegOp::FloorR(a) => set_r(regs, dst, get_r(regs, a).floor()),
+        RegOp::CeilR(a) => set_r(regs, dst, get_r(regs, a).ceil()),
+        RegOp::RoundR(a) => set_r(regs, dst, ps_round(get_r(regs, a))),
+        RegOp::TruncR(a) => set_r(regs, dst, get_r(regs, a).trunc()),
+        RegOp::CviR(a) => {
+            let t = get_r(regs, a).trunc();
+            if !t.is_finite() || t < f64::from(i32::MIN) || t > f64::from(i32::MAX) {
+                return EvalStatus::Err(NovaError::Function("Type 4 PS: cvi out of range".into()));
+            }
+            set_i(regs, dst, t as i32);
+        }
+
+        RegOp::AddIGuard(a, b) => match get_i(regs, a).checked_add(get_i(regs, b)) {
+            Some(v) => set_i(regs, dst, v),
+            None => return EvalStatus::Bailout,
+        },
+        RegOp::AddIExact(a, b) => set_i(regs, dst, get_i(regs, a).wrapping_add(get_i(regs, b))),
+        RegOp::SubIGuard(a, b) => match get_i(regs, a).checked_sub(get_i(regs, b)) {
+            Some(v) => set_i(regs, dst, v),
+            None => return EvalStatus::Bailout,
+        },
+        RegOp::SubIExact(a, b) => set_i(regs, dst, get_i(regs, a).wrapping_sub(get_i(regs, b))),
+        RegOp::MulIGuard(a, b) => match get_i(regs, a).checked_mul(get_i(regs, b)) {
+            Some(v) => set_i(regs, dst, v),
+            None => return EvalStatus::Bailout,
+        },
+        RegOp::MulIExact(a, b) => set_i(regs, dst, get_i(regs, a).wrapping_mul(get_i(regs, b))),
+        RegOp::NegIGuard(a) => match get_i(regs, a).checked_neg() {
+            Some(v) => set_i(regs, dst, v),
+            None => return EvalStatus::Bailout,
+        },
+        RegOp::NegIExact(a) => set_i(regs, dst, get_i(regs, a).wrapping_neg()),
+        RegOp::AbsIGuard(a) => match get_i(regs, a).checked_abs() {
+            Some(v) => set_i(regs, dst, v),
+            None => return EvalStatus::Bailout,
+        },
+        RegOp::AbsIExact(a) => set_i(regs, dst, get_i(regs, a).wrapping_abs()),
+        RegOp::IdivI(a, b) => {
+            let va = get_i(regs, a);
+            let vb = get_i(regs, b);
+            if vb == 0 {
+                return EvalStatus::Err(NovaError::Function(
+                    "Type 4 PS: integer division by zero".into(),
+                ));
+            }
+            match va.checked_div(vb) {
+                Some(q) => set_i(regs, dst, q),
+                None => {
+                    return EvalStatus::Err(NovaError::Function("Type 4 PS: idiv overflow".into()));
+                }
+            }
+        }
+        RegOp::ModI(a, b) => {
+            let va = get_i(regs, a);
+            let vb = get_i(regs, b);
+            if vb == 0 {
+                return EvalStatus::Err(NovaError::Function("Type 4 PS: modulo by zero".into()));
+            }
+            let r = if va == i32::MIN && vb == -1 { 0 } else { va % vb };
+            set_i(regs, dst, r);
+        }
+        RegOp::BitAnd(a, b) => set_i(regs, dst, get_i(regs, a) & get_i(regs, b)),
+        RegOp::BitOr(a, b) => set_i(regs, dst, get_i(regs, a) | get_i(regs, b)),
+        RegOp::BitXor(a, b) => set_i(regs, dst, get_i(regs, a) ^ get_i(regs, b)),
+        RegOp::BitNot(a) => set_i(regs, dst, !get_i(regs, a)),
+        RegOp::BitShift(a, b) => set_i(regs, dst, ps_bitshift(get_i(regs, a), get_i(regs, b))),
+
+        RegOp::BoolAnd(a, b) => set_b(regs, dst, get_b(regs, a) && get_b(regs, b)),
+        RegOp::BoolOr(a, b) => set_b(regs, dst, get_b(regs, a) || get_b(regs, b)),
+        RegOp::BoolXor(a, b) => set_b(regs, dst, get_b(regs, a) ^ get_b(regs, b)),
+        RegOp::BoolNot(a) => set_b(regs, dst, !get_b(regs, a)),
+
+        RegOp::EqR(a, b) => set_b(regs, dst, get_r(regs, a) == get_r(regs, b)),
+        RegOp::NeR(a, b) => set_b(regs, dst, get_r(regs, a) != get_r(regs, b)),
+        RegOp::LtR(a, b) => set_b(regs, dst, get_r(regs, a) < get_r(regs, b)),
+        RegOp::LeR(a, b) => set_b(regs, dst, get_r(regs, a) <= get_r(regs, b)),
+        RegOp::GtR(a, b) => set_b(regs, dst, get_r(regs, a) > get_r(regs, b)),
+        RegOp::GeR(a, b) => set_b(regs, dst, get_r(regs, a) >= get_r(regs, b)),
+
+        RegOp::EqI(a, b) => set_b(regs, dst, get_i(regs, a) == get_i(regs, b)),
+        RegOp::NeI(a, b) => set_b(regs, dst, get_i(regs, a) != get_i(regs, b)),
+        RegOp::LtI(a, b) => set_b(regs, dst, get_i(regs, a) < get_i(regs, b)),
+        RegOp::LeI(a, b) => set_b(regs, dst, get_i(regs, a) <= get_i(regs, b)),
+        RegOp::GtI(a, b) => set_b(regs, dst, get_i(regs, a) > get_i(regs, b)),
+        RegOp::GeI(a, b) => set_b(regs, dst, get_i(regs, a) >= get_i(regs, b)),
+
+        RegOp::EqB(a, b) => set_b(regs, dst, get_b(regs, a) == get_b(regs, b)),
+        RegOp::NeB(a, b) => set_b(regs, dst, get_b(regs, a) != get_b(regs, b)),
+
+        RegOp::ParamInt(col) => set_i(regs, dst, param_ints[col as usize]),
+        RegOp::ParamReal(col) => set_r(regs, dst, param_reals[col as usize]),
+        RegOp::VarBinI { a, b, op_col } => {
+            let va = get_i(regs, a);
+            let vb = get_i(regs, b);
+            match VarBinOpKind::from_u8(param_ops[op_col as usize]) {
+                VarBinOpKind::AddI => match va.checked_add(vb) {
+                    Some(v) => set_i(regs, dst, v),
+                    None => return EvalStatus::Bailout,
+                },
+                VarBinOpKind::SubI => match va.checked_sub(vb) {
+                    Some(v) => set_i(regs, dst, v),
+                    None => return EvalStatus::Bailout,
+                },
+                VarBinOpKind::MulI => match va.checked_mul(vb) {
+                    Some(v) => set_i(regs, dst, v),
+                    None => return EvalStatus::Bailout,
+                },
+                VarBinOpKind::BitAnd => set_i(regs, dst, va & vb),
+                VarBinOpKind::BitOr => set_i(regs, dst, va | vb),
+                VarBinOpKind::BitXor => set_i(regs, dst, va ^ vb),
+                VarBinOpKind::ModI => {
+                    if vb == 0 {
+                        return EvalStatus::Err(NovaError::Function(
+                            "Type 4 PS: modulo by zero".into(),
+                        ));
+                    }
+                    let r = if va == i32::MIN && vb == -1 { 0 } else { va % vb };
+                    set_i(regs, dst, r);
+                }
+                VarBinOpKind::IdivI => {
+                    if vb == 0 {
+                        return EvalStatus::Err(NovaError::Function(
+                            "Type 4 PS: integer division by zero".into(),
+                        ));
+                    }
+                    match va.checked_div(vb) {
+                        Some(q) => set_i(regs, dst, q),
+                        None => {
+                            return EvalStatus::Err(NovaError::Function(
+                                "Type 4 PS: idiv overflow".into(),
+                            ));
+                        }
+                    }
+                }
+                VarBinOpKind::BitShift => set_i(regs, dst, ps_bitshift(va, vb)),
+            }
+        }
+    }
+    EvalStatus::Ok
+}
+
+struct BudgetTracker {
+    ops_remaining: usize,
+    max_stack: usize,
+    ops_spent: usize,
+}
+
+impl BudgetTracker {
+    #[inline]
+    fn charge(&mut self, ops: usize) -> EvalStatus {
+        if ops > self.ops_remaining {
+            self.ops_remaining = 0;
+            return EvalStatus::Err(NovaError::LimitExceeded(
+                "Type 4 PS: operation budget exceeded".into(),
+            ));
+        }
+        self.ops_remaining -= ops;
+        self.ops_spent = self.ops_spent.saturating_add(ops);
+        EvalStatus::Ok
+    }
+
+    #[inline]
+    fn check_stack(&self, peak: usize) -> EvalStatus {
+        if peak > self.max_stack {
+            return EvalStatus::Bailout;
+        }
+        EvalStatus::Ok
+    }
+}
+
+/// Evaluates `CompiledFn` on a single input vector.
+pub(crate) fn eval_compiled_scalar(
+    func: &CompiledFn,
+    domain: &[(f64, f64)],
+    range: &[(f64, f64)],
+    inputs: &[f64],
+    outputs: &mut [f64],
+    budget: &Budget,
+) -> EvalStatus {
+    let m = func.num_inputs;
+    if m > budget.max_ps_stack {
+        return EvalStatus::Err(NovaError::LimitExceeded(
+            "Type 4 PS: input count exceeds max_ps_stack".into(),
+        ));
+    }
+
+    let n_regs = func.reg_types.len();
+    let mut regs_inline = [0u64; INLINE_REGS];
+    let mut regs_heap: Vec<u64>;
+    let regs: &mut [u64] = if n_regs <= INLINE_REGS {
+        &mut regs_inline[..n_regs]
+    } else {
+        regs_heap = vec![0u64; n_regs];
+        &mut regs_heap
+    };
+
+    for i in 0..m {
+        let raw_x = inputs[i];
+        if raw_x.is_nan() {
+            return EvalStatus::Err(NovaError::Function("Type 4 function: NaN input".into()));
+        }
+        let (d0, d1) = domain[i];
+        set_r(regs, i as RegId, raw_x.clamp(d0, d1));
+    }
+
+    // Zero-overhead fast path when worst-case ops & stack are statically guaranteed within budget!
+    let within_budget =
+        func.max_ps_ops <= budget.max_ps_ops && func.max_ps_stack <= budget.max_ps_stack;
+    let status = if within_budget {
+        exec_stmts_unchecked(&func.body, regs, &[], &[], &[])
+    } else {
+        let mut tracker = BudgetTracker {
+            ops_remaining: budget.max_ps_ops,
+            max_stack: budget.max_ps_stack,
+            ops_spent: 0,
+        };
+        if let EvalStatus::Bailout = tracker.check_stack(func.base_peak_stack) {
+            return EvalStatus::Bailout;
+        }
+        if let s @ (EvalStatus::Err(_) | EvalStatus::Bailout) = tracker.charge(func.base_ps_ops) {
+            return s;
+        }
+        exec_stmts_budgeted(&func.body, regs, &[], &[], &[], &mut tracker)
+    };
+
+    match status {
+        EvalStatus::Ok => {}
+        other => return other,
+    }
+
+    for (j, &(reg, ty)) in func.output_regs.iter().enumerate() {
+        let val = match ty {
+            RegType::Real => get_r(regs, reg),
+            RegType::Int => f64::from(get_i(regs, reg)),
+            RegType::Bool => return EvalStatus::Bailout,
+        };
+        if !val.is_finite() {
+            return EvalStatus::Err(NovaError::Function(
+                "Type 4 PS: non-finite output value".into(),
+            ));
+        }
+        let (r0, r1) = range[j];
+        outputs[j] = val.clamp(r0, r1);
+    }
+
+    EvalStatus::Ok
+}
+
+fn exec_stmts_unchecked(
+    stmts: &[Stmt],
+    regs: &mut [u64],
+    param_ints: &[i32],
+    param_reals: &[f64],
+    param_ops: &[u8],
+) -> EvalStatus {
+    for stmt in stmts {
+        match stmt {
+            Stmt::Op { dst, op } => {
+                match exec_reg_op_scalar(*dst, *op, regs, param_ints, param_reals, param_ops) {
+                    EvalStatus::Ok => {}
+                    other => return other,
+                }
+            }
+            Stmt::IfElse {
+                cond,
+                then_body,
+                else_body,
+                merges,
+                ..
+            } => {
+                if get_b(regs, *cond) {
+                    match exec_stmts_unchecked(then_body, regs, param_ints, param_reals, param_ops)
+                    {
+                        EvalStatus::Ok => {}
+                        other => return other,
+                    }
+                    for &(t, _, dst) in merges {
+                        regs[dst as usize] = regs[t as usize];
+                    }
+                } else {
+                    match exec_stmts_unchecked(else_body, regs, param_ints, param_reals, param_ops)
+                    {
+                        EvalStatus::Ok => {}
+                        other => return other,
+                    }
+                    for &(_, e, dst) in merges {
+                        regs[dst as usize] = regs[e as usize];
+                    }
+                }
+            }
+            Stmt::RepeatLoop(lp) => match exec_repeat_loop(lp, regs, None) {
+                EvalStatus::Ok => {}
+                other => return other,
+            },
+            Stmt::ParamLoop(lp) => match exec_param_loop_scalar(lp, regs, None) {
+                EvalStatus::Ok => {}
+                other => return other,
+            },
+        }
+    }
+    EvalStatus::Ok
+}
+
+fn exec_stmts_budgeted(
+    stmts: &[Stmt],
+    regs: &mut [u64],
+    param_ints: &[i32],
+    param_reals: &[f64],
+    param_ops: &[u8],
+    tracker: &mut BudgetTracker,
+) -> EvalStatus {
+    for stmt in stmts {
+        match stmt {
+            Stmt::Op { dst, op } => {
+                match exec_reg_op_scalar(*dst, *op, regs, param_ints, param_reals, param_ops) {
+                    EvalStatus::Ok => {}
+                    other => return other,
+                }
+            }
+            Stmt::IfElse {
+                cond,
+                then_body,
+                else_body,
+                merges,
+                then_ps_ops,
+                else_ps_ops,
+                then_peak_stack,
+                else_peak_stack,
+            } => {
+                if get_b(regs, *cond) {
+                    if let s @ (EvalStatus::Err(_) | EvalStatus::Bailout) =
+                        tracker.check_stack(*then_peak_stack)
+                    {
+                        return s;
+                    }
+                    if let s @ (EvalStatus::Err(_) | EvalStatus::Bailout) =
+                        tracker.charge(*then_ps_ops)
+                    {
+                        return s;
+                    }
+                    match exec_stmts_budgeted(
+                        then_body,
+                        regs,
+                        param_ints,
+                        param_reals,
+                        param_ops,
+                        tracker,
+                    ) {
+                        EvalStatus::Ok => {}
+                        other => return other,
+                    }
+                    for &(t, _, dst) in merges {
+                        regs[dst as usize] = regs[t as usize];
+                    }
+                } else {
+                    if let s @ (EvalStatus::Err(_) | EvalStatus::Bailout) =
+                        tracker.check_stack(*else_peak_stack)
+                    {
+                        return s;
+                    }
+                    if let s @ (EvalStatus::Err(_) | EvalStatus::Bailout) =
+                        tracker.charge(*else_ps_ops)
+                    {
+                        return s;
+                    }
+                    match exec_stmts_budgeted(
+                        else_body,
+                        regs,
+                        param_ints,
+                        param_reals,
+                        param_ops,
+                        tracker,
+                    ) {
+                        EvalStatus::Ok => {}
+                        other => return other,
+                    }
+                    for &(_, e, dst) in merges {
+                        regs[dst as usize] = regs[e as usize];
+                    }
+                }
+            }
+            Stmt::RepeatLoop(lp) => match exec_repeat_loop(lp, regs, Some(tracker)) {
+                EvalStatus::Ok => {}
+                other => return other,
+            },
+            Stmt::ParamLoop(lp) => match exec_param_loop_scalar(lp, regs, Some(tracker)) {
+                EvalStatus::Ok => {}
+                other => return other,
+            },
+        }
+    }
+    EvalStatus::Ok
+}
+
+/// Executes a `RepeatLoop` with Pass 3 **exact bit-identical Brent's cycle detection**.
+fn exec_repeat_loop(
+    lp: &RepeatLoop,
+    regs: &mut [u64],
+    mut tracker: Option<&mut BudgetTracker>,
+) -> EvalStatus {
+    let k = lp.state_in_regs.len();
+    for i in 0..k {
+        regs[lp.state_in_regs[i] as usize] = regs[lp.init_regs[i] as usize];
+    }
+
+    let n_state = lp.brent_state_slots.len();
+    let n_cnt = lp.linear_counters.len();
+
+    // Small stack buffers for zero-allocation Brent state & permutation swaps.
+    let mut tortoise_state_buf = [0u64; 16];
+    let mut tortoise_state_vec: Vec<u64>;
+    let tortoise_state: &mut [u64] = if n_state <= 16 {
+        &mut tortoise_state_buf[..n_state]
+    } else {
+        tortoise_state_vec = vec![0u64; n_state];
+        &mut tortoise_state_vec
+    };
+
+    let mut tortoise_cnt_buf = [0u64; 8];
+    let mut tortoise_cnt_vec: Vec<u64>;
+    let tortoise_cnt: &mut [u64] = if n_cnt <= 8 {
+        &mut tortoise_cnt_buf[..n_cnt]
+    } else {
+        tortoise_cnt_vec = vec![0u64; n_cnt];
+        &mut tortoise_cnt_vec
+    };
+
+    let mut tmp_swap_buf = [0u64; 16];
+    let mut tmp_swap_vec: Vec<u64>;
+    let tmp_swap: &mut [u64] = if k <= 16 {
+        &mut tmp_swap_buf[..k]
+    } else {
+        tmp_swap_vec = vec![0u64; k];
+        &mut tmp_swap_vec
+    };
+
+    let mut power: usize = 1;
+    let mut lam: usize = 0;
+    let mut tortoise_ops: usize = 0;
+    let mut iter: usize = 0;
+
+    // Seed tortoise with initial state before iteration 0!
+    for (idx, &slot) in lp.brent_state_slots.iter().enumerate() {
+        tortoise_state[idx] = regs[lp.state_in_regs[slot] as usize];
+    }
+    for (idx, lc) in lp.linear_counters.iter().enumerate() {
+        tortoise_cnt[idx] = regs[lp.state_in_regs[lc.slot_idx] as usize];
+    }
+    if let Some(ref tr) = tracker {
+        tortoise_ops = tr.ops_spent;
+    }
+
+    while iter < lp.count {
+        if lam == power {
+            for (idx, &slot) in lp.brent_state_slots.iter().enumerate() {
+                tortoise_state[idx] = regs[lp.state_in_regs[slot] as usize];
+            }
+            for (idx, lc) in lp.linear_counters.iter().enumerate() {
+                tortoise_cnt[idx] = regs[lp.state_in_regs[lc.slot_idx] as usize];
+            }
+            if let Some(ref tr) = tracker {
+                tortoise_ops = tr.ops_spent;
+            }
+            power <<= 1;
+            lam = 0;
+        }
+
+        // Execute 1 iteration of `lp.body`.
+        let step_status = if let Some(ref mut tr) = tracker {
+            if let s @ (EvalStatus::Err(_) | EvalStatus::Bailout) =
+                tr.check_stack(lp.body_peak_stack)
+            {
+                return s;
+            }
+            if let s @ (EvalStatus::Err(_) | EvalStatus::Bailout) = tr.charge(lp.body_base_ps_ops) {
+                return s;
+            }
+            exec_stmts_budgeted(&lp.body, regs, &[], &[], &[], tr)
+        } else {
+            exec_stmts_unchecked(&lp.body, regs, &[], &[], &[])
+        };
+        match step_status {
+            EvalStatus::Ok => {}
+            other => return other,
+        }
+
+        // Alias-safe state permutation: `state_in <- state_out`.
+        for i in 0..k {
+            tmp_swap[i] = regs[lp.state_out_regs[i] as usize];
+        }
+        for i in 0..k {
+            regs[lp.state_in_regs[i] as usize] = tmp_swap[i];
+        }
+
+        iter += 1;
+        lam += 1;
+
+        // Exact bit-for-bit equality check on all non-counter loop-carried state registers!
+        let mut matched = true;
+        for (idx, &slot) in lp.brent_state_slots.iter().enumerate() {
+            if regs[lp.state_in_regs[slot] as usize] != tortoise_state[idx] {
+                matched = false;
+                break;
+            }
+        }
+
+        if matched {
+            let remaining = lp.count - iter;
+            let skips = remaining / lam;
+            if skips > 0 && can_advance_counters_exact(lp, regs, tortoise_cnt, skips, lam) {
+                if let Some(ref mut tr) = tracker {
+                    let period_ops = tr.ops_spent.saturating_sub(tortoise_ops);
+                    let skip_ops = skips.saturating_mul(period_ops);
+                    if let s @ (EvalStatus::Err(_) | EvalStatus::Bailout) = tr.charge(skip_ops) {
+                        return s;
+                    }
+                }
+                advance_counters_exact(lp, regs, tortoise_cnt, skips);
+                iter += skips * lam;
+
+                // Execute the remaining `< lam` tail iterations directly (no Brent overhead).
+                while iter < lp.count {
+                    let tail_status = if let Some(ref mut tr) = tracker {
+                        if let s @ (EvalStatus::Err(_) | EvalStatus::Bailout) =
+                            tr.charge(lp.body_base_ps_ops)
+                        {
+                            return s;
+                        }
+                        exec_stmts_budgeted(&lp.body, regs, &[], &[], &[], tr)
+                    } else {
+                        exec_stmts_unchecked(&lp.body, regs, &[], &[], &[])
+                    };
+                    match tail_status {
+                        EvalStatus::Ok => {}
+                        other => return other,
+                    }
+                    for i in 0..k {
+                        tmp_swap[i] = regs[lp.state_out_regs[i] as usize];
+                    }
+                    for i in 0..k {
+                        regs[lp.state_in_regs[i] as usize] = tmp_swap[i];
+                    }
+                    iter += 1;
+                }
+                break;
+            }
+        }
+    }
+
+    // Export final loop state to `exit_regs` and `final_extras`.
+    for i in 0..k {
+        regs[lp.exit_regs[i] as usize] = regs[lp.state_in_regs[i] as usize];
+    }
+    for &(b, e) in &lp.final_extras {
+        regs[e as usize] = regs[b as usize];
+    }
+    EvalStatus::Ok
+}
+
+/// Verifies every pure linear counter can be advanced by `skips` cycles with 100% bit-exactness.
+fn can_advance_counters_exact(
+    lp: &RepeatLoop,
+    regs: &[u64],
+    tortoise_cnt: &[u64],
+    skips: usize,
+    lam: usize,
+) -> bool {
+    for (idx, lc) in lp.linear_counters.iter().enumerate() {
+        let cur_bits = regs[lp.state_in_regs[lc.slot_idx] as usize];
+        let tor_bits = tortoise_cnt[idx];
+        // If bits are already identical after `lam` iterations, repeating `skips` full cycles
+        // is guaranteed bit-identical with zero change!
+        if cur_bits == tor_bits {
+            continue;
+        }
+        match lc.ty {
+            RegType::Real => {
+                let cur = f64::from_bits(cur_bits);
+                let tor = f64::from_bits(tor_bits);
+                if cur.fract() != 0.0 || tor.fract() != 0.0 {
+                    return false;
+                }
+                if cur.abs() > MAX_EXACT_F64_INT || tor.abs() > MAX_EXACT_F64_INT {
+                    return false;
+                }
+                let period_delta = cur - tor;
+                if period_delta.fract() != 0.0 || period_delta.abs() > MAX_EXACT_F64_INT {
+                    return false;
+                }
+                // Check maximum excursion during any cycle stays strictly within exact f64 integer range.
+                let cycle_excursion = (lc.max_step_abs as f64) * (lam as f64);
+                let final_val = cur + (skips as f64) * period_delta;
+                if !final_val.is_finite()
+                    || final_val.abs() + cycle_excursion > MAX_EXACT_F64_INT
+                {
+                    return false;
+                }
+                // If update used `NegSubR(c, r)`, ensure we never cross 0.0 (which could produce -0.0).
+                if lc.uses_neg_sub
+                    && !((cur > 0.0 && period_delta > 0.0 && final_val > 0.0)
+                        || (cur < 0.0 && period_delta < 0.0 && final_val < 0.0))
+                {
+                    return false;
+                }
+            }
+            RegType::Int => {
+                let cur = i64::from(cur_bits as u32 as i32);
+                let tor = i64::from(tor_bits as u32 as i32);
+                let period_delta = cur - tor;
+                let Some(delta_total) = i64::try_from(skips)
+                    .ok()
+                    .and_then(|s| s.checked_mul(period_delta))
+                else {
+                    return false;
+                };
+                let Some(final_val) = cur.checked_add(delta_total) else {
+                    return false;
+                };
+                let excursion = lc.max_step_abs.saturating_mul(lam as i64);
+                let lo = cur.min(final_val).saturating_sub(excursion);
+                let hi = cur.max(final_val).saturating_add(excursion);
+                if lo < i64::from(i32::MIN) || hi > i64::from(i32::MAX) {
+                    return false;
+                }
+            }
+            RegType::Bool => return false,
+        }
+    }
+    true
+}
+
+fn advance_counters_exact(
+    lp: &RepeatLoop,
+    regs: &mut [u64],
+    tortoise_cnt: &[u64],
+    skips: usize,
+) {
+    for (idx, lc) in lp.linear_counters.iter().enumerate() {
+        let reg_id = lp.state_in_regs[lc.slot_idx];
+        let cur_bits = regs[reg_id as usize];
+        let tor_bits = tortoise_cnt[idx];
+        if cur_bits == tor_bits {
+            continue;
+        }
+        match lc.ty {
+            RegType::Real => {
+                let cur = f64::from_bits(cur_bits);
+                let tor = f64::from_bits(tor_bits);
+                let period_delta = cur - tor;
+                let final_val = cur + (skips as f64) * period_delta;
+                set_r(regs, reg_id, final_val);
+            }
+            RegType::Int => {
+                let cur = i64::from(cur_bits as u32 as i32);
+                let tor = i64::from(tor_bits as u32 as i32);
+                let final_val = (cur + (skips as i64) * (cur - tor)) as i32;
+                set_i(regs, reg_id, final_val);
+            }
+            RegType::Bool => {}
+        }
+    }
+}
+
+/// Executes a `ParamLoop` on a single lane (using Pass 4 `FastIntKernel` when available!).
+fn exec_param_loop_scalar(
+    lp: &ParamLoop,
+    regs: &mut [u64],
+    mut tracker: Option<&mut BudgetTracker>,
+) -> EvalStatus {
+    // Check loop budget once if unconditional straight-line body!
+    if let Some(ref mut tr) = tracker {
+        if let s @ (EvalStatus::Err(_) | EvalStatus::Bailout) = tr.check_stack(lp.body_peak_stack) {
+            return s;
+        }
+        if lp.body_base_ps_ops == lp.body_max_ps_ops {
+            let total = lp.body_base_ps_ops.saturating_mul(lp.count);
+            if let s @ (EvalStatus::Err(_) | EvalStatus::Bailout) = tr.charge(total) {
+                return s;
+            }
+            // Already charged the entire loop up front!
+            tracker = None;
+        }
+    }
+
+    if let Some(ref kernel) = lp.fast_int_kernel {
+        exec_fast_int_kernel_scalar(lp, kernel, regs);
+        return EvalStatus::Ok;
+    }
+
+    let k = lp.state_in_regs.len();
+    for i in 0..k {
+        regs[lp.state_in_regs[i] as usize] = regs[lp.init_regs[i] as usize];
+    }
+
+    let mut tmp_swap_buf = [0u64; 16];
+    let mut tmp_swap_vec: Vec<u64>;
+    let tmp_swap: &mut [u64] = if k <= 16 {
+        &mut tmp_swap_buf[..k]
+    } else {
+        tmp_swap_vec = vec![0u64; k];
+        &mut tmp_swap_vec
+    };
+
+    for iter in 0..lp.count {
+        let p_ints = &lp.param_ints[iter * lp.int_param_cols..(iter + 1) * lp.int_param_cols];
+        let p_reals = &lp.param_reals[iter * lp.real_param_cols..(iter + 1) * lp.real_param_cols];
+        let p_ops = &lp.param_ops[iter * lp.op_param_cols..(iter + 1) * lp.op_param_cols];
+
+        let st = if let Some(ref mut tr) = tracker {
+            if let s @ (EvalStatus::Err(_) | EvalStatus::Bailout) = tr.charge(lp.body_base_ps_ops) {
+                return s;
+            }
+            exec_stmts_budgeted(&lp.body, regs, p_ints, p_reals, p_ops, tr)
+        } else {
+            exec_stmts_unchecked(&lp.body, regs, p_ints, p_reals, p_ops)
+        };
+        match st {
+            EvalStatus::Ok => {}
+            other => return other,
+        }
+
+        for i in 0..k {
+            tmp_swap[i] = regs[lp.state_out_regs[i] as usize];
+        }
+        for i in 0..k {
+            regs[lp.state_in_regs[i] as usize] = tmp_swap[i];
+        }
+    }
+
+    for i in 0..k {
+        regs[lp.exit_regs[i] as usize] = regs[lp.state_in_regs[i] as usize];
+    }
+    for &(b, e) in &lp.final_extras {
+        regs[e as usize] = regs[b as usize];
+    }
+    EvalStatus::Ok
+}
+
+/// Pass 4 scalar exact `i32` integer kernel executor (zero division, zero overflow checks).
+fn exec_fast_int_kernel_scalar(lp: &ParamLoop, kernel: &FastIntKernel, regs: &mut [u64]) {
+    let mut kregs = [0i32; MAX_KERNEL_REGS];
+    for &(outer, kr) in &kernel.invariant_loads {
+        kregs[kr as usize] = get_i(regs, outer);
+    }
+    let k = kernel.state_in_kregs.len();
+    for i in 0..k {
+        kregs[kernel.state_in_kregs[i] as usize] = get_i(regs, lp.init_regs[i]);
+    }
+
+    let mut tmp = [0i32; MAX_KERNEL_REGS];
+    let int_cols = lp.int_param_cols;
+    let op_cols = lp.op_param_cols;
+    let p_ints = &lp.param_ints;
+    let p_ops = &lp.param_ops;
+    let b_tables = &kernel.barrett_tables;
+
+    for iter in 0..lp.count {
+        let pi_base = iter * int_cols;
+        let po_base = iter * op_cols;
+
+        for op in &kernel.ops {
+            match *op {
+                FastIntOp::LoadParam { dst, col } => {
+                    kregs[dst as usize] = p_ints[pi_base + col as usize];
+                }
+                FastIntOp::Const { dst, val } => {
+                    kregs[dst as usize] = val;
+                }
+                FastIntOp::Move { dst, src } => {
+                    kregs[dst as usize] = kregs[src as usize];
+                }
+                FastIntOp::Add { dst, a, b } => {
+                    kregs[dst as usize] = kregs[a as usize].wrapping_add(kregs[b as usize]);
+                }
+                FastIntOp::AddParam { dst, a, col } => {
+                    kregs[dst as usize] =
+                        kregs[a as usize].wrapping_add(p_ints[pi_base + col as usize]);
+                }
+                FastIntOp::Sub { dst, a, b } => {
+                    kregs[dst as usize] = kregs[a as usize].wrapping_sub(kregs[b as usize]);
+                }
+                FastIntOp::Mul { dst, a, b } => {
+                    kregs[dst as usize] = kregs[a as usize].wrapping_mul(kregs[b as usize]);
+                }
+                FastIntOp::MulParam { dst, a, col } => {
+                    kregs[dst as usize] =
+                        kregs[a as usize].wrapping_mul(p_ints[pi_base + col as usize]);
+                }
+                FastIntOp::And { dst, a, b } => {
+                    kregs[dst as usize] = kregs[a as usize] & kregs[b as usize];
+                }
+                FastIntOp::AndParam { dst, a, col } => {
+                    kregs[dst as usize] = kregs[a as usize] & p_ints[pi_base + col as usize];
+                }
+                FastIntOp::Or { dst, a, b } => {
+                    kregs[dst as usize] = kregs[a as usize] | kregs[b as usize];
+                }
+                FastIntOp::Xor { dst, a, b } => {
+                    kregs[dst as usize] = kregs[a as usize] ^ kregs[b as usize];
+                }
+                FastIntOp::XorParam { dst, a, col } => {
+                    kregs[dst as usize] = kregs[a as usize] ^ p_ints[pi_base + col as usize];
+                }
+                FastIntOp::Not { dst, a } => {
+                    kregs[dst as usize] = !kregs[a as usize];
+                }
+                FastIntOp::Neg { dst, a } => {
+                    kregs[dst as usize] = kregs[a as usize].wrapping_neg();
+                }
+                FastIntOp::Abs { dst, a } => {
+                    kregs[dst as usize] = kregs[a as usize].wrapping_abs();
+                }
+                FastIntOp::ModConstPos {
+                    dst,
+                    a,
+                    p,
+                    magic,
+                    shift,
+                } => {
+                    let x = kregs[a as usize] as u32;
+                    kregs[dst as usize] = barrett_rem_pos_u32(x, p, magic, shift) as i32;
+                }
+                FastIntOp::ModConstSigned {
+                    dst,
+                    a,
+                    p,
+                    magic,
+                    shift,
+                } => {
+                    kregs[dst as usize] = barrett_rem_signed_i32(kregs[a as usize], p, magic, shift);
+                }
+                FastIntOp::ModPow2Pos { dst, a, mask } => {
+                    kregs[dst as usize] = kregs[a as usize] & mask;
+                }
+                FastIntOp::ModVar { dst, a, b } => {
+                    kregs[dst as usize] = kregs[a as usize] % kregs[b as usize];
+                }
+                FastIntOp::ModParamPos {
+                    dst,
+                    a,
+                    col,
+                    barrett_idx,
+                } => {
+                    let p = p_ints[pi_base + col as usize] as u32;
+                    let tbl = &b_tables[barrett_idx as usize];
+                    let m = tbl.magic[iter];
+                    let x = kregs[a as usize] as u32;
+                    kregs[dst as usize] = if m == 0 {
+                        (x & (p - 1)) as i32
+                    } else {
+                        barrett_rem_pos_u32(x, p, m, u32::from(tbl.shift[iter])) as i32
+                    };
+                }
+                FastIntOp::IdivVar { dst, a, b } => {
+                    kregs[dst as usize] = kregs[a as usize] / kregs[b as usize];
+                }
+                FastIntOp::BitShift { dst, a, b } => {
+                    kregs[dst as usize] = ps_bitshift(kregs[a as usize], kregs[b as usize]);
+                }
+                FastIntOp::BitShiftConst { dst, a, shift } => {
+                    kregs[dst as usize] = ps_bitshift(kregs[a as usize], shift);
+                }
+                FastIntOp::VarBin {
+                    dst,
+                    a,
+                    b,
+                    op_col,
+                } => {
+                    let va = kregs[a as usize];
+                    let vb = kregs[b as usize];
+                    kregs[dst as usize] = match VarBinOpKind::from_u8(p_ops[po_base + op_col as usize])
+                    {
+                        VarBinOpKind::AddI => va.wrapping_add(vb),
+                        VarBinOpKind::SubI => va.wrapping_sub(vb),
+                        VarBinOpKind::MulI => va.wrapping_mul(vb),
+                        VarBinOpKind::BitAnd => va & vb,
+                        VarBinOpKind::BitOr => va | vb,
+                        VarBinOpKind::BitXor => va ^ vb,
+                        VarBinOpKind::ModI => va % vb,
+                        VarBinOpKind::IdivI => va / vb,
+                        VarBinOpKind::BitShift => ps_bitshift(va, vb),
+                    };
+                }
+                FastIntOp::VarBinParam {
+                    dst,
+                    a,
+                    param_col,
+                    op_col,
+                    non_neg_a,
+                    barrett_idx,
+                } => {
+                    let va = kregs[a as usize];
+                    let vb = p_ints[pi_base + param_col as usize];
+                    kregs[dst as usize] = match VarBinOpKind::from_u8(p_ops[po_base + op_col as usize])
+                    {
+                        VarBinOpKind::AddI => va.wrapping_add(vb),
+                        VarBinOpKind::SubI => va.wrapping_sub(vb),
+                        VarBinOpKind::MulI => va.wrapping_mul(vb),
+                        VarBinOpKind::BitAnd => va & vb,
+                        VarBinOpKind::BitOr => va | vb,
+                        VarBinOpKind::BitXor => va ^ vb,
+                        VarBinOpKind::ModI => {
+                            if vb == 1 {
+                                0
+                            } else if let Some(bi) = barrett_idx {
+                                let tbl = &b_tables[bi as usize];
+                                let m = tbl.magic[iter];
+                                let p = vb as u32;
+                                if m == 0 {
+                                    if non_neg_a {
+                                        va & ((p - 1) as i32)
+                                    } else {
+                                        barrett_rem_signed_i32(va, p, 0, 0)
+                                    }
+                                } else {
+                                    let s = u32::from(tbl.shift[iter]);
+                                    if non_neg_a {
+                                        barrett_rem_pos_u32(va as u32, p, m, s) as i32
+                                    } else {
+                                        barrett_rem_signed_i32(va, p, m, s)
+                                    }
+                                }
+                            } else {
+                                va % vb
+                            }
+                        }
+                        VarBinOpKind::IdivI => va / vb,
+                        VarBinOpKind::BitShift => ps_bitshift(va, vb),
+                    };
+                }
+            }
+        }
+
+        for i in 0..k {
+            tmp[i] = kregs[kernel.state_out_kregs[i] as usize];
+        }
+        for i in 0..k {
+            kregs[kernel.state_in_kregs[i] as usize] = tmp[i];
+        }
+    }
+
+    for i in 0..k {
+        set_i(regs, lp.exit_regs[i], kregs[kernel.state_in_kregs[i] as usize]);
+    }
+    for &(kr, ex) in &kernel.final_extra_kregs {
+        set_i(regs, ex, kregs[kr as usize]);
+    }
+}
+
+// ============================================================================
+// Runtime Execution: Pass 4 Batched 8-Wide Evaluator (ARM64 NEON Auto-Vectorized)
+// ============================================================================
+
+/// Evaluates a chunk of 8 2D inputs in lockstep across `[u64; 8]` / `[i64; 8]` / `[f64; 8]` lanes.
+/// Returns `Ok(())` on success, or `Err(())` if any lane encounters an error/bailout (caller falls
+/// back to per-point evaluation for those 8 points to preserve exact per-point errors).
+pub(crate) fn eval_compiled_batch8(
+    func: &CompiledFn,
+    domain: &[(f64, f64)],
+    range: &[(f64, f64)],
+    inputs_xy: &[[f64; 2]; 8],
+    outputs: &mut [[f64; 4]; 8],
+    n_out: usize,
+) -> Result<(), ()> {
+    let n_regs = func.reg_types.len();
+    let mut regs_inline = [[0u64; 8]; INLINE_REGS];
+    let mut regs_heap: Vec<[u64; 8]>;
+    let regs: &mut [[u64; 8]] = if n_regs <= INLINE_REGS {
+        &mut regs_inline[..n_regs]
+    } else {
+        regs_heap = vec![[0u64; 8]; n_regs];
+        &mut regs_heap
+    };
+
+    let (dx0, dx1) = domain[0];
+    let (dy0, dy1) = domain[1];
+    for l in 0..8 {
+        let rx = inputs_xy[l][0];
+        let ry = inputs_xy[l][1];
+        if rx.is_nan() || ry.is_nan() {
+            return Err(());
+        }
+        regs[0][l] = rx.clamp(dx0, dx1).to_bits();
+        regs[1][l] = ry.clamp(dy0, dy1).to_bits();
+    }
+
+    exec_stmts_batch8(&func.body, regs, &[], &[], &[])?;
+
+    for (j, &(reg, ty)) in func.output_regs.iter().enumerate().take(n_out) {
+        let (r0, r1) = range[j];
+        let lane_vals = regs[reg as usize];
+        for l in 0..8 {
+            let val = match ty {
+                RegType::Real => f64::from_bits(lane_vals[l]),
+                RegType::Int => f64::from(lane_vals[l] as u32 as i32),
+                RegType::Bool => return Err(()),
+            };
+            if !val.is_finite() {
+                return Err(());
+            }
+            outputs[l][j] = val.clamp(r0, r1);
+        }
+    }
+
+    Ok(())
+}
+
+fn exec_stmts_batch8(
+    stmts: &[Stmt],
+    regs: &mut [[u64; 8]],
+    param_ints: &[i32],
+    param_reals: &[f64],
+    param_ops: &[u8],
+) -> Result<(), ()> {
+    for stmt in stmts {
+        match stmt {
+            Stmt::Op { dst, op } => {
+                exec_reg_op_batch8(*dst, *op, regs, param_ints, param_reals, param_ops)?;
+            }
+            Stmt::IfElse {
+                cond,
+                then_body,
+                else_body,
+                merges,
+                ..
+            } => {
+                let c = regs[*cond as usize];
+                let all_true = c.iter().all(|&v| v != 0);
+                let all_false = c.iter().all(|&v| v == 0);
+                if all_true {
+                    exec_stmts_batch8(then_body, regs, param_ints, param_reals, param_ops)?;
+                    for &(t, _, dst) in merges {
+                        regs[dst as usize] = regs[t as usize];
+                    }
+                } else if all_false {
+                    exec_stmts_batch8(else_body, regs, param_ints, param_reals, param_ops)?;
+                    for &(_, e, dst) in merges {
+                        regs[dst as usize] = regs[e as usize];
+                    }
+                } else {
+                    // Divergent lanes: execute per-lane scalar so inactive lanes never trigger
+                    // spurious division-by-zero / domain errors!
+                    let mut lane_regs = vec![0u64; regs.len()];
+                    for l in 0..8 {
+                        for r in 0..regs.len() {
+                            lane_regs[r] = regs[r][l];
+                        }
+                        if c[l] != 0 {
+                            if !matches!(
+                                exec_stmts_unchecked(
+                                    then_body,
+                                    &mut lane_regs,
+                                    param_ints,
+                                    param_reals,
+                                    param_ops,
+                                ),
+                                EvalStatus::Ok
+                            ) {
+                                return Err(());
+                            }
+                            for &(t, _, dst) in merges {
+                                regs[dst as usize][l] = lane_regs[t as usize];
+                            }
+                        } else {
+                            if !matches!(
+                                exec_stmts_unchecked(
+                                    else_body,
+                                    &mut lane_regs,
+                                    param_ints,
+                                    param_reals,
+                                    param_ops,
+                                ),
+                                EvalStatus::Ok
+                            ) {
+                                return Err(());
+                            }
+                            for &(_, e, dst) in merges {
+                                regs[dst as usize][l] = lane_regs[e as usize];
+                            }
+                        }
+                    }
+                }
+            }
+            Stmt::RepeatLoop(lp) => {
+                // Execute Brent cycle-accelerated loop independently per lane so each pixel
+                // exits as soon as it escapes or hits its exact cycle!
+                let n_regs = regs.len();
+                let mut lane_inline = [0u64; INLINE_REGS];
+                let mut lane_heap: Vec<u64>;
+                let lane_regs: &mut [u64] = if n_regs <= INLINE_REGS {
+                    &mut lane_inline[..n_regs]
+                } else {
+                    lane_heap = vec![0u64; n_regs];
+                    &mut lane_heap
+                };
+                #[allow(clippy::needless_range_loop)]
+                for l in 0..8 {
+                    for (r, reg_lanes) in regs.iter().enumerate() {
+                        lane_regs[r] = reg_lanes[l];
+                    }
+                    if !matches!(exec_repeat_loop(lp, lane_regs, None), EvalStatus::Ok) {
+                        return Err(());
+                    }
+                    for &ex in &lp.exit_regs {
+                        regs[ex as usize][l] = lane_regs[ex as usize];
+                    }
+                    for &(_, ex) in &lp.final_extras {
+                        regs[ex as usize][l] = lane_regs[ex as usize];
+                    }
+                }
+            }
+            Stmt::ParamLoop(lp) => {
+                if let Some(ref kernel) = lp.fast_int_kernel {
+                    exec_fast_int_kernel_batch8(lp, kernel, regs);
+                } else {
+                    let k = lp.state_in_regs.len();
+                    for i in 0..k {
+                        regs[lp.state_in_regs[i] as usize] = regs[lp.init_regs[i] as usize];
+                    }
+                    let mut tmp = vec![[0u64; 8]; k];
+                    for iter in 0..lp.count {
+                        let p_ints =
+                            &lp.param_ints[iter * lp.int_param_cols..(iter + 1) * lp.int_param_cols];
+                        let p_reals = &lp.param_reals
+                            [iter * lp.real_param_cols..(iter + 1) * lp.real_param_cols];
+                        let p_ops =
+                            &lp.param_ops[iter * lp.op_param_cols..(iter + 1) * lp.op_param_cols];
+                        exec_stmts_batch8(&lp.body, regs, p_ints, p_reals, p_ops)?;
+                        for i in 0..k {
+                            tmp[i] = regs[lp.state_out_regs[i] as usize];
+                        }
+                        for i in 0..k {
+                            regs[lp.state_in_regs[i] as usize] = tmp[i];
+                        }
+                    }
+                    for i in 0..k {
+                        regs[lp.exit_regs[i] as usize] = regs[lp.state_in_regs[i] as usize];
+                    }
+                    for &(b, e) in &lp.final_extras {
+                        regs[e as usize] = regs[b as usize];
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Pass 4 8-wide auto-vectorized `[i32; 8]` integer kernel executor (ARM64 NEON 4x32-bit `mul.4s` / `umull.2d`).
+fn exec_fast_int_kernel_batch8(lp: &ParamLoop, kernel: &FastIntKernel, regs: &mut [[u64; 8]]) {
+    let mut kregs = [[0i32; 8]; MAX_KERNEL_REGS];
+    for &(outer, kr) in &kernel.invariant_loads {
+        let src = regs[outer as usize];
+        let dst = &mut kregs[kr as usize];
+        for l in 0..8 {
+            dst[l] = src[l] as u32 as i32;
+        }
+    }
+    let k = kernel.state_in_kregs.len();
+    for i in 0..k {
+        let src = regs[lp.init_regs[i] as usize];
+        let dst = &mut kregs[kernel.state_in_kregs[i] as usize];
+        for l in 0..8 {
+            dst[l] = src[l] as u32 as i32;
+        }
+    }
+
+    let mut tmp = [[0i32; 8]; MAX_KERNEL_REGS];
+    let int_cols = lp.int_param_cols;
+    let op_cols = lp.op_param_cols;
+    let p_ints = &lp.param_ints;
+    let p_ops = &lp.param_ops;
+    let b_tables = &kernel.barrett_tables;
+
+    for iter in 0..lp.count {
+        let pi_base = iter * int_cols;
+        let po_base = iter * op_cols;
+
+        for op in &kernel.ops {
+            match *op {
+                FastIntOp::LoadParam { dst, col } => {
+                    kregs[dst as usize] = [p_ints[pi_base + col as usize]; 8];
+                }
+                FastIntOp::Const { dst, val } => {
+                    kregs[dst as usize] = [val; 8];
+                }
+                FastIntOp::Move { dst, src } => {
+                    kregs[dst as usize] = kregs[src as usize];
+                }
+                FastIntOp::Add { dst, a, b } => {
+                    let va = kregs[a as usize];
+                    let vb = kregs[b as usize];
+                    let out = &mut kregs[dst as usize];
+                    for l in 0..8 {
+                        out[l] = va[l].wrapping_add(vb[l]);
+                    }
+                }
+                FastIntOp::AddParam { dst, a, col } => {
+                    let va = kregs[a as usize];
+                    let vb = p_ints[pi_base + col as usize];
+                    let out = &mut kregs[dst as usize];
+                    for l in 0..8 {
+                        out[l] = va[l].wrapping_add(vb);
+                    }
+                }
+                FastIntOp::Sub { dst, a, b } => {
+                    let va = kregs[a as usize];
+                    let vb = kregs[b as usize];
+                    let out = &mut kregs[dst as usize];
+                    for l in 0..8 {
+                        out[l] = va[l].wrapping_sub(vb[l]);
+                    }
+                }
+                FastIntOp::Mul { dst, a, b } => {
+                    let va = kregs[a as usize];
+                    let vb = kregs[b as usize];
+                    let out = &mut kregs[dst as usize];
+                    for l in 0..8 {
+                        out[l] = va[l].wrapping_mul(vb[l]);
+                    }
+                }
+                FastIntOp::MulParam { dst, a, col } => {
+                    let va = kregs[a as usize];
+                    let vb = p_ints[pi_base + col as usize];
+                    let out = &mut kregs[dst as usize];
+                    for l in 0..8 {
+                        out[l] = va[l].wrapping_mul(vb);
+                    }
+                }
+                FastIntOp::And { dst, a, b } => {
+                    let va = kregs[a as usize];
+                    let vb = kregs[b as usize];
+                    let out = &mut kregs[dst as usize];
+                    for l in 0..8 {
+                        out[l] = va[l] & vb[l];
+                    }
+                }
+                FastIntOp::AndParam { dst, a, col } => {
+                    let va = kregs[a as usize];
+                    let vb = p_ints[pi_base + col as usize];
+                    let out = &mut kregs[dst as usize];
+                    for l in 0..8 {
+                        out[l] = va[l] & vb;
+                    }
+                }
+                FastIntOp::Or { dst, a, b } => {
+                    let va = kregs[a as usize];
+                    let vb = kregs[b as usize];
+                    let out = &mut kregs[dst as usize];
+                    for l in 0..8 {
+                        out[l] = va[l] | vb[l];
+                    }
+                }
+                FastIntOp::Xor { dst, a, b } => {
+                    let va = kregs[a as usize];
+                    let vb = kregs[b as usize];
+                    let out = &mut kregs[dst as usize];
+                    for l in 0..8 {
+                        out[l] = va[l] ^ vb[l];
+                    }
+                }
+                FastIntOp::XorParam { dst, a, col } => {
+                    let va = kregs[a as usize];
+                    let vb = p_ints[pi_base + col as usize];
+                    let out = &mut kregs[dst as usize];
+                    for l in 0..8 {
+                        out[l] = va[l] ^ vb;
+                    }
+                }
+                FastIntOp::Not { dst, a } => {
+                    let va = kregs[a as usize];
+                    let out = &mut kregs[dst as usize];
+                    for l in 0..8 {
+                        out[l] = !va[l];
+                    }
+                }
+                FastIntOp::Neg { dst, a } => {
+                    let va = kregs[a as usize];
+                    let out = &mut kregs[dst as usize];
+                    for l in 0..8 {
+                        out[l] = va[l].wrapping_neg();
+                    }
+                }
+                FastIntOp::Abs { dst, a } => {
+                    let va = kregs[a as usize];
+                    let out = &mut kregs[dst as usize];
+                    for l in 0..8 {
+                        out[l] = va[l].wrapping_abs();
+                    }
+                }
+                FastIntOp::ModConstPos {
+                    dst,
+                    a,
+                    p,
+                    magic,
+                    shift,
+                } => {
+                    let va = kregs[a as usize];
+                    let out = &mut kregs[dst as usize];
+                    for l in 0..8 {
+                        out[l] = barrett_rem_pos_u32(va[l] as u32, p, magic, shift) as i32;
+                    }
+                }
+                FastIntOp::ModConstSigned {
+                    dst,
+                    a,
+                    p,
+                    magic,
+                    shift,
+                } => {
+                    let va = kregs[a as usize];
+                    let out = &mut kregs[dst as usize];
+                    for l in 0..8 {
+                        out[l] = barrett_rem_signed_i32(va[l], p, magic, shift);
+                    }
+                }
+                FastIntOp::ModPow2Pos { dst, a, mask } => {
+                    let va = kregs[a as usize];
+                    let out = &mut kregs[dst as usize];
+                    for l in 0..8 {
+                        out[l] = va[l] & mask;
+                    }
+                }
+                FastIntOp::ModVar { dst, a, b } => {
+                    let va = kregs[a as usize];
+                    let vb = kregs[b as usize];
+                    let out = &mut kregs[dst as usize];
+                    for l in 0..8 {
+                        out[l] = va[l] % vb[l];
+                    }
+                }
+                FastIntOp::ModParamPos {
+                    dst,
+                    a,
+                    col,
+                    barrett_idx,
+                } => {
+                    let p = p_ints[pi_base + col as usize] as u32;
+                    let tbl = &b_tables[barrett_idx as usize];
+                    let m = tbl.magic[iter];
+                    let va = kregs[a as usize];
+                    let out = &mut kregs[dst as usize];
+                    if m == 0 {
+                        let mask = (p - 1) as i32;
+                        for l in 0..8 {
+                            out[l] = va[l] & mask;
+                        }
+                    } else {
+                        let s = u32::from(tbl.shift[iter]);
+                        for l in 0..8 {
+                            out[l] = barrett_rem_pos_u32(va[l] as u32, p, m, s) as i32;
+                        }
+                    }
+                }
+                FastIntOp::IdivVar { dst, a, b } => {
+                    let va = kregs[a as usize];
+                    let vb = kregs[b as usize];
+                    let out = &mut kregs[dst as usize];
+                    for l in 0..8 {
+                        out[l] = va[l] / vb[l];
+                    }
+                }
+                FastIntOp::BitShift { dst, a, b } => {
+                    let va = kregs[a as usize];
+                    let vb = kregs[b as usize];
+                    let out = &mut kregs[dst as usize];
+                    for l in 0..8 {
+                        out[l] = ps_bitshift(va[l], vb[l]);
+                    }
+                }
+                FastIntOp::BitShiftConst { dst, a, shift } => {
+                    let va = kregs[a as usize];
+                    let out = &mut kregs[dst as usize];
+                    if shift >= 0 {
+                        let s = shift as u32;
+                        if s >= 32 {
+                            *out = [0; 8];
+                        } else {
+                            for l in 0..8 {
+                                out[l] = ((va[l] as u32) << s) as i32;
+                            }
+                        }
+                    } else {
+                        let s = shift.unsigned_abs();
+                        if s >= 32 {
+                            *out = [0; 8];
+                        } else {
+                            for l in 0..8 {
+                                out[l] = ((va[l] as u32) >> s) as i32;
+                            }
+                        }
+                    }
+                }
+                FastIntOp::VarBin {
+                    dst,
+                    a,
+                    b,
+                    op_col,
+                } => {
+                    let va = kregs[a as usize];
+                    let vb = kregs[b as usize];
+                    let out = &mut kregs[dst as usize];
+                    match VarBinOpKind::from_u8(p_ops[po_base + op_col as usize]) {
+                        VarBinOpKind::AddI => {
+                            for l in 0..8 {
+                                out[l] = va[l].wrapping_add(vb[l]);
+                            }
+                        }
+                        VarBinOpKind::SubI => {
+                            for l in 0..8 {
+                                out[l] = va[l].wrapping_sub(vb[l]);
+                            }
+                        }
+                        VarBinOpKind::MulI => {
+                            for l in 0..8 {
+                                out[l] = va[l].wrapping_mul(vb[l]);
+                            }
+                        }
+                        VarBinOpKind::BitAnd => {
+                            for l in 0..8 {
+                                out[l] = va[l] & vb[l];
+                            }
+                        }
+                        VarBinOpKind::BitOr => {
+                            for l in 0..8 {
+                                out[l] = va[l] | vb[l];
+                            }
+                        }
+                        VarBinOpKind::BitXor => {
+                            for l in 0..8 {
+                                out[l] = va[l] ^ vb[l];
+                            }
+                        }
+                        VarBinOpKind::ModI => {
+                            for l in 0..8 {
+                                out[l] = va[l] % vb[l];
+                            }
+                        }
+                        VarBinOpKind::IdivI => {
+                            for l in 0..8 {
+                                out[l] = va[l] / vb[l];
+                            }
+                        }
+                        VarBinOpKind::BitShift => {
+                            for l in 0..8 {
+                                out[l] = ps_bitshift(va[l], vb[l]);
+                            }
+                        }
+                    }
+                }
+                FastIntOp::VarBinParam {
+                    dst,
+                    a,
+                    param_col,
+                    op_col,
+                    non_neg_a,
+                    barrett_idx,
+                } => {
+                    let va = kregs[a as usize];
+                    let vb = p_ints[pi_base + param_col as usize];
+                    let out = &mut kregs[dst as usize];
+                    match VarBinOpKind::from_u8(p_ops[po_base + op_col as usize]) {
+                        VarBinOpKind::AddI => {
+                            for l in 0..8 {
+                                out[l] = va[l].wrapping_add(vb);
+                            }
+                        }
+                        VarBinOpKind::SubI => {
+                            for l in 0..8 {
+                                out[l] = va[l].wrapping_sub(vb);
+                            }
+                        }
+                        VarBinOpKind::MulI => {
+                            for l in 0..8 {
+                                out[l] = va[l].wrapping_mul(vb);
+                            }
+                        }
+                        VarBinOpKind::BitAnd => {
+                            for l in 0..8 {
+                                out[l] = va[l] & vb;
+                            }
+                        }
+                        VarBinOpKind::BitOr => {
+                            for l in 0..8 {
+                                out[l] = va[l] | vb;
+                            }
+                        }
+                        VarBinOpKind::BitXor => {
+                            for l in 0..8 {
+                                out[l] = va[l] ^ vb;
+                            }
+                        }
+                        VarBinOpKind::ModI => {
+                            if vb == 1 {
+                                *out = [0; 8];
+                            } else if let Some(bi) = barrett_idx {
+                                let tbl = &b_tables[bi as usize];
+                                let m = tbl.magic[iter];
+                                let p = vb as u32;
+                                if m == 0 {
+                                    if non_neg_a {
+                                        let mask = (p - 1) as i32;
+                                        for l in 0..8 {
+                                            out[l] = va[l] & mask;
+                                        }
+                                    } else {
+                                        for l in 0..8 {
+                                            out[l] = barrett_rem_signed_i32(va[l], p, 0, 0);
+                                        }
+                                    }
+                                } else {
+                                    let s = u32::from(tbl.shift[iter]);
+                                    if non_neg_a {
+                                        for l in 0..8 {
+                                            out[l] = barrett_rem_pos_u32(va[l] as u32, p, m, s) as i32;
+                                        }
+                                    } else {
+                                        for l in 0..8 {
+                                            out[l] = barrett_rem_signed_i32(va[l], p, m, s);
+                                        }
+                                    }
+                                }
+                            } else {
+                                for l in 0..8 {
+                                    out[l] = va[l] % vb;
+                                }
+                            }
+                        }
+                        VarBinOpKind::IdivI => {
+                            for l in 0..8 {
+                                out[l] = va[l] / vb;
+                            }
+                        }
+                        VarBinOpKind::BitShift => {
+                            for l in 0..8 {
+                                out[l] = ps_bitshift(va[l], vb);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        for i in 0..k {
+            tmp[i] = kregs[kernel.state_out_kregs[i] as usize];
+        }
+        for i in 0..k {
+            kregs[kernel.state_in_kregs[i] as usize] = tmp[i];
+        }
+    }
+
+    for i in 0..k {
+        let src = kregs[kernel.state_in_kregs[i] as usize];
+        let dst = &mut regs[lp.exit_regs[i] as usize];
+        for l in 0..8 {
+            dst[l] = src[l] as u32 as u64;
+        }
+    }
+    for &(kr, ex) in &kernel.final_extra_kregs {
+        let src = kregs[kr as usize];
+        let dst = &mut regs[ex as usize];
+        for l in 0..8 {
+            dst[l] = src[l] as u32 as u64;
+        }
+    }
+}
+
+#[inline]
+fn exec_reg_op_batch8(
+    dst: RegId,
+    op: RegOp,
+    regs: &mut [[u64; 8]],
+    param_ints: &[i32],
+    param_reals: &[f64],
+    param_ops: &[u8],
+) -> Result<(), ()> {
+    match op {
+        RegOp::ConstInt(v) => regs[dst as usize] = [v as u32 as u64; 8],
+        RegOp::ConstReal(v) => regs[dst as usize] = [v.to_bits(); 8],
+        RegOp::ConstBool(v) => regs[dst as usize] = [u64::from(v); 8],
+        RegOp::Move(a) => regs[dst as usize] = regs[a as usize],
+        RegOp::IntToReal(a) => {
+            let va = regs[a as usize];
+            let out = &mut regs[dst as usize];
+            for l in 0..8 {
+                out[l] = f64::from(va[l] as u32 as i32).to_bits();
+            }
+        }
+        RegOp::AddR(a, b) => {
+            let va = regs[a as usize];
+            let vb = regs[b as usize];
+            let mut out = [0.0f64; 8];
+            for l in 0..8 {
+                out[l] = f64::from_bits(va[l]) + f64::from_bits(vb[l]);
+            }
+            if !out.iter().all(|v| v.is_finite()) {
+                return Err(());
+            }
+            let d = &mut regs[dst as usize];
+            for l in 0..8 {
+                d[l] = out[l].to_bits();
+            }
+        }
+        RegOp::SubR(a, b) => {
+            let va = regs[a as usize];
+            let vb = regs[b as usize];
+            let mut out = [0.0f64; 8];
+            for l in 0..8 {
+                out[l] = f64::from_bits(va[l]) - f64::from_bits(vb[l]);
+            }
+            if !out.iter().all(|v| v.is_finite()) {
+                return Err(());
+            }
+            let d = &mut regs[dst as usize];
+            for l in 0..8 {
+                d[l] = out[l].to_bits();
+            }
+        }
+        RegOp::MulR(a, b) => {
+            let va = regs[a as usize];
+            let vb = regs[b as usize];
+            let mut out = [0.0f64; 8];
+            for l in 0..8 {
+                out[l] = f64::from_bits(va[l]) * f64::from_bits(vb[l]);
+            }
+            if !out.iter().all(|v| v.is_finite()) {
+                return Err(());
+            }
+            let d = &mut regs[dst as usize];
+            for l in 0..8 {
+                d[l] = out[l].to_bits();
+            }
+        }
+        RegOp::DivR(a, b) => {
+            let va = regs[a as usize];
+            let vb = regs[b as usize];
+            let mut out = [0.0f64; 8];
+            for l in 0..8 {
+                let den = f64::from_bits(vb[l]);
+                if den == 0.0 {
+                    return Err(());
+                }
+                let v = f64::from_bits(va[l]) / den;
+                if !v.is_finite() {
+                    return Err(());
+                }
+                out[l] = v;
+            }
+            let d = &mut regs[dst as usize];
+            for l in 0..8 {
+                d[l] = out[l].to_bits();
+            }
+        }
+        RegOp::NegR(a) => {
+            let va = regs[a as usize];
+            let d = &mut regs[dst as usize];
+            for l in 0..8 {
+                d[l] = (-f64::from_bits(va[l])).to_bits();
+            }
+        }
+        RegOp::NegSubR(a, b) => {
+            let va = regs[a as usize];
+            let vb = regs[b as usize];
+            let mut out = [0.0f64; 8];
+            for l in 0..8 {
+                out[l] = -(f64::from_bits(va[l]) - f64::from_bits(vb[l]));
+            }
+            if !out.iter().all(|v| v.is_finite()) {
+                return Err(());
+            }
+            let d = &mut regs[dst as usize];
+            for l in 0..8 {
+                d[l] = out[l].to_bits();
+            }
+        }
+        RegOp::AbsR(a) => {
+            let va = regs[a as usize];
+            let d = &mut regs[dst as usize];
+            for l in 0..8 {
+                d[l] = f64::from_bits(va[l]).abs().to_bits();
+            }
+        }
+        RegOp::CviR(a) => {
+            let va = regs[a as usize];
+            let mut out = [0u64; 8];
+            for l in 0..8 {
+                let t = f64::from_bits(va[l]).trunc();
+                if !t.is_finite() || t < f64::from(i32::MIN) || t > f64::from(i32::MAX) {
+                    return Err(());
+                }
+                out[l] = (t as i32) as u32 as u64;
+            }
+            regs[dst as usize] = out;
+        }
+        RegOp::AddIExact(a, b) => {
+            let va = regs[a as usize];
+            let vb = regs[b as usize];
+            let d = &mut regs[dst as usize];
+            for l in 0..8 {
+                d[l] = (va[l] as u32 as i32).wrapping_add(vb[l] as u32 as i32) as u32 as u64;
+            }
+        }
+        RegOp::SubIExact(a, b) => {
+            let va = regs[a as usize];
+            let vb = regs[b as usize];
+            let d = &mut regs[dst as usize];
+            for l in 0..8 {
+                d[l] = (va[l] as u32 as i32).wrapping_sub(vb[l] as u32 as i32) as u32 as u64;
+            }
+        }
+        RegOp::MulIExact(a, b) => {
+            let va = regs[a as usize];
+            let vb = regs[b as usize];
+            let d = &mut regs[dst as usize];
+            for l in 0..8 {
+                d[l] = (va[l] as u32 as i32).wrapping_mul(vb[l] as u32 as i32) as u32 as u64;
+            }
+        }
+        RegOp::BitAnd(a, b) => {
+            let va = regs[a as usize];
+            let vb = regs[b as usize];
+            let d = &mut regs[dst as usize];
+            for l in 0..8 {
+                d[l] = ((va[l] as u32) & (vb[l] as u32)) as u64;
+            }
+        }
+        RegOp::BitOr(a, b) => {
+            let va = regs[a as usize];
+            let vb = regs[b as usize];
+            let d = &mut regs[dst as usize];
+            for l in 0..8 {
+                d[l] = ((va[l] as u32) | (vb[l] as u32)) as u64;
+            }
+        }
+        RegOp::BitXor(a, b) => {
+            let va = regs[a as usize];
+            let vb = regs[b as usize];
+            let d = &mut regs[dst as usize];
+            for l in 0..8 {
+                d[l] = ((va[l] as u32) ^ (vb[l] as u32)) as u64;
+            }
+        }
+        _ => {
+            // Remaining ops execute per-lane using the exact scalar op semantics.
+            let mut tmp = [0u64; 8];
+            let mut single = [0u64; 3];
+            let (oa, ob) = op.operands();
+            let remapped_op = op.map_operands(|r| {
+                if Some(r) == oa {
+                    0
+                } else if Some(r) == ob {
+                    1
+                } else {
+                    0
+                }
+            });
+            for l in 0..8 {
+                if let Some(ra) = oa {
+                    single[0] = regs[ra as usize][l];
+                }
+                if let Some(rb) = ob {
+                    single[1] = regs[rb as usize][l];
+                }
+                if !matches!(
+                    exec_reg_op_scalar(2, remapped_op, &mut single, param_ints, param_reals, param_ops),
+                    EvalStatus::Ok
+                ) {
+                    return Err(());
+                }
+                tmp[l] = single[2];
+            }
+            regs[dst as usize] = tmp;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Instant;
+
+    use nova_core::{Budget, NovaError};
+
+    use crate::compiler::{
+        barrett_rem_pos, barrett_rem_pos_u32, barrett_rem_signed, barrett_rem_signed_i32,
+        compute_barrett,
+    };
+    use crate::ps::PostScriptFunction;
+
+    fn assert_bit_identical(
+        f: &PostScriptFunction,
+        inputs: &[f64],
+        budget: &Budget,
+    ) -> Vec<f64> {
+        let n = f.num_outputs();
+        let mut out_comp = vec![0.0; n];
+        let mut out_ref = vec![0.0; n];
+        f.eval(inputs, &mut out_comp, budget).unwrap();
+        f.eval_reference(inputs, &mut out_ref, budget).unwrap();
+        for j in 0..n {
+            assert_eq!(
+                out_comp[j].to_bits(),
+                out_ref[j].to_bits(),
+                "bit mismatch at output {j} for inputs {inputs:?}: compiled={} ({:#x}) vs ref={} ({:#x})",
+                out_comp[j],
+                out_comp[j].to_bits(),
+                out_ref[j],
+                out_ref[j].to_bits()
+            );
+        }
+        out_comp
+    }
+
+    fn assert_batch_bit_identical(
+        f: &PostScriptFunction,
+        points: &[[f64; 2]],
+        budget: &Budget,
+    ) {
+        let n_out = f.num_outputs();
+        let mut batch_out = vec![[0.0; 4]; points.len()];
+        f.eval_batch(points, &mut batch_out, n_out, budget).unwrap();
+        let mut ref_out = vec![0.0; n_out];
+        for (idx, pt) in points.iter().enumerate() {
+            f.eval_reference(pt, &mut ref_out, budget).unwrap();
+            for j in 0..n_out {
+                assert_eq!(
+                    batch_out[idx][j].to_bits(),
+                    ref_out[j].to_bits(),
+                    "batch bit mismatch at pt[{idx}]={pt:?} out[{j}]: batch={} ({:#x}) vs ref={} ({:#x})",
+                    batch_out[idx][j],
+                    batch_out[idx][j].to_bits(),
+                    ref_out[j],
+                    ref_out[j].to_bits()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn barrett_reduction_exact_for_all_i32_boundaries() {
+        let moduli: &[u64] = &[
+            2,
+            3,
+            4,
+            5,
+            7,
+            16,
+            251,
+            4093,
+            32749,
+            46337,
+            65521,
+            65536,
+            1_000_000_007,
+            (i32::MAX as u64) - 1,
+            i32::MAX as u64,
+        ];
+        let mut xs: Vec<i64> = vec![
+            i64::from(i32::MIN),
+            i64::from(i32::MIN) + 1,
+            -1_000_000_007,
+            -65536,
+            -65521,
+            -32749,
+            -2,
+            -1,
+            0,
+            1,
+            2,
+            32748,
+            32749,
+            32750,
+            65520,
+            65521,
+            65522,
+            1_000_000_006,
+            1_000_000_007,
+            i64::from(i32::MAX) - 1,
+            i64::from(i32::MAX),
+        ];
+        // Deterministic pseudo-random samples across full i32 range
+        let mut s: u64 = 0x9E37_79B9_7F4A_7C15;
+        for _ in 0..2000 {
+            s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            xs.push(i64::from((s >> 32) as i32));
+        }
+
+        for &p in moduli {
+            let (magic, shift) = compute_barrett(p);
+            let magic32 = if p.is_power_of_two() { 0u32 } else { magic as u32 };
+            for &x in &xs {
+                let expected = x % (p as i64);
+                let got_signed = barrett_rem_signed(x, p, magic, shift);
+                assert_eq!(got_signed, expected, "signed Barrett mismatch for x={x}, p={p}");
+                let got_signed32 = barrett_rem_signed_i32(x as i32, p as u32, magic32, shift);
+                assert_eq!(
+                    i64::from(got_signed32),
+                    expected,
+                    "signed32 Barrett mismatch for x={x}, p={p}"
+                );
+                if x >= 0 {
+                    let got_pos = barrett_rem_pos(x as u64, p, magic, shift) as i64;
+                    assert_eq!(got_pos, expected, "pos Barrett mismatch for x={x}, p={p}");
+                    if !p.is_power_of_two() {
+                        let got_pos32 =
+                            barrett_rem_pos_u32(x as u32, p as u32, magic32, shift) as i64;
+                        assert_eq!(got_pos32, expected, "pos32 Barrett mismatch for x={x}, p={p}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn bit_identical_standard_ops_and_signed_zero() {
+        let budget = Budget::default();
+
+        // Rich mix of arithmetic, trig, bitwise, ifelse, constant roll/index/copy, and signed zero.
+        let code = b"{
+            2 copy dup mul exch dup mul add sqrt
+            2 index 2 index atan
+            3 index sin 3 index cos add
+            4 index cvi 7 and 3 bitshift -2 bitshift 15 xor 3 not and
+            5 index 5 index sub neg
+            6 index 0.0 eq { 0.0 7 index sub } { 6 index -1.0 sub } ifelse
+            7 index 7 index gt not { 1.0 } { 0.0 } ifelse
+            9 2 roll pop pop
+        }";
+        let f = PostScriptFunction::parse(
+            vec![(-100.0, 100.0), (-100.0, 100.0)],
+            vec![(-1000.0, 1000.0); 7],
+            code,
+        )
+        .unwrap();
+        assert!(f.compile_stats().is_compiled);
+
+        // [0.0, 0.0] hits atan(0, 0) -> both compiled and reference return Err cleanly!
+        let mut out_err = [0.0; 7];
+        assert!(f.eval(&[0.0, 0.0], &mut out_err, &budget).is_err());
+        assert!(f.eval_reference(&[0.0, 0.0], &mut out_err, &budget).is_err());
+
+        let samples: &[[f64; 2]] = &[
+            [0.0, 1.0],
+            [1.0, 1.0],
+            [-0.0, 0.5],
+            [3.0, 4.0],
+            [-6.5, 2.25],
+            [90.0, -45.0],
+            [-17.3, -17.3],
+            [42.9, 13.1],
+            [0.001, -99.9],
+        ];
+        for pt in samples {
+            assert_bit_identical(&f, pt, &budget);
+        }
+
+        // Exact signed-zero test on `a b sub neg` when `a == b`!
+        let f_neg_sub = PostScriptFunction::parse(
+            vec![(-10.0, 10.0), (-10.0, 10.0)],
+            vec![(-20.0, 20.0)],
+            b"{ sub neg }",
+        )
+        .unwrap();
+        assert!(f_neg_sub.compile_stats().is_compiled);
+        let out_eq = assert_bit_identical(&f_neg_sub, &[5.0, 5.0], &budget);
+        assert_eq!(out_eq[0].to_bits(), (-0.0_f64).to_bits());
+        assert_bit_identical(&f_neg_sub, &[3.0, 7.0], &budget);
+        assert_bit_identical(&f_neg_sub, &[0.0, 0.0], &budget);
+    }
+
+    #[test]
+    fn dynamic_stack_and_unbalanced_if_fallback_exact() {
+        let budget = Budget::default();
+
+        // Dynamic `index` argument (computed from input -> cannot be lowered to fixed registers).
+        let f_dyn = PostScriptFunction::parse(
+            vec![(0.0, 2.0)],
+            vec![(0.0, 100.0)],
+            b"{ 10 20 30 3 index cvi index 4 1 roll pop pop pop }",
+        )
+        .unwrap();
+        assert!(!f_dyn.compile_stats().is_compiled);
+        assert_bit_identical(&f_dyn, &[0.0], &budget);
+        assert_bit_identical(&f_dyn, &[1.0], &budget);
+        assert_bit_identical(&f_dyn, &[2.0], &budget);
+
+        // Unbalanced `if` (pushes extra value only on true branch).
+        let f_unbal = PostScriptFunction::parse(
+            vec![(0.0, 1.0)],
+            vec![(0.0, 10.0)],
+            b"{ dup 0.5 gt { 9.0 } if }",
+        )
+        .unwrap();
+        assert!(!f_unbal.compile_stats().is_compiled);
+        assert_bit_identical(&f_unbal, &[0.2], &budget);
+        assert_bit_identical(&f_unbal, &[0.8], &budget);
+
+        // Dynamic `i32` overflow promotion at runtime triggers clean Bailout -> exact reference result!
+        let f_ovf = PostScriptFunction::parse(
+            vec![(0.0, 10.0)],
+            vec![(0.0, 3e9)],
+            b"{ cvi 2147483645 add }",
+        )
+        .unwrap();
+        assert!(f_ovf.compile_stats().is_compiled);
+        assert_bit_identical(&f_ovf, &[1.0], &budget); // no overflow -> compiled Int path
+        assert_bit_identical(&f_ovf, &[5.0], &budget); // overflows i32 -> Bailout -> exact 2147483650.0
+    }
+
+    /// Generates an unrolled `iters`-step Mandelbrot escape-time Type 4 PostScript function using
+    /// `Pluma`-style obfuscations (`gt not`, `sub neg`, `-1.0 sub`) AND an optional interior trap!
+    fn build_escape_time_ps(iters: usize, with_interior_trap: bool) -> String {
+        // Stack layout throughout loop: [cx, cy, zr, zi, iter] (or [cx, cy, zr, zi, trap, iter])
+        let mut s = String::with_capacity(iters * 140 + 256);
+        if !with_interior_trap {
+            s.push_str("{ 0.0 0.0 0.0 ");
+            // Stack: [cx, cy, zr, zi, iter]  (indices: 4=cx, 3=cy, 2=zr, 1=zi, 0=iter)
+            let step = concat!(
+                "2 index dup mul 2 index dup mul add 4.0 gt not { ",
+                // zr_new = -(zi^2 - zr^2) + cx   (Pluma-style `sub neg`)
+                // zi_new = 2 * zr * zi + cy
+                // iter_new = iter - (-1.0)       (Pluma-style `-1.0 sub`)
+                "2 index dup mul 2 index dup mul exch sub neg 5 index add ",
+                "3 index 3 index mul 2.0 mul 5 index add ",
+                "2 index -1.0 sub ",
+                "6 3 roll pop pop pop ",
+                "} if "
+            );
+            for _ in 0..iters {
+                s.push_str(step);
+            }
+            // Output: [iter / iters, zr, zi] clamped to range
+            s.push_str(&format!(
+                "{iters}.0 div 5 1 roll pop pop pop pop }}"
+            ));
+        } else {
+            // Stack: [cx, cy, zr, zi, min_dist, iter]
+            // Indices: 5=cx, 4=cy, 3=zr, 2=zi, 1=min_dist, 0=iter
+            // Includes an inner trap check updating `min_dist` whenever `|z - (-0.31, 0.04)|^2 < min_dist`,
+            // ensuring traps reached AFTER iteration 400 are NEVER missed!
+            s.push_str("{ 0.0 0.0 100.0 0.0 ");
+            let step = concat!(
+                "3 index dup mul 3 index dup mul add 4.0 gt not { ",
+                // Compute zr_new, zi_new
+                "3 index dup mul 3 index dup mul exch sub neg 6 index add ", // zr_n (top)
+                "4 index 4 index mul 2.0 mul 6 index add ",                 // zi_n (top)
+                // Compute dist2 = (zr_n + 0.31)^2 + (zi_n - 0.04)^2
+                "1 index 0.31 add dup mul 1 index 0.04 sub dup mul add ",   // dist2 (top)
+                // min_dist_new = if dist2 < min_dist { dist2 } else { min_dist }
+                "dup 5 index lt { } { pop 3 index } ifelse ",               // min_d_n (top)
+                // iter_new = iter - (-1.0)
+                "3 index -1.0 sub ",                                        // iter_n (top)
+                // Stack now has: [cx, cy, zr, zi, min_d, iter, zr_n, zi_n, min_d_n, iter_n]
+                "8 4 roll pop pop pop pop ",
+                "} if "
+            );
+            for _ in 0..iters {
+                s.push_str(step);
+            }
+            // Output: [iter / iters, min_dist]
+            s.push_str(&format!(
+                "{iters}.0 div exch 6 2 roll pop pop pop pop }}"
+            ));
+        }
+        s
+    }
+
+    #[test]
+    fn escape_time_10k_unrolled_brent_and_traps_bit_identical() {
+        let budget = Budget {
+            max_ps_ops: 20_000_000,
+            ..Budget::default()
+        };
+
+        // Part A: 10,000-iteration Pluma-style escape-time loop
+        let code = build_escape_time_ps(10_000, false);
+        let t_parse = Instant::now();
+        let f = PostScriptFunction::parse(
+            vec![(-2.5, 2.5), (-2.5, 2.5)],
+            vec![(0.0, 1.0)],
+            code.as_bytes(),
+        )
+        .unwrap();
+        let parse_ms = t_parse.elapsed().as_secs_f64() * 1000.0;
+
+        let t_comp = Instant::now();
+        let stats = f.compile_stats();
+        let comp_ms = t_comp.elapsed().as_secs_f64() * 1000.0;
+
+        assert!(stats.is_compiled);
+        assert_eq!(stats.num_repeat_loops, 1, "10k loop must fold into 1 RepeatLoop");
+        assert!(
+            stats.num_linear_counters >= 1,
+            "Pass 3 must identify Pluma `-1.0 sub` iter counter"
+        );
+        assert!(stats.num_regs <= 64, "compacted regs should fit inline on stack");
+
+        let points: Vec<[f64; 2]> = vec![
+            [0.5, 0.5],       // fast escape
+            [-2.0, 1.5],      // immediate escape
+            [0.3, -0.6],      // medium escape
+            [-0.75, 0.01],    // slow boundary escape (~314 iters)
+            [-0.745, 0.113],  // deep boundary escape
+            [0.0, 0.0],       // fixed point (0, 0)
+            [-1.0, 0.0],      // exact period-2 cycle
+            [-0.5, 0.0],      // attracting fixed point
+            [-0.1, 0.1],      // attracting fixed point inside cardioid
+            [0.2, 0.1],       // attracting fixed point inside cardioid
+            [-0.123, 0.745],  // period-3 bulb interior
+            [-1.25, 0.0],     // period-2 interior
+            [-0.75, 0.0],     // slow parabolic convergence (boundary!)
+            [0.25, 0.0],      // parabolic cusp (very slow convergence)
+            [-1.755, 0.0],    // period-3 island
+            [0.35, 0.35],     // medium escape
+        ];
+
+        for pt in &points {
+            assert_bit_identical(&f, pt, &budget);
+        }
+        assert_batch_bit_identical(&f, &points, &budget);
+
+        // Quick timing sanity check (runs in debug or release without failing).
+        let t_eval = Instant::now();
+        let mut batch_out = vec![[0.0; 4]; points.len()];
+        f.eval_batch(&points, &mut batch_out, 1, &budget).unwrap();
+        let comp_eval_us = t_eval.elapsed().as_secs_f64() * 1e6;
+
+        let t_ref = Instant::now();
+        let mut ref_out = [0.0; 1];
+        for pt in &points {
+            f.eval_reference(pt, &mut ref_out, &budget).unwrap();
+        }
+        let ref_eval_us = t_ref.elapsed().as_secs_f64() * 1e6;
+
+        eprintln!(
+            "[10k escape-time] parse={parse_ms:.1}ms compile={comp_ms:.1}ms | 16 pts: compiled={comp_eval_us:.1}us vs ref={ref_eval_us:.1}us ({:.1}x) | stats={stats:?}",
+            ref_eval_us / comp_eval_us.max(1e-3)
+        );
+
+        // Part B: 2,000-iteration escape-time loop with an interior trap that updates AFTER iter 400!
+        // Specifically, c = (-0.75, 0.002) slowly spirals past iter 400 and changes min_dist late!
+        let trap_code = build_escape_time_ps(2_000, true);
+        let f_trap = PostScriptFunction::parse(
+            vec![(-2.5, 2.5), (-2.5, 2.5)],
+            vec![(0.0, 1.0), (0.0, 100.0)],
+            trap_code.as_bytes(),
+        )
+        .unwrap();
+        let trap_stats = f_trap.compile_stats();
+        assert!(trap_stats.is_compiled);
+        assert_eq!(trap_stats.num_repeat_loops, 1);
+        assert_eq!(
+            trap_stats.num_linear_counters, 1,
+            "only iter is linear; min_dist must remain in Brent state"
+        );
+
+        let trap_pts: Vec<[f64; 2]> = vec![
+            [-0.75, 0.002],  // stays alive > 1,500 iters, continuously updating min_dist past iter 400!
+            [-0.75, 0.004],  // escapes around iter 780, updating min_dist past iter 400!
+            [0.25, 0.0],     // slow parabolic approach toward 0.5
+            [-0.31, 0.04],   // hits right near trap center
+            [-1.0, 0.0],     // exact period-2 cycle
+            [0.0, 0.0],      // fixed point
+            [0.5, 0.5],      // quick escape
+            [-0.123, 0.745], // period-3 bulb
+        ];
+        for pt in &trap_pts {
+            assert_bit_identical(&f_trap, pt, &budget);
+        }
+        assert_batch_bit_identical(&f_trap, &trap_pts, &budget);
+    }
+
+    /// Generates a 100,000-round mixed Feistel chain:
+    /// - 50,000 modular rounds: `(x, y) -> (y, (x + y*y + k_i) mod 32749)`
+    /// - 50,000 binary rounds: `(x, y) -> (y, (((y << 3) ^ (y >> 2)) <add|xor> x <add|xor> k_i) <and|mod> m_i)`
+    fn build_100k_feistel_ps(mod_rounds: usize, bin_rounds: usize) -> String {
+        let mut s = String::with_capacity((mod_rounds + bin_rounds) * 60 + 256);
+        // Inputs x, y in [0, 32748] -> cvi 32749 mod each
+        s.push_str("{ cvi 32749 mod exch cvi 32749 mod exch ");
+
+        let mut rng: u64 = 0x1234_5678_9ABC_DEF0;
+        let mut next_u32 = || -> u32 {
+            rng = rng
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (rng >> 32) as u32
+        };
+
+        // 50k modular Feistel rounds
+        for _ in 0..mod_rounds {
+            let k = next_u32() % 32749;
+            s.push_str("dup dup mul 3 -1 roll add ");
+            s.push_str(&k.to_string());
+            s.push_str(" add 32749 mod ");
+        }
+
+        // 50k mixed binary (`add`/`xor` + `and`/`mod`) Feistel rounds
+        for i in 0..bin_rounds {
+            let k = next_u32() & 0xFFFF;
+            let op1 = if (i ^ (k as usize)) & 1 == 0 {
+                "add"
+            } else {
+                "xor"
+            };
+            let op2 = if ((i >> 1) ^ (k as usize)) & 1 == 0 {
+                "xor"
+            } else {
+                "add"
+            };
+            let (m, op3) = if i % 3 == 0 {
+                (65521u32, "mod")
+            } else if i % 3 == 1 {
+                (65535u32, "and")
+            } else {
+                (32749u32, "mod")
+            };
+            s.push_str("dup dup 3 bitshift exch -2 bitshift xor 3 -1 roll ");
+            s.push_str(op1);
+            s.push(' ');
+            s.push_str(&k.to_string());
+            s.push(' ');
+            s.push_str(op2);
+            s.push(' ');
+            s.push_str(&m.to_string());
+            s.push(' ');
+            s.push_str(op3);
+            s.push(' ');
+        }
+
+        // Normalize outputs to [0, 1]
+        s.push_str("65535.0 div exch 65535.0 div exch }");
+        s
+    }
+
+    #[test]
+    fn feistel_100k_rounds_fast_int_kernel_and_batch8_bit_identical() {
+        let budget = Budget {
+            max_ps_ops: 20_000_000,
+            ..Budget::default()
+        };
+
+        let code = build_100k_feistel_ps(50_000, 50_000);
+        let t_parse = Instant::now();
+        let f = PostScriptFunction::parse(
+            vec![(0.0, 32748.0), (0.0, 32748.0)],
+            vec![(0.0, 1.0), (0.0, 1.0)],
+            code.as_bytes(),
+        )
+        .unwrap();
+        let parse_ms = t_parse.elapsed().as_secs_f64() * 1000.0;
+
+        let t_comp = Instant::now();
+        let stats = f.compile_stats();
+        let comp_ms = t_comp.elapsed().as_secs_f64() * 1000.0;
+
+        assert!(stats.is_compiled);
+        assert_eq!(
+            stats.num_param_loops, 2,
+            "100k mixed Feistel must fold into 2 ParamLoops, got {stats:?}"
+        );
+        assert_eq!(
+            stats.num_fast_int_kernels, 2,
+            "Pass 4 must specialize BOTH ParamLoops into exact FastIntKernels, got {stats:?}"
+        );
+        assert!(stats.num_regs <= 64);
+
+        let points: Vec<[f64; 2]> = (0..16)
+            .map(|i| [(i * 1973 + 17) as f64, (i * 1511 + 29) as f64])
+            .collect();
+
+        // Verify bit-for-bit equality against reference stack interpreter on sample inputs!
+        for pt in &points[..4] {
+            assert_bit_identical(&f, pt, &budget);
+        }
+
+        // Verify 8-wide batch matches scalar compiled on all 16 points AND matches ref on first 4!
+        let mut batch_out = vec![[0.0; 4]; points.len()];
+        let t_batch = Instant::now();
+        f.eval_batch(&points, &mut batch_out, 2, &budget).unwrap();
+        let batch_ms = t_batch.elapsed().as_secs_f64() * 1000.0;
+
+        let mut scalar_out = [0.0; 2];
+        let t_scalar = Instant::now();
+        for (idx, pt) in points.iter().enumerate() {
+            f.eval(pt, &mut scalar_out, &budget).unwrap();
+            assert_eq!(batch_out[idx][0].to_bits(), scalar_out[0].to_bits());
+            assert_eq!(batch_out[idx][1].to_bits(), scalar_out[1].to_bits());
+        }
+        let scalar_ms = t_scalar.elapsed().as_secs_f64() * 1000.0;
+
+        let mut ref_out = [0.0; 2];
+        let t_ref = Instant::now();
+        f.eval_reference(&points[0], &mut ref_out, &budget).unwrap();
+        let ref_1pt_ms = t_ref.elapsed().as_secs_f64() * 1000.0;
+        assert_eq!(batch_out[0][0].to_bits(), ref_out[0].to_bits());
+        assert_eq!(batch_out[0][1].to_bits(), ref_out[1].to_bits());
+
+        eprintln!(
+            "[100k Feistel] parse={parse_ms:.1}ms compile={comp_ms:.1}ms | 16 pts: batch8={batch_ms:.2}ms scalar={scalar_ms:.2}ms | 1 pt ref={ref_1pt_ms:.2}ms ({:.1}x vs batch8/pt) | stats={stats:?}",
+            ref_1pt_ms / (batch_ms / 16.0).max(1e-6)
+        );
+    }
+
+    #[test]
+    fn hostile_inputs_and_budget_enforcement() {
+        let mut out = [0.0];
+        let default_budget = Budget::default();
+
+        // Division by zero, cvi overflow, sqrt(-1), ln(0), atan(0, 0)
+        for bad in [
+            "{ 0.0 div }",
+            "{ cvi 0 idiv }",
+            "{ cvi 0 mod }",
+            "{ 1e20 mul cvi }",
+            "{ -1.0 mul sqrt }",
+            "{ 0.0 mul ln }",
+            "{ 0.0 mul log }",
+            "{ 0.0 mul dup atan }",
+        ] {
+            let f = PostScriptFunction::parse(
+                vec![(0.0, 10.0)],
+                vec![(-1e9, 1e9)],
+                bad.as_bytes(),
+            )
+            .unwrap();
+            assert!(f.compile_stats().is_compiled);
+            assert!(
+                f.eval(&[1.0], &mut out, &default_budget).is_err(),
+                "expected error for {bad}"
+            );
+        }
+
+        // Stack overflow in compiled function returns LimitExceeded cleanly
+        let f_so = PostScriptFunction::parse(
+            vec![(0.0, 1.0)],
+            vec![(0.0, 10.0)],
+            b"{ dup dup dup dup dup dup dup dup dup }",
+        )
+        .unwrap();
+        let tiny_stack = Budget {
+            max_ps_stack: 4,
+            ..Budget::default()
+        };
+        assert!(matches!(
+            f_so.eval(&[0.5], &mut out, &tiny_stack),
+            Err(NovaError::LimitExceeded(_))
+        ));
+
+        // Huge unrolled program hitting `budget.max_ps_ops` cleanly (both ParamLoop & RepeatLoop)
+        let f_param = PostScriptFunction::parse(
+            vec![(0.0, 100.0), (0.0, 100.0)],
+            vec![(0.0, 1.0), (0.0, 1.0)],
+            build_100k_feistel_ps(500, 0).as_bytes(),
+        )
+        .unwrap();
+        let tight_ops = Budget {
+            max_ps_ops: 2_000,
+            ..Budget::default()
+        };
+        let mut out2 = [0.0; 2];
+        assert!(matches!(
+            f_param.eval(&[1.0, 2.0], &mut out2, &tight_ops),
+            Err(NovaError::LimitExceeded(_))
+        ));
+
+        let f_rep = PostScriptFunction::parse(
+            vec![(-2.0, 2.0), (-2.0, 2.0)],
+            vec![(0.0, 1.0)],
+            build_escape_time_ps(500, false).as_bytes(),
+        )
+        .unwrap();
+        assert!(matches!(
+            f_rep.eval(&[0.0, 0.0], &mut out, &tight_ops),
+            Err(NovaError::LimitExceeded(_))
+        ));
+
+        // Poisoned lane inside `eval_batch` returns Err cleanly
+        let f_div = PostScriptFunction::parse(
+            vec![(-10.0, 10.0), (-10.0, 10.0)],
+            vec![(-100.0, 100.0)],
+            b"{ div }",
+        )
+        .unwrap();
+        let mut pts = [[1.0, 2.0]; 8];
+        pts[5] = [1.0, 0.0]; // div by zero on lane 5!
+        let mut batch_out = [[0.0; 4]; 8];
+        assert!(f_div.eval_batch(&pts, &mut batch_out, 1, &default_budget).is_err());
+
+        // NaN lane inside `eval_batch` returns Err cleanly
+        pts[5] = [f64::NAN, 2.0];
+        assert!(f_div.eval_batch(&pts, &mut batch_out, 1, &default_budget).is_err());
+    }
+}

@@ -1,0 +1,556 @@
+//! PDF Color Spaces per ISO 32000-1 §8.6.
+
+use std::sync::Arc;
+
+use nova_core::{Budget, NovaError, NovaResult};
+use nova_ps::PdfFunction;
+
+/// Standard CIE D65 white point (2° observer, Y = 1.0).
+pub const D65_WHITE_POINT: [f64; 3] = [0.95047, 1.00000, 1.08883];
+
+/// Standard CIE D50 white point (2° observer, Y = 1.0).
+pub const D50_WHITE_POINT: [f64; 3] = [0.96422, 1.00000, 0.82521];
+
+/// Bradford chromatic adaptation cone-response matrix.
+const BRADFORD: [[f64; 3]; 3] = [
+    [0.8951, 0.2664, -0.1614],
+    [-0.7502, 1.7135, 0.0367],
+    [0.0389, -0.0685, 1.0296],
+];
+
+const BRADFORD_INV: [[f64; 3]; 3] = invert_3x3(BRADFORD);
+
+/// CIE XYZ (D65) -> linear sRGB matrix (IEC 61966-2-1).
+const XYZ_D65_TO_LINEAR_SRGB: [[f64; 3]; 3] = [
+    [3.2404542, -1.5371385, -0.4985314],
+    [-0.9692660, 1.8760108, 0.0415560],
+    [0.0556434, -0.2040259, 1.0572252],
+];
+
+const fn invert_3x3(m: [[f64; 3]; 3]) -> [[f64; 3]; 3] {
+    let c00 = m[1][1] * m[2][2] - m[1][2] * m[2][1];
+    let c01 = -(m[1][0] * m[2][2] - m[1][2] * m[2][0]);
+    let c02 = m[1][0] * m[2][1] - m[1][1] * m[2][0];
+
+    let c10 = -(m[0][1] * m[2][2] - m[0][2] * m[2][1]);
+    let c11 = m[0][0] * m[2][2] - m[0][2] * m[2][0];
+    let c12 = -(m[0][0] * m[2][1] - m[0][1] * m[2][0]);
+
+    let c20 = m[0][1] * m[1][2] - m[0][2] * m[1][1];
+    let c21 = -(m[0][0] * m[1][2] - m[0][2] * m[1][0]);
+    let c22 = m[0][0] * m[1][1] - m[0][1] * m[1][0];
+
+    let det = m[0][0] * c00 + m[0][1] * c01 + m[0][2] * c02;
+    let inv = 1.0 / det;
+
+    [
+        [c00 * inv, c10 * inv, c20 * inv],
+        [c01 * inv, c11 * inv, c21 * inv],
+        [c02 * inv, c12 * inv, c22 * inv],
+    ]
+}
+
+#[inline]
+fn mul_mat3_vec3(m: &[[f64; 3]; 3], v: [f64; 3]) -> [f64; 3] {
+    [
+        m[0][0] * v[0] + m[0][1] * v[1] + m[0][2] * v[2],
+        m[1][0] * v[0] + m[1][1] * v[1] + m[1][2] * v[2],
+        m[2][0] * v[0] + m[2][1] * v[1] + m[2][2] * v[2],
+    ]
+}
+
+/// Converts CIE XYZ relative to `src_white_point` into sRGB `[0.0, 1.0]^3`
+/// using Bradford chromatic adaptation to D65 and the IEC 61966-2-1 transfer function.
+pub fn xyz_to_srgb(xyz: [f64; 3], src_white_point: [f64; 3]) -> [f64; 3] {
+    let adapted = adapt_bradford_to_d65(xyz, src_white_point);
+    let lin = mul_mat3_vec3(&XYZ_D65_TO_LINEAR_SRGB, adapted);
+    [
+        linear_to_srgb(lin[0]),
+        linear_to_srgb(lin[1]),
+        linear_to_srgb(lin[2]),
+    ]
+}
+
+fn adapt_bradford_to_d65(xyz: [f64; 3], src_wp: [f64; 3]) -> [f64; 3] {
+    if !src_wp.iter().all(|c| c.is_finite() && *c > 1e-12) {
+        return xyz;
+    }
+    let src_cone = mul_mat3_vec3(&BRADFORD, src_wp);
+    if src_cone.iter().any(|c| c.abs() < 1e-12) {
+        return xyz;
+    }
+    let dst_cone = mul_mat3_vec3(&BRADFORD, D65_WHITE_POINT);
+    let xyz_cone = mul_mat3_vec3(&BRADFORD, xyz);
+    let scaled = [
+        xyz_cone[0] * (dst_cone[0] / src_cone[0]),
+        xyz_cone[1] * (dst_cone[1] / src_cone[1]),
+        xyz_cone[2] * (dst_cone[2] / src_cone[2]),
+    ];
+    mul_mat3_vec3(&BRADFORD_INV, scaled)
+}
+
+/// IEC 61966-2-1 linear sRGB -> sRGB transfer curve.
+#[inline]
+pub fn linear_to_srgb(c: f64) -> f64 {
+    if !c.is_finite() {
+        return 0.0;
+    }
+    let c = c.clamp(0.0, 1.0);
+    if c <= 0.0031308 {
+        12.92 * c
+    } else {
+        (1.055 * c.powf(1.0 / 2.4) - 0.055).clamp(0.0, 1.0)
+    }
+}
+
+#[inline]
+fn clamp01(v: f64) -> f64 {
+    if v.is_nan() { 0.0 } else { v.clamp(0.0, 1.0) }
+}
+
+/// PDF Color Spaces (ISO 32000-1 §8.6).
+#[derive(Debug, Clone, PartialEq)]
+pub enum ColorSpace {
+    /// 1 component in `[0, 1]` (0 = black, 1 = white).
+    DeviceGray,
+    /// 3 components `(R, G, B)` in `[0, 1]`.
+    DeviceRGB,
+    /// 4 components `(C, M, Y, K)` in `[0, 1]`. Initial color is `(0, 0, 0, 1)` (black).
+    DeviceCMYK,
+    /// Indexed palette lookup into a `base` color space (§8.6.6.3).
+    Indexed {
+        base: Box<ColorSpace>,
+        hival: u8,
+        lookup: Vec<u8>,
+    },
+    /// Single colorant with tint transform to `alternate` (§8.6.6.4).
+    Separation {
+        name: Vec<u8>,
+        alternate: Box<ColorSpace>,
+        tint_transform: Arc<PdfFunction>,
+    },
+    /// Multi-colorant space with tint transform to `alternate` (§8.6.6.5).
+    DeviceN {
+        names: Vec<Vec<u8>>,
+        alternate: Box<ColorSpace>,
+        tint_transform: Arc<PdfFunction>,
+    },
+    /// CIE 1976 `L*a*b*` (§8.6.5.4). `range` is `[a_min, a_max, b_min, b_max]`.
+    Lab {
+        white_point: [f64; 3],
+        black_point: [f64; 3],
+        range: [f64; 4],
+    },
+    /// Calibrated grayscale (§8.6.5.2).
+    CalGray {
+        white_point: [f64; 3],
+        black_point: [f64; 3],
+        gamma: f64,
+    },
+    /// Calibrated RGB (§8.6.5.3). `matrix` is `[X_A, Y_A, Z_A, X_B, Y_B, Z_B, X_C, Y_C, Z_C]`.
+    CalRGB {
+        white_point: [f64; 3],
+        black_point: [f64; 3],
+        gamma: [f64; 3],
+        matrix: [f64; 9],
+    },
+    /// ICC profile-based color space (§8.6.5.5) backed by its `alternate` color space.
+    IccBased {
+        n: u8,
+        alternate: Box<ColorSpace>,
+    },
+    /// Pattern color space (§8.7), optionally wrapping an underlying color space for uncolored patterns.
+    Pattern {
+        underlying: Option<Box<ColorSpace>>,
+    },
+}
+
+impl ColorSpace {
+    /// Convenience constructor for `IccBased` with ISO 32000-1 Table 66 default alternates
+    /// (`DeviceGray` for 1, `DeviceRGB` for 3, `DeviceCMYK` for 4).
+    pub fn icc_based(n: u8, alternate: Option<ColorSpace>) -> NovaResult<Self> {
+        let alt = match alternate {
+            Some(cs) => {
+                if cs.num_components() != usize::from(n) {
+                    return Err(NovaError::Color(format!(
+                        "IccBased: alternate has {} components, expected {n}",
+                        cs.num_components()
+                    )));
+                }
+                cs
+            }
+            None => match n {
+                1 => Self::DeviceGray,
+                3 => Self::DeviceRGB,
+                4 => Self::DeviceCMYK,
+                _ => {
+                    return Err(NovaError::Color(format!(
+                        "IccBased: invalid component count {n} (expected 1, 3, or 4)"
+                    )));
+                }
+            },
+        };
+        Ok(Self::IccBased {
+            n,
+            alternate: Box::new(alt),
+        })
+    }
+
+    /// Number of color components expected by this color space.
+    pub fn num_components(&self) -> usize {
+        match self {
+            Self::DeviceGray
+            | Self::Indexed { .. }
+            | Self::Separation { .. }
+            | Self::CalGray { .. } => 1,
+            Self::DeviceRGB | Self::Lab { .. } | Self::CalRGB { .. } => 3,
+            Self::DeviceCMYK => 4,
+            Self::DeviceN { names, .. } => names.len(),
+            Self::IccBased { n, .. } => usize::from(*n),
+            Self::Pattern { underlying } => underlying.as_deref().map_or(0, Self::num_components),
+        }
+    }
+
+    /// Initial / default color values per ISO 32000-1 §8.6.
+    pub fn default_color(&self) -> Vec<f64> {
+        match self {
+            Self::DeviceGray | Self::Indexed { .. } | Self::CalGray { .. } => vec![0.0],
+            Self::DeviceRGB | Self::CalRGB { .. } => vec![0.0, 0.0, 0.0],
+            Self::DeviceCMYK => vec![0.0, 0.0, 0.0, 1.0],
+            Self::Separation { .. } => vec![1.0],
+            Self::DeviceN { names, .. } => vec![1.0; names.len()],
+            Self::Lab { range, .. } => {
+                let a_lo = range[0].min(range[1]);
+                let a_hi = range[0].max(range[1]);
+                let b_lo = range[2].min(range[3]);
+                let b_hi = range[2].max(range[3]);
+                vec![0.0, 0.0_f64.clamp(a_lo, a_hi), 0.0_f64.clamp(b_lo, b_hi)]
+            }
+            Self::IccBased { n, alternate } => {
+                if alternate.num_components() == usize::from(*n) {
+                    alternate.default_color()
+                } else {
+                    match n {
+                        4 => vec![0.0, 0.0, 0.0, 1.0],
+                        _ => vec![0.0; usize::from(*n)],
+                    }
+                }
+            }
+            Self::Pattern { underlying } => underlying
+                .as_deref()
+                .map_or_else(Vec::new, Self::default_color),
+        }
+    }
+
+    /// Valid component intervals `[min, max]` used when mapping `Indexed` lookup bytes
+    /// into base color space components (ISO 32000-1 §8.6.6.3).
+    pub fn component_ranges(&self) -> Vec<(f64, f64)> {
+        match self {
+            Self::Lab { range, .. } => vec![
+                (0.0, 100.0),
+                (range[0], range[1]),
+                (range[2], range[3]),
+            ],
+            Self::IccBased { alternate, .. } => alternate.component_ranges(),
+            Self::Indexed { hival, .. } => vec![(0.0, f64::from(*hival))],
+            _ => vec![(0.0, 1.0); self.num_components()],
+        }
+    }
+
+    /// Returns `true` if this color space is a `/None` `Separation` or a `DeviceN`
+    /// where every colorant is `/None` (produces no visible marks per §8.6.6.4–§8.6.6.5).
+    pub fn is_none_separation(&self) -> bool {
+        match self {
+            Self::Separation { name, .. } => name.as_slice() == b"None",
+            Self::DeviceN { names, .. } => {
+                !names.is_empty() && names.iter().all(|n| n.as_slice() == b"None")
+            }
+            _ => false,
+        }
+    }
+
+    /// Converts a color in this color space to sRGB `[r, g, b]` with channels in `[0.0, 1.0]`.
+    pub fn to_rgb(&self, components: &[f64], budget: &Budget) -> NovaResult<[f64; 3]> {
+        self.to_rgb_with_depth(components, budget, 0)
+    }
+
+    /// Evaluates an `Indexed` color space at a specific integer `index` (clamped to `0..=hival`).
+    pub fn eval_index(&self, index: u8, budget: &Budget) -> NovaResult<[f64; 3]> {
+        self.eval_index_with_depth(index, budget, 0)
+    }
+
+    /// Decodes a raw `bits_per_component` image sample for an `Indexed` color space,
+    /// applying optional `/Decode [d_min d_max]` remapping per ISO 32000-1 §8.9.5.2.
+    pub fn decode_indexed_value(
+        sample: u32,
+        bits_per_component: u8,
+        decode: Option<(f64, f64)>,
+    ) -> f64 {
+        let max_sample = if bits_per_component == 0 {
+            1.0
+        } else if bits_per_component >= 32 {
+            f64::from(u32::MAX)
+        } else {
+            f64::from((1u32 << bits_per_component) - 1)
+        };
+        match decode {
+            Some((d_min, d_max)) => {
+                if max_sample == 0.0 {
+                    d_min
+                } else {
+                    d_min + (f64::from(sample) / max_sample) * (d_max - d_min)
+                }
+            }
+            None => f64::from(sample),
+        }
+    }
+
+    /// Evaluates a raw image sample against an `Indexed` color space with optional `/Decode` remapping.
+    pub fn eval_indexed_sample(
+        &self,
+        sample: u32,
+        bits_per_component: u8,
+        decode: Option<(f64, f64)>,
+        budget: &Budget,
+    ) -> NovaResult<[f64; 3]> {
+        let decoded = Self::decode_indexed_value(sample, bits_per_component, decode);
+        self.to_rgb(&[decoded], budget)
+    }
+
+    fn eval_index_with_depth(
+        &self,
+        index: u8,
+        budget: &Budget,
+        depth: usize,
+    ) -> NovaResult<[f64; 3]> {
+        if depth >= budget.max_recursion_depth {
+            return Err(NovaError::LimitExceeded(
+                "color space recursion depth exceeded".into(),
+            ));
+        }
+        let Self::Indexed {
+            base,
+            hival,
+            lookup,
+        } = self
+        else {
+            return Err(NovaError::Color(
+                "eval_index called on non-Indexed color space".into(),
+            ));
+        };
+
+        if matches!(**base, Self::Indexed { .. } | Self::Pattern { .. }) {
+            return Err(NovaError::Color(
+                "Indexed base color space cannot be Indexed or Pattern".into(),
+            ));
+        }
+
+        let idx = usize::from(index.min(*hival));
+        let m = base.num_components();
+        if m == 0 {
+            return Err(NovaError::Color(
+                "Indexed base color space has 0 components".into(),
+            ));
+        }
+        let start = idx
+            .checked_mul(m)
+            .ok_or_else(|| NovaError::Color("Indexed lookup offset overflow".into()))?;
+        let end = start
+            .checked_add(m)
+            .ok_or_else(|| NovaError::Color("Indexed lookup offset overflow".into()))?;
+        if end > lookup.len() {
+            return Err(NovaError::Color(format!(
+                "Indexed lookup table truncated: need bytes [{start}..{end}], table len {}",
+                lookup.len()
+            )));
+        }
+
+        let ranges = base.component_ranges();
+        let mut base_comps = Vec::with_capacity(m);
+        for (byte, &(lo, hi)) in lookup[start..end].iter().zip(&ranges) {
+            let t = f64::from(*byte) / 255.0;
+            base_comps.push(lo + t * (hi - lo));
+        }
+
+        base.to_rgb_with_depth(&base_comps, budget, depth + 1)
+    }
+
+    fn to_rgb_with_depth(
+        &self,
+        components: &[f64],
+        budget: &Budget,
+        depth: usize,
+    ) -> NovaResult<[f64; 3]> {
+        if depth >= budget.max_recursion_depth {
+            return Err(NovaError::LimitExceeded(
+                "color space recursion depth exceeded".into(),
+            ));
+        }
+
+        let expected = self.num_components();
+        if components.len() != expected {
+            return Err(NovaError::Color(format!(
+                "color space expects {expected} component(s), got {}",
+                components.len()
+            )));
+        }
+        if components.iter().any(|c| c.is_nan()) {
+            return Err(NovaError::Color("NaN color component".into()));
+        }
+
+        match self {
+            Self::DeviceGray => {
+                let g = clamp01(components[0]);
+                Ok([g, g, g])
+            }
+            Self::DeviceRGB => Ok([
+                clamp01(components[0]),
+                clamp01(components[1]),
+                clamp01(components[2]),
+            ]),
+            Self::DeviceCMYK => {
+                let c = clamp01(components[0]);
+                let m = clamp01(components[1]);
+                let y = clamp01(components[2]);
+                let k = clamp01(components[3]);
+                let inv_k = 1.0 - k;
+                Ok([(1.0 - c) * inv_k, (1.0 - m) * inv_k, (1.0 - y) * inv_k])
+            }
+            Self::Indexed { hival, .. } => {
+                let rounded = components[0].round();
+                let clamped = rounded.clamp(0.0, f64::from(*hival)) as u8;
+                self.eval_index_with_depth(clamped, budget, depth)
+            }
+            Self::Separation {
+                name,
+                alternate,
+                tint_transform,
+            } => {
+                if name.as_slice() == b"None" {
+                    return Ok([1.0, 1.0, 1.0]);
+                }
+                let t = clamp01(components[0]);
+                if name.as_slice() == b"All" {
+                    let v = 1.0 - t;
+                    return Ok([v, v, v]);
+                }
+                let n_alt = alternate.num_components();
+                let mut alt_comps = vec![0.0; n_alt];
+                tint_transform.eval(&[t], &mut alt_comps, budget)?;
+                alternate.to_rgb_with_depth(&alt_comps, budget, depth + 1)
+            }
+            Self::DeviceN {
+                names,
+                alternate,
+                tint_transform,
+            } => {
+                if !names.is_empty() && names.iter().all(|n| n.as_slice() == b"None") {
+                    return Ok([1.0, 1.0, 1.0]);
+                }
+                let clamped: Vec<f64> = components.iter().map(|&c| clamp01(c)).collect();
+                let n_alt = alternate.num_components();
+                let mut alt_comps = vec![0.0; n_alt];
+                tint_transform.eval(&clamped, &mut alt_comps, budget)?;
+                alternate.to_rgb_with_depth(&alt_comps, budget, depth + 1)
+            }
+            Self::Lab {
+                white_point,
+                black_point: _,
+                range,
+            } => {
+                let l_star = components[0].clamp(0.0, 100.0);
+                let a_lo = range[0].min(range[1]);
+                let a_hi = range[0].max(range[1]);
+                let b_lo = range[2].min(range[3]);
+                let b_hi = range[2].max(range[3]);
+                let a_star = components[1].clamp(a_lo, a_hi);
+                let b_star = components[2].clamp(b_lo, b_hi);
+
+                // ISO 32000-1 §8.6.5.4 Stage 1 & Stage 2:
+                let m = (l_star + 16.0) / 116.0;
+                let l = m + a_star / 500.0;
+                let n = m - b_star / 200.0;
+
+                let g = |x: f64| -> f64 {
+                    if x >= 6.0 / 29.0 {
+                        x * x * x
+                    } else {
+                        (108.0 / 841.0) * (x - 4.0 / 29.0)
+                    }
+                };
+
+                let xyz = [
+                    white_point[0] * g(l),
+                    white_point[1] * g(m),
+                    white_point[2] * g(n),
+                ];
+                Ok(xyz_to_srgb(xyz, *white_point))
+            }
+            Self::CalGray {
+                white_point,
+                black_point: _,
+                gamma,
+            } => {
+                if !gamma.is_finite() || *gamma <= 0.0 {
+                    return Err(NovaError::Color(format!("CalGray: invalid gamma {gamma}")));
+                }
+                let a = clamp01(components[0]);
+                let ag = a.powf(*gamma);
+                let xyz = [
+                    white_point[0] * ag,
+                    white_point[1] * ag,
+                    white_point[2] * ag,
+                ];
+                Ok(xyz_to_srgb(xyz, *white_point))
+            }
+            Self::CalRGB {
+                white_point,
+                black_point: _,
+                gamma,
+                matrix,
+            } => {
+                for &g in gamma {
+                    if !g.is_finite() || g <= 0.0 {
+                        return Err(NovaError::Color(format!("CalRGB: invalid gamma {g}")));
+                    }
+                }
+                let a = clamp01(components[0]).powf(gamma[0]);
+                let b = clamp01(components[1]).powf(gamma[1]);
+                let c = clamp01(components[2]).powf(gamma[2]);
+
+                // ISO 32000-1 §8.6.5.3:
+                // Matrix = [X_A Y_A Z_A X_B Y_B Z_B X_C Y_C Z_C]
+                let xyz = [
+                    matrix[0] * a + matrix[3] * b + matrix[6] * c,
+                    matrix[1] * a + matrix[4] * b + matrix[7] * c,
+                    matrix[2] * a + matrix[5] * b + matrix[8] * c,
+                ];
+                Ok(xyz_to_srgb(xyz, *white_point))
+            }
+            Self::IccBased { alternate, .. } => {
+                alternate.to_rgb_with_depth(components, budget, depth + 1)
+            }
+            Self::Pattern { underlying } => match underlying {
+                Some(cs) => cs.to_rgb_with_depth(components, budget, depth + 1),
+                None => Err(NovaError::Color(
+                    "colored Pattern color space cannot be converted directly to RGB".into(),
+                )),
+            },
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bradford_inverse_is_exact() {
+        for basis in [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]] {
+            let roundtrip = mul_mat3_vec3(&BRADFORD, mul_mat3_vec3(&BRADFORD_INV, basis));
+            for (got, expected) in roundtrip.iter().zip(basis) {
+                assert!((got - expected).abs() < 1e-13);
+            }
+        }
+    }
+}

@@ -1,4 +1,313 @@
-//! PDF Font engines: TrueType/OpenType, CFF/Type 1C, Type 1, Type 3 hooks, Type 0/CID,
-//! CMap parsing, encodings, and Standard 14 font fallback.
+//! Pure-Rust PDF Font engines: TrueType/OpenType (`glyf`/`CFF `), CFF/Type 1C, Type 1
+//! (PFB/PFA/FontFile), CMap parsing (`Identity-H`/`Identity-V`/`/ToUnicode`), ISO 32000-1
+//! Annex D encodings, and procedural ASCII vector fallback.
 
-pub use nova_core::{Budget, NovaError, NovaResult};
+pub mod cff;
+pub mod cmap;
+pub mod encoding;
+pub mod fallback;
+pub mod truetype;
+pub mod type1;
+
+pub use cff::CffFont;
+pub use cmap::{CMap, CodeSpaceRange};
+pub use encoding::{
+    Encoding, StandardEncodingKind, glyph_name_to_char, glyph_name_to_unicode,
+    parse_gid_glyph_name,
+};
+pub use fallback::{fallback_advance_width, fallback_glyph_outline};
+pub use nova_core::{Budget, Matrix, NovaError, NovaResult};
+pub use truetype::TrueTypeFont;
+pub use type1::Type1Font;
+
+/// Extracted glyph outline in font coordinate space together with scaling metadata.
+#[derive(Debug, Clone)]
+pub struct GlyphOutline {
+    /// Cubic Bézier contour path in font units (ready for non-zero winding fill).
+    pub path: nova_core::path::Path,
+    /// Horizontal advance width in font units.
+    pub advance_width: f64,
+    /// Font em-square units (e.g. `1000.0` for Type 1/CFF, `2048.0` for many TrueType fonts).
+    pub units_per_em: f64,
+    /// Optional explicit affine `FontMatrix` (for CFF / Type 1 fonts; `None` implies `1/units_per_em`).
+    pub font_matrix: Option<Matrix>,
+}
+
+impl GlyphOutline {
+    /// Returns the glyph-space-to-text-space (1-unit em) transform matrix.
+    pub fn effective_matrix(&self) -> Matrix {
+        if let Some(m) = self.font_matrix {
+            m
+        } else {
+            let inv = if self.units_per_em > 0.0 && self.units_per_em.is_finite() {
+                1.0 / self.units_per_em
+            } else {
+                0.001
+            };
+            Matrix::new(inv, 0.0, 0.0, inv, 0.0, 0.0)
+        }
+    }
+
+    /// Returns the advance width normalized to 1000-unit PDF glyph space.
+    pub fn advance_width_1000(&self) -> f64 {
+        if let Some(m) = self.font_matrix {
+            self.advance_width * m.a * 1000.0
+        } else if self.units_per_em > 0.0 && self.units_per_em.is_finite() {
+            self.advance_width * (1000.0 / self.units_per_em)
+        } else {
+            self.advance_width
+        }
+    }
+}
+
+/// Unified embedded PDF font program (TrueType/OpenType, CFF/Type 1C, or Adobe Type 1).
+#[derive(Debug, Clone)]
+pub enum EmbeddedFont {
+    TrueType(TrueTypeFont),
+    Cff(CffFont),
+    Type1(Type1Font),
+}
+
+impl EmbeddedFont {
+    /// Auto-detects and parses an embedded font stream (TrueType/OpenType SFNT, CFF, or Type 1).
+    pub fn parse(data: &[u8]) -> NovaResult<Self> {
+        if data.len() < 4 {
+            return Err(NovaError::Font("embedded font data too short".into()));
+        }
+
+        // 1. SFNT / TrueType / OpenType / TrueType Collection
+        let magic = &data[0..4];
+        if magic == [0x00, 0x01, 0x00, 0x00]
+            || magic == b"true"
+            || magic == b"typ1"
+            || magic == b"OTTO"
+            || magic == b"ttcf"
+        {
+            return Ok(Self::TrueType(TrueTypeFont::parse(data)?));
+        }
+
+        // 2. Type 1 PFB (`0x80 0x01`) or PFA (`%!PS` / `%!FontType1`)
+        if data[0] == 0x80 || data.starts_with(b"%!") {
+            return Ok(Self::Type1(Type1Font::parse(data)?));
+        }
+
+        // 3. CFF / Type 1C (major=1, hdrSize>=4, offSize 1..=4)
+        if data[0] == 1
+            && data[2] >= 4
+            && (1..=4).contains(&data[3])
+            && let Ok(cff) = CffFont::parse(data)
+        {
+            return Ok(Self::Cff(cff));
+        }
+
+        // 4. Fallback: raw Type 1 stream without `%!` header (contains `eexec`)
+        if let Ok(t1) = Type1Font::parse(data) {
+            return Ok(Self::Type1(t1));
+        }
+
+        Err(NovaError::Font(
+            "unrecognized embedded font stream format".into(),
+        ))
+    }
+
+    /// Number of glyphs available in this embedded font.
+    pub fn num_glyphs(&self) -> usize {
+        match self {
+            Self::TrueType(f) => usize::from(f.num_glyphs),
+            Self::Cff(f) => f.num_glyphs(),
+            Self::Type1(f) => f.num_glyphs(),
+        }
+    }
+
+    /// Font em-square units.
+    pub fn units_per_em(&self) -> f64 {
+        match self {
+            Self::TrueType(f) => f64::from(f.units_per_em),
+            Self::Cff(f) => f.units_per_em(),
+            Self::Type1(f) => f.units_per_em(),
+        }
+    }
+
+    /// Resolves a glyph ID from a PostScript glyph name (honoring TrueType `post`, CFF charset,
+    /// Type 1 `/CharStrings`, AGL Unicode mapping, and `gXXX`/`gidXXX` glyph index names).
+    pub fn glyph_id_for_name(&self, name: &str) -> Option<u16> {
+        match self {
+            Self::TrueType(f) => {
+                if let Some(gid) = f.glyph_id_for_name(name) {
+                    return Some(gid);
+                }
+                if let Some(ch) = glyph_name_to_char(name)
+                    && let Some(gid) = f.glyph_id_for_unicode(ch)
+                {
+                    return Some(gid);
+                }
+                if let Some(gid) = parse_gid_glyph_name(name)
+                    && gid < f.num_glyphs
+                {
+                    return Some(gid);
+                }
+                None
+            }
+            Self::Cff(f) => {
+                if let Some(gid) = f.glyph_id_for_name(name) {
+                    return Some(gid);
+                }
+                if let Some(gid) = parse_gid_glyph_name(name)
+                    && usize::from(gid) < f.num_glyphs()
+                {
+                    return Some(gid);
+                }
+                None
+            }
+            Self::Type1(f) => f.glyph_id_for_name(name),
+        }
+    }
+
+    /// Resolves a glyph ID from a Unicode scalar value.
+    pub fn glyph_id_for_unicode(&self, ch: char) -> Option<u16> {
+        match self {
+            Self::TrueType(f) => f.glyph_id_for_unicode(ch),
+            Self::Cff(f) => {
+                // Try direct single-byte WinAnsi/Standard encoding name lookup
+                if (ch as u32) < 128 {
+                    let b = ch as u8;
+                    if let Some(name) = StandardEncodingKind::WinAnsi.glyph_name(b)
+                        && let Some(gid) = f.glyph_id_for_name(name)
+                    {
+                        return Some(gid);
+                    }
+                }
+                None
+            }
+            Self::Type1(f) => {
+                if (ch as u32) < 128 {
+                    let b = ch as u8;
+                    if let Some(name) = StandardEncodingKind::WinAnsi.glyph_name(b)
+                        && let Some(gid) = f.glyph_id_for_name(name)
+                    {
+                        return Some(gid);
+                    }
+                }
+                None
+            }
+        }
+    }
+
+    /// Resolves a glyph ID from a CID (for CID-keyed CFF or Identity CID-to-GID TrueType).
+    pub fn glyph_id_for_cid(&self, cid: u16) -> Option<u16> {
+        match self {
+            Self::TrueType(f) => (cid < f.num_glyphs).then_some(cid),
+            Self::Cff(f) => {
+                if f.is_cid {
+                    f.glyph_id_for_cid(cid)
+                } else {
+                    (usize::from(cid) < f.num_glyphs()).then_some(cid)
+                }
+            }
+            Self::Type1(f) => (usize::from(cid) < f.num_glyphs()).then_some(cid),
+        }
+    }
+
+    /// Resolves a glyph ID from an 8-bit character code using an optional PDF `Encoding`.
+    pub fn glyph_id_for_code(&self, code: u8, pdf_encoding: Option<&Encoding>) -> Option<u16> {
+        // 1. If a PDF `/Encoding` is provided, map code -> glyph name first.
+        if let Some(enc) = pdf_encoding
+            && let Some(name) = enc.glyph_name(code)
+            && let Some(gid) = self.glyph_id_for_name(name)
+        {
+            return Some(gid);
+        }
+
+        // 2. Font-native encoding / cmap fallbacks per ISO 32000-1 §9.6.6.
+        match self {
+            Self::TrueType(f) => {
+                if let Some(gid) = f.glyph_id_for_symbol_code(code) {
+                    return Some(gid);
+                }
+                if let Some(gid) = f.glyph_id_for_mac_roman(code) {
+                    return Some(gid);
+                }
+                if let Some(name) = StandardEncodingKind::WinAnsi.glyph_name(code)
+                    && let Some(gid) = self.glyph_id_for_name(name)
+                {
+                    return Some(gid);
+                }
+                f.glyph_id_for_unicode(char::from(code))
+            }
+            Self::Cff(f) => {
+                let gid = f.glyph_id_for_code(code);
+                if gid != 0 { Some(gid) } else { None }
+            }
+            Self::Type1(f) => f.glyph_id_for_code(code),
+        }
+    }
+
+    /// Extracts the glyph outline and advance width for `gid`.
+    pub fn glyph_outline(&self, gid: u16, budget: &Budget) -> NovaResult<GlyphOutline> {
+        match self {
+            Self::TrueType(f) => f.glyph_outline(gid, budget),
+            Self::Cff(f) => f.glyph_outline(gid, budget),
+            Self::Type1(f) => f.glyph_outline(gid, budget),
+        }
+    }
+
+    /// Extracts the glyph outline for a glyph name (resolving via `glyph_id_for_name`).
+    pub fn glyph_outline_by_name(&self, name: &str, budget: &Budget) -> NovaResult<GlyphOutline> {
+        match self {
+            Self::Type1(f) => f.glyph_outline_by_name(name, budget),
+            _ => {
+                let gid = self
+                    .glyph_id_for_name(name)
+                    .ok_or_else(|| NovaError::Font(format!("glyph `{name}` not found")))?;
+                self.glyph_outline(gid, budget)
+            }
+        }
+    }
+
+    /// Returns the advance width in font units for `gid`.
+    pub fn advance_width(&self, gid: u16, budget: &Budget) -> NovaResult<f64> {
+        match self {
+            Self::TrueType(f) => Ok(f.advance_width(gid)),
+            Self::Cff(f) => Ok(f.glyph_outline(gid, budget)?.advance_width),
+            Self::Type1(f) => Ok(f.glyph_outline(gid, budget)?.advance_width),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn glyph_outline_effective_matrix_and_normalized_width() {
+        let tt_outline = GlyphOutline {
+            path: nova_core::path::Path::new(),
+            advance_width: 1024.0,
+            units_per_em: 2048.0,
+            font_matrix: None,
+        };
+        assert!((tt_outline.advance_width_1000() - 500.0).abs() < 1e-6);
+        let m = tt_outline.effective_matrix();
+        assert!((m.a - 1.0 / 2048.0).abs() < 1e-12);
+
+        let cff_outline = GlyphOutline {
+            path: nova_core::path::Path::new(),
+            advance_width: 600.0,
+            units_per_em: 1000.0,
+            font_matrix: Some(Matrix::new(0.001, 0.0, 0.0, 0.001, 0.0, 0.0)),
+        };
+        assert!((cff_outline.advance_width_1000() - 600.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn embedded_font_rejects_garbage_cleanly() {
+        assert!(matches!(
+            EmbeddedFont::parse(b"not a font"),
+            Err(NovaError::Font(_))
+        ));
+        assert!(matches!(
+            EmbeddedFont::parse(b""),
+            Err(NovaError::Font(_))
+        ));
+    }
+}

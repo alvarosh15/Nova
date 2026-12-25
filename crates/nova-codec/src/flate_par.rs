@@ -1,0 +1,246 @@
+//! Speculative RFC 1951 block splitting. A candidate is trusted only if
+//! decoding from the previous boundary reaches precisely the same bit.
+//! The first pass computes lengths and symbolic final windows. The second
+//! writes disjoint slices of a single, exactly sized output allocation.
+
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::thread;
+
+use crate::NovaResult;
+use crate::flate::{Adler, Deflate, WINDOW, remember, sequential};
+
+const PARALLEL_THRESHOLD: usize = 2 << 20;
+const MIN_CHUNK: usize = 512 << 10;
+const SEARCH_BYTES: usize = 64 << 10;
+
+/// Decode a zlib or raw DEFLATE stream. Small streams and any unsuccessful
+/// speculation use the same sequential decoder as streaming reads.
+pub fn decode_flate_parallel(input: &[u8], max_output: usize) -> NovaResult<Vec<u8>> {
+    if input.len() >= PARALLEL_THRESHOLD {
+        let workers = nova_core::pool::default_threads().min(input.len() / MIN_CHUNK);
+        if let Some(output) = speculate(input, max_output, workers) {
+            return Ok(output);
+        }
+    }
+    sequential(input, max_output)
+}
+
+// Check the code-length alphabet's Kraft sum before attempting a full
+// header parse. This rejects almost all false positives without allocating.
+fn possible_alphabet(mut header: u128) -> bool {
+    if (header >> 3) & 31 > 29 {
+        return false;
+    }
+    let count = 4 + ((header >> 13) & 15);
+    header >>= 17;
+    let mut sum = 0u16;
+    for _ in 0..count {
+        let len = header & 7;
+        if len != 0 {
+            sum += 128 >> len;
+            if sum > 128 {
+                return false;
+            }
+        }
+        header >>= 3;
+    }
+    sum == 128
+}
+
+// Search all eight bit phases for dynamic headers. Stored blocks also
+// have a cheap recognizable signature if they begin on a byte boundary.
+// Fixed blocks lack a distinctive header and can always use the fallback.
+fn discover(input: &[u8], target: usize) -> Option<usize> {
+    let mut attempts = 0;
+    for (i, bytes) in input
+        .get(target..)?
+        .windows(16)
+        .take(SEARCH_BYTES)
+        .enumerate()
+    {
+        let bit = (target + i) * 8;
+        if bytes[0] <= 1 && bytes[1] ^ bytes[3] == 255 && bytes[2] ^ bytes[4] == 255 {
+            return Some(bit);
+        }
+        let mut header = u128::from_le_bytes(bytes.try_into().ok()?);
+        for shift in 0..8 {
+            if header & 6 == 4 && possible_alphabet(header) {
+                // Bound the cost of fabricated, almost-valid headers.
+                attempts += 1;
+                if attempts > 512 {
+                    return None;
+                }
+                if Deflate::valid_dynamic_header(input, bit + shift) {
+                    return Some(bit + shift);
+                }
+            }
+            header >>= 1;
+        }
+    }
+    None
+}
+
+struct Segment {
+    start: usize,
+    end: usize,
+    len: usize,
+    required_history: usize,
+    // 0..255 are decoded bytes, 256+i denotes byte i of the input window.
+    tail: Vec<u16>,
+    checksum: Option<u32>,
+}
+
+fn measure(
+    input: &[u8],
+    start: usize,
+    stop: usize,
+    window: usize,
+    wrapped: bool,
+    remaining: &AtomicUsize,
+) -> Option<Segment> {
+    let mut decoder = Deflate::segment(input, start, stop, window).ok()?;
+    let mut tail: Vec<u16> = (0..window).map(|i| 256 + i as u16).collect();
+    let mut scratch = vec![0u16; WINDOW];
+    let mut len = 0;
+    while !decoder.done() {
+        let mut n = 0;
+        decoder.pump(&mut scratch, &tail, len, &mut n).ok()?;
+        remaining
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |x| x.checked_sub(n))
+            .ok()?;
+        len += n;
+        remember(&mut tail, &scratch[..n], len);
+    }
+    let (end, last, required_history) = decoder.boundary();
+    if last != (stop == usize::MAX) {
+        return None;
+    }
+    let checksum = if last && wrapped {
+        Some(decoder.trailer().ok()?)
+    } else {
+        None
+    };
+    tail.rotate_left(len % window);
+    Some(Segment {
+        start,
+        end,
+        len,
+        required_history,
+        tail,
+        checksum,
+    })
+}
+
+fn scoped_map<I: Send, O: Send>(
+    jobs: impl IntoIterator<Item = I>,
+    f: impl Fn(I) -> Option<O> + Sync,
+) -> Option<Vec<O>> {
+    thread::scope(|scope| {
+        let f = &f;
+        let mut handles = Vec::new();
+        for job in jobs {
+            handles.push(
+                thread::Builder::new()
+                    .spawn_scoped(scope, move || f(job))
+                    .ok()?,
+            );
+        }
+        handles
+            .into_iter()
+            .map(|h| h.join().ok().flatten())
+            .collect()
+    })
+}
+
+pub(crate) fn speculate(input: &[u8], max: usize, workers: usize) -> Option<Vec<u8>> {
+    if workers < 2 || max / workers < WINDOW || input.len().checked_mul(8).is_none() {
+        return None;
+    }
+    let wrapper = Deflate::wrapper(input).ok()?;
+    let window = wrapper.unwrap_or(WINDOW);
+    let stride = input.len() / workers;
+    let remaining = AtomicUsize::new(max);
+    let segments = scoped_map(0..workers, |i| {
+        let start = if i == 0 {
+            if wrapper.is_some() { 16 } else { 0 }
+        } else {
+            discover(input, i * stride)?
+        };
+        let stop = if i + 1 == workers {
+            usize::MAX
+        } else {
+            (i + 1) * stride * 8
+        };
+        if start >= stop {
+            return None;
+        }
+        measure(input, start, stop, window, wrapper.is_some(), &remaining)
+    })?;
+    if segments.windows(2).any(|s| s[0].end != s[1].start) {
+        return None;
+    }
+
+    // Reject references before the stream start, including those which
+    // were overwritten in the symbolic window, before allocating output.
+    let mut total = 0usize;
+    for segment in &segments {
+        if segment.required_history > total {
+            return None;
+        }
+        total = total.checked_add(segment.len)?;
+    }
+    if total > max {
+        return None;
+    }
+    let checksum = segments.last()?.checksum;
+    let mut output = Vec::new();
+    output.try_reserve_exact(total).ok()?;
+    output.resize(total, 0);
+    let mut rest = output.as_mut_slice();
+    let mut jobs = Vec::with_capacity(workers);
+    let mut history = vec![0; window];
+    for segment in segments {
+        // Only a window per boundary needs sequential resolution, even
+        // for transitive matches that span many blocks or entire chunks.
+        let next = segment
+            .tail
+            .iter()
+            .map(|&v| {
+                if v < 256 {
+                    v as u8
+                } else {
+                    history[usize::from(v - 256)]
+                }
+            })
+            .collect();
+        let available = (total - rest.len()).min(window);
+        let (dst, suffix) = rest.split_at_mut(segment.len);
+        jobs.push((segment.start, history, available, dst));
+        rest = suffix;
+        history = next;
+    }
+
+    let parts = scoped_map(jobs, |(start, history, available, dst)| {
+        let mut decoder = Deflate::segment(input, start, usize::MAX, available).ok()?;
+        let mut n = 0;
+        decoder.pump(dst, &history, 0, &mut n).ok()?;
+        if n != dst.len() {
+            return None;
+        }
+        let mut adler = Adler::new();
+        if checksum.is_some() {
+            adler.update(dst);
+        }
+        Some((adler, n))
+    })?;
+    if let Some(expected) = checksum {
+        let mut adler = Adler::new();
+        for (part, len) in parts {
+            adler.combine(part, len);
+        }
+        if adler.value() != expected {
+            return None;
+        }
+    }
+    Some(output)
+}

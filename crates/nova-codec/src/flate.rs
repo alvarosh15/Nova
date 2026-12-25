@@ -1,0 +1,712 @@
+//! Streaming RFC 1950/1951 decoder. PDF compatibility permits raw DEFLATE
+//! and a mismatched (but complete) Adler-32 trailer.
+use std::io::{self, BufRead, BufReader, Read};
+use std::sync::OnceLock;
+
+use crate::{NovaError, NovaResult, append, invalid, limit};
+
+pub(crate) const WINDOW: usize = 1 << 15;
+
+struct Bits<R> {
+    source: BufReader<R>,
+    pending: u64,
+    count: u8,
+    consumed: usize,
+}
+
+impl<R: Read> Bits<R> {
+    fn new(source: R) -> Self {
+        Self {
+            source: BufReader::new(source),
+            pending: 0,
+            count: 0,
+            consumed: 0,
+        }
+    }
+
+    // Fill by whole bytes. Bits above count are ignored and may overlap
+    // the first unconsumed byte in the reader on the next refill.
+    fn refill(&mut self, n: u8) -> NovaResult<()> {
+        while self.count < n {
+            let bytes = match self.source.fill_buf() {
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                other => other?,
+            };
+            let take = if let Some(word) = bytes.first_chunk::<8>() {
+                self.pending |= u64::from_le_bytes(*word) << self.count;
+                usize::from((64 - self.count) / 8)
+            } else if let Some(&byte) = bytes.first() {
+                self.pending |= u64::from(byte) << self.count;
+                1
+            } else {
+                // A short final code can be complete even at raw EOF.
+                break;
+            };
+            self.source.consume(take);
+            self.count += (take * 8) as u8;
+            self.consumed = self.consumed.wrapping_add(take);
+        }
+        Ok(())
+    }
+
+    #[inline]
+    fn skip(&mut self, n: u8) -> NovaResult<()> {
+        if self.count < n {
+            return Err(invalid("truncated Flate stream"));
+        }
+        self.pending >>= n;
+        self.count -= n;
+        Ok(())
+    }
+
+    #[inline]
+    fn take(&mut self, n: u8) -> NovaResult<u32> {
+        if self.count < n {
+            self.refill(n)?;
+        }
+        let value = self.pending as u32 & ((1 << n) - 1);
+        self.skip(n)?;
+        Ok(value)
+    }
+
+    fn align(&mut self) {
+        self.pending >>= self.count % 8;
+        self.count -= self.count % 8;
+    }
+
+    fn position(&self) -> usize {
+        self.consumed
+            .wrapping_mul(8)
+            .wrapping_sub(usize::from(self.count))
+    }
+
+    fn header(&mut self) -> NovaResult<Option<usize>> {
+        self.refill(16)?;
+        if self.count < 16 {
+            return Err(invalid("truncated Flate stream"));
+        }
+        let header = self.pending as u16;
+        let [cmf, flags] = header.to_le_bytes();
+        if cmf & 15 != 8 || cmf >> 4 > 7 || !header.swap_bytes().is_multiple_of(31) {
+            return Ok(None);
+        }
+        if flags & 32 != 0 {
+            return Err(NovaError::Unsupported("zlib preset dictionary".into()));
+        }
+        self.skip(16)?;
+        Ok(Some(1 << (8 + (cmf >> 4))))
+    }
+
+    fn trailer(&mut self) -> NovaResult<u32> {
+        self.align();
+        let hi = self.take(16)?;
+        let lo = self.take(16)?;
+        Ok((lo << 16 | hi).swap_bytes())
+    }
+}
+
+// A primary entry either consumes a complete code or selects one small
+// secondary table. Both tables are indexed in wire (low bit first) order.
+const ROOT_BITS: u8 = 10;
+#[derive(Clone, Copy, Default)]
+struct Entry {
+    value: u16,
+    bits: u8,
+    extra: u8,
+}
+
+#[derive(Default)]
+struct Tree {
+    table: Vec<Entry>,
+    root: u8,
+}
+
+impl Tree {
+    fn build(lengths: &[u8], allow_single: bool) -> NovaResult<Self> {
+        let mut count = [0u16; 16];
+        let mut depth = 0;
+        for &len in lengths {
+            if len > 15 {
+                return Err(invalid("invalid Huffman length"));
+            }
+            if len != 0 {
+                count[len as usize] += 1;
+                depth = depth.max(len);
+            }
+        }
+        let mut end = 0u16;
+        let mut next = [0u16; 16];
+        for len in 1..=usize::from(depth) {
+            next[len] = end * 2;
+            end = next[len] + count[len];
+            if end > 1 << len {
+                return Err(invalid("oversubscribed Huffman tree"));
+            }
+        }
+        if end != 1 << depth && !(allow_single && depth == 1) {
+            return Err(invalid("incomplete Huffman tree"));
+        }
+
+        let root = depth.min(ROOT_BITS);
+        let size = 1 << root;
+        let mut table = vec![Entry::default(); size];
+        for (symbol, &len) in lengths.iter().enumerate() {
+            if len == 0 {
+                continue;
+            }
+            let code = &mut next[len as usize];
+            let wire = usize::from(code.reverse_bits() >> (16 - len));
+            *code += 1;
+            let leaf = Entry {
+                value: symbol as u16,
+                bits: len,
+                extra: 0,
+            };
+            if len <= root {
+                for slot in table[wire..size].iter_mut().step_by(1 << len) {
+                    *slot = leaf;
+                }
+            } else {
+                let index = wire & (size - 1);
+                // At most 288 symbols, at most 32 entries per subtable.
+                let width = depth - root;
+                if table[index].extra == 0 {
+                    table[index] = Entry {
+                        value: table.len() as u16,
+                        bits: root,
+                        extra: width,
+                    };
+                    table.resize(table.len() + (1 << width), Entry::default());
+                }
+                let base = usize::from(table[index].value);
+                let sub = &mut table[base..base + (1 << width)];
+                for slot in sub[wire >> root..].iter_mut().step_by(1 << (len - root)) {
+                    *slot = leaf;
+                }
+            }
+        }
+        Ok(Self { table, root })
+    }
+
+    #[inline]
+    fn symbol(&self, bits: &mut Bits<impl Read>) -> NovaResult<u16> {
+        if bits.count < self.root && bits.source.buffer().len() >= 2 {
+            bits.refill(self.root)?;
+        }
+        loop {
+            let index = bits.pending as usize & ((1 << self.root) - 1);
+            let mut entry = *self
+                .table
+                .get(index)
+                .ok_or_else(|| invalid("missing Huffman code"))?;
+            if entry.extra != 0 {
+                let sub = (bits.pending >> self.root) as usize & ((1 << entry.extra) - 1);
+                entry = self.table[usize::from(entry.value) + sub];
+            }
+            if entry.bits == 0 {
+                return Err(invalid("invalid Huffman code"));
+            }
+            // Short codes occupy every suffix of their prefix. A partial
+            // lookup is therefore conclusive once the leaf length fits.
+            // Avoid a read past a complete raw EOB on a live input stream.
+            if entry.bits <= bits.count {
+                bits.skip(entry.bits)?;
+                return Ok(entry.value);
+            }
+            let need = bits.count + 1;
+            bits.refill(need)?;
+            if bits.count < need {
+                return Err(invalid("truncated Flate stream"));
+            }
+        }
+    }
+}
+
+struct Trees {
+    literal: Tree,
+    distance: Tree,
+}
+
+impl Trees {
+    fn dynamic(bits: &mut Bits<impl Read>) -> NovaResult<Self> {
+        let lit = 257 + bits.take(5)? as usize;
+        let dist = 1 + bits.take(5)? as usize;
+        let codes = 4 + bits.take(4)? as usize;
+        if lit > 286 {
+            return Err(invalid("invalid HLIT"));
+        }
+        // Code-length alphabet transmission order, RFC 1951 §3.2.7.
+        let order = [
+            16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15,
+        ];
+        let mut alphabet = [0; 19];
+        for &i in &order[..codes] {
+            alphabet[i] = bits.take(3)? as u8;
+        }
+        let lengths_tree = Tree::build(&alphabet, false)?;
+        let mut lengths = Vec::with_capacity(lit + dist);
+        while lengths.len() < lit + dist {
+            let (len, repeat) = match lengths_tree.symbol(bits)? {
+                n @ 0..=15 => (n as u8, 1),
+                16 => (
+                    *lengths
+                        .last()
+                        .ok_or_else(|| invalid("missing prior code length"))?,
+                    3 + bits.take(2)?,
+                ),
+                17 => (0, 3 + bits.take(3)?),
+                18 => (0, 11 + bits.take(7)?),
+                _ => return Err(invalid("invalid code length symbol")),
+            };
+            let end = lengths.len() + repeat as usize;
+            if end > lit + dist {
+                return Err(invalid("Huffman length repeat overrun"));
+            }
+            lengths.resize(end, len);
+        }
+        if lengths[256] == 0 {
+            return Err(invalid("missing end-of-block code"));
+        }
+        let distance = if lengths[lit..] == [0] {
+            Tree::default() // Literal-only block. Any match will fail.
+        } else {
+            Tree::build(&lengths[lit..], true)?
+        };
+        Ok(Self {
+            literal: Tree::build(&lengths[..lit], true)?,
+            distance,
+        })
+    }
+}
+
+// Fixed canonical code lengths, RFC 1951 §3.2.6.
+fn fixed() -> &'static Trees {
+    static TABLES: OnceLock<Trees> = OnceLock::new();
+    TABLES.get_or_init(|| {
+        let mut lengths = [8; 288];
+        lengths[144..256].fill(9);
+        lengths[256..280].fill(7);
+        Trees {
+            literal: Tree::build(&lengths, false).expect("complete fixed literal tree"),
+            distance: Tree::build(&[5; 32], false).expect("complete fixed distance tree"),
+        }
+    })
+}
+
+// After the initial direct values, lengths come in groups of four and
+// distances in pairs, doubling the size of each range at each new group.
+fn match_length(code: u16, bits: &mut Bits<impl Read>) -> NovaResult<usize> {
+    match code {
+        257..=264 => Ok(usize::from(code - 254)),
+        265..=284 => {
+            let i = usize::from(code - 257);
+            let extra = i / 4 - 1;
+            Ok(3 + ((4 + i % 4) << extra) + bits.take(extra as u8)? as usize)
+        }
+        285 => Ok(258),
+        _ => Err(invalid("reserved length code")),
+    }
+}
+
+fn match_distance(code: u16, bits: &mut Bits<impl Read>) -> NovaResult<usize> {
+    match code {
+        0..=3 => Ok(usize::from(code + 1)),
+        4..=29 => {
+            let extra = code / 2 - 1;
+            Ok(1 + ((2 + usize::from(code % 2)) << extra) + bits.take(extra as u8)? as usize)
+        }
+        _ => Err(invalid("reserved distance code")),
+    }
+}
+
+enum Block {
+    Header,
+    Stored(usize),
+    Fixed,
+    Dynamic(Trees),
+    Done,
+}
+
+// The same block machine drives Read, the speculative u16 history pass
+// and direct decoding into disjoint u8 output slices.
+pub(crate) struct Deflate<R> {
+    bits: Bits<R>,
+    block: Block,
+    last: bool,
+    distance: usize,
+    remaining: usize,
+    stop_bit: usize,
+    seeded: usize,
+    required_history: usize,
+}
+
+impl<'a> Deflate<&'a [u8]> {
+    pub(crate) fn wrapper(input: &'a [u8]) -> NovaResult<Option<usize>> {
+        Bits::new(input).header()
+    }
+
+    pub(crate) fn segment(
+        input: &'a [u8],
+        start: usize,
+        stop_bit: usize,
+        seeded: usize,
+    ) -> NovaResult<Self> {
+        let mut decoder = Self::new(
+            input
+                .get(start / 8..)
+                .ok_or_else(|| invalid("invalid segment"))?,
+        );
+        decoder.bits.consumed = start / 8;
+        decoder.bits.take((start % 8) as u8)?;
+        decoder.stop_bit = stop_bit;
+        decoder.seeded = seeded;
+        Ok(decoder)
+    }
+
+    pub(crate) fn valid_dynamic_header(input: &'a [u8], start: usize) -> bool {
+        Self::segment(input, start + 3, usize::MAX, 0)
+            .and_then(|mut d| Trees::dynamic(&mut d.bits))
+            .is_ok()
+    }
+
+    pub(crate) fn boundary(&self) -> (usize, bool, usize) {
+        (self.bits.position(), self.last, self.required_history)
+    }
+
+    pub(crate) fn trailer(&mut self) -> NovaResult<u32> {
+        self.bits.trailer()
+    }
+}
+
+impl<R: Read> Deflate<R> {
+    fn new(source: R) -> Self {
+        Self {
+            bits: Bits::new(source),
+            block: Block::Header,
+            last: false,
+            distance: 0,
+            remaining: 0,
+            stop_bit: usize::MAX,
+            seeded: 0,
+            required_history: 0,
+        }
+    }
+
+    fn begin_block(&mut self) -> NovaResult<()> {
+        if self.last || self.bits.position() >= self.stop_bit {
+            self.block = Block::Done;
+            return Ok(());
+        }
+        self.last = self.bits.take(1)? != 0;
+        self.block = match self.bits.take(2)? {
+            0 => {
+                self.bits.align();
+                let len = self.bits.take(16)?;
+                if len ^ self.bits.take(16)? != 0xffff {
+                    return Err(invalid("invalid stored block length"));
+                }
+                Block::Stored(len as usize)
+            }
+            1 => Block::Fixed,
+            2 => Block::Dynamic(Trees::dynamic(&mut self.bits)?),
+            _ => return Err(invalid("reserved DEFLATE block type")),
+        };
+        Ok(())
+    }
+
+    pub(crate) fn done(&self) -> bool {
+        matches!(self.block, Block::Done)
+    }
+
+    // 'written' also reports a valid prefix on error (Read contract).
+    pub(crate) fn pump<T: Copy + From<u8>>(
+        &mut self,
+        buf: &mut [T],
+        history: &[T],
+        produced: usize,
+        written: &mut usize,
+    ) -> NovaResult<()> {
+        while *written < buf.len() {
+            if self.remaining != 0 {
+                let n = self.remaining.min(buf.len() - *written);
+                copy_match(buf, *written, n, self.distance, history, produced);
+                *written += n;
+                self.remaining -= n;
+                continue;
+            }
+            let trees = match &mut self.block {
+                Block::Done => break,
+                Block::Header => {
+                    self.begin_block()?;
+                    continue;
+                }
+                Block::Stored(0) => {
+                    self.block = Block::Header;
+                    continue;
+                }
+                Block::Stored(left) => {
+                    if self.bits.count != 0 {
+                        buf[*written] = T::from(self.bits.take(8)? as u8);
+                        *written += 1;
+                        *left -= 1;
+                    } else {
+                        // A partial byte above count still belongs to the
+                        // reader. The direct copy consumes it here.
+                        self.bits.pending = 0;
+                        let bytes = match self.bits.source.fill_buf() {
+                            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                            other => other?,
+                        };
+                        if bytes.is_empty() {
+                            return Err(invalid("truncated Flate stream"));
+                        }
+                        let n = bytes.len().min(*left).min(buf.len() - *written);
+                        for (dst, &src) in buf[*written..][..n].iter_mut().zip(bytes) {
+                            *dst = T::from(src);
+                        }
+                        self.bits.source.consume(n);
+                        self.bits.consumed = self.bits.consumed.wrapping_add(n);
+                        *written += n;
+                        *left -= n;
+                    }
+                    continue;
+                }
+                Block::Fixed => fixed(),
+                Block::Dynamic(trees) => trees,
+            };
+            match trees.literal.symbol(&mut self.bits)? {
+                code @ 0..=255 => {
+                    buf[*written] = T::from(code as u8);
+                    *written += 1;
+                }
+                256 => self.block = Block::Header,
+                code => {
+                    self.remaining = match_length(code, &mut self.bits)?;
+                    let symbol = trees.distance.symbol(&mut self.bits)?;
+                    self.distance = match_distance(symbol, &mut self.bits)?;
+                    let prior = self.distance.saturating_sub(produced + *written);
+                    self.required_history = self.required_history.max(prior);
+                    if self.distance > history.len() || prior > self.seeded {
+                        return Err(invalid("invalid DEFLATE back-reference"));
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+// Read only the portion before this buffer from the circular history.
+// A match can then double its own decoded prefix until the run is full.
+#[inline]
+fn copy_match<T: Copy>(
+    buf: &mut [T],
+    mut pos: usize,
+    len: usize,
+    dist: usize,
+    history: &[T],
+    produced: usize,
+) {
+    let end = pos + len;
+    if dist == 1 {
+        let value = if pos > 0 {
+            buf[pos - 1]
+        } else {
+            history[produced.wrapping_sub(1) & (history.len() - 1)]
+        };
+        buf[pos..end].fill(value);
+        return;
+    }
+    if dist > pos {
+        let n = (dist - pos).min(len);
+        let at = produced.wrapping_sub(dist - pos) & (history.len() - 1);
+        let head = n.min(history.len() - at);
+        buf[pos..pos + head].copy_from_slice(&history[at..at + head]);
+        buf[pos + head..pos + n].copy_from_slice(&history[..n - head]);
+        pos += n;
+        if pos == end {
+            return;
+        }
+    }
+    let from = pos - dist;
+    while pos < end {
+        let n = (pos - from).min(end - pos);
+        buf.copy_within(from..from + n, pos);
+        pos += n;
+    }
+}
+
+pub(crate) fn remember<T: Copy>(history: &mut [T], mut data: &[T], total: usize) {
+    let size = history.len();
+    if data.len() > size {
+        data = &data[data.len() - size..];
+    }
+    let start = (total - data.len()) & (size - 1);
+    let head = data.len().min(size - start);
+    history[start..start + head].copy_from_slice(&data[..head]);
+    history[..data.len() - head].copy_from_slice(&data[head..]);
+}
+
+const MOD: u32 = 65521;
+
+pub(crate) struct Adler {
+    a: u32,
+    b: u32,
+}
+
+impl Adler {
+    pub(crate) fn new() -> Self {
+        Self { a: 1, b: 0 }
+    }
+
+    pub(crate) fn update(&mut self, data: &[u8]) {
+        // With 5552 bytes of 0xff and a,b initially < MOD both sums fit u32.
+        for part in data.chunks(5552) {
+            // For a group of 16 bytes, each byte contributes to B for
+            // the rest of that group and 16 times per subsequent group.
+            // Independent lanes let the compiler vectorize the recurrence.
+            let (groups, tail) = part.as_chunks::<16>();
+            if !groups.is_empty() {
+                let mut sums = [0u32; 16];
+                let mut previous = [0u32; 16];
+                for bytes in groups {
+                    for i in 0..16 {
+                        previous[i] += sums[i];
+                        sums[i] += u32::from(bytes[i]);
+                    }
+                }
+                self.b += self.a * (16 * groups.len() as u32);
+                for i in 0..16 {
+                    self.a += sums[i];
+                    self.b += 16 * previous[i] + (16 - i as u32) * sums[i];
+                }
+            }
+            for &byte in tail {
+                self.a += u32::from(byte);
+                self.b += self.a;
+            }
+            self.a %= MOD;
+            self.b %= MOD;
+        }
+    }
+
+    pub(crate) fn combine(&mut self, next: Self, len: usize) {
+        let delta = (self.a + MOD - 1) % MOD;
+        self.b = (self.b + next.b + delta * (len % MOD as usize) as u32) % MOD;
+        self.a = (delta + next.a) % MOD;
+    }
+
+    pub(crate) fn value(&self) -> u32 {
+        self.b << 16 | self.a
+    }
+}
+
+/// A bounded streaming decoder. Read through EOF to validate the final block
+/// and consume the zlib trailer. The decoder buffers compressed input.
+pub struct FlateDecoder<R: Read> {
+    decoder: Deflate<R>,
+    window: Vec<u8>,
+    produced: usize,
+    max_output: usize,
+    wrapped: bool,
+    adler: Adler,
+    checksum: Option<bool>,
+    error: Option<NovaError>,
+}
+
+impl<R: Read> FlateDecoder<R> {
+    pub fn new(source: R, max_output: usize) -> Self {
+        Self {
+            decoder: Deflate::new(source),
+            window: Vec::new(),
+            produced: 0,
+            max_output,
+            wrapped: false,
+            adler: Adler::new(),
+            checksum: None,
+            error: None,
+        }
+    }
+
+    /// None for raw DEFLATE or before the trailer has been consumed.
+    pub fn checksum_valid(&self) -> Option<bool> {
+        self.checksum
+    }
+
+    fn advance(&mut self, buf: &mut [u8], written: &mut usize) -> NovaResult<()> {
+        if self.window.is_empty() {
+            let size = self.decoder.bits.header()?;
+            self.wrapped = size.is_some();
+            self.window.resize(size.unwrap_or(WINDOW), 0);
+        }
+        let n = buf.len().min(self.max_output - self.produced);
+        self.decoder
+            .pump(&mut buf[..n], &self.window, self.produced, written)?;
+        self.produced += *written;
+        remember(&mut self.window, &buf[..*written], self.produced);
+        if self.wrapped {
+            self.adler.update(&buf[..*written]);
+        }
+        if n == 0 {
+            // At the cap, allow empty blocks and EOB but no further data.
+            let mut probe = 0;
+            self.decoder
+                .pump(&mut [0u8], &self.window, self.produced, &mut probe)?;
+            if probe != 0 {
+                return Err(limit());
+            }
+        }
+        if self.decoder.done() && self.wrapped {
+            self.checksum = Some(self.decoder.bits.trailer()? == self.adler.value());
+        }
+        Ok(())
+    }
+
+    pub(crate) fn read_chunk(&mut self, buf: &mut [u8]) -> NovaResult<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        if let Some(error) = self.error.take() {
+            return Err(error);
+        }
+        if self.decoder.done() {
+            return Ok(0);
+        }
+        let mut written = 0;
+        if let Err(error) = self.advance(buf, &mut written) {
+            // Return any valid prefix first and never resume a broken symbol.
+            self.decoder.block = Block::Done;
+            if written == 0 {
+                return Err(error);
+            }
+            self.error = Some(error);
+        }
+        Ok(written)
+    }
+}
+
+impl<R: Read> Read for FlateDecoder<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        self.read_chunk(buf).map_err(|err| match err {
+            NovaError::Io(e) => e,
+            other => io::Error::new(io::ErrorKind::InvalidData, other),
+        })
+    }
+}
+
+pub(crate) fn sequential(input: &[u8], max_output: usize) -> NovaResult<Vec<u8>> {
+    let mut decoder = FlateDecoder::new(input, max_output);
+    let mut out = Vec::new();
+    let mut chunk = [0; 32768];
+    loop {
+        let n = decoder.read_chunk(&mut chunk)?;
+        if n == 0 {
+            return Ok(out);
+        }
+        append(&mut out, &chunk[..n], max_output)?;
+    }
+}
+
+pub fn decode_flate(input: &[u8], max_output: usize) -> NovaResult<Vec<u8>> {
+    crate::flate_par::decode_flate_parallel(input, max_output)
+}

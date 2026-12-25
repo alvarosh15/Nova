@@ -1,0 +1,906 @@
+//! Lazy page tree (ISO 32000-1 §7.7.3).
+//!
+//! Lookups walk down from the root skipping whole subtrees by `/Count`, with no recursion.
+//! Two structures make later lookups cheap whatever the shape of the tree:
+//!
+//! * *Checkpoints* on visited intermediate nodes. The page ranges of the nodes of a tree are
+//!   either nested or disjoint, so the deepest checkpoint containing a page is an ancestor of the
+//!   last one starting at or before it, found with O(log n) jump pointers.
+//! * *Prefix sums* of the page counts of the children of wide nodes.
+//!
+//! `/Count` is trusted only while it is consistent. Small trees are counted exactly up front, and
+//! a contradiction found during a walk triggers a full count of the tree.
+
+use crate::doc::PdfDoc;
+use crate::lexer::{Lexer, Token, parse_error};
+use crate::object::{ObjRef, PdfDict, PdfObj, PdfStream};
+use nova_core::{NovaError, NovaResult, Rect};
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::{Arc, PoisonError};
+
+/// Trees with at most this many nodes and leaves are counted exactly when first used.
+const SMALL_TREE: usize = 256;
+/// Every node above this depth gets a checkpoint, then one in `CHECKPOINT_INTERVAL`.
+const DENSE_DEPTH: u32 = 64;
+const CHECKPOINT_INTERVAL: u32 = 32;
+const MAX_CHECKPOINTS: usize = 1 << 20;
+/// Nodes with at least this many children are kept in memory.
+const WIDE_NODE: usize = 32;
+const MAX_WIDE_KIDS: usize = 1 << 23;
+
+const INHERITABLE: [&str; 4] = ["MediaBox", "CropBox", "Rotate", "Resources"];
+
+/// US Letter, used when a page lacks the required `/MediaBox`.
+const DEFAULT_MEDIA_BOX: Rect = Rect {
+    x0: 0.0,
+    y0: 0.0,
+    x1: 612.0,
+    y1: 792.0,
+};
+
+/// A page with its inherited attributes resolved.
+#[derive(Debug, Clone)]
+pub struct PageInfo {
+    /// Zero-based position in the document.
+    pub index: usize,
+    /// `None` for a page dictionary written directly inside `/Kids`.
+    pub obj_ref: Option<ObjRef>,
+    pub media_box: Rect,
+    /// Intersected with `media_box`; equal to it if absent or disjoint.
+    pub crop_box: Rect,
+    /// Clockwise rotation: 0, 90, 180 or 270.
+    pub rotate: i32,
+    /// Size of a user space unit in points.
+    pub user_unit: f64,
+    pub resources: PdfDict,
+    /// Content streams in order. They form a single token sequence when joined with white space.
+    pub content_streams: Vec<PdfStream>,
+    /// Entries of `/Contents` that could not be read as streams and were left out.
+    pub damaged_contents: usize,
+    pub page_dict: PdfDict,
+}
+
+#[derive(Clone)]
+enum Kid {
+    Ref(ObjRef),
+    Direct(PdfDict),
+    /// Not a dictionary: keeps its place in the page numbering, but fails when used.
+    Broken,
+}
+
+/// What a child contributes to the page count.
+enum Summary {
+    Leaf,
+    /// Intermediate node with its `/Count`, if valid.
+    Node(Option<u32>),
+}
+
+/// Values of [`INHERITABLE`], null if absent.
+type Inherited = [PdfObj; 4];
+
+struct Node {
+    kids: Vec<Kid>,
+    own: Option<Box<Inherited>>,
+    /// Pages in `kids[..=i]`, computed on demand.
+    ends: Vec<u32>,
+}
+
+#[derive(Clone)]
+enum NodeId {
+    Ref(ObjRef),
+    Direct(PdfDict),
+}
+
+impl NodeId {
+    /// Identifies the node in `PageTree::cut`; object 0 cannot be a page tree node.
+    fn key(&self) -> ObjRef {
+        match self {
+            Self::Ref(r) => *r,
+            Self::Direct(_) => ObjRef::new(0, 0),
+        }
+    }
+}
+
+#[derive(Clone)]
+struct Cursor {
+    id: NodeId,
+    /// First page of the node, and how many it has.
+    start: u32,
+    count: u32,
+    depth: u32,
+    /// Attributes inherited from the ancestors, not including the node itself.
+    inherited: Arc<Inherited>,
+    checkpoint: Option<u32>,
+}
+
+struct Checkpoint {
+    cursor: Cursor,
+    parent: Option<u32>,
+    /// Some ancestor, chosen so that ancestor searches take O(log n) steps.
+    jump: u32,
+    level: u32,
+}
+
+#[derive(Default)]
+struct Checkpoints {
+    nodes: Vec<Checkpoint>,
+    /// `(first page, depth) -> index`.
+    order: BTreeMap<(u32, u32), u32>,
+}
+
+impl Checkpoints {
+    /// Deepest checkpoint whose page range contains `page`.
+    fn find(&self, page: u32) -> Option<Cursor> {
+        let contains = |i: u32| {
+            let c = &self.nodes[i as usize].cursor;
+            c.start <= page && page - c.start < c.count
+        };
+        let (_, &last) = self.order.range(..=(page, u32::MAX)).next_back()?;
+        let mut current = last;
+        while !contains(current) {
+            let node = &self.nodes[current as usize];
+            let parent = node.parent?;
+            current = if contains(node.jump) {
+                parent
+            } else {
+                node.jump
+            };
+        }
+        let mut cursor = self.nodes[current as usize].cursor.clone();
+        cursor.checkpoint = Some(current);
+        Some(cursor)
+    }
+
+    /// Records the node under `cursor` if its depth calls for it.
+    fn record(&mut self, cursor: &mut Cursor) {
+        let wanted = cursor.depth < DENSE_DEPTH || cursor.depth.is_multiple_of(CHECKPOINT_INTERVAL);
+        if !wanted || matches!(cursor.id, NodeId::Direct(_)) {
+            return;
+        }
+        let key = (cursor.start, cursor.depth);
+        if let Some(&existing) = self.order.get(&key) {
+            cursor.checkpoint = Some(existing);
+            return;
+        }
+        if self.nodes.len() >= MAX_CHECKPOINTS {
+            return;
+        }
+        let index = self.nodes.len() as u32;
+        let (jump, level) = match cursor.checkpoint {
+            None => (index, 0),
+            Some(p) => {
+                let parent = &self.nodes[p as usize];
+                let hop = &self.nodes[parent.jump as usize];
+                let hop2 = &self.nodes[hop.jump as usize];
+                let balanced = parent.level - hop.level == hop.level - hop2.level;
+                (if balanced { hop.jump } else { p }, parent.level + 1)
+            }
+        };
+        self.nodes.push(Checkpoint {
+            cursor: cursor.clone(),
+            parent: cursor.checkpoint,
+            jump,
+            level,
+        });
+        self.order.insert(key, index);
+        cursor.checkpoint = Some(index);
+    }
+}
+
+/// Cached knowledge about the page tree.
+#[derive(Default)]
+pub(crate) struct PageTree {
+    root: Option<NodeId>,
+    /// Number of pages, once determined.
+    total: Option<u32>,
+    /// Exact page counts of the intermediate nodes, if the tree was fully traversed.
+    exact: Option<HashMap<ObjRef, u32>>,
+    /// Edges `(parent, child index)` that lead back to an ancestor, worth no pages.
+    cut: HashSet<(ObjRef, u32)>,
+    checkpoints: Checkpoints,
+    wide: HashMap<ObjRef, Node>,
+    wide_kids: usize,
+}
+
+impl PageTree {
+    /// Checks that `pages` leads to a plausible root.
+    pub(crate) fn new(doc: &PdfDoc, pages: &PdfObj) -> NovaResult<Self> {
+        let PdfObj::Dict(dict) = doc.resolve(pages)? else {
+            return Err(parse_error("page tree root is not a dictionary"));
+        };
+        if !dict.contains_key(b"Kids") {
+            return Err(parse_error("page tree root without /Kids"));
+        }
+        let root = match pages {
+            PdfObj::Ref(r) => NodeId::Ref(*r),
+            _ => NodeId::Direct(dict),
+        };
+        Ok(Self {
+            root: Some(root),
+            ..Self::default()
+        })
+    }
+
+    fn put_back(&mut self, id: &NodeId, node: Node) {
+        let NodeId::Ref(r) = id else { return };
+        let kids = node.kids.len();
+        if kids < WIDE_NODE {
+            return;
+        }
+        if self.wide_kids.saturating_add(kids) > MAX_WIDE_KIDS {
+            self.wide.clear();
+            self.wide_kids = 0;
+        }
+        self.wide_kids += kids;
+        self.wide.insert(*r, node);
+    }
+}
+
+/// Why a walk stopped without finding the page.
+enum Walk {
+    /// The tree contradicts its own `/Count` values.
+    Inconsistent(&'static str),
+    Failed(NovaError),
+}
+
+impl From<NovaError> for Walk {
+    fn from(e: NovaError) -> Self {
+        Self::Failed(e)
+    }
+}
+
+fn too_many_steps() -> NovaError {
+    NovaError::LimitExceeded("page tree step budget exhausted".into())
+}
+
+impl PdfDoc {
+    /// Number of pages.
+    ///
+    /// Small trees are counted; for larger ones this is the root's `/Count`, provided it is
+    /// plausible. If a later [`PdfDoc::page`] call finds that value wrong, the tree is counted
+    /// and this result changes accordingly.
+    pub fn page_count(&self) -> usize {
+        let mut tree = self.pages.lock().unwrap_or_else(PoisonError::into_inner);
+        self.determine_total(&mut tree) as usize
+    }
+
+    /// Page number `page_index_0_based`, with inherited attributes resolved.
+    ///
+    /// [`NovaError::InvalidPage`] carries the one-based page number.
+    pub fn page(&self, page_index_0_based: usize) -> NovaResult<PageInfo> {
+        let invalid = || NovaError::InvalidPage(page_index_0_based.saturating_add(1));
+        let target = u32::try_from(page_index_0_based).map_err(|_| invalid())?;
+        let (kid, inherited) = {
+            let mut tree = self.pages.lock().unwrap_or_else(PoisonError::into_inner);
+            if target >= self.determine_total(&mut tree) {
+                return Err(invalid());
+            }
+            match self.descend(&mut tree, target) {
+                Ok(found) => found,
+                Err(Walk::Failed(e)) => return Err(e),
+                Err(Walk::Inconsistent(_)) if tree.exact.is_none() => {
+                    if !self.count_exactly(&mut tree, self.budget().max_page_tree_steps)? {
+                        return Err(too_many_steps());
+                    }
+                    if target >= tree.total.unwrap_or(0) {
+                        return Err(invalid());
+                    }
+                    self.descend(&mut tree, target).map_err(Walk::into_error)?
+                }
+                Err(e) => return Err(e.into_error()),
+            }
+        };
+        self.page_info(page_index_0_based, kid, &inherited)
+    }
+
+    fn determine_total(&self, tree: &mut PageTree) -> u32 {
+        if let Some(total) = tree.total {
+            return total;
+        }
+        if matches!(self.count_exactly(tree, SMALL_TREE), Ok(true)) {
+            return tree.total.unwrap_or(0);
+        }
+        let declared = match &tree.root {
+            Some(NodeId::Ref(r)) => self.summarize(*r),
+            Some(NodeId::Direct(dict)) => self.summarize_dict(dict),
+            None => Summary::Node(None),
+        };
+        // Every page is an object, so a larger count is certainly wrong.
+        let limit = self.object_count();
+        let declared = match declared {
+            Summary::Node(Some(n)) if n > 0 && u64::from(n) <= limit => Some(n),
+            _ => None,
+        };
+        if declared.is_none()
+            && matches!(
+                self.count_exactly(tree, self.budget().max_page_tree_steps),
+                Ok(true)
+            )
+        {
+            return tree.total.unwrap_or(0);
+        }
+        let total = declared.unwrap_or(0);
+        tree.total = Some(total);
+        total
+    }
+
+    /// Walks down to page `target`, which must be less than the total.
+    fn descend(&self, tree: &mut PageTree, target: u32) -> Result<(Kid, Arc<Inherited>), Walk> {
+        let max_steps = self.budget().max_page_tree_steps;
+        let mut cursor = match tree.checkpoints.find(target) {
+            Some(cursor) => cursor,
+            None => Cursor {
+                id: tree
+                    .root
+                    .clone()
+                    .ok_or(Walk::Inconsistent("no page tree"))?,
+                start: 0,
+                count: tree.total.unwrap_or(0),
+                depth: 0,
+                inherited: Arc::default(),
+                checkpoint: None,
+            },
+        };
+        let (mut nodes, mut examined) = (0usize, 0usize);
+        // Brent's cycle detection. It is enough because the page range can only shrink: coming
+        // back to a node with the same /Count means that nothing was skipped in between.
+        let (mut mark, mut since_mark, mut power) = (cursor.id.key(), 0usize, 1usize);
+        loop {
+            nodes += 1;
+            if nodes > max_steps {
+                return Err(too_many_steps().into());
+            }
+            tree.checkpoints.record(&mut cursor);
+            let mut node = self.take_node(tree, &cursor.id)?;
+            let picked = self.pick_kid(
+                tree,
+                &cursor,
+                &mut node,
+                target - cursor.start,
+                &mut examined,
+            );
+            let next = picked.map(|(i, is_leaf)| {
+                let first = i.checked_sub(1).map_or(0, |before| node.ends[before]);
+                let inherited = self.inherit(&cursor.inherited, node.own.as_deref());
+                (
+                    node.kids[i].clone(),
+                    is_leaf,
+                    first,
+                    node.ends[i],
+                    inherited,
+                )
+            });
+            tree.put_back(&cursor.id, node);
+            let (kid, is_leaf, first, end, inherited) = next?;
+            if is_leaf {
+                return Ok((kid, inherited));
+            }
+            if end > cursor.count {
+                return Err(Walk::Inconsistent(
+                    "children have more pages than their parent",
+                ));
+            }
+            cursor = Cursor {
+                id: match kid {
+                    Kid::Ref(r) => NodeId::Ref(r),
+                    Kid::Direct(dict) => NodeId::Direct(dict),
+                    Kid::Broken => return Err(Walk::Inconsistent("broken intermediate node")),
+                },
+                start: cursor.start + first,
+                count: end - first,
+                depth: cursor.depth + 1,
+                inherited,
+                checkpoint: cursor.checkpoint,
+            };
+            if let NodeId::Ref(r) = cursor.id {
+                since_mark += 1;
+                if r == mark {
+                    return Err(Walk::Inconsistent("circular page tree"));
+                }
+                if since_mark == power {
+                    (mark, since_mark, power) = (r, 0, power.saturating_mul(2));
+                }
+            }
+        }
+    }
+
+    /// Child of `node` containing its page `relative`, and whether it is a leaf. Extends
+    /// `node.ends` as needed.
+    fn pick_kid(
+        &self,
+        tree: &PageTree,
+        cursor: &Cursor,
+        node: &mut Node,
+        relative: u32,
+        examined: &mut usize,
+    ) -> Result<(usize, bool), Walk> {
+        let missing = Walk::Inconsistent("intermediate node without a valid /Count");
+        let known = node.ends.partition_point(|end| *end <= relative);
+        if known < node.ends.len() {
+            let summary = self.kid_summary(tree, cursor, known, &node.kids[known]);
+            return Ok((known, matches!(summary, Summary::Leaf)));
+        }
+        for i in known..node.kids.len() {
+            *examined += 1;
+            // Intermediate nodes that get visited are accounted for by the caller.
+            if *examined > self.budget().max_page_tree_steps.saturating_mul(2) {
+                return Err(too_many_steps().into());
+            }
+            let (count, is_leaf) = match self.kid_summary(tree, cursor, i, &node.kids[i]) {
+                Summary::Leaf => (1, true),
+                Summary::Node(Some(count)) => (count, false),
+                Summary::Node(None) => return Err(missing),
+            };
+            let end = node.ends.last().copied().unwrap_or(0).saturating_add(count);
+            node.ends.push(end);
+            if relative < end {
+                return Ok((i, is_leaf));
+            }
+        }
+        Err(Walk::Inconsistent("fewer pages than announced by /Count"))
+    }
+
+    fn kid_summary(&self, tree: &PageTree, parent: &Cursor, index: usize, kid: &Kid) -> Summary {
+        if let Some(exact) = &tree.exact {
+            if tree.cut.contains(&(parent.id.key(), index as u32)) {
+                return Summary::Node(Some(0));
+            }
+            if let Kid::Ref(r) = kid
+                && let Some(&count) = exact.get(r)
+            {
+                return Summary::Node(Some(count));
+            }
+        }
+        match kid {
+            Kid::Ref(r) => self.summarize(*r),
+            Kid::Direct(dict) => self.summarize_dict(dict),
+            Kid::Broken => Summary::Leaf,
+        }
+    }
+
+    /// Classifies a child reading as little of it as possible.
+    ///
+    /// Unreadable children count as one page, as they did for whoever wrote `/Count`.
+    fn summarize(&self, r: ObjRef) -> Summary {
+        match self.with_object(r, &mut skim_node) {
+            Ok(Some(Some(summary))) => summary,
+            Ok(Some(None)) => match self.load_node_dict(r) {
+                Ok(dict) => self.summarize_dict(&dict),
+                Err(_) => Summary::Leaf,
+            },
+            Ok(None) | Err(_) => Summary::Leaf,
+        }
+    }
+
+    fn summarize_dict(&self, dict: &PdfDict) -> Summary {
+        let is_node = match self.dict_get(dict, b"Type") {
+            Ok(PdfObj::Name(name)) if name == b"Page" => false,
+            Ok(PdfObj::Name(name)) if name == b"Pages" => true,
+            _ => dict.contains_key(b"Kids"),
+        };
+        if !is_node {
+            return Summary::Leaf;
+        }
+        let count = self.dict_get(dict, b"Count").ok().and_then(|c| c.as_i64());
+        Summary::Node(count.and_then(|n| u32::try_from(n).ok()))
+    }
+
+    /// Dictionary of a node, bypassing the object cache: a deep tree would only churn it.
+    fn load_node_dict(&self, r: ObjRef) -> NovaResult<PdfDict> {
+        let object = match self.load_uncached(r)?.0 {
+            PdfObj::Ref(next) => self.resolve(&PdfObj::Ref(next))?,
+            object => object,
+        };
+        match object {
+            PdfObj::Dict(dict) => Ok(dict),
+            _ => Err(parse_error(format!(
+                "page tree node {r} is not a dictionary"
+            ))),
+        }
+    }
+
+    fn take_node(&self, tree: &mut PageTree, id: &NodeId) -> NovaResult<Node> {
+        let dict = match id {
+            NodeId::Direct(dict) => dict.clone(),
+            NodeId::Ref(r) => {
+                if let Some(node) = tree.wide.remove(r) {
+                    tree.wide_kids -= node.kids.len();
+                    return Ok(node);
+                }
+                // Most nodes have only indirect kids and no inheritable attributes.
+                if let Ok(Some(Some(kids))) = self.with_object(*r, &mut skim_kids) {
+                    return Ok(Node {
+                        kids,
+                        own: None,
+                        ends: Vec::new(),
+                    });
+                }
+                self.load_node_dict(*r)?
+            }
+        };
+        let to_kid = |kid: &PdfObj| match kid {
+            PdfObj::Ref(r) => Kid::Ref(*r),
+            PdfObj::Dict(dict) => Kid::Direct(dict.clone()),
+            _ => Kid::Broken,
+        };
+        let kids = match dict.get(b"Kids") {
+            Some(PdfObj::Array(kids)) => kids.iter().map(to_kid).collect(),
+            Some(PdfObj::Ref(r)) => match &*self.resolve_ref(*r)? {
+                PdfObj::Array(kids) => kids.iter().map(to_kid).collect(),
+                _ => Vec::new(),
+            },
+            _ => Vec::new(),
+        };
+        let own = INHERITABLE
+            .iter()
+            .any(|key| dict.contains_key(key))
+            .then(|| Box::new(INHERITABLE.map(|key| dict.get(key).cloned().unwrap_or_default())));
+        Ok(Node {
+            kids,
+            own,
+            ends: Vec::new(),
+        })
+    }
+
+    /// Attributes passed on to the children of a node that inherited `above` and defines `own`.
+    fn inherit(&self, above: &Arc<Inherited>, own: Option<&Inherited>) -> Arc<Inherited> {
+        let Some(own) = own else {
+            return Arc::clone(above);
+        };
+        let mut merged = above.clone();
+        for (i, value) in own.iter().enumerate() {
+            if value.is_null() || merged[i] == *value {
+                continue;
+            }
+            // A reference to null is the same as an absent entry (§7.3.7).
+            if let PdfObj::Ref(r) = value
+                && self.resolve_ref(*r).is_ok_and(|object| object.is_null())
+            {
+                continue;
+            }
+            Arc::make_mut(&mut merged)[i] = value.clone();
+        }
+        merged
+    }
+
+    /// Counts pages by traversing the whole tree in post-order, ignoring `/Count`. Returns false,
+    /// changing nothing relevant, if more than `limit` nodes or children had to be visited.
+    fn count_exactly(&self, tree: &mut PageTree, limit: usize) -> NovaResult<bool> {
+        struct Frame {
+            id: NodeId,
+            node: Node,
+            next: usize,
+            pages: u32,
+        }
+        let Some(root) = tree.root.clone() else {
+            return Ok(false);
+        };
+        // `None` marks a node whose traversal is in progress, i.e. an ancestor.
+        let mut counts: HashMap<ObjRef, Option<u32>> = HashMap::new();
+        let mut cut = HashSet::new();
+        let (mut nodes, mut leaves) = (1usize, 0usize);
+        if let NodeId::Ref(r) = root {
+            counts.insert(r, None);
+        }
+        let node = self.take_node(tree, &root)?;
+        let mut stack = vec![Frame {
+            id: root,
+            node,
+            next: 0,
+            pages: 0,
+        }];
+        let mut total = 0;
+        while let Some(frame) = stack.last_mut() {
+            let index = frame.next;
+            let Some(kid) = frame.node.kids.get(index) else {
+                let pages = frame.pages;
+                if let Some(Frame { id, node, .. }) = stack.pop() {
+                    if let NodeId::Ref(r) = id {
+                        counts.insert(r, Some(pages));
+                    }
+                    tree.put_back(&id, node);
+                }
+                match stack.last_mut() {
+                    Some(parent) => parent.pages = parent.pages.saturating_add(pages),
+                    None => total = pages,
+                }
+                continue;
+            };
+            frame.next += 1;
+            leaves += 1;
+            let mut child = None;
+            let pages = match kid {
+                Kid::Broken => 1,
+                Kid::Direct(dict) => match self.summarize_dict(dict) {
+                    Summary::Leaf => 1,
+                    // Kids must be indirect (Table 29); direct nodes are taken at their word.
+                    Summary::Node(count) => count.unwrap_or(0),
+                },
+                Kid::Ref(r) => match counts.get(r) {
+                    Some(Some(count)) => *count,
+                    Some(None) => {
+                        cut.insert((frame.id.key(), index as u32));
+                        0
+                    }
+                    None => match self.summarize(*r) {
+                        Summary::Leaf => 1,
+                        Summary::Node(_) => {
+                            child = Some(*r);
+                            0
+                        }
+                    },
+                },
+            };
+            frame.pages = frame.pages.saturating_add(pages);
+            if let Some(r) = child {
+                leaves -= 1;
+                nodes += 1;
+                match self.take_node(tree, &NodeId::Ref(r)) {
+                    Ok(node) => {
+                        counts.insert(r, None);
+                        stack.push(Frame {
+                            id: NodeId::Ref(r),
+                            node,
+                            next: 0,
+                            pages: 0,
+                        });
+                    }
+                    Err(_) => {
+                        counts.insert(r, Some(0));
+                    }
+                }
+            }
+            if nodes > limit || leaves > limit {
+                for Frame { id, node, .. } in stack {
+                    tree.put_back(&id, node);
+                }
+                return Ok(false);
+            }
+        }
+        tree.exact = Some(
+            counts
+                .into_iter()
+                .filter_map(|(r, n)| Some((r, n?)))
+                .collect(),
+        );
+        tree.cut = cut;
+        tree.total = Some(total);
+        // These may derive from wrong /Count values.
+        tree.checkpoints = Checkpoints::default();
+        for node in tree.wide.values_mut() {
+            node.ends.clear();
+        }
+        Ok(true)
+    }
+
+    fn page_info(&self, index: usize, kid: Kid, inherited: &Inherited) -> NovaResult<PageInfo> {
+        let (obj_ref, page_dict) = match kid {
+            Kid::Ref(r) => (Some(r), self.load_node_dict(r)?),
+            Kid::Direct(dict) => (None, dict),
+            Kid::Broken => {
+                return Err(parse_error(format!(
+                    "page {} is not a dictionary",
+                    index + 1
+                )));
+            }
+        };
+        let [media_box, crop_box, rotate, resources] = [0, 1, 2, 3].map(|i| {
+            // Own value first, then the inherited one; unusable values are passed over.
+            let own = page_dict.get(INHERITABLE[i]);
+            own.into_iter()
+                .chain([&inherited[i]])
+                .filter_map(|value| self.resolve(value).ok())
+                .filter(|value| !value.is_null())
+        });
+        let media_box = { media_box }
+            .find_map(|v| self.rect(&v))
+            .unwrap_or(DEFAULT_MEDIA_BOX);
+        let crop_box = { crop_box }
+            .find_map(|v| self.rect(&v))
+            .and_then(|crop| crop.intersect(media_box))
+            .unwrap_or(media_box);
+        let rotate = { rotate }
+            .find_map(|v| v.as_i64())
+            .map_or(0, |r| r.rem_euclid(360) as i32);
+        let user_unit = self
+            .dict_get(&page_dict, b"UserUnit")
+            .ok()
+            .and_then(|v| v.as_f64())
+            .filter(|u| u.is_finite() && *u > 0.0)
+            .unwrap_or(1.0);
+        let resources = { resources }.find_map(|v| match v {
+            PdfObj::Dict(dict) => Some(dict),
+            _ => None,
+        });
+        let (content_streams, damaged_contents) = self.contents(&page_dict)?;
+        Ok(PageInfo {
+            index,
+            obj_ref,
+            media_box,
+            crop_box,
+            // Only multiples of 90 are valid (Table 30).
+            rotate: if rotate % 90 == 0 { rotate } else { 0 },
+            user_unit,
+            resources: resources.unwrap_or_default(),
+            content_streams,
+            damaged_contents,
+            page_dict,
+        })
+    }
+
+    /// `/Contents`: one stream or an array of them (Table 30).
+    fn contents(&self, page: &PdfDict) -> NovaResult<(Vec<PdfStream>, usize)> {
+        let Some(contents) = page.get(b"Contents") else {
+            return Ok((Vec::new(), 0));
+        };
+        let shared;
+        let contents = match contents {
+            PdfObj::Ref(r) => match self.resolve_ref(*r) {
+                Ok(object) => {
+                    shared = object;
+                    &*shared
+                }
+                Err(e @ (NovaError::Io(_) | NovaError::LimitExceeded(_))) => return Err(e),
+                Err(_) => return Ok((Vec::new(), 1)),
+            },
+            direct => direct,
+        };
+        let parts = match contents {
+            PdfObj::Stream(stream) => return Ok((vec![stream.clone()], 0)),
+            PdfObj::Null => return Ok((Vec::new(), 0)),
+            PdfObj::Array(parts) => parts,
+            _ => return Ok((Vec::new(), 1)),
+        };
+        let mut streams = Vec::new();
+        let mut damaged = 0;
+        for part in parts {
+            let PdfObj::Ref(r) = part else {
+                damaged += usize::from(!part.is_null());
+                continue;
+            };
+            match self.resolve_ref(*r) {
+                Ok(object) => match &*object {
+                    PdfObj::Stream(stream) => streams.push(stream.clone()),
+                    PdfObj::Null => {}
+                    _ => damaged += 1,
+                },
+                Err(e @ (NovaError::Io(_) | NovaError::LimitExceeded(_))) => return Err(e),
+                Err(_) => damaged += 1,
+            }
+        }
+        Ok((streams, damaged))
+    }
+
+    /// Rectangle with a positive area (§7.9.5).
+    fn rect(&self, value: &PdfObj) -> Option<Rect> {
+        let array = value.as_array()?;
+        let mut v = [0.0f64; 4];
+        for (slot, item) in v.iter_mut().zip(array.get(..4)?) {
+            *slot = self
+                .resolve(item)
+                .ok()?
+                .as_f64()
+                .filter(|n| n.is_finite())?;
+        }
+        let rect = Rect::new(v[0], v[1], v[2], v[3]);
+        (rect.width() > 0.0 && rect.height() > 0.0).then_some(rect)
+    }
+}
+
+impl Walk {
+    fn into_error(self) -> NovaError {
+        match self {
+            Self::Inconsistent(what) => parse_error(format!("invalid page tree: {what}")),
+            Self::Failed(e) => e,
+        }
+    }
+}
+
+/// Reads `/Type` and `/Count` from a node without building objects. `Ok(None)` means that it
+/// needs a full parse, e.g. because some value is indirect.
+fn skim_node(lexer: &mut Lexer<'_>) -> NovaResult<Option<Summary>> {
+    if lexer.next_token()? != Token::DictStart {
+        return Ok(None);
+    }
+    let (mut is_pages, mut has_kids, mut count) = (false, false, None);
+    loop {
+        let key = match lexer.next_token()? {
+            Token::Name(key) => key,
+            Token::DictEnd => break,
+            _ => return Ok(None),
+        };
+        let value = lexer.next_token()?;
+        match (&*key, &value) {
+            (b"Type", Token::Name(name)) => match &**name {
+                b"Page" => return Ok(Some(Summary::Leaf)),
+                b"Pages" => is_pages = true,
+                _ => {}
+            },
+            (b"Count", Token::Int(n)) if lexer.try_reference_tail().is_none() => count = Some(*n),
+            (b"Type" | b"Count", _) => return Ok(None),
+            (b"Kids", Token::Keyword(_)) => return Ok(None),
+            (key, _) => {
+                has_kids |= key == b"Kids";
+                if !skip_value(lexer, value)? {
+                    return Ok(None);
+                }
+            }
+        }
+        if is_pages && count.is_some() {
+            break;
+        }
+    }
+    if !is_pages && !has_kids {
+        return Ok(Some(Summary::Leaf));
+    }
+    Ok(Some(Summary::Node(
+        count.and_then(|n| u32::try_from(n).ok()),
+    )))
+}
+
+/// Reads the children of a node without building objects. `Ok(None)` means that it needs a full
+/// parse: some child is not a reference, or there are attributes to inherit.
+fn skim_kids(lexer: &mut Lexer<'_>) -> NovaResult<Option<Vec<Kid>>> {
+    if lexer.next_token()? != Token::DictStart {
+        return Ok(None);
+    }
+    let mut kids = None;
+    loop {
+        let key = match lexer.next_token()? {
+            Token::Name(key) => key,
+            Token::DictEnd => return Ok(kids),
+            _ => return Ok(None),
+        };
+        if INHERITABLE.iter().any(|name| name.as_bytes() == &*key) {
+            return Ok(None);
+        }
+        let value = lexer.next_token()?;
+        if &*key != b"Kids" {
+            if !skip_value(lexer, value)? {
+                return Ok(None);
+            }
+            continue;
+        }
+        if value != Token::ArrayStart {
+            return Ok(None);
+        }
+        let mut list = Vec::new();
+        loop {
+            let num = match lexer.next_token()? {
+                Token::ArrayEnd => break,
+                Token::Int(num) => u32::try_from(num).ok(),
+                _ => return Ok(None),
+            };
+            let (Some(num), Some(gen_num)) = (num, lexer.try_reference_tail()) else {
+                return Ok(None);
+            };
+            list.push(Kid::Ref(ObjRef::new(num, gen_num)));
+        }
+        kids = Some(list);
+    }
+}
+
+/// Skips the value starting with token `first`. Returns false if it is malformed.
+fn skip_value(lexer: &mut Lexer<'_>, first: Token<'_>) -> NovaResult<bool> {
+    let mut depth = 0usize;
+    let mut token = first;
+    loop {
+        match token {
+            Token::ArrayStart | Token::DictStart => depth += 1,
+            Token::ArrayEnd | Token::DictEnd if depth == 0 => return Ok(false),
+            Token::ArrayEnd | Token::DictEnd => depth -= 1,
+            Token::Int(_) if depth == 0 => {
+                lexer.try_reference_tail();
+            }
+            Token::Keyword(b"true" | b"false" | b"null") => {}
+            // Inside containers, the `R` of a reference shows up as a separate keyword.
+            Token::Keyword(b"R") if depth > 0 => {}
+            Token::Keyword(_) | Token::Eof => return Ok(false),
+            _ => {}
+        }
+        if depth == 0 {
+            return Ok(true);
+        }
+        token = lexer.next_token()?;
+    }
+}

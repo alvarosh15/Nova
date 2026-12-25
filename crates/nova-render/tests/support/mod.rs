@@ -1,0 +1,168 @@
+//! Synthetic one-page documents for the integration tests.
+//!
+//! The page measures 100 by 100 units and is rendered with one pixel per unit.
+
+#![allow(dead_code)]
+
+use nova_core::Budget;
+use nova_parse::PdfDoc;
+use nova_render::{CodecStreamDecoder, NovaResult, RenderedPage, render_page_with_warnings};
+use std::sync::Arc;
+
+pub(crate) const SIDE: u32 = 100;
+
+/// Object numbers from 1 to 4 are taken by the catalog, the page tree, the page and its content.
+#[derive(Clone, Default)]
+pub(crate) struct Doc {
+    catalog: String,
+    page: String,
+    resources: String,
+    media_box: Option<String>,
+    objects: Vec<(u32, Vec<u8>)>,
+}
+
+impl Doc {
+    pub(crate) fn new() -> Self {
+        Self::default()
+    }
+
+    /// Adds entries to the catalog.
+    pub(crate) fn catalog(mut self, entries: &str) -> Self {
+        self.catalog.push_str(entries);
+        self
+    }
+
+    /// Adds entries to the page.
+    pub(crate) fn page(mut self, entries: &str) -> Self {
+        self.page.push_str(entries);
+        self
+    }
+
+    pub(crate) fn media_box(mut self, media_box: &str) -> Self {
+        self.media_box = Some(media_box.into());
+        self
+    }
+
+    /// Adds entries to the resources of the page.
+    pub(crate) fn resources(mut self, entries: &str) -> Self {
+        self.resources.push_str(entries);
+        self
+    }
+
+    pub(crate) fn object(mut self, number: u32, body: &str) -> Self {
+        self.objects.push((number, body.into()));
+        self
+    }
+
+    pub(crate) fn stream(mut self, number: u32, entries: &str, data: impl AsRef<[u8]>) -> Self {
+        self.objects.push((number, stream(entries, data.as_ref())));
+        self
+    }
+
+    pub(crate) fn bytes(&self, content: impl AsRef<[u8]>) -> Vec<u8> {
+        self.with_content(stream("", content.as_ref()))
+    }
+
+    /// File whose content stream is the given object body.
+    pub(crate) fn with_content(&self, content: Vec<u8>) -> Vec<u8> {
+        let media_box = self.media_box.as_deref().unwrap_or("[0 0 100 100]");
+        let page = format!(
+            "<< /Type /Page /Parent 2 0 R /MediaBox {media_box} /Contents 4 0 R {} /Resources << {} >> >>",
+            self.page, self.resources
+        );
+        let mut objects = vec![
+            (
+                1,
+                format!("<< /Type /Catalog /Pages 2 0 R {} >>", self.catalog).into_bytes(),
+            ),
+            (2, b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec()),
+            (3, page.into_bytes()),
+            (4, content),
+        ];
+        objects.extend(self.objects.iter().cloned());
+
+        let mut out = b"%PDF-1.7\n".to_vec();
+        let mut table = String::from("xref\n0 1\n0000000000 65535 f \n");
+        let mut size = 0;
+        for (number, body) in objects {
+            table.push_str(&format!("{number} 1\n{:010} 00000 n \n", out.len()));
+            out.extend(format!("{number} 0 obj\n").bytes());
+            out.extend(body);
+            out.extend(b"\nendobj\n");
+            size = size.max(number + 1);
+        }
+        let start = out.len();
+        out.extend(table.bytes());
+        let trailer =
+            format!("trailer\n<< /Size {size} /Root 1 0 R >>\nstartxref\n{start}\n%%EOF\n");
+        out.extend(trailer.bytes());
+        out
+    }
+
+    /// Renders content that must not produce any warning.
+    #[track_caller]
+    pub(crate) fn render(&self, content: impl AsRef<[u8]>) -> Picture {
+        let (page, warnings) = render(self.bytes(content)).expect("the page must render");
+        assert_eq!(warnings, Vec::<String>::new());
+        Picture(page)
+    }
+
+    /// Renders content that has something wrong, and returns the warnings too.
+    #[track_caller]
+    pub(crate) fn render_damaged(&self, content: impl AsRef<[u8]>) -> (Picture, Vec<String>) {
+        let (page, warnings) = render(self.bytes(content)).expect("the page must render");
+        assert!(!warnings.is_empty(), "expected a warning");
+        (Picture(page), warnings)
+    }
+}
+
+pub(crate) fn stream(entries: &str, data: &[u8]) -> Vec<u8> {
+    let mut out = format!("<< {entries} /Length {} >>\nstream\n", data.len()).into_bytes();
+    out.extend(data);
+    out.extend(b"\nendstream");
+    out
+}
+
+pub(crate) fn render(file: Vec<u8>) -> NovaResult<(RenderedPage, Vec<String>)> {
+    let doc = PdfDoc::from_bytes(file, Arc::new(CodecStreamDecoder), Budget::default())?;
+    render_page_with_warnings(&doc, 0, SIDE)
+}
+
+pub(crate) struct Picture(pub(crate) RenderedPage);
+
+impl Picture {
+    /// Colour of the pixel whose lower-left corner is (`x`, `y`), counting rows from the bottom.
+    #[track_caller]
+    pub(crate) fn at(&self, x: u32, y: u32) -> [u8; 3] {
+        let pixmap = &self.0.pixmap;
+        assert!(x < pixmap.width && y < pixmap.height);
+        let i = ((pixmap.height - 1 - y) * pixmap.width + x) as usize * 3;
+        [pixmap.rgb[i], pixmap.rgb[i + 1], pixmap.rgb[i + 2]]
+    }
+
+    /// Checks a pixel, allowing for a difference of `tolerance` levels.
+    #[track_caller]
+    pub(crate) fn check(&self, (x, y): (u32, u32), expected: [u8; 3], tolerance: u8) {
+        let found = self.at(x, y);
+        let close = found
+            .iter()
+            .zip(expected)
+            .all(|(a, b)| a.abs_diff(b) <= tolerance);
+        assert!(
+            close,
+            "pixel ({x}, {y}) is {found:?} instead of {expected:?}"
+        );
+    }
+
+    /// Sum of the darkness of all pixels, where a black one counts 1.
+    pub(crate) fn ink(&self) -> f64 {
+        let levels = self.0.pixmap.rgb.iter().map(|v| 255.0 - f64::from(*v));
+        levels.sum::<f64>() / (3.0 * 255.0)
+    }
+}
+
+pub(crate) const WHITE: [u8; 3] = [255; 3];
+pub(crate) const BLACK: [u8; 3] = [0; 3];
+pub(crate) const RED: [u8; 3] = [255, 0, 0];
+pub(crate) const GREEN: [u8; 3] = [0, 255, 0];
+pub(crate) const BLUE: [u8; 3] = [0, 0, 255];

@@ -1,0 +1,300 @@
+//! Graphics state (ISO 32000-1 §8.4) and clipping (§8.5.4).
+
+use crate::pattern::{Pattern, Tiles};
+use crate::raster::{CoverageMask, IRect};
+use crate::resources::SoftMaskDict;
+use crate::text::Font;
+use crate::transparency::SoftMaskValues;
+use nova_color::{BlendMode, ColorSpace};
+use nova_core::path::StrokeStyle;
+use nova_core::{Budget, Matrix, NovaError, NovaResult};
+use std::cell::OnceCell;
+use std::rc::Rc;
+use std::sync::Arc;
+
+/// Saved states share their contents with the current one until it changes, so this bounds the
+/// stack to a few tens of megabytes. Far beyond the 28 levels that Annex C recommends.
+const MAX_SAVED_STATES: usize = 4_000_000;
+
+/// Clipping region: `bounds`, further reduced by `mask` where it is present.
+#[derive(Debug, Clone)]
+pub struct Clip {
+    pub bounds: IRect,
+    /// Covers at least `bounds`. `None` means every pixel of `bounds` is inside.
+    pub mask: Option<Arc<CoverageMask>>,
+}
+
+impl Clip {
+    pub const fn rect(bounds: IRect) -> Self {
+        Self { bounds, mask: None }
+    }
+
+    /// Clip reduced to the area covered by `mask`.
+    pub fn intersect(&self, mask: CoverageMask, budget: &Budget) -> NovaResult<Self> {
+        let bounds = self.bounds.intersect(mask.rect);
+        let mask = match &self.mask {
+            Some(current) => current.intersect(&mask, budget.max_memory_bytes)?,
+            None => mask,
+        };
+        Ok(Self {
+            bounds,
+            mask: (!mask.is_fully_covered()).then(|| Arc::new(mask)),
+        })
+    }
+}
+
+/// Pattern selected by `scn`, with the matrix that takes pattern space to device space.
+///
+/// Pattern matrices are relative to the initial space of the content stream that uses them, not to
+/// the current transformation matrix (§8.7.3.1).
+#[derive(Clone)]
+pub struct PatternPaint {
+    pub(crate) pattern: Rc<Pattern>,
+    pub matrix: Matrix,
+}
+
+/// Current colour for stroking or for the other painting operations.
+#[derive(Clone)]
+pub struct Color {
+    pub space: Arc<ColorSpace>,
+    pub components: Vec<f64>,
+    /// sRGB equivalent; for uncoloured patterns, the colour the cell is painted with.
+    pub rgb: [f32; 3],
+    /// False for colours that leave no marks, such as the `/None` colorant.
+    pub marks: bool,
+    pub pattern: Option<PatternPaint>,
+}
+
+impl Color {
+    /// Initial colour of `space` (§8.6.8, Table 74, operator `CS`).
+    pub fn initial(space: Arc<ColorSpace>, budget: &Budget) -> NovaResult<Self> {
+        let components = space.default_color();
+        if matches!(*space, ColorSpace::Pattern { .. }) {
+            // The initial value is a pattern that paints nothing.
+            return Ok(Self {
+                space,
+                components,
+                rgb: [0.0; 3],
+                marks: false,
+                pattern: None,
+            });
+        }
+        Self::new(space, components, budget)
+    }
+
+    pub fn new(space: Arc<ColorSpace>, components: Vec<f64>, budget: &Budget) -> NovaResult<Self> {
+        let rgb = space.to_rgb(&components, budget)?.map(|c| c as f32);
+        Ok(Self {
+            marks: !space.is_none_separation(),
+            space,
+            components,
+            rgb,
+            pattern: None,
+        })
+    }
+
+    pub fn black() -> Self {
+        Self {
+            space: Arc::new(ColorSpace::DeviceGray),
+            components: vec![0.0],
+            rgb: [0.0; 3],
+            marks: true,
+            pattern: None,
+        }
+    }
+}
+
+/// Soft mask of the graphics state. It is rendered the first time something is painted with it.
+pub struct SoftMask {
+    pub dict: Rc<SoftMaskDict>,
+    /// Matrix in effect when the mask was set: it defines the mask's coordinates (§11.6.5.2).
+    pub ctm: Matrix,
+    pub(crate) tiles: Tiles,
+    /// `None` when it could not be rendered.
+    pub(crate) values: OnceCell<Option<Rc<SoftMaskValues>>>,
+}
+
+/// Text state (§9.3), with the text and text line matrices.
+#[derive(Clone)]
+pub struct TextState {
+    pub(crate) font: Option<Rc<Font>>,
+    pub font_size: f64,
+    pub char_space: f64,
+    pub word_space: f64,
+    /// Horizontal scaling as a factor, 1 for `100 Tz`.
+    pub h_scale: f64,
+    pub leading: f64,
+    pub render_mode: u8,
+    pub rise: f64,
+    pub tm: Matrix,
+    pub tlm: Matrix,
+}
+
+impl Default for TextState {
+    fn default() -> Self {
+        Self {
+            font: None,
+            font_size: 0.0,
+            char_space: 0.0,
+            word_space: 0.0,
+            h_scale: 1.0,
+            leading: 0.0,
+            render_mode: 0,
+            rise: 0.0,
+            tm: Matrix::IDENTITY,
+            tlm: Matrix::IDENTITY,
+        }
+    }
+}
+
+/// Graphics state (Tables 52 and 53).
+#[derive(Clone)]
+pub struct GraphicsState {
+    pub ctm: Matrix,
+    pub clip: Clip,
+    pub fill: Color,
+    pub stroke: Color,
+    pub fill_alpha: f64,
+    pub stroke_alpha: f64,
+    pub alpha_is_shape: bool,
+    pub blend_mode: BlendMode,
+    pub soft_mask: Option<Rc<SoftMask>>,
+    pub stroke_style: StrokeStyle,
+    pub text: TextState,
+}
+
+impl GraphicsState {
+    pub fn new(ctm: Matrix, clip: Clip) -> Self {
+        Self {
+            ctm,
+            clip,
+            fill: Color::black(),
+            stroke: Color::black(),
+            fill_alpha: 1.0,
+            stroke_alpha: 1.0,
+            alpha_is_shape: false,
+            blend_mode: BlendMode::Normal,
+            soft_mask: None,
+            stroke_style: StrokeStyle::default(),
+            text: TextState::default(),
+        }
+    }
+
+    /// Sets the transparency parameters to the values every group starts with (§11.6.6).
+    pub fn reset_transparency(&mut self) {
+        self.fill_alpha = 1.0;
+        self.stroke_alpha = 1.0;
+        self.blend_mode = BlendMode::Normal;
+        self.soft_mask = None;
+    }
+
+    /// Whether painting only replaces the backdrop in proportion to coverage.
+    pub fn is_opaque(&self, stroke_too: bool) -> bool {
+        self.fill_alpha >= 1.0
+            && (!stroke_too || self.stroke_alpha >= 1.0)
+            && self.blend_mode == BlendMode::Normal
+            && self.soft_mask.is_none()
+    }
+}
+
+/// Current graphics state plus the ones saved with `q`.
+pub struct StateStack {
+    current: Rc<GraphicsState>,
+    saved: Vec<Rc<GraphicsState>>,
+}
+
+impl StateStack {
+    pub fn new(state: GraphicsState) -> Self {
+        Self {
+            current: Rc::new(state),
+            saved: Vec::new(),
+        }
+    }
+
+    pub fn save(&mut self) -> NovaResult<()> {
+        if self.saved.len() >= MAX_SAVED_STATES {
+            return Err(NovaError::LimitExceeded(
+                "too many nested graphics states".into(),
+            ));
+        }
+        self.saved.push(Rc::clone(&self.current));
+        Ok(())
+    }
+
+    /// Restores the last saved state. An unbalanced `Q` is ignored.
+    pub fn restore(&mut self) -> bool {
+        match self.saved.pop() {
+            Some(state) => {
+                self.current = state;
+                true
+            }
+            None => false,
+        }
+    }
+
+    pub fn depth(&self) -> usize {
+        self.saved.len()
+    }
+
+    /// Current state for modification.
+    pub fn edit(&mut self) -> &mut GraphicsState {
+        Rc::make_mut(&mut self.current)
+    }
+}
+
+impl std::ops::Deref for StateStack {
+    type Target = GraphicsState;
+
+    fn deref(&self) -> &GraphicsState {
+        &self.current
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_million_saves_are_cheap_and_unbalanced_restores_are_ignored() {
+        let clip = Clip::rect(IRect::new(0, 0, 10, 10));
+        let mut s = StateStack::new(GraphicsState::new(Matrix::IDENTITY, clip));
+        s.edit().stroke_style.line_width = 7.0;
+        for _ in 0..1_000_000 {
+            s.save().unwrap();
+        }
+        s.edit().stroke_style.line_width = 2.0;
+        for _ in 0..1_000_000 {
+            assert!(s.restore());
+        }
+        assert!(!s.restore());
+        assert_eq!(s.stroke_style.line_width, 7.0);
+    }
+
+    #[test]
+    fn initial_colours_follow_the_colour_space() {
+        let budget = Budget::default();
+        let initial = |space| Color::initial(Arc::new(space), &budget).unwrap();
+        let cmyk = initial(ColorSpace::DeviceCMYK);
+        assert_eq!(cmyk.components, [0.0, 0.0, 0.0, 1.0]);
+        assert_eq!(cmyk.rgb, [0.0; 3]);
+        assert_eq!(initial(ColorSpace::DeviceRGB).components, [0.0; 3]);
+        assert!(!initial(ColorSpace::Pattern { underlying: None }).marks);
+    }
+
+    #[test]
+    fn clips_multiply_and_forget_full_coverage() {
+        let budget = Budget::default();
+        let full = |r| CoverageMask::filled(r, 1.0, 1 << 20).unwrap();
+        let clip = Clip::rect(IRect::new(0, 0, 10, 10));
+        let clip = clip
+            .intersect(full(IRect::new(2, 2, 20, 20)), &budget)
+            .unwrap();
+        assert_eq!(clip.bounds, IRect::new(2, 2, 10, 10));
+        assert!(clip.mask.is_none());
+        let half = CoverageMask::filled(IRect::new(0, 0, 5, 5), 0.5, 1 << 20).unwrap();
+        let clip = clip.intersect(half.clone(), &budget).unwrap();
+        let clip = clip.intersect(half, &budget).unwrap();
+        assert_eq!(clip.bounds, IRect::new(2, 2, 5, 5));
+        assert_eq!(clip.mask.unwrap().get(3, 3), 0.25);
+    }
+}

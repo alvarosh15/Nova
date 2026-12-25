@@ -1,4 +1,567 @@
-//! PDF color spaces (DeviceGray/RGB/CMYK, Indexed, Separation, DeviceN, Lab, Cal/ICC)
-//! and ISO 32000-1 §11.3 transparency blend modes & compositing math.
+//! PDF color spaces (ISO 32000-1 §8.6) and transparency blend modes / compositing (§11.3–§11.4).
 
-pub use nova_core::{NovaError, NovaResult};
+pub mod blend;
+pub mod space;
+
+pub use blend::{
+    BlendMode, KnockoutState, blend_channel, blend_rgb, clip_color, composite_isolated_group,
+    composite_knockout_step, composite_non_isolated_group, composite_src_over, lum,
+    remove_group_backdrop, sat, set_lum, set_sat,
+};
+pub use nova_core::{Budget, NovaError, NovaResult};
+pub use space::{ColorSpace, D50_WHITE_POINT, D65_WHITE_POINT, linear_to_srgb, xyz_to_srgb};
+
+/// Non-premultiplied sRGB color with channels in `[0.0, 1.0]`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Rgb {
+    pub r: f64,
+    pub g: f64,
+    pub b: f64,
+}
+
+impl Rgb {
+    pub const BLACK: Self = Self {
+        r: 0.0,
+        g: 0.0,
+        b: 0.0,
+    };
+    pub const WHITE: Self = Self {
+        r: 1.0,
+        g: 1.0,
+        b: 1.0,
+    };
+
+    pub const fn new(r: f64, g: f64, b: f64) -> Self {
+        Self { r, g, b }
+    }
+
+    pub const fn from_array(rgb: [f64; 3]) -> Self {
+        Self {
+            r: rgb[0],
+            g: rgb[1],
+            b: rgb[2],
+        }
+    }
+
+    pub const fn to_array(self) -> [f64; 3] {
+        [self.r, self.g, self.b]
+    }
+
+    /// Clamps each channel to `[0.0, 1.0]`, replacing NaN with `0.0`.
+    pub fn clamp(self) -> Self {
+        Self {
+            r: clamp01(self.r),
+            g: clamp01(self.g),
+            b: clamp01(self.b),
+        }
+    }
+
+    /// Converts to packed 8-bit `[R, G, B]` with nearest-integer rounding.
+    pub fn to_u8(self) -> [u8; 3] {
+        rgb_to_u8(self.to_array())
+    }
+}
+
+impl From<[f64; 3]> for Rgb {
+    fn from(value: [f64; 3]) -> Self {
+        Self::from_array(value)
+    }
+}
+
+impl From<Rgb> for [f64; 3] {
+    fn from(value: Rgb) -> Self {
+        value.to_array()
+    }
+}
+
+#[inline]
+fn clamp01(v: f64) -> f64 {
+    if v.is_nan() { 0.0 } else { v.clamp(0.0, 1.0) }
+}
+
+/// Converts an `[f64; 3]` RGB triple in `[0.0, 1.0]` to 8-bit `[u8; 3]`.
+#[inline]
+pub fn rgb_to_u8(rgb: [f64; 3]) -> [u8; 3] {
+    [
+        (clamp01(rgb[0]) * 255.0 + 0.5) as u8,
+        (clamp01(rgb[1]) * 255.0 + 0.5) as u8,
+        (clamp01(rgb[2]) * 255.0 + 0.5) as u8,
+    ]
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use nova_ps::{ExponentialFunction, PdfFunction, PostScriptFunction};
+
+    use super::*;
+
+    fn approx(a: f64, b: f64, eps: f64) {
+        assert!(
+            (a - b).abs() <= eps,
+            "expected {a} ≈ {b} (diff {}, eps {eps})",
+            (a - b).abs()
+        );
+    }
+
+    fn approx_rgb(a: [f64; 3], b: [f64; 3], eps: f64) {
+        for i in 0..3 {
+            approx(a[i], b[i], eps);
+        }
+    }
+
+    // ========================================================================
+    // Rgb & Basic Device Color Spaces
+    // ========================================================================
+
+    #[test]
+    fn rgb_to_u8_clamps_and_rounds() {
+        assert_eq!(Rgb::new(0.0, 0.5, 1.0).to_u8(), [0, 128, 255]);
+        assert_eq!(rgb_to_u8([-0.5, f64::NAN, 1.5]), [0, 0, 255]);
+    }
+
+    #[test]
+    fn device_color_spaces_and_defaults() {
+        let budget = Budget::default();
+
+        assert_eq!(ColorSpace::DeviceGray.num_components(), 1);
+        assert_eq!(ColorSpace::DeviceGray.default_color(), vec![0.0]);
+        assert_eq!(
+            ColorSpace::DeviceGray.to_rgb(&[0.4], &budget).unwrap(),
+            [0.4, 0.4, 0.4]
+        );
+
+        assert_eq!(ColorSpace::DeviceRGB.num_components(), 3);
+        assert_eq!(ColorSpace::DeviceRGB.default_color(), vec![0.0, 0.0, 0.0]);
+        assert_eq!(
+            ColorSpace::DeviceRGB
+                .to_rgb(&[0.2, 0.5, 0.9], &budget)
+                .unwrap(),
+            [0.2, 0.5, 0.9]
+        );
+
+        // DeviceCMYK default is black (0, 0, 0, 1)!
+        assert_eq!(ColorSpace::DeviceCMYK.num_components(), 4);
+        assert_eq!(
+            ColorSpace::DeviceCMYK.default_color(),
+            vec![0.0, 0.0, 0.0, 1.0]
+        );
+        approx_rgb(
+            ColorSpace::DeviceCMYK
+                .to_rgb(&ColorSpace::DeviceCMYK.default_color(), &budget)
+                .unwrap(),
+            [0.0, 0.0, 0.0],
+            1e-12,
+        );
+        approx_rgb(
+            ColorSpace::DeviceCMYK
+                .to_rgb(&[0.0, 0.0, 0.0, 0.0], &budget)
+                .unwrap(),
+            [1.0, 1.0, 1.0],
+            1e-12,
+        );
+        // Smoothness check: (0.6, 0, 0, 0.5) != (1.0, 0, 0, 0.5)
+        let c1 = ColorSpace::DeviceCMYK
+            .to_rgb(&[0.6, 0.0, 0.0, 0.5], &budget)
+            .unwrap();
+        let c2 = ColorSpace::DeviceCMYK
+            .to_rgb(&[1.0, 0.0, 0.0, 0.5], &budget)
+            .unwrap();
+        approx(c1[0], 0.2, 1e-12);
+        approx(c2[0], 0.0, 1e-12);
+    }
+
+    // ========================================================================
+    // Indexed, Separation, DeviceN, IccBased, Pattern
+    // ========================================================================
+
+    #[test]
+    fn indexed_lookup_and_decode_remapping() {
+        let budget = Budget::default();
+        let cs = ColorSpace::Indexed {
+            base: Box::new(ColorSpace::DeviceRGB),
+            hival: 2,
+            lookup: vec![255, 0, 0, 0, 255, 0, 0, 0, 255],
+        };
+        assert_eq!(cs.num_components(), 1);
+        approx_rgb(cs.eval_index(0, &budget).unwrap(), [1.0, 0.0, 0.0], 1e-12);
+        approx_rgb(cs.eval_index(1, &budget).unwrap(), [0.0, 1.0, 0.0], 1e-12);
+        approx_rgb(cs.eval_index(2, &budget).unwrap(), [0.0, 0.0, 1.0], 1e-12);
+        // Clamping above hival
+        approx_rgb(cs.eval_index(99, &budget).unwrap(), [0.0, 0.0, 1.0], 1e-12);
+        // /Decode remapping: 1-bit image with Decode [2, 0] flips sample 0 -> index 2, sample 1 -> index 0
+        approx_rgb(
+            cs.eval_indexed_sample(0, 1, Some((2.0, 0.0)), &budget)
+                .unwrap(),
+            [0.0, 0.0, 1.0],
+            1e-12,
+        );
+        approx_rgb(
+            cs.eval_indexed_sample(1, 1, Some((2.0, 0.0)), &budget)
+                .unwrap(),
+            [1.0, 0.0, 0.0],
+            1e-12,
+        );
+
+        // Truncated lookup returns clean error instead of panicking
+        let bad = ColorSpace::Indexed {
+            base: Box::new(ColorSpace::DeviceRGB),
+            hival: 5,
+            lookup: vec![0, 0, 0],
+        };
+        assert!(bad.eval_index(3, &budget).is_err());
+
+        // Indexed over Lab maps lookup bytes into [0..100, -100..100, -100..100]
+        let indexed_lab = ColorSpace::Indexed {
+            base: Box::new(ColorSpace::Lab {
+                white_point: D65_WHITE_POINT,
+                black_point: [0.0, 0.0, 0.0],
+                range: [-100.0, 100.0, -100.0, 100.0],
+            }),
+            hival: 1,
+            // Index 0: L*=0 (0), a*=0 (~128), b*=0 (~128); Index 1: L*=100 (255), a*=0 (128), b*=0 (128)
+            lookup: vec![0, 128, 128, 255, 128, 128],
+        };
+        approx_rgb(
+            indexed_lab.eval_index(0, &budget).unwrap(),
+            [0.0, 0.0, 0.0],
+            0.02,
+        );
+        approx_rgb(
+            indexed_lab.eval_index(1, &budget).unwrap(),
+            [1.0, 1.0, 1.0],
+            0.02,
+        );
+
+        // Nested Indexed inside Indexed is rejected cleanly
+        let nested_idx = ColorSpace::Indexed {
+            base: Box::new(cs),
+            hival: 0,
+            lookup: vec![0],
+        };
+        assert!(nested_idx.eval_index(0, &budget).is_err());
+    }
+
+    #[test]
+    fn separation_and_devicen_with_tint_transform() {
+        let budget = Budget::default();
+        // Pantone red -> RGB via Type 2 tint transform: tint 0 = white, tint 1 = red
+        let tint_fn = Arc::new(PdfFunction::Exponential(
+            ExponentialFunction::new(
+                (0.0, 1.0),
+                Some(vec![(0.0, 1.0); 3]),
+                vec![1.0, 1.0, 1.0],
+                vec![1.0, 0.0, 0.0],
+                1.0,
+            )
+            .unwrap(),
+        ));
+        let sep = ColorSpace::Separation {
+            name: b"PantoneRed".to_vec(),
+            alternate: Box::new(ColorSpace::DeviceRGB),
+            tint_transform: Arc::clone(&tint_fn),
+        };
+        assert_eq!(sep.default_color(), vec![1.0]);
+        assert!(!sep.is_none_separation());
+        approx_rgb(sep.to_rgb(&[0.5], &budget).unwrap(), [1.0, 0.5, 0.5], 1e-12);
+
+        // /None separation
+        let sep_none = ColorSpace::Separation {
+            name: b"None".to_vec(),
+            alternate: Box::new(ColorSpace::DeviceRGB),
+            tint_transform: Arc::clone(&tint_fn),
+        };
+        assert!(sep_none.is_none_separation());
+        approx_rgb(
+            sep_none.to_rgb(&[1.0], &budget).unwrap(),
+            [1.0, 1.0, 1.0],
+            1e-12,
+        );
+
+        // /All separation
+        let sep_all = ColorSpace::Separation {
+            name: b"All".to_vec(),
+            alternate: Box::new(ColorSpace::DeviceRGB),
+            tint_transform: tint_fn,
+        };
+        approx_rgb(
+            sep_all.to_rgb(&[0.75], &budget).unwrap(),
+            [0.25, 0.25, 0.25],
+            1e-12,
+        );
+
+        // DeviceN (2 colorants -> DeviceRGB via Type 4 PS function)
+        let dn_fn = Arc::new(PdfFunction::PostScript(
+            PostScriptFunction::parse(
+                vec![(0.0, 1.0), (0.0, 1.0)],
+                vec![(0.0, 1.0); 3],
+                b"{ 1 exch sub exch 1 exch sub exch 0.5 }",
+            )
+            .unwrap(),
+        ));
+        let dn = ColorSpace::DeviceN {
+            names: vec![b"Cyan".to_vec(), b"Yellow".to_vec()],
+            alternate: Box::new(ColorSpace::DeviceRGB),
+            tint_transform: dn_fn,
+        };
+        assert_eq!(dn.num_components(), 2);
+        assert_eq!(dn.default_color(), vec![1.0, 1.0]);
+        approx_rgb(
+            dn.to_rgb(&[0.2, 0.4], &budget).unwrap(),
+            [0.8, 0.6, 0.5],
+            1e-12,
+        );
+    }
+
+    #[test]
+    fn lab_calgray_calrgb_icc_pattern() {
+        let budget = Budget::default();
+
+        // Lab white (L*=100, a*=0, b*=0) -> sRGB white for both D65 and D50 white points!
+        let lab_d65 = ColorSpace::Lab {
+            white_point: D65_WHITE_POINT,
+            black_point: [0.0, 0.0, 0.0],
+            range: [-100.0, 100.0, -100.0, 100.0],
+        };
+        approx_rgb(
+            lab_d65.to_rgb(&[100.0, 0.0, 0.0], &budget).unwrap(),
+            [1.0, 1.0, 1.0],
+            1e-4,
+        );
+        approx_rgb(
+            lab_d65.to_rgb(&[0.0, 0.0, 0.0], &budget).unwrap(),
+            [0.0, 0.0, 0.0],
+            1e-6,
+        );
+        let mid_gray = lab_d65.to_rgb(&[50.0, 0.0, 0.0], &budget).unwrap();
+        approx_rgb(mid_gray, [0.4663, 0.4663, 0.4663], 1e-3);
+
+        let lab_d50 = ColorSpace::Lab {
+            white_point: D50_WHITE_POINT,
+            black_point: [0.0, 0.0, 0.0],
+            range: [-100.0, 100.0, -100.0, 100.0],
+        };
+        approx_rgb(
+            lab_d50.to_rgb(&[100.0, 0.0, 0.0], &budget).unwrap(),
+            [1.0, 1.0, 1.0],
+            1e-4,
+        );
+
+        // CalGray neutral ramp
+        let cal_gray = ColorSpace::CalGray {
+            white_point: D50_WHITE_POINT,
+            black_point: [0.0, 0.0, 0.0],
+            gamma: 2.2,
+        };
+        approx_rgb(
+            cal_gray.to_rgb(&[0.0], &budget).unwrap(),
+            [0.0, 0.0, 0.0],
+            1e-6,
+        );
+        approx_rgb(
+            cal_gray.to_rgb(&[1.0], &budget).unwrap(),
+            [1.0, 1.0, 1.0],
+            1e-4,
+        );
+        let cg_mid = cal_gray.to_rgb(&[0.5], &budget).unwrap();
+        approx(cg_mid[0], cg_mid[1], 1e-5);
+        approx(cg_mid[1], cg_mid[2], 1e-5);
+
+        // CalRGB with standard sRGB primaries & D65 white point
+        let cal_rgb = ColorSpace::CalRGB {
+            white_point: D65_WHITE_POINT,
+            black_point: [0.0, 0.0, 0.0],
+            gamma: [2.2, 2.2, 2.2],
+            matrix: [
+                0.4124564, 0.2126729, 0.0193339, 0.3575761, 0.7151522, 0.1191920, 0.1804375,
+                0.0721750, 0.9503041,
+            ],
+        };
+        approx_rgb(
+            cal_rgb.to_rgb(&[1.0, 0.0, 0.0], &budget).unwrap(),
+            [1.0, 0.0, 0.0],
+            1e-3,
+        );
+        approx_rgb(
+            cal_rgb.to_rgb(&[1.0, 1.0, 1.0], &budget).unwrap(),
+            [1.0, 1.0, 1.0],
+            1e-3,
+        );
+
+        // IccBased default alternate
+        let icc4 = ColorSpace::icc_based(4, None).unwrap();
+        assert_eq!(icc4.num_components(), 4);
+        assert_eq!(icc4.default_color(), vec![0.0, 0.0, 0.0, 1.0]);
+
+        // Pattern colored vs uncolored
+        let pat_colored = ColorSpace::Pattern { underlying: None };
+        assert_eq!(pat_colored.num_components(), 0);
+        assert!(pat_colored.to_rgb(&[], &budget).is_err());
+
+        let pat_uncolored = ColorSpace::Pattern {
+            underlying: Some(Box::new(ColorSpace::DeviceRGB)),
+        };
+        assert_eq!(pat_uncolored.num_components(), 3);
+        approx_rgb(
+            pat_uncolored.to_rgb(&[0.2, 0.4, 0.6], &budget).unwrap(),
+            [0.2, 0.4, 0.6],
+            1e-12,
+        );
+    }
+
+    // ========================================================================
+    // Blend Modes & Compositing (§11.3 & §11.4)
+    // ========================================================================
+
+    #[test]
+    fn blend_mode_name_parsing() {
+        let all_names: &[(&[u8], BlendMode, bool)] = &[
+            (b"Normal", BlendMode::Normal, true),
+            (b"Compatible", BlendMode::Normal, true),
+            (b"Multiply", BlendMode::Multiply, true),
+            (b"Screen", BlendMode::Screen, true),
+            (b"Overlay", BlendMode::Overlay, true),
+            (b"Darken", BlendMode::Darken, true),
+            (b"Lighten", BlendMode::Lighten, true),
+            (b"ColorDodge", BlendMode::ColorDodge, true),
+            (b"ColorBurn", BlendMode::ColorBurn, true),
+            (b"HardLight", BlendMode::HardLight, true),
+            (b"SoftLight", BlendMode::SoftLight, true),
+            (b"Difference", BlendMode::Difference, true),
+            (b"Exclusion", BlendMode::Exclusion, true),
+            (b"Hue", BlendMode::Hue, false),
+            (b"Saturation", BlendMode::Saturation, false),
+            (b"Color", BlendMode::Color, false),
+            (b"Luminosity", BlendMode::Luminosity, false),
+        ];
+        for &(name, expected, sep) in all_names {
+            let parsed = BlendMode::from_name(name).unwrap();
+            assert_eq!(parsed, expected);
+            assert_eq!(parsed.is_separable(), sep);
+        }
+        assert_eq!(BlendMode::from_name(b"UnknownMode"), None);
+    }
+
+    #[test]
+    fn separable_blend_modes_exact_values() {
+        approx(blend_channel(0.6, 0.4, BlendMode::Normal), 0.4, 1e-12);
+        approx(blend_channel(0.6, 0.4, BlendMode::Multiply), 0.24, 1e-12);
+        approx(blend_channel(0.6, 0.4, BlendMode::Screen), 0.76, 1e-12);
+        approx(blend_channel(0.6, 0.4, BlendMode::Darken), 0.4, 1e-12);
+        approx(blend_channel(0.6, 0.4, BlendMode::Lighten), 0.6, 1e-12);
+        approx(blend_channel(0.6, 0.4, BlendMode::Difference), 0.2, 1e-12);
+        approx(blend_channel(0.6, 0.4, BlendMode::Exclusion), 0.52, 1e-12);
+
+        // Overlay(cb, cs) == HardLight(cs, cb)
+        approx(
+            blend_channel(0.3, 0.7, BlendMode::Overlay),
+            blend_channel(0.7, 0.3, BlendMode::HardLight),
+            1e-12,
+        );
+        approx(
+            blend_channel(0.8, 0.4, BlendMode::Overlay),
+            blend_channel(0.4, 0.8, BlendMode::HardLight),
+            1e-12,
+        );
+
+        // ColorDodge & ColorBurn edge cases (no NaN/Inf)
+        approx(blend_channel(0.0, 1.0, BlendMode::ColorDodge), 0.0, 1e-12);
+        approx(blend_channel(0.5, 1.0, BlendMode::ColorDodge), 1.0, 1e-12);
+        approx(blend_channel(0.25, 0.5, BlendMode::ColorDodge), 0.5, 1e-12);
+        approx(blend_channel(1.0, 0.0, BlendMode::ColorBurn), 1.0, 1e-12);
+        approx(blend_channel(0.5, 0.0, BlendMode::ColorBurn), 0.0, 1e-12);
+        approx(blend_channel(0.75, 0.5, BlendMode::ColorBurn), 0.5, 1e-12);
+
+        // SoftLight continuity at cb = 0.25 and cs = 0.5
+        approx(blend_channel(0.25, 0.5, BlendMode::SoftLight), 0.25, 1e-12);
+        let sl_low = blend_channel(0.25, 0.75, BlendMode::SoftLight);
+        // D(0.25) = ((4 - 12)*0.25 + 4)*0.25 = 0.5 == sqrt(0.25)
+        approx(sl_low, 0.25 + 0.5 * (0.5 - 0.25), 1e-12);
+    }
+
+    #[test]
+    fn non_separable_blend_modes_preserve_invariants() {
+        let cb = [0.2, 0.5, 0.8];
+        let cs = [0.9, 0.3, 0.1];
+
+        let c_hue = blend_rgb(cb, cs, BlendMode::Hue);
+        approx(lum(c_hue), lum(cb), 1e-9);
+
+        let c_sat = blend_rgb(cb, cs, BlendMode::Saturation);
+        approx(lum(c_sat), lum(cb), 1e-9);
+
+        let c_col = blend_rgb(cb, cs, BlendMode::Color);
+        approx(lum(c_col), lum(cb), 1e-9);
+
+        let c_lum = blend_rgb(cb, cs, BlendMode::Luminosity);
+        approx(lum(c_lum), lum(cs), 1e-9);
+
+        // ClipColor handles extreme luminance shifts without leaving [0, 1]
+        let extreme = set_lum([1.0, 0.0, 0.0], 0.95);
+        for ch in extreme {
+            assert!((0.0..=1.0).contains(&ch));
+        }
+        approx(lum(extreme), 0.95, 1e-9);
+    }
+
+    #[test]
+    fn compositing_src_over_and_transparency_groups() {
+        // Source-over normal: 50% red over opaque white -> pink (1.0, 0.5, 0.5)
+        let (rgb, a) = composite_src_over([1.0, 1.0, 1.0], 1.0, [1.0, 0.0, 0.0], 0.5, BlendMode::Normal);
+        approx_rgb(rgb, [1.0, 0.5, 0.5], 1e-12);
+        approx(a, 1.0, 1e-12);
+
+        // Isolated group vs Non-isolated group with Multiply inside
+        let page_bg = [0.8, 0.8, 0.8];
+        // Isolated: starts over transparent, so Multiply inside sees no page_bg!
+        let (iso_g, iso_a) = composite_src_over([0.0, 0.0, 0.0], 0.0, [0.5, 0.5, 0.5], 0.5, BlendMode::Multiply);
+        let (iso_out, _) = composite_isolated_group(page_bg, 1.0, iso_g, iso_a, 1.0, BlendMode::Normal);
+        // 0.5 * 0.8 + 0.5 * 0.5 = 0.65
+        approx_rgb(iso_out, [0.65, 0.65, 0.65], 1e-12);
+
+        // Non-isolated: starts over page_bg, so Multiply blends with 0.8 -> 0.4!
+        let (ni_acc, _) = composite_src_over(page_bg, 1.0, [0.5, 0.5, 0.5], 0.5, BlendMode::Multiply);
+        let (ni_out, _) = composite_non_isolated_group(page_bg, 1.0, ni_acc, 0.5, 1.0, BlendMode::Normal);
+        // 0.5 * 0.8 + 0.5 * (0.8 * 0.5) = 0.6
+        approx_rgb(ni_out, [0.6, 0.6, 0.6], 1e-12);
+
+        // Non-isolated with outer group opacity 0.5
+        let (ni_half, _) = composite_non_isolated_group(page_bg, 1.0, ni_acc, 0.5, 0.5, BlendMode::Normal);
+        // eff_alpha = 0.25, group color removed = 0.4 -> 0.75*0.8 + 0.25*0.4 = 0.7
+        approx_rgb(ni_half, [0.7, 0.7, 0.7], 1e-12);
+
+        // Knockout group (isolated): second fully-covered object knocks out first completely!
+        let mut ko = KnockoutState::new_isolated();
+        ko = composite_knockout_step(([0.0; 3], 0.0), ko, [1.0, 0.0, 0.0], 1.0, 0.8, BlendMode::Normal);
+        approx_rgb(ko.rgb, [1.0, 0.0, 0.0], 1e-12);
+        approx(ko.group_alpha, 0.8, 1e-12);
+        ko = composite_knockout_step(([0.0; 3], 0.0), ko, [0.0, 0.0, 1.0], 1.0, 0.4, BlendMode::Normal);
+        // First red element is completely knocked out by blue element with shape 1.0!
+        approx_rgb(ko.rgb, [0.0, 0.0, 1.0], 1e-12);
+        approx(ko.group_alpha, 0.4, 1e-12);
+
+        // Knockout group (non-isolated) over opaque white:
+        // Second element (opacity 0.0, shape 1.0) knocks out first red element, revealing white backdrop!
+        let mut ko_ni = KnockoutState::new_non_isolated([1.0, 1.0, 1.0], 1.0);
+        ko_ni = composite_knockout_step(
+            ([1.0, 1.0, 1.0], 1.0),
+            ko_ni,
+            [1.0, 0.0, 0.0],
+            1.0,
+            1.0,
+            BlendMode::Normal,
+        );
+        approx_rgb(ko_ni.rgb, [1.0, 0.0, 0.0], 1e-12);
+        ko_ni = composite_knockout_step(
+            ([1.0, 1.0, 1.0], 1.0),
+            ko_ni,
+            [0.0, 0.0, 1.0],
+            1.0,
+            0.0,
+            BlendMode::Normal,
+        );
+        approx_rgb(ko_ni.rgb, [1.0, 1.0, 1.0], 1e-12);
+        approx(ko_ni.group_alpha, 0.0, 1e-12);
+    }
+}

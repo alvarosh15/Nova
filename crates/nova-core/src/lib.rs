@@ -1,6 +1,9 @@
 //! Core types, error handling, resource budgets, 2D geometry (`f64`), pixmap/PPM I/O,
 //! and bounded worker-pool primitives shared across all NovaPDF crates.
 
+pub mod path;
+pub mod pool;
+
 use std::fmt;
 use std::io::{self, Write};
 use std::path::Path;

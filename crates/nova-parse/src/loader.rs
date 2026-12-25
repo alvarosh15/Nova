@@ -1,0 +1,570 @@
+//! Reads individual objects given a cross-reference table: object headers, stream extents and
+//! compressed object streams. Holds no document-level policy (see `doc.rs`).
+
+use crate::cache::GenCache;
+use crate::crypt::DocSecurity;
+use crate::decode::StreamDecoder;
+use crate::lexer::{Lexer, RefMode, Token, parse_error, parse_object_from};
+use crate::object::{ObjRef, PdfDict, PdfObj, PdfStream};
+use crate::source::{PdfSource, find_bytes};
+use crate::xref::{XrefEntry, XrefTable};
+use nova_core::{Budget, NovaError, NovaResult};
+use std::collections::BTreeMap;
+use std::sync::{Arc, Mutex, PoisonError};
+
+/// First guess of an object's size; grows geometrically while the lexer runs out of bytes.
+const INITIAL_WINDOW: usize = 1024;
+const MAX_OBJSTM_CACHE: usize = 256 * 1024 * 1024;
+const MAX_FILTERS: usize = 32;
+
+/// Why an object could not be read.
+pub(crate) enum Miss {
+    /// The cross-reference entry is wrong: rebuilding the table may help.
+    BadXref(NovaError),
+    /// The object itself is unusable.
+    Fail(NovaError),
+}
+
+impl From<NovaError> for Miss {
+    fn from(e: NovaError) -> Self {
+        Self::Fail(e)
+    }
+}
+
+impl Miss {
+    pub(crate) fn into_error(self) -> NovaError {
+        match self {
+            Self::BadXref(e) | Self::Fail(e) => e,
+        }
+    }
+}
+
+/// `Ok(None)` means the object does not exist, i.e. it is the null object (§7.3.10).
+pub(crate) type Located<T> = Result<Option<T>, Miss>;
+
+/// A parsed object and its approximate size in bytes.
+pub(crate) type Loaded = (PdfObj, usize);
+
+/// Callback over an object's bytes. The second argument is the file offset of the lexer's
+/// buffer, or `None` inside an object stream. May run more than once, on ever larger buffers.
+type OnObject<'f, T> = dyn FnMut(&mut Lexer<'_>, Option<u64>) -> NovaResult<T> + 'f;
+
+pub(crate) struct Loader {
+    pub(crate) source: PdfSource,
+    pub(crate) decoder: Arc<dyn StreamDecoder>,
+    pub(crate) budget: Budget,
+    /// Active PDF security handler (set once `/Encrypt` is authenticated in `PdfDoc::adopt`).
+    pub(crate) security: Mutex<Option<Arc<DocSecurity>>>,
+    /// Decoded object streams, keyed by file offset of the container.
+    objstms: Mutex<GenCache<u64, Arc<ObjStm>>>,
+    /// `from -> next endstream` results, so repeated fallback scans stay linear overall.
+    endstreams: Mutex<BTreeMap<u64, Option<u64>>>,
+}
+
+/// Decoded object stream (§7.5.7).
+pub(crate) struct ObjStm {
+    data: Vec<u8>,
+    /// `(object number, offset in data)` in stream order.
+    pub(crate) objects: Vec<(u32, usize)>,
+    /// Indices into `objects` sorted by object number.
+    by_number: Vec<u32>,
+}
+
+impl ObjStm {
+    /// Object `num`, expected at `index`; falls back to a search if the index is wrong.
+    fn locate(&self, num: u32, index: u32) -> Option<&[u8]> {
+        let offset = match self.objects.get(index as usize) {
+            Some(&(n, offset)) if n == num => offset,
+            _ => {
+                let i = self
+                    .by_number
+                    .binary_search_by_key(&num, |&i| self.objects[i as usize].0)
+                    .ok()?;
+                self.objects[self.by_number[i] as usize].1
+            }
+        };
+        self.data.get(offset..)
+    }
+
+    pub(crate) fn decoded_len(&self) -> usize {
+        self.data.len()
+    }
+
+    /// Number of the object whose text contains the last `/Catalog` name.
+    pub(crate) fn catalog_candidate(&self) -> Option<u32> {
+        let mut at = None;
+        let mut from = 0;
+        while let Some(i) = find_bytes(&self.data[from..], b"/Catalog") {
+            at = Some(from + i);
+            from += i + 8;
+        }
+        let at = at?;
+        let before = self.objects.iter().filter(|(_, offset)| *offset <= at);
+        before
+            .max_by_key(|(_, offset)| *offset)
+            .map(|(num, _)| *num)
+    }
+}
+
+impl Loader {
+    pub(crate) fn new(source: PdfSource, decoder: Arc<dyn StreamDecoder>, budget: Budget) -> Self {
+        Self {
+            source,
+            decoder,
+            budget,
+            security: Mutex::new(None),
+            objstms: Mutex::new(GenCache::new(
+                (budget.max_memory_bytes / 8).min(MAX_OBJSTM_CACHE),
+            )),
+            endstreams: Mutex::new(BTreeMap::new()),
+        }
+    }
+
+    /// Runs `f` on a lexer at `offset`, retrying with a larger view whenever the outcome depended
+    /// on bytes past the end of the current one. Total bytes read stay within a constant factor
+    /// of what `f` consumes.
+    pub(crate) fn lex_at<T>(
+        &self,
+        offset: u64,
+        f: &mut dyn FnMut(&mut Lexer<'_>) -> NovaResult<T>,
+    ) -> NovaResult<T> {
+        let mut want = INITIAL_WINDOW;
+        loop {
+            let window = self.source.window(offset, want)?;
+            let mut lexer = Lexer::new(&window);
+            let result = f(&mut lexer);
+            let truncated = lexer.hit_end() && !window.at_eof();
+            if truncated && !matches!(result, Err(NovaError::LimitExceeded(_))) {
+                want = window.len().max(want).saturating_mul(8);
+                continue;
+            }
+            return result;
+        }
+    }
+
+    /// Runs `f` on the body of the object whose `N G obj` header is at `offset`.
+    fn object_at<T>(
+        &self,
+        offset: u64,
+        expected: Option<u32>,
+        f: &mut OnObject<'_, T>,
+    ) -> Located<T> {
+        let found = self.lex_at(offset, &mut |lexer| {
+            let header = (lexer.next_token(), lexer.next_token(), lexer.next_token());
+            let (Ok(Token::Int(num)), Ok(Token::Int(_)), Ok(Token::Keyword(b"obj"))) = header
+            else {
+                return Ok(None);
+            };
+            if expected.is_some_and(|n| i64::from(n) != num) {
+                return Ok(None);
+            }
+            f(lexer, Some(offset)).map(Some)
+        })?;
+        match found {
+            Some(value) => Ok(Some(value)),
+            None => Err(Miss::BadXref(parse_error(match expected {
+                Some(n) => format!("object {n} not found at offset {offset}"),
+                None => format!("no object at offset {offset}"),
+            }))),
+        }
+    }
+
+    /// Runs `f` on the body of object `r`. `objstm` permits looking inside object streams, which
+    /// is off while reading an object stream itself (§7.5.7), making recursion impossible.
+    pub(crate) fn with_object<T>(
+        &self,
+        table: &XrefTable,
+        r: ObjRef,
+        objstm: bool,
+        f: &mut OnObject<'_, T>,
+    ) -> Located<T> {
+        match table.lookup(self, r.obj_num)? {
+            None | Some(XrefEntry::Free) => Ok(None),
+            Some(XrefEntry::InFile { offset, gen_num }) => {
+                if gen_num != r.gen_num {
+                    return Ok(None);
+                }
+                self.object_at(offset, Some(r.obj_num), f)
+            }
+            Some(XrefEntry::InStream { container, index }) => {
+                if r.gen_num != 0 {
+                    return Ok(None);
+                }
+                if !objstm {
+                    return Err(Miss::BadXref(parse_error(format!(
+                        "object {} may not be stored in an object stream",
+                        r.obj_num
+                    ))));
+                }
+                let stm = self.object_stream(table, container)?;
+                let body = stm.locate(r.obj_num, index).ok_or_else(|| {
+                    Miss::BadXref(parse_error(format!(
+                        "object {} is not in object stream {container}",
+                        r.obj_num
+                    )))
+                })?;
+                Ok(Some(f(&mut Lexer::new(body), None)?))
+            }
+        }
+    }
+
+    /// Fully parses object `r`.
+    pub(crate) fn load(&self, table: &XrefTable, r: ObjRef, objstm: bool) -> Located<Loaded> {
+        let mut from_objstm = false;
+        let parsed = self.with_object(table, r, objstm, &mut |lx, base| {
+            from_objstm = base.is_none();
+            self.parse_body(lx, base)
+        })?;
+        parsed
+            .map(|p| self.finish(table, p, objstm, Some(r), from_objstm))
+            .transpose()
+    }
+
+    /// Fully parses the object whose header is at `offset`, whatever its number.
+    pub(crate) fn load_at(&self, table: &XrefTable, offset: u64) -> Located<Loaded> {
+        let parsed = self.object_at(offset, None, &mut |lx, base| self.parse_body(lx, base))?;
+        parsed
+            .map(|p| self.finish(table, p, false, None, false))
+            .transpose()
+    }
+
+    /// Object body, plus the offset of its stream data if it is a stream.
+    fn parse_body(
+        &self,
+        lx: &mut Lexer<'_>,
+        base: Option<u64>,
+    ) -> NovaResult<(PdfObj, Option<u64>, usize)> {
+        let start = lx.pos();
+        let first = lx.next_token()?;
+        if first == Token::Keyword(b"endobj") {
+            return Ok((PdfObj::Null, None, 0));
+        }
+        let object = parse_object_from(lx, first, &self.budget, RefMode::Allow)?;
+        let weight = lx.pos() - start;
+        let data = match (&object, base) {
+            (PdfObj::Dict(_), Some(base)) if lx.enter_stream() => Some(base + lx.pos() as u64),
+            _ => None,
+        };
+        Ok((object, data, weight))
+    }
+
+    fn finish(
+        &self,
+        table: &XrefTable,
+        (object, data, source_len): (PdfObj, Option<u64>, usize),
+        objstm: bool,
+        obj_ref: Option<ObjRef>,
+        from_objstm: bool,
+    ) -> Result<Loaded, Miss> {
+        // In memory, small tokens such as `1 ` expand to a whole `PdfObj`.
+        let weight = source_len.saturating_mul(12).saturating_add(128);
+        let mut out = if let (PdfObj::Dict(dict), Some(data_offset)) = (&object, data) {
+            let length = match dict.get(b"Length") {
+                Some(PdfObj::Ref(r)) => self.load_int(table, *r, objstm),
+                Some(other) => other.as_i64(),
+                None => None,
+            };
+            let length = length.and_then(|n| u64::try_from(n).ok());
+            let data_len = self.stream_extent(data_offset, length)?;
+            PdfObj::Stream(PdfStream {
+                dict: dict.clone(),
+                data_offset,
+                data_len,
+                obj_ref,
+            })
+        } else {
+            object
+        };
+
+        // Decrypt strings in direct/indirect file objects (objects inside an ObjStm are
+        // decrypted as part of the ObjStm stream itself per ISO 32000-1 §7.6.1).
+        if !from_objstm
+            && let Some(r) = obj_ref
+            && let Some(sec) = self.current_security()
+        {
+            sec.decrypt_object(&mut out, r, self.budget.max_recursion_depth)?;
+        }
+
+        Ok((out, weight))
+    }
+
+    pub(crate) fn current_security(&self) -> Option<Arc<DocSecurity>> {
+        self.security
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    pub(crate) fn set_security(&self, sec: Option<Arc<DocSecurity>>) {
+        *self.security.lock().unwrap_or_else(PoisonError::into_inner) = sec;
+    }
+
+    /// Integer object used as an indirect `/Length`. Never parses streams, so cannot recurse.
+    fn load_int(&self, table: &XrefTable, r: ObjRef, objstm: bool) -> Option<i64> {
+        self.with_object(table, r, objstm, &mut |lx, _| {
+            Ok(match lx.next_token()? {
+                Token::Int(n) => Some(n),
+                _ => None,
+            })
+        })
+        .ok()
+        .flatten()
+        .flatten()
+    }
+
+    /// Validates `/Length` against the `endstream` keyword, or finds that keyword by scanning
+    /// when the value is missing or wrong. Never extends past the end of the file.
+    fn stream_extent(&self, data: u64, length: Option<u64>) -> NovaResult<u64> {
+        let available = self.source.len().saturating_sub(data);
+        let length = length.filter(|&n| n <= available);
+        if let Some(n) = length {
+            let tail = self.source.window(data + n, 32)?;
+            let skipped = tail
+                .iter()
+                .take(16)
+                .take_while(|b| crate::lexer::is_whitespace(**b));
+            let tail = &tail[skipped.count()..];
+            if tail.starts_with(b"endstream") || tail.starts_with(b"endobj") {
+                return Ok(n);
+            }
+        }
+        let Some(end) = self.next_endstream(data)? else {
+            return Ok(length.unwrap_or(available));
+        };
+        // The end-of-line marker before `endstream` is not part of the data.
+        let before = end.saturating_sub(2).max(data);
+        let tail = self.source.window(before, 2)?;
+        let eol = match &tail[..(end - before) as usize] {
+            b"\r\n" => 2,
+            [.., b'\n' | b'\r'] => 1,
+            _ => 0,
+        };
+        Ok(end - eol - data)
+    }
+
+    fn next_endstream(&self, from: u64) -> NovaResult<Option<u64>> {
+        const KEYWORD: &[u8] = b"endstream";
+        let mut memo = self
+            .endstreams
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if let Some((_, &found)) = memo.range(..=from).next_back()
+            && found.is_none_or(|end| end >= from)
+        {
+            return Ok(found);
+        }
+        let known = memo
+            .range(from..)
+            .next()
+            .map(|(&start, &found)| (start, found));
+        let limit = known.map_or(u64::MAX, |(start, _)| start + KEYWORD.len() as u64 - 1);
+        let found = match (self.source.find(KEYWORD, from, limit)?, known) {
+            (Some(end), _) => Some(end),
+            (None, Some((start, found))) => {
+                memo.remove(&start); // superseded by the wider range
+                found
+            }
+            (None, None) => None,
+        };
+        memo.insert(from, found);
+        Ok(found)
+    }
+
+    /// Decoded object stream `container`.
+    pub(crate) fn object_stream(
+        &self,
+        table: &XrefTable,
+        container: u32,
+    ) -> Result<Arc<ObjStm>, Miss> {
+        let bad =
+            |what: &str| Miss::BadXref(parse_error(format!("object stream {container}: {what}")));
+        let Some(XrefEntry::InFile { offset, .. }) = table.lookup(self, container)? else {
+            return Err(bad("container is not a regular object"));
+        };
+        let lock = || self.objstms.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(stm) = lock().get(&offset) {
+            return Ok(stm);
+        }
+        let loaded = self.object_at(offset, Some(container), &mut |lx, base| {
+            self.parse_body(lx, base)
+        })?;
+        let object = match loaded {
+            Some(parsed) => {
+                self.finish(table, parsed, false, Some(ObjRef::new(container, 0)), false)?
+                    .0
+            }
+            None => PdfObj::Null,
+        };
+        let stream = object
+            .as_stream()
+            .ok_or_else(|| bad("container is not a stream"))?;
+        if stream
+            .dict
+            .get(b"Type")
+            .is_some_and(|t| t.as_name() != Some(b"ObjStm"))
+        {
+            return Err(bad("container has another /Type"));
+        }
+        let resolve = |o: &PdfObj| match o {
+            PdfObj::Ref(r) => match self.load(table, *r, false) {
+                Ok(found) => Ok(found.map_or(PdfObj::Null, |(object, _)| object)),
+                Err(miss) => Err(miss.into_error()),
+            },
+            other => Ok(other.clone()),
+        };
+        let int = |key: &str| -> NovaResult<usize> {
+            let value = stream.dict.get(key).map(&resolve).transpose()?;
+            value
+                .and_then(|v| v.as_i64())
+                .and_then(|v| usize::try_from(v).ok())
+                .ok_or_else(|| parse_error(format!("object stream {container}: invalid /{key}")))
+        };
+        let (count, first) = (int("N")?, int("First")?);
+        let data = self.decode(stream, &resolve, 0)?;
+        let stm = Arc::new(parse_object_stream(data, count, first)?);
+        let weight = stm.data.len() + stm.objects.len() * 20;
+        lock().insert(offset, Arc::clone(&stm), weight);
+        Ok(stm)
+    }
+
+    /// Raw bytes of a stream, bounded by the memory budget.
+    pub(crate) fn raw_bytes(&self, stream: &PdfStream) -> NovaResult<Vec<u8>> {
+        let len = usize::try_from(stream.data_len)
+            .map_err(|_| NovaError::LimitExceeded("stream too large".into()))?;
+        self.source.read_range(stream.data_offset, len)
+    }
+
+    /// Stream bytes after applying all its filters (§7.3.8.2, §7.4).
+    pub(crate) fn decode(
+        &self,
+        stream: &PdfStream,
+        resolve: &dyn Fn(&PdfObj) -> NovaResult<PdfObj>,
+        depth: usize,
+    ) -> NovaResult<Vec<u8>> {
+        if stream.dict.contains_key(b"F") {
+            return Err(NovaError::Unsupported(
+                "stream data in an external file".into(),
+            ));
+        }
+        let (names, parms) = self.filters(&stream.dict, resolve, depth)?;
+        let max_output = self.budget.max_stream_output_bytes;
+        let too_long =
+            || NovaError::LimitExceeded(format!("stream decodes to more than {max_output} bytes"));
+        let names_ref: Vec<&[u8]> = names.iter().map(Vec::as_slice).collect();
+        let parms_ref: Vec<Option<&PdfDict>> = parms.iter().map(Option::as_ref).collect();
+        if names_ref.is_empty() && stream.data_len > max_output as u64 {
+            return Err(too_long());
+        }
+        let mut raw = self.raw_bytes(stream)?;
+        if let Some(sec) = self.current_security() {
+            raw = sec.decrypt_stream_bytes(stream, raw, &names_ref, &parms_ref)?;
+        }
+        if names_ref.is_empty() {
+            return Ok(raw);
+        }
+        // Strip leading /Crypt filter (already handled by `decrypt_stream_bytes` above).
+        let (f_names, f_parms) = if names_ref.first().copied() == Some(b"Crypt") {
+            (&names_ref[1..], &parms_ref[1..])
+        } else {
+            (names_ref.as_slice(), parms_ref.as_slice())
+        };
+        if f_names.is_empty() {
+            return Ok(raw);
+        }
+        let decoded = self
+            .decoder
+            .decode_stream(&raw, f_names, f_parms, &self.budget)?;
+        if decoded.len() > max_output {
+            return Err(too_long());
+        }
+        Ok(decoded)
+    }
+
+    #[allow(clippy::type_complexity)]
+    fn filters(
+        &self,
+        dict: &PdfDict,
+        resolve: &dyn Fn(&PdfObj) -> NovaResult<PdfObj>,
+        depth: usize,
+    ) -> NovaResult<(Vec<Vec<u8>>, Vec<Option<PdfDict>>)> {
+        let get = |key: &[u8]| dict.get(key).map_or(Ok(PdfObj::Null), resolve);
+        let invalid = || parse_error("invalid /Filter entry");
+        let filters = match get(b"Filter")? {
+            PdfObj::Null => return Ok((Vec::new(), Vec::new())),
+            PdfObj::Array(items) => items,
+            single => vec![single],
+        };
+        if filters.len() > MAX_FILTERS {
+            return Err(NovaError::LimitExceeded("too many stream filters".into()));
+        }
+        let mut names = Vec::with_capacity(filters.len());
+        for filter in &filters {
+            match resolve(filter)? {
+                PdfObj::Name(name) => names.push(name),
+                _ => return Err(invalid()),
+            }
+        }
+        let given = match get(b"DecodeParms")? {
+            PdfObj::Array(items) => items,
+            single => vec![single],
+        };
+        let mut parms = Vec::with_capacity(names.len());
+        for i in 0..names.len() {
+            let entry = given.get(i).map_or(Ok(PdfObj::Null), resolve)?;
+            let PdfObj::Dict(entry) = entry else {
+                parms.push(None);
+                continue;
+            };
+            let mut pairs = Vec::with_capacity(entry.len());
+            for (key, value) in entry.iter() {
+                let value = match resolve(value)? {
+                    PdfObj::Stream(inner) if depth == 0 => {
+                        PdfObj::String(self.decode(&inner, resolve, depth + 1)?)
+                    }
+                    PdfObj::Stream(_) => {
+                        return Err(parse_error("nested streams in decode parameters"));
+                    }
+                    other => other,
+                };
+                pairs.push((key.to_vec(), value));
+            }
+            parms.push(Some(PdfDict::from_pairs(pairs)));
+        }
+        Ok((names, parms))
+    }
+}
+
+/// Parses the `N` pairs of integers at the start of a decoded object stream.
+fn parse_object_stream(data: Vec<u8>, count: usize, first: usize) -> NovaResult<ObjStm> {
+    if first > data.len() {
+        return Err(parse_error(
+            "object stream /First is past the end of its data",
+        ));
+    }
+    // Each pair takes at least four bytes (`1 0 `), except that the last blank is optional.
+    if count > (first + 1) / 4 {
+        return Err(parse_error("object stream /N does not fit before /First"));
+    }
+    let mut lexer = Lexer::new(&data[..first]);
+    let mut objects = Vec::with_capacity(count);
+    for _ in 0..count {
+        let (Token::Int(num), Token::Int(offset)) = (lexer.next_token()?, lexer.next_token()?)
+        else {
+            return Err(parse_error("malformed object stream header"));
+        };
+        let offset = usize::try_from(offset)
+            .ok()
+            .and_then(|o| o.checked_add(first));
+        match (u32::try_from(num), offset) {
+            (Ok(num), Some(offset)) if offset <= data.len() => objects.push((num, offset)),
+            _ => return Err(parse_error("object stream header value out of range")),
+        }
+    }
+    let mut by_number: Vec<u32> = (0..objects.len() as u32).collect();
+    by_number.sort_by_key(|&i| objects[i as usize].0);
+    Ok(ObjStm {
+        data,
+        objects,
+        by_number,
+    })
+}

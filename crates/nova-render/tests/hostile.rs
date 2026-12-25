@@ -1,0 +1,332 @@
+//! Damaged and malicious documents: they must end soon, without panics, with whatever can be
+//! painted or a clean error.
+
+mod support;
+
+use support::*;
+
+const FORM: &str = "/Type /XObject /Subtype /Form /BBox [0 0 100 100]";
+/// Painted after the damaged part, to check that the rest of the page is not lost.
+const REST: &str = " 0 1 0 rg 90 90 10 10 re f";
+
+#[track_caller]
+fn damaged(doc: &Doc, content: &str) -> Picture {
+    let (picture, _) = doc.render_damaged(format!("{content}{REST}"));
+    picture.check((95, 95), GREEN, 0);
+    picture
+}
+
+#[test]
+fn operators_without_operands() {
+    let operators = "q Q cm w J j M d ri i gs m l c v y h re S s f F f* B B* b b* n W W* CS cs SC \
+                     SCN sc scn G g RG rg K k sh Do BT Tc Tw Tz TL Tf Tr Ts Td TD Tm T* Tj TJ ' \" ET \
+                     d0 d1 BMC EMC MP DP BX EX";
+    let names =
+        "/A /B gs /A Do /A sh /A cs /A 3 Tf (a) Tj [(a) 3 /N null] TJ /OC /A BDC /OC BDC EMC";
+    damaged(
+        &Doc::new(),
+        &format!("{operators} {names} Q Q Q EMC EMC EX"),
+    );
+    // Operands of other types and absurd values.
+    for operator in operators.split_whitespace() {
+        for operands in [
+            "/N",
+            "(s)",
+            "[1 2]",
+            "<< /A 1 >>",
+            "null",
+            "1e39 -1e39 1e39 -1e39 1e39 1e39",
+        ] {
+            let content = format!("q {operands} {operator} EX EX 0 0 10 10 re f S Q{REST}");
+            // `W` with an empty clip can hide the rest. Only that there is an answer matters.
+            render(Doc::new().bytes(content)).unwrap();
+        }
+    }
+}
+
+#[test]
+fn unbalanced_stack_and_unfinished_content() {
+    damaged(&Doc::new(), "Q Q 1 0 0 rg q q q 0 0 10 10 re f");
+    let endless = "q ".repeat(100_000);
+    assert!(render(Doc::new().bytes(endless)).is_ok());
+    for tail in [
+        "(abc",
+        "<41",
+        "[1 2",
+        "<< /A",
+        "BI /W 1 /H 1 ID abc",
+        "BI /W",
+        "/",
+    ] {
+        let content = format!("1 0 0 rg 0 0 10 10 re f {tail}");
+        let (page, _) = render(Doc::new().bytes(content)).unwrap();
+        Picture(page).check((5, 5), RED, 0);
+    }
+}
+
+#[test]
+fn objects_that_contain_themselves() {
+    let form = Doc::new().resources("/XObject << /F 10 0 R >>").stream(
+        10,
+        &format!("{FORM} /Resources << /XObject << /F 10 0 R >> >>"),
+        "1 0 0 rg 0 0 50 50 re f /F Do",
+    );
+    damaged(&form, "/F Do").check((20, 20), RED, 0);
+
+    let pattern = Doc::new().resources("/Pattern << /P 10 0 R >>").stream(
+        10,
+        "/PatternType 1 /PaintType 1 /TilingType 1 /BBox [0 0 10 10] /XStep 10 /YStep 10 \
+         /Resources << /Pattern << /P 10 0 R >> >>",
+        "/Pattern cs /P scn 0 0 10 10 re f",
+    );
+    damaged(&pattern, "/Pattern cs /P scn 0 0 80 80 re f");
+
+    let font = Doc::new()
+        .resources("/Font << /F 10 0 R >>")
+        .object(
+            10,
+            "<< /Type /Font /Subtype /Type3 /FontBBox [0 0 1 1] /FontMatrix [1 0 0 1 0 0] \
+             /FirstChar 97 /LastChar 97 /Widths [1] /Encoding << /Differences [97 /a] >> \
+             /CharProcs << /a 11 0 R >> /Resources << /Font << /F 10 0 R >> >> >>",
+        )
+        .stream(11, "", "1 0 d0 BT /F 1 Tf (a) Tj ET");
+    damaged(&font, "BT /F 10 Tf (a) Tj ET");
+
+    let mask = Doc::new()
+        .resources("/ExtGState << /M 11 0 R >>")
+        .object(11, "<< /SMask << /S /Alpha /G 10 0 R >> >>")
+        .stream(
+            10,
+            &format!(
+                "{FORM} /Group << /S /Transparency >> /Resources << /ExtGState << /M 11 0 R >> >>"
+            ),
+            "/M gs 0 0 50 50 re f",
+        );
+    damaged(&mask, "q /M gs 0 0 50 50 re f Q");
+
+    let function = Doc::new()
+        .resources("/ColorSpace << /S [/Separation /A /DeviceGray 10 0 R] >>")
+        .object(
+            10,
+            "<< /FunctionType 3 /Domain [0 1] /Functions [10 0 R 10 0 R] /Bounds [0.5] \
+             /Encode [0 1 0 1] >>",
+        );
+    damaged(&function, "/S cs 0.5 scn 0 0 10 10 re f");
+    let space = Doc::new()
+        .resources("/ColorSpace << /S 10 0 R >>")
+        .object(10, "[/Indexed 10 0 R 1 <0001>]");
+    damaged(&space, "/S cs 1 sc 0 0 10 10 re f");
+}
+
+#[test]
+fn absurd_images() {
+    let image = |entries: &str| {
+        Doc::new().resources("/XObject << /I 10 0 R >>").stream(
+            10,
+            &format!("/Subtype /Image {entries}"),
+            "abc",
+        )
+    };
+    let draw = "q 80 0 0 80 0 0 cm /I Do Q";
+    let gray = "/ColorSpace /DeviceGray /BitsPerComponent 8";
+    for entries in [
+        &format!("/Width -1 /Height 5 {gray}"),
+        &format!("/Width 0 /Height 5 {gray}"),
+        &format!("/Height 5 {gray}"),
+        "/Width 1 /Height 1 /ColorSpace /DeviceGray /BitsPerComponent 7",
+        "/Width 1 /Height 1 /ColorSpace /Nothing /BitsPerComponent 8",
+        &format!("/Width 1 /Height 3 {gray} /Filter /DCTDecode"),
+        &format!("/Width 1 /Height 3 {gray} /Filter /Unknown"),
+    ] {
+        damaged(&image(entries), draw);
+    }
+    // These may render, with the missing samples as they come, or fail as a whole.
+    for entries in [
+        &format!("/Width 2000000000 /Height 2000000000 {gray}"),
+        &format!("/Width 100 /Height 100 {gray}"),
+        &format!("/Width 1 /Height 3 {gray} /SMask 10 0 R"),
+        &format!("/Width 1 /Height 3 {gray} /Mask 10 0 R"),
+        &format!("/Width 1 /Height 3 {gray} /Decode [1]"),
+    ] {
+        for matrix in [
+            "80 0 0 80 0 0",
+            "0 0 0 0 0 0",
+            "1e30 0 0 1e30 0 0",
+            "1 1 1 1 0 0",
+        ] {
+            let _ = render(image(entries).bytes(format!("{matrix} cm /I Do")));
+        }
+    }
+}
+
+#[test]
+fn absurd_geometry() {
+    let contents = [
+        "1e30 0 0 1e30 0 0 cm 5 w 0 0 m 1 1 l S 0 0 1 1 re B",
+        "0 0 0 0 0 0 cm 5 w 0 0 m 1 1 l S 0 0 1 1 re B",
+        "1 1 1 1 0 0 cm 5 w [1 1] 0 d 0 0 m 1 1 l S 0 0 1 1 re B",
+        "1e-30 w [1e-30 1e-30] 0 d 0 0 m 1e30 1e30 l S",
+        "1e30 w 1 j 1 J 0 0 m 1e30 1e30 l S",
+        "[0 0] 0 d 0 0 m 50 50 l S [-1] 0 d 0 0 m 50 50 l S [1 2] -1e30 d 0 0 m 50 50 l S",
+        "1e-9 0 0 1e9 0 0 cm 1 w 1 j 1 J 0 0 m 1e9 1e-9 l S",
+        "BT 1e30 Tf (a) Tj ET 0 0 1e300 1e300 re W n 0 0 50 50 re f",
+    ];
+    for content in contents {
+        let _ = render(Doc::new().bytes(content));
+    }
+}
+
+#[test]
+fn absurd_patterns_and_shadings() {
+    let pattern = |entries: &str| {
+        Doc::new().resources("/Pattern << /P 10 0 R >>").stream(
+            10,
+            &format!("/PatternType 1 /PaintType 1 /TilingType 1 /Resources << >> {entries}"),
+            "0 0 1 rg 0 0 1 1 re f",
+        )
+    };
+    let paint = "/Pattern cs /P scn 0 0 80 80 re f";
+    for entries in [
+        "/BBox [0 0 1 1] /XStep 0 /YStep 0",
+        "/BBox [0 0 1 1] /XStep 1e-9 /YStep 1e-9",
+        "/BBox [0 0 1 1] /XStep -1e30 /YStep 1e30",
+        "/BBox [0 0 0 0] /XStep 1 /YStep 1",
+        "/BBox [-1e9 -1e9 1e9 1e9] /XStep 1 /YStep 1",
+        "/BBox [0 0 1 1] /XStep 1 /YStep 1 /Matrix [1e-9 0 0 1e-9 0 0]",
+        "/BBox [0 0 1 1] /XStep 1 /YStep 1 /Matrix [0 0 0 0 0 0]",
+        "/BBox [0 0 1 1] /XStep 1 /YStep 1 /Matrix [1 1 1 1 0 0]",
+        "/BBox [0 0 1]",
+    ] {
+        let _ = render(pattern(entries).bytes(paint));
+    }
+    let function = "/Function << /FunctionType 2 /Domain [0 1] /C0 [0 0 0] /C1 [1 1 1] /N 1 >>";
+    for entries in [
+        &format!("/ShadingType 2 /Coords [0 0 0 0] /Extend [true true] {function}"),
+        &format!("/ShadingType 2 /Coords [0 0 1e-30 0] /Extend [true true] {function}"),
+        &format!("/ShadingType 3 /Coords [0 0 1e30 0 0 -1] /Extend [true true] {function}"),
+        &format!("/ShadingType 3 /Coords [50 50 0 50 50 0] /Extend [true true] {function}"),
+        &format!("/ShadingType 1 /Matrix [0 0 0 0 0 0] {function}"),
+        &format!("/ShadingType 9 {function}"),
+        "/ShadingType 2 /Coords [0 0 1 1]",
+        "/ShadingType 4",
+    ] {
+        let doc = Doc::new().resources(&format!(
+            "/Shading << /S << /ColorSpace /DeviceRGB {entries} >> >>"
+        ));
+        let _ = render(doc.bytes("/S sh"));
+    }
+}
+
+/// Small deterministic generator (xorshift).
+struct Random(u64);
+
+impl Random {
+    fn below(&mut self, n: usize) -> usize {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        (self.0 % n as u64) as usize
+    }
+}
+
+/// Document that uses most features, as a base for corrupted ones.
+fn varied() -> Vec<u8> {
+    let group = "/Group << /S /Transparency /K true >>";
+    let doc = Doc::new()
+        .resources(
+            "/XObject << /F 10 0 R /I 11 0 R >> /Pattern << /P 12 0 R >> \
+             /Shading << /S 13 0 R >> /ExtGState << /G 14 0 R >> \
+             /Font << /T 15 0 R /H << /Subtype /TrueType /BaseFont /Arial >> >> \
+             /ColorSpace << /C [/Separation /A /DeviceCMYK 17 0 R] >>",
+        )
+        .stream(
+            10,
+            &format!("{FORM} {group} /Resources << >>"),
+            "0.5 g 10 10 50 50 re f 3 w [3 0 1] 1 d 10 10 m 20 90 80 90 90 10 c S",
+        )
+        .stream(
+            11,
+            "/Subtype /Image /Width 2 /Height 2 /BitsPerComponent 4 /ColorSpace /DeviceRGB \
+             /SMask 18 0 R",
+            [0x12, 0x34, 0x56, 0x78, 0x9A, 0xBC],
+        )
+        .stream(
+            12,
+            "/PatternType 1 /PaintType 1 /TilingType 1 /BBox [0 0 9 9] /XStep 7 /YStep 8 \
+             /Matrix [1 0.2 0 1 0 0] /Resources << >>",
+            "1 0 0 rg 0 0 5 5 re f",
+        )
+        .stream(
+            13,
+            "/ShadingType 6 /ColorSpace /DeviceGray /BitsPerCoordinate 8 /BitsPerComponent 8 \
+             /BitsPerFlag 8 /Decode [0 100 0 100 0 1]",
+            (0..29).map(|i| i * 9).collect::<Vec<u8>>(),
+        )
+        .object(
+            14,
+            "<< /ca 0.5 /BM /Hue /SMask << /S /Luminosity /G 10 0 R /BC [0.5] >> /D [[2 3] 1] >>",
+        )
+        .object(
+            15,
+            "<< /Subtype /Type3 /FontBBox [0 0 9 9] /FontMatrix [0.1 0 0 0.1 0 0] /FirstChar 97 \
+             /Widths [9] /Encoding << /Differences [97 /a] >> /CharProcs << /a 16 0 R >> >>",
+        )
+        .stream(16, "", "9 0 0 0 9 9 d1 0 0 7 7 re f")
+        .stream(
+            17,
+            "/FunctionType 4 /Domain [0 1] /Range [0 1 0 1 0 1 0 1]",
+            "{ dup 0.5 gt { 0 0 0 } { dup dup 1 exch sub } ifelse }",
+        )
+        .stream(
+            18,
+            "/Subtype /Image /Width 3 /Height 1 /BitsPerComponent 8 /ColorSpace /DeviceGray",
+            [0, 128, 255],
+        );
+    doc.bytes(
+        "q /G gs /F Do Q q 50 9 -9 50 30 30 cm /I Do Q /Pattern cs /P scn 0 0 60 60 re B* \
+         q 10 10 50 50 re W n /S sh Q /C cs 0.7 scn BT /T 20 Tf 5 60 Td (aa) Tj /H 15 Tf 2 Tr \
+         [(Hi) -200 (x)] TJ ET BI /W 2 /H 2 /IM true ID \x55\x55 EI 5 0 0 5 80 80 cm /F Do",
+    )
+}
+
+#[test]
+fn corrupted_documents() {
+    let base = varied();
+    assert_eq!(render(base.clone()).unwrap().1, Vec::<String>::new());
+    let mut random = Random(0x9E37_79B9_7F4A_7C15);
+    let mut rendered = 0;
+    for _ in 0..300 {
+        let mut file = base.clone();
+        for _ in 0..=random.below(6) {
+            let at = random.below(file.len());
+            match random.below(4) {
+                0 => file[at] = random.below(256) as u8,
+                // A digit makes the file valid more often.
+                1 => file[at] = b'0' + random.below(10) as u8,
+                2 => {
+                    let end = (at + random.below(12)).min(file.len());
+                    file.drain(at..end);
+                }
+                _ => {
+                    let from = random.below(file.len());
+                    let end = (from + random.below(30)).min(file.len());
+                    let copy = file[from..end].to_vec();
+                    file.splice(at..at, copy);
+                }
+            }
+        }
+        if let Err(e) = render(file).map(|_| rendered += 1) {
+            assert!(!e.to_string().contains("internal error"), "{e}");
+        }
+    }
+    assert!(rendered > 50, "{rendered}");
+}
+
+#[test]
+fn results_are_reproducible() {
+    let first = render(varied()).unwrap();
+    for _ in 0..3 {
+        let again = render(varied()).unwrap();
+        assert!(first.0.pixmap.rgb == again.0.pixmap.rgb && first.1 == again.1);
+    }
+}

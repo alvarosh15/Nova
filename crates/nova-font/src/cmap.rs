@@ -1,0 +1,1013 @@
+//! PostScript CMap parser (ISO 32000-1 §9.7.5 & §9.10.3, Adobe TN #5014).
+//!
+//! Designed for hostile-PDF resilience:
+//! - `bfrange` and `cidrange` intervals are stored compactly and searched via binary search,
+//!   never expanded into per-code HashMaps (so a 4-billion-code range uses O(1) memory & time).
+//! - Hex tokens, token counts, and nesting are strictly bounded.
+
+use nova_core::{Budget, NovaError, NovaResult};
+use std::collections::HashMap;
+
+const MAX_HEX_DIGITS: usize = 256;
+const MAX_CMAP_TOKENS: usize = 500_000;
+const MAX_CMAP_ENTRIES: usize = 200_000;
+
+/// Single codespace range with per-byte bounds (Adobe TN #5014 §4.3).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CodeSpaceRange {
+    pub low_bytes: [u8; 4],
+    pub high_bytes: [u8; 4],
+    pub byte_len: u8,
+}
+
+impl CodeSpaceRange {
+    /// Checks whether `slice` (whose length must equal `self.byte_len`) falls within
+    /// every per-byte bound `[low_bytes[i], high_bytes[i]]`.
+    pub fn matches_bytes(&self, slice: &[u8]) -> bool {
+        let len = self.byte_len as usize;
+        if slice.len() < len || len == 0 || len > 4 {
+            return false;
+        }
+        for (i, &b) in slice.iter().enumerate().take(len) {
+            if b < self.low_bytes[i] || b > self.high_bytes[i] {
+                return false;
+            }
+        }
+        true
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum BfRangeTarget {
+    /// Incrementing UTF-16BE byte sequence: code `c` maps to `base_utf16be + (c - start)`.
+    Incrementing(Vec<u8>),
+    /// Explicit per-offset array from `[ <...> <...> ... ]`.
+    Array(Vec<String>),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct BfRange {
+    byte_len: u8,
+    start: u32,
+    end: u32,
+    target: BfRangeTarget,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct CidRange {
+    byte_len: u8,
+    start: u32,
+    end: u32,
+    start_cid: u32,
+}
+
+/// Parsed or predefined PDF CMap (both character-code-to-CID and `/ToUnicode`).
+#[derive(Debug, Clone, Default)]
+pub struct CMap {
+    pub name: Option<String>,
+    /// Writing mode: `0` = horizontal, `1` = vertical.
+    pub wmode: u8,
+    pub base_cmap_name: Option<String>,
+    pub codespace_ranges: Vec<CodeSpaceRange>,
+    /// Fast flag for built-in Identity-H / Identity-V (2-byte big-endian identity).
+    is_identity: bool,
+    bf_chars: HashMap<(u8, u32), String>,
+    bf_ranges: Vec<BfRange>,
+    bf_prefix_max_end: Vec<u32>,
+    cid_chars: HashMap<(u8, u32), u32>,
+    cid_ranges: Vec<CidRange>,
+    cid_prefix_max_end: Vec<u32>,
+    base_cmap: Option<Box<CMap>>,
+}
+
+impl CMap {
+    /// Built-in `Identity-H` CMap (2-byte big-endian CIDs, horizontal `wmode = 0`).
+    pub fn identity_h() -> Self {
+        Self {
+            name: Some("Identity-H".to_string()),
+            wmode: 0,
+            is_identity: true,
+            codespace_ranges: vec![CodeSpaceRange {
+                low_bytes: [0x00, 0x00, 0, 0],
+                high_bytes: [0xFF, 0xFF, 0, 0],
+                byte_len: 2,
+            }],
+            ..Self::default()
+        }
+    }
+
+    /// Built-in `Identity-V` CMap (2-byte big-endian CIDs, vertical `wmode = 1`).
+    pub fn identity_v() -> Self {
+        Self {
+            name: Some("Identity-V".to_string()),
+            wmode: 1,
+            is_identity: true,
+            codespace_ranges: vec![CodeSpaceRange {
+                low_bytes: [0x00, 0x00, 0, 0],
+                high_bytes: [0xFF, 0xFF, 0, 0],
+                byte_len: 2,
+            }],
+            ..Self::default()
+        }
+    }
+
+    /// Resolves a predefined PDF CMap name (`Identity-H`, `Identity-V`).
+    pub fn from_predefined(name: &str) -> Option<Self> {
+        let clean = name.strip_prefix('/').unwrap_or(name);
+        match clean {
+            "Identity-H" => Some(Self::identity_h()),
+            "Identity-V" => Some(Self::identity_v()),
+            _ => None,
+        }
+    }
+
+    /// Attaches a fallback base CMap (for `usecmap` resolution).
+    pub fn set_base(&mut self, base: CMap) {
+        self.base_cmap = Some(Box::new(base));
+    }
+
+    /// Returns `true` if vertical writing mode (`wmode == 1`).
+    pub fn is_vertical(&self) -> bool {
+        self.wmode == 1
+    }
+
+    /// Parses a PostScript CMap stream (ISO 32000-1 §9.7.5 / §9.10.3) with strict hostile bounds.
+    pub fn parse(data: &[u8], budget: &Budget) -> NovaResult<Self> {
+        let mut cmap = Self::default();
+        let mut lex = CMapLexer::new(data, budget);
+        let mut prev_tokens: Vec<Token> = Vec::with_capacity(8);
+        let mut total_entries: usize = 0;
+
+        while let Some(tok) = lex.next_token()? {
+            match tok {
+                Token::Word(ref w) => match w.as_str() {
+                    "begincodespacerange" => {
+                        parse_codespace_range(&mut lex, &mut cmap, &mut total_entries)?;
+                        prev_tokens.clear();
+                    }
+                    "beginbfchar" => {
+                        parse_bfchar(&mut lex, &mut cmap, &mut total_entries)?;
+                        prev_tokens.clear();
+                    }
+                    "beginbfrange" => {
+                        parse_bfrange(&mut lex, &mut cmap, &mut total_entries)?;
+                        prev_tokens.clear();
+                    }
+                    "begincidchar" => {
+                        parse_cidchar(&mut lex, &mut cmap, &mut total_entries)?;
+                        prev_tokens.clear();
+                    }
+                    "begincidrange" => {
+                        parse_cidrange(&mut lex, &mut cmap, &mut total_entries)?;
+                        prev_tokens.clear();
+                    }
+                    "beginnotdefchar" => {
+                        skip_until_word(&mut lex, "endnotdefchar")?;
+                        prev_tokens.clear();
+                    }
+                    "beginnotdefrange" => {
+                        skip_until_word(&mut lex, "endnotdefrange")?;
+                        prev_tokens.clear();
+                    }
+                    "usecmap" => {
+                        if let Some(Token::Name(base_name)) = prev_tokens.last() {
+                            cmap.base_cmap_name = Some(base_name.clone());
+                            if let Some(predef) = Self::from_predefined(base_name) {
+                                cmap.base_cmap = Some(Box::new(predef));
+                            }
+                        }
+                        prev_tokens.clear();
+                    }
+                    "def" => {
+                        if prev_tokens.len() >= 2 {
+                            let n = prev_tokens.len();
+                            match (&prev_tokens[n - 2], &prev_tokens[n - 1]) {
+                                (Token::Name(k), Token::Number(v)) if k == "WMode" => {
+                                    cmap.wmode = if *v == 1 { 1 } else { 0 };
+                                }
+                                (Token::Name(k), Token::Name(v)) if k == "CMapName" => {
+                                    cmap.name = Some(v.clone());
+                                }
+                                _ => {}
+                            }
+                        }
+                        prev_tokens.clear();
+                    }
+                    _ => {
+                        if prev_tokens.len() >= 16 {
+                            prev_tokens.remove(0);
+                        }
+                        prev_tokens.push(tok);
+                    }
+                },
+                _ => {
+                    if prev_tokens.len() >= 16 {
+                        prev_tokens.remove(0);
+                    }
+                    prev_tokens.push(tok);
+                }
+            }
+        }
+
+        cmap.finalize();
+        Ok(cmap)
+    }
+
+    fn finalize(&mut self) {
+        self.bf_ranges
+            .sort_by(|a, b| (a.byte_len, a.start, a.end).cmp(&(b.byte_len, b.start, b.end)));
+        self.bf_prefix_max_end.clear();
+        self.bf_prefix_max_end.reserve(self.bf_ranges.len());
+        let mut cur_len = 0u8;
+        let mut cur_max = 0u32;
+        for r in &self.bf_ranges {
+            if r.byte_len != cur_len {
+                cur_len = r.byte_len;
+                cur_max = r.end;
+            } else {
+                cur_max = cur_max.max(r.end);
+            }
+            self.bf_prefix_max_end.push(cur_max);
+        }
+
+        self.cid_ranges
+            .sort_by(|a, b| (a.byte_len, a.start, a.end).cmp(&(b.byte_len, b.start, b.end)));
+        self.cid_prefix_max_end.clear();
+        self.cid_prefix_max_end.reserve(self.cid_ranges.len());
+        cur_len = 0;
+        cur_max = 0;
+        for r in &self.cid_ranges {
+            if r.byte_len != cur_len {
+                cur_len = r.byte_len;
+                cur_max = r.end;
+            } else {
+                cur_max = cur_max.max(r.end);
+            }
+            self.cid_prefix_max_end.push(cur_max);
+        }
+    }
+
+    /// Looks up a CID for a `(code, byte_len)` character code.
+    pub fn lookup_cid(&self, code: u32, byte_len: u8) -> Option<u32> {
+        if self.is_identity {
+            return Some(code);
+        }
+        if let Some(&cid) = self.cid_chars.get(&(byte_len, code)) {
+            return Some(cid);
+        }
+        if let Some(cid) = self.lookup_cid_range(code, byte_len) {
+            return Some(cid);
+        }
+        if let Some(ref base) = self.base_cmap {
+            return base.lookup_cid(code, byte_len);
+        }
+        None
+    }
+
+    fn lookup_cid_range(&self, code: u32, byte_len: u8) -> Option<u32> {
+        let pos = self
+            .cid_ranges
+            .partition_point(|r| (r.byte_len, r.start) <= (byte_len, code));
+        let mut idx = pos;
+        while idx > 0 {
+            idx -= 1;
+            let r = &self.cid_ranges[idx];
+            if r.byte_len != byte_len || self.cid_prefix_max_end[idx] < code {
+                break;
+            }
+            if code >= r.start && code <= r.end {
+                let delta = code - r.start;
+                return r.start_cid.checked_add(delta);
+            }
+        }
+        None
+    }
+
+    /// Looks up a Unicode string for a `(code, byte_len)` character code.
+    pub fn lookup_unicode(&self, code: u32, byte_len: u8) -> Option<String> {
+        if let Some(s) = self.bf_chars.get(&(byte_len, code)) {
+            return Some(s.clone());
+        }
+        if let Some(s) = self.lookup_bf_range(code, byte_len) {
+            return Some(s);
+        }
+        if let Some(ref base) = self.base_cmap {
+            return base.lookup_unicode(code, byte_len);
+        }
+        None
+    }
+
+    fn lookup_bf_range(&self, code: u32, byte_len: u8) -> Option<String> {
+        let pos = self
+            .bf_ranges
+            .partition_point(|r| (r.byte_len, r.start) <= (byte_len, code));
+        let mut idx = pos;
+        while idx > 0 {
+            idx -= 1;
+            let r = &self.bf_ranges[idx];
+            if r.byte_len != byte_len || self.bf_prefix_max_end[idx] < code {
+                break;
+            }
+            if code >= r.start && code <= r.end {
+                let offset = code - r.start;
+                return match &r.target {
+                    BfRangeTarget::Incrementing(base_bytes) => {
+                        increment_utf16be(base_bytes, offset)
+                    }
+                    BfRangeTarget::Array(arr) => arr.get(offset as usize).cloned(),
+                };
+            }
+        }
+        None
+    }
+
+    /// Reads the next character code `(code, byte_len)` from `bytes` using the CMap's
+    /// codespace ranges (or base CMap's codespace ranges).
+    pub fn next_code(&self, bytes: &[u8]) -> Option<(u32, u8)> {
+        if bytes.is_empty() {
+            return None;
+        }
+        let ranges = self.effective_codespace_ranges();
+        if !ranges.is_empty() {
+            for r in ranges {
+                let len = r.byte_len as usize;
+                if bytes.len() >= len && r.matches_bytes(&bytes[..len]) {
+                    return Some((bytes_to_u32(&bytes[..len]), r.byte_len));
+                }
+            }
+            // Fallback: consume shortest codespace byte length available in `bytes`.
+            let min_len = ranges
+                .iter()
+                .map(|r| r.byte_len as usize)
+                .min()
+                .unwrap_or(1)
+                .clamp(1, bytes.len());
+            return Some((bytes_to_u32(&bytes[..min_len]), min_len as u8));
+        }
+
+        if self.is_identity {
+            if bytes.len() >= 2 {
+                return Some((u32::from(u16::from_be_bytes([bytes[0], bytes[1]])), 2));
+            }
+            return Some((u32::from(bytes[0]), 1));
+        }
+
+        Some((u32::from(bytes[0]), 1))
+    }
+
+    fn effective_codespace_ranges(&self) -> &[CodeSpaceRange] {
+        if !self.codespace_ranges.is_empty() {
+            &self.codespace_ranges
+        } else if let Some(ref base) = self.base_cmap {
+            base.effective_codespace_ranges()
+        } else {
+            &[]
+        }
+    }
+
+    /// Decodes a PDF string byte slice into a sequence of `(cid, byte_len)` pairs.
+    pub fn decode_cids(&self, mut bytes: &[u8]) -> Vec<u32> {
+        let mut out = Vec::new();
+        while let Some((code, len)) = self.next_code(bytes) {
+            let cid = self.lookup_cid(code, len).unwrap_or(0);
+            out.push(cid);
+            bytes = &bytes[len as usize..];
+        }
+        out
+    }
+
+    /// Decodes a PDF string byte slice into Unicode text using `bfchar`/`bfrange` mappings.
+    pub fn decode_unicode(&self, mut bytes: &[u8]) -> String {
+        let mut out = String::new();
+        while let Some((code, len)) = self.next_code(bytes) {
+            if let Some(s) = self.lookup_unicode(code, len) {
+                out.push_str(&s);
+            }
+            bytes = &bytes[len as usize..];
+        }
+        out
+    }
+
+    /// Number of stored `bfrange` intervals (for diagnostics/testing).
+    pub fn bf_range_count(&self) -> usize {
+        self.bf_ranges.len()
+    }
+
+    /// Number of stored `cidrange` intervals (for diagnostics/testing).
+    pub fn cid_range_count(&self) -> usize {
+        self.cid_ranges.len()
+    }
+}
+
+fn parse_codespace_range(
+    lex: &mut CMapLexer<'_>,
+    cmap: &mut CMap,
+    total_entries: &mut usize,
+) -> NovaResult<()> {
+    while let Some(tok) = lex.next_token()? {
+        match tok {
+            Token::Word(w) if w == "endcodespacerange" => return Ok(()),
+            Token::Hex(lo) => {
+                let Some(Token::Hex(hi)) = lex.next_token()? else {
+                    break;
+                };
+                *total_entries += 1;
+                if *total_entries > MAX_CMAP_ENTRIES {
+                    return Err(NovaError::LimitExceeded(
+                        "CMap codespacerange entries exceeded budget".into(),
+                    ));
+                }
+                if lo.is_empty() || lo.len() > 4 || lo.len() != hi.len() {
+                    continue;
+                }
+                let mut low_bytes = [0u8; 4];
+                let mut high_bytes = [0u8; 4];
+                low_bytes[..lo.len()].copy_from_slice(&lo);
+                high_bytes[..hi.len()].copy_from_slice(&hi);
+                cmap.codespace_ranges.push(CodeSpaceRange {
+                    low_bytes,
+                    high_bytes,
+                    byte_len: lo.len() as u8,
+                });
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+fn parse_bfchar(
+    lex: &mut CMapLexer<'_>,
+    cmap: &mut CMap,
+    total_entries: &mut usize,
+) -> NovaResult<()> {
+    while let Some(tok) = lex.next_token()? {
+        match tok {
+            Token::Word(w) if w == "endbfchar" => return Ok(()),
+            Token::Hex(src) => {
+                let Some(dst_tok) = lex.next_token()? else {
+                    break;
+                };
+                *total_entries += 1;
+                if *total_entries > MAX_CMAP_ENTRIES {
+                    return Err(NovaError::LimitExceeded(
+                        "CMap bfchar entries exceeded budget".into(),
+                    ));
+                }
+                if src.is_empty() || src.len() > 4 {
+                    continue;
+                }
+                let code = bytes_to_u32(&src);
+                let byte_len = src.len() as u8;
+                match dst_tok {
+                    Token::Hex(dst) => {
+                        if let Some(s) = decode_utf16be_bytes(&dst) {
+                            cmap.bf_chars.insert((byte_len, code), s);
+                        }
+                    }
+                    Token::Name(name) => {
+                        if let Some(s) = crate::encoding::glyph_name_to_unicode(&name) {
+                            cmap.bf_chars.insert((byte_len, code), s);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+fn parse_bfrange(
+    lex: &mut CMapLexer<'_>,
+    cmap: &mut CMap,
+    total_entries: &mut usize,
+) -> NovaResult<()> {
+    while let Some(tok) = lex.next_token()? {
+        match tok {
+            Token::Word(w) if w == "endbfrange" => return Ok(()),
+            Token::Hex(lo) => {
+                let Some(Token::Hex(hi)) = lex.next_token()? else {
+                    break;
+                };
+                let Some(dst_tok) = lex.next_token()? else {
+                    break;
+                };
+                *total_entries += 1;
+                if *total_entries > MAX_CMAP_ENTRIES {
+                    return Err(NovaError::LimitExceeded(
+                        "CMap bfrange entries exceeded budget".into(),
+                    ));
+                }
+
+                // Consume array tokens even if source code is invalid so parser stays in sync.
+                let parsed_target = match dst_tok {
+                    Token::Hex(dst) => Some(BfRangeTarget::Incrementing(dst)),
+                    Token::ArrayStart => {
+                        let mut arr = Vec::new();
+                        while let Some(elem) = lex.next_token()? {
+                            match elem {
+                                Token::ArrayEnd => break,
+                                Token::Hex(b) => {
+                                    *total_entries += 1;
+                                    if *total_entries > MAX_CMAP_ENTRIES {
+                                        return Err(NovaError::LimitExceeded(
+                                            "CMap bfrange array exceeded budget".into(),
+                                        ));
+                                    }
+                                    arr.push(decode_utf16be_bytes(&b).unwrap_or_default());
+                                }
+                                Token::Name(n) => {
+                                    *total_entries += 1;
+                                    if *total_entries > MAX_CMAP_ENTRIES {
+                                        return Err(NovaError::LimitExceeded(
+                                            "CMap bfrange array exceeded budget".into(),
+                                        ));
+                                    }
+                                    arr.push(
+                                        crate::encoding::glyph_name_to_unicode(&n)
+                                            .unwrap_or_default(),
+                                    );
+                                }
+                                _ => {}
+                            }
+                        }
+                        Some(BfRangeTarget::Array(arr))
+                    }
+                    _ => None,
+                };
+
+                if lo.is_empty() || lo.len() > 4 || lo.len() != hi.len() {
+                    continue;
+                }
+                let start = bytes_to_u32(&lo);
+                let end = bytes_to_u32(&hi);
+                if start > end {
+                    continue;
+                }
+                if let Some(target) = parsed_target {
+                    cmap.bf_ranges.push(BfRange {
+                        byte_len: lo.len() as u8,
+                        start,
+                        end,
+                        target,
+                    });
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+fn parse_cidchar(
+    lex: &mut CMapLexer<'_>,
+    cmap: &mut CMap,
+    total_entries: &mut usize,
+) -> NovaResult<()> {
+    while let Some(tok) = lex.next_token()? {
+        match tok {
+            Token::Word(w) if w == "endcidchar" => return Ok(()),
+            Token::Hex(src) => {
+                let Some(Token::Number(cid)) = lex.next_token()? else {
+                    break;
+                };
+                *total_entries += 1;
+                if *total_entries > MAX_CMAP_ENTRIES {
+                    return Err(NovaError::LimitExceeded(
+                        "CMap cidchar entries exceeded budget".into(),
+                    ));
+                }
+                if src.is_empty() || src.len() > 4 || cid < 0 {
+                    continue;
+                }
+                let code = bytes_to_u32(&src);
+                if let Ok(cid_u32) = u32::try_from(cid) {
+                    cmap.cid_chars.insert((src.len() as u8, code), cid_u32);
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+fn parse_cidrange(
+    lex: &mut CMapLexer<'_>,
+    cmap: &mut CMap,
+    total_entries: &mut usize,
+) -> NovaResult<()> {
+    while let Some(tok) = lex.next_token()? {
+        match tok {
+            Token::Word(w) if w == "endcidrange" => return Ok(()),
+            Token::Hex(lo) => {
+                let Some(Token::Hex(hi)) = lex.next_token()? else {
+                    break;
+                };
+                let Some(Token::Number(start_cid)) = lex.next_token()? else {
+                    break;
+                };
+                *total_entries += 1;
+                if *total_entries > MAX_CMAP_ENTRIES {
+                    return Err(NovaError::LimitExceeded(
+                        "CMap cidrange entries exceeded budget".into(),
+                    ));
+                }
+                if lo.is_empty() || lo.len() > 4 || lo.len() != hi.len() || start_cid < 0 {
+                    continue;
+                }
+                let start = bytes_to_u32(&lo);
+                let end = bytes_to_u32(&hi);
+                if start > end {
+                    continue;
+                }
+                if let Ok(cid_u32) = u32::try_from(start_cid) {
+                    cmap.cid_ranges.push(CidRange {
+                        byte_len: lo.len() as u8,
+                        start,
+                        end,
+                        start_cid: cid_u32,
+                    });
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+fn skip_until_word(lex: &mut CMapLexer<'_>, end_word: &str) -> NovaResult<()> {
+    while let Some(tok) = lex.next_token()? {
+        if let Token::Word(w) = tok
+            && w == end_word
+        {
+            return Ok(());
+        }
+    }
+    Ok(())
+}
+
+#[inline]
+fn bytes_to_u32(bytes: &[u8]) -> u32 {
+    let mut v = 0u32;
+    for &b in bytes {
+        v = (v << 8) | u32::from(b);
+    }
+    v
+}
+
+/// Decodes a big-endian UTF-16 byte slice into a Rust `String`.
+fn decode_utf16be_bytes(bytes: &[u8]) -> Option<String> {
+    if bytes.is_empty() {
+        return None;
+    }
+    if bytes.len() == 1 {
+        return char::from_u32(u32::from(bytes[0])).map(|c| c.to_string());
+    }
+    let mut units = Vec::with_capacity(bytes.len() / 2);
+    let mut i = 0;
+    while i + 1 < bytes.len() {
+        units.push(u16::from_be_bytes([bytes[i], bytes[i + 1]]));
+        i += 2;
+    }
+    if i < bytes.len() {
+        units.push(u16::from(bytes[i]));
+    }
+    let s: String = std::char::decode_utf16(units)
+        .filter_map(|r| r.ok())
+        .collect();
+    if s.is_empty() { None } else { Some(s) }
+}
+
+/// Increments the last UTF-16BE code unit (or single byte) of `base` by `offset` safely.
+fn increment_utf16be(base: &[u8], offset: u32) -> Option<String> {
+    if base.is_empty() {
+        return None;
+    }
+    if base.len() == 1 {
+        let code = u32::from(base[0]).checked_add(offset)?;
+        return char::from_u32(code).map(|c| c.to_string());
+    }
+    if base.len() == 2 {
+        let start = u32::from(u16::from_be_bytes([base[0], base[1]]));
+        let target = start.checked_add(offset)?;
+        if (0xD800..=0xDFFF).contains(&target) {
+            return None;
+        }
+        return char::from_u32(target).map(|c| c.to_string());
+    }
+    // Multi-unit UTF-16BE string: increment the final 16-bit code unit without overflow.
+    let mut units = Vec::with_capacity(base.len() / 2);
+    let mut i = 0;
+    while i + 1 < base.len() {
+        units.push(u16::from_be_bytes([base[i], base[i + 1]]));
+        i += 2;
+    }
+    if let Some(last) = units.last_mut() {
+        let incremented = u32::from(*last).checked_add(offset)?;
+        if incremented > 0xFFFF {
+            return None;
+        }
+        *last = incremented as u16;
+    }
+    let s: String = std::char::decode_utf16(units)
+        .filter_map(|r| r.ok())
+        .collect();
+    if s.is_empty() { None } else { Some(s) }
+}
+
+#[derive(Debug, Clone)]
+enum Token {
+    Hex(Vec<u8>),
+    Name(String),
+    Number(i64),
+    Word(String),
+    ArrayStart,
+    ArrayEnd,
+}
+
+struct CMapLexer<'a> {
+    data: &'a [u8],
+    pos: usize,
+    tokens_emitted: usize,
+    max_tokens: usize,
+}
+
+impl<'a> CMapLexer<'a> {
+    fn new(data: &'a [u8], budget: &Budget) -> Self {
+        Self {
+            data,
+            pos: 0,
+            tokens_emitted: 0,
+            max_tokens: budget.max_ps_ops.min(MAX_CMAP_TOKENS),
+        }
+    }
+
+    fn skip_ws_and_comments(&mut self) {
+        while self.pos < self.data.len() {
+            let b = self.data[self.pos];
+            if b == b'%' {
+                while self.pos < self.data.len()
+                    && self.data[self.pos] != b'\n'
+                    && self.data[self.pos] != b'\r'
+                {
+                    self.pos += 1;
+                }
+            } else if is_ps_ws(b) {
+                self.pos += 1;
+            } else {
+                break;
+            }
+        }
+    }
+
+    fn next_token(&mut self) -> NovaResult<Option<Token>> {
+        self.skip_ws_and_comments();
+        if self.pos >= self.data.len() {
+            return Ok(None);
+        }
+        self.tokens_emitted += 1;
+        if self.tokens_emitted > self.max_tokens {
+            return Err(NovaError::LimitExceeded(
+                "CMap token count exceeded budget".into(),
+            ));
+        }
+
+        let b = self.data[self.pos];
+        match b {
+            b'<' => {
+                if self.pos + 1 < self.data.len() && self.data[self.pos + 1] == b'<' {
+                    self.pos += 2;
+                    return Ok(Some(Token::Word("<<".to_string())));
+                }
+                self.read_hex_string().map(Some)
+            }
+            b'>' => {
+                if self.pos + 1 < self.data.len() && self.data[self.pos + 1] == b'>' {
+                    self.pos += 2;
+                    return Ok(Some(Token::Word(">>".to_string())));
+                }
+                self.pos += 1;
+                self.next_token()
+            }
+            b'[' => {
+                self.pos += 1;
+                Ok(Some(Token::ArrayStart))
+            }
+            b']' => {
+                self.pos += 1;
+                Ok(Some(Token::ArrayEnd))
+            }
+            b'(' => {
+                self.skip_literal_string();
+                self.next_token()
+            }
+            b'/' => {
+                self.pos += 1;
+                let start = self.pos;
+                while self.pos < self.data.len()
+                    && !is_ps_delim(self.data[self.pos])
+                    && self.pos - start < 256
+                {
+                    self.pos += 1;
+                }
+                let name = String::from_utf8_lossy(&self.data[start..self.pos]).into_owned();
+                Ok(Some(Token::Name(name)))
+            }
+            _ => {
+                let start = self.pos;
+                while self.pos < self.data.len()
+                    && !is_ps_delim(self.data[self.pos])
+                    && self.pos - start < 256
+                {
+                    self.pos += 1;
+                }
+                // If token was overly long, advance past the rest of it safely.
+                while self.pos < self.data.len() && !is_ps_delim(self.data[self.pos]) {
+                    self.pos += 1;
+                }
+                let raw = &self.data[start..self.pos.min(start + 256)];
+                let s = std::str::from_utf8(raw).unwrap_or("");
+                if let Ok(n) = s.parse::<i64>() {
+                    Ok(Some(Token::Number(n)))
+                } else {
+                    Ok(Some(Token::Word(s.to_string())))
+                }
+            }
+        }
+    }
+
+    fn read_hex_string(&mut self) -> NovaResult<Token> {
+        self.pos += 1; // consume '<'
+        let mut nibbles: Vec<u8> = Vec::with_capacity(8);
+        let mut overflow = false;
+        while self.pos < self.data.len() {
+            let b = self.data[self.pos];
+            self.pos += 1;
+            if b == b'>' {
+                break;
+            }
+            if is_ps_ws(b) {
+                continue;
+            }
+            if let Some(nib) = hex_val(b) {
+                if nibbles.len() < MAX_HEX_DIGITS {
+                    nibbles.push(nib);
+                } else {
+                    overflow = true;
+                }
+            }
+        }
+        if overflow {
+            return Err(NovaError::LimitExceeded(
+                "CMap hex token exceeded maximum length".into(),
+            ));
+        }
+        if nibbles.len() % 2 == 1 {
+            nibbles.push(0);
+        }
+        let mut out = Vec::with_capacity(nibbles.len() / 2);
+        for pair in nibbles.chunks_exact(2) {
+            out.push((pair[0] << 4) | pair[1]);
+        }
+        Ok(Token::Hex(out))
+    }
+
+    fn skip_literal_string(&mut self) {
+        self.pos += 1; // consume '('
+        let mut depth = 1usize;
+        while self.pos < self.data.len() && depth > 0 {
+            let b = self.data[self.pos];
+            self.pos += 1;
+            match b {
+                b'\\' => {
+                    if self.pos < self.data.len() {
+                        self.pos += 1;
+                    }
+                }
+                b'(' => depth += 1,
+                b')' => depth -= 1,
+                _ => {}
+            }
+        }
+    }
+}
+
+#[inline]
+fn is_ps_ws(b: u8) -> bool {
+    matches!(b, b' ' | b'\t' | b'\r' | b'\n' | 0x00 | 0x0C)
+}
+
+#[inline]
+fn is_ps_delim(b: u8) -> bool {
+    is_ps_ws(b)
+        || matches!(
+            b,
+            b'(' | b')' | b'<' | b'>' | b'[' | b']' | b'{' | b'}' | b'/' | b'%'
+        )
+}
+
+#[inline]
+fn hex_val(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_bfchar_bfrange_cidrange_and_usecmap() {
+        let cmap_src = br#"
+/CIDInit /ProcSet findresource begin
+12 dict begin
+begincmap
+/Identity-H usecmap
+/CMapName /TestCMap def
+/WMode 0 def
+1 begincodespacerange
+<0000> <FFFF>
+endcodespacerange
+2 beginbfchar
+<0001> <0041>
+<0002> <00660069>
+endbfchar
+2 beginbfrange
+<0010> <0012> <0061>
+<0020> <0021> [<0058> <0059>]
+endbfrange
+1 begincidrange
+<0001> <0010> 100
+endcidrange
+endcmap
+"#;
+        let cmap = CMap::parse(cmap_src, &Budget::default()).unwrap();
+        assert_eq!(cmap.name.as_deref(), Some("TestCMap"));
+        assert_eq!(cmap.wmode, 0);
+        assert_eq!(cmap.base_cmap_name.as_deref(), Some("Identity-H"));
+
+        assert_eq!(cmap.lookup_unicode(0x0001, 2).as_deref(), Some("A"));
+        assert_eq!(cmap.lookup_unicode(0x0002, 2).as_deref(), Some("fi"));
+        assert_eq!(cmap.lookup_unicode(0x0010, 2).as_deref(), Some("a"));
+        assert_eq!(cmap.lookup_unicode(0x0012, 2).as_deref(), Some("c"));
+        assert_eq!(cmap.lookup_unicode(0x0020, 2).as_deref(), Some("X"));
+        assert_eq!(cmap.lookup_unicode(0x0021, 2).as_deref(), Some("Y"));
+
+        assert_eq!(cmap.lookup_cid(0x0001, 2), Some(100));
+        assert_eq!(cmap.lookup_cid(0x0005, 2), Some(104));
+        // Falls back to Identity-H via usecmap:
+        assert_eq!(cmap.lookup_cid(0x1234, 2), Some(0x1234));
+
+        assert_eq!(
+            cmap.decode_unicode(&[0x00, 0x01, 0x00, 0x02, 0x00, 0x11]),
+            "Afib"
+        );
+    }
+
+    #[test]
+    fn identity_h_and_v() {
+        let h = CMap::identity_h();
+        let v = CMap::identity_v();
+        assert_eq!(h.wmode, 0);
+        assert!(!h.is_vertical());
+        assert_eq!(v.wmode, 1);
+        assert!(v.is_vertical());
+        assert_eq!(h.decode_cids(&[0x00, 0x41, 0x12, 0x34]), vec![0x0041, 0x1234]);
+        assert_eq!(v.decode_cids(&[0x00, 0x42]), vec![0x0042]);
+    }
+
+    #[test]
+    fn hostile_four_billion_range_and_24_digit_hex_token_do_not_oom() {
+        // 4,294,967,296 codes in a single bfrange + cidrange, plus 24-digit hex tokens!
+        let hostile = br#"
+begincmap
+1 begincodespacerange
+<00000000> <FFFFFFFF>
+endcodespacerange
+2 beginbfrange
+<00000000> <FFFFFFFF> <0020>
+<000000000000000000000000> <FFFFFFFFFFFFFFFFFFFFFFFF> <0041>
+endbfrange
+1 begincidrange
+<00000000> <FFFFFFFF> 0
+endcidrange
+1 beginbfchar
+<000000000000000000000001> <004100420043004400450046>
+endbfchar
+endcmap
+"#;
+        let cmap = CMap::parse(hostile, &Budget::default()).unwrap();
+        // Stored as a single compact interval (never expanded into 4B entries).
+        assert_eq!(cmap.bf_range_count(), 1);
+        assert_eq!(cmap.cid_range_count(), 1);
+        assert_eq!(cmap.lookup_unicode(0x0000_0000, 4).as_deref(), Some(" "));
+        assert_eq!(cmap.lookup_unicode(0x0000_0021, 4).as_deref(), Some("A"));
+        assert_eq!(cmap.lookup_cid(0xABCD_1234, 4), Some(0xABCD_1234));
+    }
+}

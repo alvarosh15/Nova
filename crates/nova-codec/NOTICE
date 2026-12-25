@@ -1,0 +1,65 @@
+NovaPDF / nova-codec — normative parameters and test data
+
+The implementations are original Rust. The following publications define the
+interoperability values used in the code and tests. No third-party decoder or
+cryptographic implementation is included.
+
+International Telecommunication Union, Telecommunication Standardization Sector
+(ITU-T), Recommendation T.4 (07/2003), Standardization of Group 3 facsimile
+terminals for document transmission. Tables 2, 3a and 3b supply the terminating
+and make-up code assignments represented as sentinel-prefixed integers in
+src/ccitt.rs. Tables 4 and 5 define two-dimensional and literal coding.
+© ITU 2004. All rights reserved. No part of this publication may be reproduced,
+by any means whatsoever, without the prior written permission of ITU.
+https://www.itu.int/rec/T-REC-T.4-200307-I/en
+
+ITU-T Recommendation T.6 (11/1988), Facsimile coding schemes and coding
+control functions for Group 4 facsimile apparatus, section 2.
+https://www.itu.int/rec/T-REC-T.6-198811-I/en
+
+CCITT Recommendation T.81 (09/1992) / ISO/IEC 10918-1, Digital compression
+and coding of continuous-tone still images, Requirements and guidelines,
+Annexes A, B, C, F and G. The zig-zag index permutation in src/dct/raster.rs
+follows the traversal in Annex A.
+https://www.itu.int/rec/T-REC-T.81-199209-I/en
+
+ISO 32000-1:2008, Document management — Portable document format — Part 1,
+sections 7.4 and 7.6, including the JBIG2 example streams in §7.4.7 Example 1
+and the 32-byte password padding of Algorithm 2.
+ISO 32000-2:2020, Document management — Portable document format — Part 2,
+section 7.6.4, including Algorithms 2.A and 2.B.
+https://opensource.adobe.com/dc-acrobat-sdk-docs/standards/pdfstandards/pdf/PDF32000_2008.pdf
+https://pdf-issues.pdfa.org/32000-2-2020/clause07.html
+
+The MD5 and SHA-2 constants were calculated from the sine and prime-root
+definitions. The AES substitution boxes are computed at compile time. The
+following publications specify the algorithms and known-answer test values.
+
+R. Rivest, The MD5 Message-Digest Algorithm, RFC 1321 (April 1992).
+https://www.rfc-editor.org/rfc/rfc1321
+J. Strombergson and S. Josefsson, Test Vectors for the Stream Cipher RC4,
+RFC 6229 (May 2011).
+https://www.rfc-editor.org/rfc/rfc6229
+National Institute of Standards and Technology, FIPS 180-4, Secure Hash
+Standard (August 2015), FIPS 197, Advanced Encryption Standard (November
+2001), and NIST Special Publication 800-38A, Appendix F (December 2001).
+https://doi.org/10.6028/NIST.FIPS.180-4
+https://doi.org/10.6028/NIST.FIPS.197
+https://doi.org/10.6028/NIST.SP.800-38A
+
+International Telecommunication Union, Telecommunication Standardization Sector
+(ITU-T), Recommendation T.88 (02/2000) | ISO/IEC 14492:2001, Information
+technology — Lossy/lossless coding of bi-level images. © ITU 2002.
+https://www.itu.int/rec/T-REC-T.88-200002-S/en
+The JBIG2 implementation uses the numerical prefix and range parameters from
+Tables B.1–B.15, probability states from Table E.1, and template positions and
+prediction contexts from Figures 3–6 and 8–16. Interoperability tests use the
+encoded examples and expected results from Annex H (H.1 and H.2).
+
+International Telecommunication Union, Telecommunication Standardization Sector
+(ITU-T), Recommendation T.800 (08/2002) | ISO/IEC 15444-1:2002, Information
+technology — JPEG 2000 image coding system: Core coding system. © ITU 2003.
+https://www.itu.int/rec/T-REC-T.800-200208-S/en
+The JPX decoder uses the MQ probability parameters of Table C.2 (shared with
+T.88 Table E.1), context definitions in Annex D and lifting coefficients in
+Table F.4. The interoperability vector and expected samples are from Annex J.11.

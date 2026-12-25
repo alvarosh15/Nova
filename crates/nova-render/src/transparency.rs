@@ -1,0 +1,598 @@
+//! Transparency groups, knockout and soft masks (ISO 32000-1 §11.3, §11.4 and §11.5).
+//!
+//! A [`Layer`] holds the results accumulated by one group. Everything painted goes through
+//! [`Layer::paint`], which composites shape and opacity separately because knockout groups need
+//! them apart (§11.4.6).
+
+use crate::raster::{Canvas, CoverageMask, IRect, threads_for};
+use crate::state::Clip;
+use nova_color::{
+    BlendMode, KnockoutState, composite_knockout_step, composite_src_over, lum,
+    remove_group_backdrop,
+};
+use nova_core::pool::par_chunks_mut;
+use nova_core::{Budget, NovaError, NovaResult};
+use nova_ps::PdfFunction;
+
+const BAND_ROWS: usize = 16;
+
+/// How mask values derive from the group (Table 144, `/S`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum SoftMaskKind {
+    Alpha,
+    /// Luminosity of the group over an opaque backdrop of this sRGB colour.
+    Luminosity {
+        backdrop: [f64; 3],
+    },
+}
+
+/// Rendered soft mask: a value per pixel, constant outside the area of the mask group.
+#[derive(Debug, Clone)]
+pub struct SoftMaskValues {
+    pub mask: CoverageMask,
+    pub outside: f32,
+}
+
+impl SoftMaskValues {
+    /// Derives the mask from the result of its group, rendered as an isolated group (§11.5.2,
+    /// §11.5.3).
+    pub fn from_group(
+        group: &Canvas,
+        kind: SoftMaskKind,
+        transfer: Option<&PdfFunction>,
+        budget: &Budget,
+    ) -> NovaResult<Self> {
+        // Neighbouring pixels often have equal values and the function may be expensive.
+        let mut last: Option<(f64, f64)> = None;
+        let mut transfer = |v: f64| match (transfer, last) {
+            (None, _) => Ok(v),
+            (_, Some((input, output))) if input == v => Ok(output),
+            (Some(f), _) => {
+                let output = apply_transfer(f, v, budget)?;
+                last = Some((v, output));
+                Ok::<f64, NovaError>(output)
+            }
+        };
+        let mut mask = CoverageMask::filled(group.rect, 0.0, budget.max_memory_bytes)?;
+        for (out, px) in mask.alpha.iter_mut().zip(group.data.chunks_exact(4)) {
+            let a = f64::from(px[3]);
+            let value = match kind {
+                SoftMaskKind::Alpha => a,
+                SoftMaskKind::Luminosity { backdrop } => {
+                    let over = |i: usize| f64::from(px[i]) * a + backdrop[i] * (1.0 - a);
+                    lum([over(0), over(1), over(2)])
+                }
+            };
+            *out = transfer(value)? as f32;
+        }
+        let outside = match kind {
+            SoftMaskKind::Alpha => 0.0,
+            SoftMaskKind::Luminosity { backdrop } => lum(backdrop),
+        };
+        Ok(Self {
+            mask,
+            outside: transfer(outside)? as f32,
+        })
+    }
+}
+
+fn apply_transfer(f: &PdfFunction, value: f64, budget: &Budget) -> NovaResult<f64> {
+    let mut out = [0.0];
+    f.eval(&[value], &mut out, budget)?;
+    Ok(out[0].clamp(0.0, 1.0))
+}
+
+/// What is painted.
+#[derive(Clone, Copy)]
+pub enum Source<'a> {
+    Solid([f32; 3]),
+    Raster(&'a Canvas, AlphaMeaning<'a>),
+}
+
+/// What the alpha of a raster source stands for (§11.3.7).
+#[derive(Clone, Copy)]
+pub enum AlphaMeaning<'a> {
+    Shape,
+    Opacity,
+    /// Product of this shape and an opacity.
+    Both(&'a CoverageMask),
+}
+
+/// How a source is composited.
+#[derive(Clone, Copy)]
+pub struct Compositing<'a> {
+    /// Shape of the painted object. `None` stands for the area of the source or the clip.
+    pub coverage: Option<&'a CoverageMask>,
+    pub clip: &'a Clip,
+    /// Constant alpha.
+    pub alpha: f64,
+    pub soft_mask: Option<&'a SoftMaskValues>,
+    /// Whether the constant alpha and the soft mask are shape instead of opacity (`/AIS`).
+    pub alpha_is_shape: bool,
+    pub mode: BlendMode,
+}
+
+/// Kind of transparency group.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GroupKind {
+    pub isolated: bool,
+    pub knockout: bool,
+}
+
+/// Accumulated results of a transparency group over a rectangle of device space.
+pub struct Layer {
+    /// Accumulated colour and alpha. In non-isolated groups they include the backdrop.
+    canvas: Canvas,
+    /// Initial backdrop of a non-isolated group.
+    backdrop: Option<Canvas>,
+    /// Alpha accumulated by the elements of a non-isolated group, without its backdrop.
+    group_alpha: Vec<f32>,
+    /// Accumulated shape, kept only when an enclosing knockout group needs it.
+    shape: Option<CoverageMask>,
+    knockout: bool,
+}
+
+struct Band<'a> {
+    y: i32,
+    colors: &'a mut [f32],
+    group_alpha: &'a mut [f32],
+    shape: &'a mut [f32],
+}
+
+impl Layer {
+    /// Isolated group that no knockout group encloses, such as the page itself (§11.4.7).
+    pub fn isolated(rect: IRect, budget: &Budget) -> NovaResult<Self> {
+        Ok(Self {
+            canvas: Canvas::transparent(rect, budget.max_memory_bytes)?,
+            backdrop: None,
+            group_alpha: Vec::new(),
+            shape: None,
+            knockout: false,
+        })
+    }
+
+    /// Group nested in `self`, limited to `rect`.
+    pub fn nested(&self, rect: IRect, kind: GroupKind, budget: &Budget) -> NovaResult<Self> {
+        let max = budget.max_memory_bytes;
+        let rect = rect.intersect(self.canvas.rect);
+        let mut layer = Self::isolated(rect, budget)?;
+        layer.knockout = kind.knockout;
+        if !kind.isolated && !rect.is_empty() {
+            // Inside a knockout group every element, groups included, sees the initial backdrop.
+            let below = match (self.knockout, &self.backdrop) {
+                (false, _) => Some(&self.canvas),
+                (true, backdrop) => backdrop.as_ref(),
+            };
+            // Over nothing, a non-isolated group is the same as an isolated one.
+            if let Some(below) = below {
+                let rows = layer.canvas.data.chunks_exact_mut(rect.width() * 4);
+                for (y, row) in (rect.y0..rect.y1).zip(rows) {
+                    row.copy_from_slice(below.row(y, rect.x0, rect.x1));
+                }
+                layer.backdrop = Some(layer.canvas.clone());
+                layer.group_alpha = CoverageMask::filled(rect, 0.0, max)?.alpha;
+            }
+        }
+        if self.knockout || self.shape.is_some() {
+            layer.shape = Some(CoverageMask::filled(rect, 0.0, max)?);
+        }
+        Ok(layer)
+    }
+
+    pub fn rect(&self) -> IRect {
+        self.canvas.rect
+    }
+
+    pub fn byte_size(&self) -> usize {
+        let masks = self.group_alpha.len() + self.shape.as_ref().map_or(0, |s| s.alpha.len());
+        self.canvas.byte_size()
+            + self.backdrop.as_ref().map_or(0, Canvas::byte_size)
+            + masks * size_of::<f32>()
+    }
+
+    pub fn is_knockout(&self) -> bool {
+        self.knockout
+    }
+
+    /// Whether sources should tell shape and opacity apart.
+    pub fn needs_shape(&self) -> bool {
+        self.knockout || self.shape.is_some()
+    }
+
+    /// Result of the group: its colour with the backdrop removed (§11.4.3), its alpha and, if an
+    /// enclosing group needs it, its shape.
+    pub fn finish(self) -> (Canvas, Option<CoverageMask>) {
+        let mut canvas = self.canvas;
+        if let Some(backdrop) = &self.backdrop {
+            let group_alpha = &self.group_alpha;
+            let chunk = canvas.rect.width().max(1) * BAND_ROWS;
+            let threads = threads_for(canvas.rect.area());
+            par_chunks_mut(&mut canvas.data, chunk * 4, threads, |i, out| {
+                let start = i * chunk;
+                let below = backdrop.data[start * 4..].chunks_exact(4);
+                let alphas = &group_alpha[start..];
+                for ((px, b), &a) in out.chunks_exact_mut(4).zip(below).zip(alphas) {
+                    let color =
+                        remove_group_backdrop(rgb64(px), f64::from(a), rgb64(b), f64::from(b[3]));
+                    set_rgb(px, color);
+                    px[3] = a;
+                }
+            });
+        }
+        (canvas, self.shape)
+    }
+
+    /// Composites `source` as the next element of the group.
+    pub fn paint(&mut self, source: Source<'_>, with: &Compositing<'_>) {
+        let mut area = self.canvas.rect.intersect(with.clip.bounds);
+        if let Some(c) = with.coverage {
+            area = area.intersect(c.rect);
+        }
+        if let Source::Raster(canvas, _) = source {
+            area = area.intersect(canvas.rect);
+        }
+        if area.is_empty() || (with.alpha <= 0.0 && !self.needs_shape()) {
+            return;
+        }
+        let rect = self.canvas.rect;
+        let width = rect.width();
+        let skip = (area.y0 - rect.y0) as usize * width;
+        let rows = area.height();
+        let mut colors = &mut self.canvas.data[skip * 4..(skip + rows * width) * 4];
+        let mut alphas: &mut [f32] = match self.group_alpha.is_empty() {
+            true => &mut [],
+            false => &mut self.group_alpha[skip..skip + rows * width],
+        };
+        let mut shapes: &mut [f32] = match &mut self.shape {
+            Some(s) => &mut s.alpha[skip..skip + rows * width],
+            None => &mut [],
+        };
+        let mut bands = Vec::with_capacity(rows.div_ceil(BAND_ROWS));
+        let mut y = area.y0;
+        while y < area.y1 {
+            let n = ((area.y1 - y) as usize).min(BAND_ROWS) * width;
+            let (head, tail) = std::mem::take(&mut colors).split_at_mut(n * 4);
+            let (a_head, a_tail) = split_optional(std::mem::take(&mut alphas), n);
+            let (s_head, s_tail) = split_optional(std::mem::take(&mut shapes), n);
+            bands.push(Band {
+                y,
+                colors: head,
+                group_alpha: a_head,
+                shape: s_head,
+            });
+            (colors, alphas, shapes) = (tail, a_tail, s_tail);
+            y += BAND_ROWS as i32;
+        }
+        let (backdrop, knockout) = (self.backdrop.as_ref(), self.knockout);
+        let threads = threads_for(area.area());
+        par_chunks_mut(&mut bands, 1, threads, |_, band| {
+            for band in band {
+                paint_band(band, rect, area, source, with, backdrop, knockout);
+            }
+        });
+    }
+}
+
+fn split_optional(slice: &mut [f32], at: usize) -> (&mut [f32], &mut [f32]) {
+    let at = at.min(slice.len());
+    slice.split_at_mut(at)
+}
+
+fn rgb64(px: &[f32]) -> [f64; 3] {
+    [f64::from(px[0]), f64::from(px[1]), f64::from(px[2])]
+}
+
+fn set_rgb(px: &mut [f32], rgb: [f64; 3]) {
+    for (out, c) in px.iter_mut().zip(rgb) {
+        *out = c as f32;
+    }
+}
+
+fn paint_band(
+    band: &mut Band<'_>,
+    rect: IRect,
+    area: IRect,
+    source: Source<'_>,
+    with: &Compositing<'_>,
+    backdrop: Option<&Canvas>,
+    knockout: bool,
+) {
+    let width = rect.width();
+    let (from, n) = ((area.x0 - rect.x0) as usize, area.width());
+    let columns = from..from + n;
+    // Shape and opacity of the source at each pixel of the row.
+    let mut shape = vec![0.0f32; n];
+    let mut opacity = vec![0.0f32; n];
+    for (r, colors) in band.colors.chunks_exact_mut(width * 4).enumerate() {
+        let y = band.y + r as i32;
+        match with.coverage {
+            Some(c) => shape.copy_from_slice(c.row(y, area.x0, area.x1)),
+            None => shape.fill(1.0),
+        }
+        if let Some(mask) = &with.clip.mask {
+            multiply(&mut shape, mask.row(y, area.x0, area.x1));
+        }
+        opacity.fill(1.0);
+        let constant = if with.alpha_is_shape {
+            &mut shape
+        } else {
+            &mut opacity
+        };
+        if with.alpha < 1.0 {
+            let a = with.alpha as f32;
+            constant.iter_mut().for_each(|v| *v *= a);
+        }
+        if let Some(soft) = with.soft_mask {
+            multiply_soft(constant, soft, y, area.x0);
+        }
+        let mut raster: &[f32] = &[];
+        if let Source::Raster(canvas, meaning) = source {
+            raster = canvas.row(y, area.x0, area.x1);
+            let alphas = raster.chunks_exact(4).map(|px| px[3]);
+            match meaning {
+                AlphaMeaning::Shape => shape.iter_mut().zip(alphas).for_each(|(s, a)| *s *= a),
+                AlphaMeaning::Opacity => opacity.iter_mut().zip(alphas).for_each(|(q, a)| *q *= a),
+                AlphaMeaning::Both(own) => {
+                    let own = own.row(y, area.x0, area.x1);
+                    for (((s, q), a), o) in shape.iter_mut().zip(&mut opacity).zip(alphas).zip(own)
+                    {
+                        *s *= o;
+                        *q *= if *o > 0.0 { (a / o).min(1.0) } else { 0.0 };
+                    }
+                }
+            }
+        }
+
+        let row = r * width;
+        let colors = &mut colors[columns.start * 4..columns.end * 4];
+        let alphas = match band.group_alpha.is_empty() {
+            true => &mut [][..],
+            false => &mut band.group_alpha[row + columns.start..row + columns.end],
+        };
+        if !band.shape.is_empty() {
+            let shapes = &mut band.shape[row + columns.start..row + columns.end];
+            for (acc, f) in shapes.iter_mut().zip(&shape) {
+                *acc += f - *acc * f;
+            }
+        }
+        let color_at = |i: usize| match source {
+            Source::Solid(rgb) => rgb,
+            Source::Raster(..) => [raster[i * 4], raster[i * 4 + 1], raster[i * 4 + 2]],
+        };
+        if knockout {
+            let below = backdrop.map(|b| b.row(y, area.x0, area.x1));
+            knockout_row(colors, alphas, &shape, &opacity, color_at, below, with.mode);
+        } else {
+            blend_row(colors, alphas, &shape, &opacity, color_at, with.mode);
+        }
+    }
+}
+
+fn multiply(values: &mut [f32], by: &[f32]) {
+    for (v, b) in values.iter_mut().zip(by) {
+        *v *= b;
+    }
+}
+
+/// Multiplies a row that starts at `(x0, y)` by a soft mask.
+fn multiply_soft(values: &mut [f32], soft: &SoftMaskValues, y: i32, x0: i32) {
+    let rect = soft.mask.rect;
+    let row = IRect::new(x0, y, x0 + values.len() as i32, y + 1);
+    let inner = row.intersect(rect);
+    if inner.is_empty() {
+        values.iter_mut().for_each(|v| *v *= soft.outside);
+        return;
+    }
+    let (a, b) = ((inner.x0 - x0) as usize, (inner.x1 - x0) as usize);
+    multiply(&mut values[a..b], soft.mask.row(y, inner.x0, inner.x1));
+    values[..a].iter_mut().for_each(|v| *v *= soft.outside);
+    values[b..].iter_mut().for_each(|v| *v *= soft.outside);
+}
+
+/// Basic compositing formula (§11.3.6) for a row of an ordinary group.
+fn blend_row(
+    colors: &mut [f32],
+    group_alpha: &mut [f32],
+    shape: &[f32],
+    opacity: &[f32],
+    color_at: impl Fn(usize) -> [f32; 3],
+    mode: BlendMode,
+) {
+    for (i, px) in colors.chunks_exact_mut(4).enumerate() {
+        let a = shape[i] * opacity[i];
+        if a <= 0.0 {
+            continue;
+        }
+        let color = color_at(i);
+        if mode != BlendMode::Normal {
+            let (rgb, alpha) = composite_src_over(
+                rgb64(px),
+                f64::from(px[3]),
+                color.map(f64::from),
+                f64::from(a),
+                mode,
+            );
+            set_rgb(px, rgb);
+            px[3] = alpha as f32;
+        } else if a >= 1.0 {
+            px[..3].copy_from_slice(&color);
+            px[3] = 1.0;
+        } else {
+            let kept = px[3] * (1.0 - a);
+            let alpha = a + kept;
+            for (out, c) in px[..3].iter_mut().zip(color) {
+                *out = (*out * kept + c * a) / alpha;
+            }
+            px[3] = alpha;
+        }
+        if let Some(g) = group_alpha.get_mut(i) {
+            *g += a - *g * a;
+        }
+    }
+}
+
+/// Row of a knockout group: each element replaces the previous ones and is composited with the
+/// initial backdrop only (§11.4.6).
+fn knockout_row(
+    colors: &mut [f32],
+    group_alpha: &mut [f32],
+    shape: &[f32],
+    opacity: &[f32],
+    color_at: impl Fn(usize) -> [f32; 3],
+    backdrop: Option<&[f32]>,
+    mode: BlendMode,
+) {
+    for (i, px) in colors.chunks_exact_mut(4).enumerate() {
+        if shape[i] <= 0.0 {
+            continue;
+        }
+        let initial = backdrop.map_or(([0.0; 3], 0.0), |b| {
+            (rgb64(&b[i * 4..]), f64::from(b[i * 4 + 3]))
+        });
+        let previous = KnockoutState {
+            rgb: rgb64(px),
+            total_alpha: f64::from(px[3]),
+            group_alpha: f64::from(group_alpha.get(i).copied().unwrap_or(px[3])),
+        };
+        let next = composite_knockout_step(
+            initial,
+            previous,
+            color_at(i).map(f64::from),
+            f64::from(shape[i]),
+            f64::from(opacity[i]),
+            mode,
+        );
+        set_rgb(px, next.rgb);
+        px[3] = next.total_alpha as f32;
+        if let Some(g) = group_alpha.get_mut(i) {
+            *g = next.group_alpha as f32;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const PX: IRect = IRect::new(0, 0, 1, 1);
+    static CLIP: Clip = Clip::rect(PX);
+
+    fn with(alpha: f64, mode: BlendMode) -> Compositing<'static> {
+        Compositing {
+            coverage: None,
+            clip: &CLIP,
+            alpha,
+            soft_mask: None,
+            alpha_is_shape: false,
+            mode,
+        }
+    }
+
+    fn paint_group(parent: &mut Layer, group: Layer, alpha: f64, mode: BlendMode) {
+        let (canvas, shape) = group.finish();
+        let meaning = shape
+            .as_ref()
+            .map_or(AlphaMeaning::Shape, AlphaMeaning::Both);
+        parent.paint(Source::Raster(&canvas, meaning), &with(alpha, mode));
+    }
+
+    fn page(rgb: [f32; 3]) -> Layer {
+        let mut page = Layer::isolated(PX, &Budget::default()).unwrap();
+        page.paint(Source::Solid(rgb), &with(1.0, BlendMode::Normal));
+        page
+    }
+
+    fn assert_px(layer: &Layer, expected: [f32; 4]) {
+        let px = layer.canvas.pixel(0, 0);
+        for (a, b) in px.iter().zip(expected) {
+            assert!((a - b).abs() < 1e-5, "{px:?} != {expected:?}");
+        }
+    }
+
+    const RED: [f32; 3] = [1.0, 0.0, 0.0];
+    const GREEN: [f32; 3] = [0.0, 1.0, 0.0];
+
+    fn kind(isolated: bool, knockout: bool) -> GroupKind {
+        GroupKind { isolated, knockout }
+    }
+
+    #[test]
+    fn isolation_decides_whether_blending_sees_the_page() {
+        let budget = Budget::default();
+        let gray = [0.5, 0.5, 0.5];
+        for (isolated, expected) in [(true, 0.5), (false, 0.25)] {
+            let mut p = page(gray);
+            let mut g = p.nested(PX, kind(isolated, false), &budget).unwrap();
+            g.paint(Source::Solid(gray), &with(1.0, BlendMode::Multiply));
+            paint_group(&mut p, g, 1.0, BlendMode::Normal);
+            assert_px(&p, [expected, expected, expected, 1.0]);
+        }
+    }
+
+    #[test]
+    fn non_isolated_group_of_normal_objects_equals_direct_painting() {
+        let budget = Budget::default();
+        let mut direct = page([0.2, 0.4, 0.6]);
+        direct.paint(Source::Solid(RED), &with(0.3, BlendMode::Normal));
+        direct.paint(Source::Solid(GREEN), &with(0.6, BlendMode::Screen));
+        let mut p = page([0.2, 0.4, 0.6]);
+        let mut g = p.nested(PX, kind(false, false), &budget).unwrap();
+        g.paint(Source::Solid(RED), &with(0.3, BlendMode::Normal));
+        g.paint(Source::Solid(GREEN), &with(0.6, BlendMode::Screen));
+        paint_group(&mut p, g, 1.0, BlendMode::Normal);
+        assert_px(&p, direct.canvas.pixel(0, 0));
+    }
+
+    #[test]
+    fn knockout_keeps_only_the_last_element() {
+        let budget = Budget::default();
+        for isolated in [true, false] {
+            let mut p = page([1.0; 3]);
+            let mut g = p.nested(PX, kind(isolated, true), &budget).unwrap();
+            g.paint(Source::Solid(RED), &with(0.5, BlendMode::Normal));
+            g.paint(Source::Solid(GREEN), &with(0.5, BlendMode::Normal));
+            paint_group(&mut p, g, 1.0, BlendMode::Normal);
+            assert_px(&p, [0.5, 1.0, 0.5, 1.0]);
+        }
+    }
+
+    #[test]
+    fn nested_group_in_knockout_replaces_by_shape_not_by_alpha() {
+        let budget = Budget::default();
+        let mut p = page([1.0; 3]);
+        let mut ko = p.nested(PX, kind(true, true), &budget).unwrap();
+        ko.paint(Source::Solid(RED), &with(1.0, BlendMode::Normal));
+        let mut inner = ko.nested(PX, kind(true, false), &budget).unwrap();
+        assert!(inner.needs_shape());
+        inner.paint(Source::Solid(GREEN), &with(0.25, BlendMode::Normal));
+        paint_group(&mut ko, inner, 1.0, BlendMode::Normal);
+        paint_group(&mut p, ko, 1.0, BlendMode::Normal);
+        // The red is gone: a quarter of green over white paper.
+        assert_px(&p, [0.75, 1.0, 0.75, 1.0]);
+    }
+
+    #[test]
+    fn soft_mask_uses_backdrop_transfer_and_outside_value() {
+        let budget = Budget::default();
+        let group = Canvas {
+            rect: PX,
+            data: vec![0.0, 0.0, 0.0, 0.25],
+        };
+        let invert = nova_ps::ExponentialFunction::new((0.0, 1.0), None, vec![1.0], vec![0.0], 1.0);
+        let invert = PdfFunction::Exponential(invert.unwrap());
+        let white = SoftMaskKind::Luminosity { backdrop: [1.0; 3] };
+        let mask = |kind, tr| SoftMaskValues::from_group(&group, kind, tr, &budget).unwrap();
+        let v = mask(white, None);
+        assert!((v.mask.get(0, 0) - 0.75).abs() < 1e-6 && v.outside == 1.0);
+        let v = mask(white, Some(&invert));
+        assert!((v.mask.get(0, 0) - 0.25).abs() < 1e-6 && v.outside.abs() < 1e-6);
+        let v = mask(SoftMaskKind::Alpha, Some(&invert));
+        assert!((v.mask.get(0, 0) - 0.75).abs() < 1e-6 && v.outside == 1.0);
+
+        let mut row = [1.0f32; 4];
+        multiply_soft(&mut row, &v, 0, -2);
+        assert_eq!(row, [1.0, 1.0, 0.75, 1.0]);
+        multiply_soft(&mut row, &v, 9, -2);
+        assert_eq!(row, [1.0, 1.0, 0.75, 1.0]);
+    }
+}

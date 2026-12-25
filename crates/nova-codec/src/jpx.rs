@@ -1,0 +1,163 @@
+//! JPEG 2000 Part 1, ITU-T T.800, for ISO 32000-1 §7.4.9.
+//! JP2 metadata and the raw codestream share the same bounded decoding path.
+use crate::{NovaResult, invalid, limit};
+use markers::{Component, Grid, Rect, Tile};
+
+mod boxes;
+mod markers;
+mod packet;
+#[cfg(test)]
+mod tests;
+mod tier1;
+mod wavelet;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum JpxColorSpace {
+    Gray,
+    Rgb,
+    Srgb,
+    Sycc,
+    Cmyk,
+    Unknown,
+}
+
+/// Interleaved 8-bit channels in row-major order, including any opacity channels.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DecodedJpx {
+    pub width: u32,
+    pub height: u32,
+    pub components: u8,
+    pub bits_per_component: u8,
+    pub color_space: JpxColorSpace,
+    pub data: Vec<u8>,
+}
+
+/// Decode a raw Part 1 codestream or a single JP2 image. The output cap
+/// applies to expanded 8-bit pixels, including palette and opacity channels.
+/// Temporary storage, tile count, code-blocks and work have independent caps.
+pub fn decode_jpx_image(input: &[u8], max_output: usize) -> NovaResult<DecodedJpx> {
+    decode(input, max_output, u64::MAX, usize::MAX)
+}
+
+/// Return the interleaved samples from [`decode_jpx_image`].
+pub fn decode_jpx(input: &[u8], max_output: usize) -> NovaResult<Vec<u8>> {
+    Ok(decode_jpx_image(input, max_output)?.data)
+}
+
+const MAX_COMPONENTS: usize = 16;
+const MAX_TILES: usize = 4096;
+const MAX_BLOCKS: u64 = 262_144;
+const MAX_PACKETS: u64 = 4_194_304;
+const MAX_MEMORY: usize = 1024 * 1024 * 1024;
+
+#[derive(Clone, Copy)]
+struct Reader<'a>(&'a [u8]);
+
+impl<'a> Reader<'a> {
+    fn take(&mut self, n: usize) -> NovaResult<&'a [u8]> {
+        let (head, tail) = self
+            .0
+            .split_at_checked(n)
+            .ok_or_else(|| invalid("short JPX data"))?;
+        self.0 = tail;
+        Ok(head)
+    }
+    fn byte(&mut self) -> NovaResult<u8> {
+        Ok(self.take(1)?[0])
+    }
+    fn short(&mut self) -> NovaResult<u16> {
+        let b = self.take(2)?;
+        Ok(u16::from_be_bytes([b[0], b[1]]))
+    }
+    fn word(&mut self) -> NovaResult<u32> {
+        let b = self.take(4)?;
+        Ok(u32::from_be_bytes([b[0], b[1], b[2], b[3]]))
+    }
+    fn done(self) -> NovaResult<()> {
+        if self.0.is_empty() {
+            Ok(())
+        } else {
+            Err(invalid("unexpected trailing JPX data"))
+        }
+    }
+}
+
+fn filled<T: Clone>(n: usize, value: T) -> NovaResult<Vec<T>> {
+    let mut out = Vec::new();
+    out.try_reserve_exact(n).map_err(|_| limit())?;
+    out.resize(n, value);
+    Ok(out)
+}
+
+struct Limits {
+    memory: usize,
+    blocks: u64,
+    packets: u64,
+    visits: u64,
+    operations: u64,
+}
+impl Limits {
+    fn charge(&mut self, bytes: usize) -> NovaResult<()> {
+        self.memory = self.memory.checked_sub(bytes).ok_or_else(limit)?;
+        Ok(())
+    }
+    fn work(&mut self, count: u64) -> NovaResult<()> {
+        self.operations = self.operations.checked_sub(count).ok_or_else(limit)?;
+        Ok(())
+    }
+}
+
+pub(crate) fn decode(
+    input: &[u8],
+    max: usize,
+    pixels: u64,
+    memory: usize,
+) -> NovaResult<DecodedJpx> {
+    let mut limits = Limits {
+        memory: memory.min(MAX_MEMORY),
+        blocks: MAX_BLOCKS,
+        packets: MAX_PACKETS,
+        visits: 32_000_000,
+        operations: 2_000_000_000,
+    };
+    let (stream, mut mapping) = boxes::parse(input, &mut limits)?;
+    let mut stream = Reader(stream);
+    let grid = markers::size(&mut stream)?;
+    mapping.validate(&grid)?;
+    let area = grid.image.area();
+    let channels = mapping.channels.len();
+    let size = area.checked_mul(channels as u64).ok_or_else(limit)?;
+    // Bound the expanded source as well, even if a cmap elides most channels.
+    if area > pixels || size > max as u64 || area > (max / grid.components.len()) as u64 {
+        return Err(limit());
+    }
+    limits.charge(size as usize)?;
+    let tiles = markers::headers(stream, &grid, &mut limits)?;
+    // Count aligned partitions across *all* tiles before materializing any
+    // precincts, code-blocks, wavelet planes or output samples.
+    for tile in &tiles {
+        packet::preflight(tile, &mut limits)?;
+    }
+    let mut data = filled(size as usize, 0u8)?;
+    for tile in tiles {
+        let available = limits.memory;
+        let mut planes = packet::decode(&tile, &mut limits)?;
+        for (plane, component) in planes.iter_mut().zip(&tile.components) {
+            wavelet::inverse(plane, component)?;
+        }
+        if tile.mct {
+            wavelet::inverse_color(&mut planes, tile.components[0].coding.reversible);
+        }
+        mapping.write(&grid, &tile, &planes, &mut data);
+        limits.memory = available;
+    }
+    let color_space = mapping.finish(&mut data);
+    Ok(DecodedJpx {
+        width: grid.image.width() as u32,
+        height: grid.image.height() as u32,
+        components: channels as u8,
+        bits_per_component: 8,
+        color_space,
+        data,
+    })
+}

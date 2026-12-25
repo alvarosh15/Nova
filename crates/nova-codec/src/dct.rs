@@ -1,0 +1,281 @@
+//! ISO 32000-1 §7.4.8 and ITU-T T.81, Huffman DCT processes.
+//! Coefficients and quantizers stay in transmission (zig-zag) order until IDCT.
+use crate::{NovaResult, invalid, limit};
+mod entropy;
+mod raster;
+use entropy::Huffman;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DctParams {
+    pub color_transform: Option<i32>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DecodedJpeg {
+    pub width: u32,
+    pub height: u32,
+    pub components: u8,
+    pub data: Vec<u8>,
+}
+
+pub fn decode_dct(input: &[u8], params: &DctParams, max_output: usize) -> NovaResult<Vec<u8>> {
+    Ok(decode_dct_image(input, params, max_output)?.data)
+}
+
+/// The limit includes the padded coefficient planes plus the interleaved output.
+pub fn decode_dct_image(
+    input: &[u8],
+    params: &DctParams,
+    max_output: usize,
+) -> NovaResult<DecodedJpeg> {
+    decode(input, params, max_output, u64::MAX)
+}
+
+struct Reader<'a>(&'a [u8]);
+impl<'a> Reader<'a> {
+    fn take(&mut self, n: usize) -> NovaResult<&'a [u8]> {
+        let (head, tail) = self
+            .0
+            .split_at_checked(n)
+            .ok_or_else(|| invalid("truncated JPEG"))?;
+        self.0 = tail;
+        Ok(head)
+    }
+    fn byte(&mut self) -> NovaResult<u8> {
+        Ok(self.take(1)?[0])
+    }
+    fn word(&mut self) -> NovaResult<usize> {
+        let pair = self.take(2)?;
+        Ok(u16::from_be_bytes([pair[0], pair[1]]) as usize)
+    }
+    fn marker(&mut self) -> NovaResult<u8> {
+        if self.byte()? != 0xff {
+            return Err(invalid("expected JPEG marker"));
+        }
+        loop {
+            let code = self.byte()?;
+            if code != 0xff {
+                return Ok(code);
+            }
+        }
+    }
+    fn segment(&mut self) -> NovaResult<Self> {
+        let n = self
+            .word()?
+            .checked_sub(2)
+            .ok_or_else(|| invalid("invalid JPEG segment length"))?;
+        Ok(Self(self.take(n)?))
+    }
+    fn end(&self) -> NovaResult<()> {
+        if self.0.is_empty() {
+            Ok(())
+        } else {
+            Err(invalid("extra JPEG segment bytes"))
+        }
+    }
+}
+
+type Block = [i16; 64];
+type Quant = [u16; 64];
+
+#[derive(Default)]
+struct Tables {
+    quant: [Option<Quant>; 4],
+    dc: [Option<Huffman>; 4],
+    ac: [Option<Huffman>; 4],
+    restart: usize,
+}
+
+impl Tables {
+    fn define(&mut self, marker: u8, mut s: Reader<'_>) -> NovaResult<()> {
+        while !s.0.is_empty() {
+            let tag = s.byte()?;
+            let id = (tag & 15) as usize;
+            if id >= 4 || tag >> 4 > 1 {
+                return Err(invalid("bad JPEG table selector"));
+            }
+            if marker == 0xdb {
+                let mut table = [0; 64];
+                for entry in &mut table {
+                    *entry = if tag < 16 {
+                        s.byte()? as u16
+                    } else {
+                        s.word()? as u16
+                    };
+                    if *entry == 0 {
+                        return Err(invalid("zero JPEG quantizer"));
+                    }
+                }
+                self.quant[id] = Some(table);
+            } else {
+                let tables = if tag < 16 { &mut self.dc } else { &mut self.ac };
+                tables[id] = Some(Huffman::read(&mut s)?);
+            }
+        }
+        Ok(())
+    }
+}
+
+struct Plane {
+    id: u8,
+    h: usize,
+    v: usize,
+    tq: usize,
+    quant: Option<Quant>,
+    stride: usize,
+    block_count: usize,
+    blocks: Vec<Block>,
+    // Last transmitted low bit for each spectral coefficient.
+    low: [Option<u8>; 64],
+}
+
+struct Frame {
+    progressive: bool,
+    precision: u8,
+    width: usize,
+    height: usize,
+    max_h: usize,
+    max_v: usize,
+    mcus_x: usize,
+    mcus_y: usize,
+    output_len: usize,
+    planes: Vec<Plane>,
+}
+
+impl Frame {
+    fn read(marker: u8, mut s: Reader<'_>, max: usize, pixel_limit: u64) -> NovaResult<Self> {
+        let precision = s.byte()?;
+        let height = s.word()?;
+        let width = s.word()?;
+        let count = s.byte()? as usize;
+        if !(precision == 8 || (precision == 12 && marker != 0xc0))
+            || width == 0
+            || height == 0
+            || !matches!(count, 1 | 3 | 4)
+        {
+            return Err(invalid("unsupported JPEG frame parameters"));
+        }
+        if width as u64 * height as u64 > pixel_limit {
+            return Err(limit());
+        }
+        let output_len = width
+            .checked_mul(height)
+            .and_then(|n| n.checked_mul(count))
+            .filter(|&n| n <= max)
+            .ok_or_else(limit)?;
+        let mut planes: Vec<Plane> = Vec::with_capacity(count);
+        let (mut max_h, mut max_v) = (1, 1);
+        for _ in 0..count {
+            let id = s.byte()?;
+            let sampling = s.byte()? as usize;
+            let (h, v) = (sampling >> 4, sampling & 15);
+            let tq = s.byte()? as usize;
+            if !(1..=4).contains(&h)
+                || !(1..=4).contains(&v)
+                || tq >= 4
+                || planes.iter().any(|p| p.id == id)
+            {
+                return Err(invalid("invalid JPEG frame component"));
+            }
+            max_h = max_h.max(h);
+            max_v = max_v.max(v);
+            planes.push(Plane {
+                id,
+                h,
+                v,
+                tq,
+                quant: None,
+                stride: 0,
+                block_count: 0,
+                blocks: Vec::new(),
+                low: [None; 64],
+            });
+        }
+        s.end()?;
+        let mcus_x = width.div_ceil(8 * max_h);
+        let mcus_y = height.div_ceil(8 * max_v);
+        let mut remaining = max - output_len;
+        for plane in &mut planes {
+            plane.stride = mcus_x * plane.h;
+            plane.block_count = plane
+                .stride
+                .checked_mul(mcus_y * plane.v)
+                .ok_or_else(limit)?;
+            let bytes = plane
+                .block_count
+                .checked_mul(size_of::<Block>())
+                .ok_or_else(limit)?;
+            remaining = remaining.checked_sub(bytes).ok_or_else(limit)?;
+        }
+        Ok(Self {
+            progressive: marker == 0xc2,
+            precision,
+            width,
+            height,
+            max_h,
+            max_v,
+            mcus_x,
+            mcus_y,
+            output_len,
+            planes,
+        })
+    }
+}
+
+pub(super) fn decode(
+    input: &[u8],
+    params: &DctParams,
+    max: usize,
+    pixel_limit: u64,
+) -> NovaResult<DecodedJpeg> {
+    let mut r = Reader(input);
+    if r.marker()? != 0xd8 {
+        return Err(invalid("missing JPEG SOI"));
+    }
+    let mut frame = None;
+    let mut tables = Tables::default();
+    let mut scans = 0;
+    let mut adobe = None;
+    loop {
+        let marker = r.marker()?;
+        match marker {
+            0xc0..=0xc2 if frame.is_none() => {
+                frame = Some(Frame::read(marker, r.segment()?, max, pixel_limit)?)
+            }
+            0xc4 | 0xdb => tables.define(marker, r.segment()?)?,
+            0xdd => {
+                let mut s = r.segment()?;
+                tables.restart = s.word()?;
+                s.end()?;
+            }
+            0xda => {
+                scans += 1;
+                // At most 4 components × 64 coefficients × 14 bit planes,
+                // even if each was sent in a separate legal scan.
+                if scans > 4 * 64 * 14 {
+                    return Err(limit());
+                }
+                let f = frame
+                    .as_mut()
+                    .ok_or_else(|| invalid("JPEG scan without frame"))?;
+                let header = r.segment()?;
+                f.scan(header, &mut r, &tables)?;
+            }
+            0xe0..=0xef | 0xfe => {
+                let app = r.segment()?.0;
+                if marker == 0xee && app.len() >= 12 && app.starts_with(b"Adobe") {
+                    adobe = Some(app[11]);
+                }
+            }
+            0xd9 => {
+                return frame
+                    .ok_or_else(|| invalid("missing JPEG frame"))?
+                    .render(params, adobe);
+            }
+            _ => return Err(invalid("unexpected or unsupported JPEG marker")),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests;
