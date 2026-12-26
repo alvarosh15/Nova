@@ -53,14 +53,15 @@ open apps/macos/NovaPDF.app
 
 ## Mediciones locales de referencia
 
-Medición local en Apple M1 Pro (arm64, 8 núcleos, 16 GB RAM) contra `pdf-arena` `24d6b88c` (ver histórico detallado en [docs/METRICS.md](docs/METRICS.md)):
+Medición local en Apple M1 Pro (arm64, 8 núcleos, 16 GB RAM) contra `pdf-arena` `3cfc00f7` (ver histórico detallado en [docs/METRICS.md](docs/METRICS.md)):
 
 - **Conformidad:** 99 / 99 (100.0 %)
-- **Estabilidad:** 127 / 127 hostiles + 150 / 150 fuzz (100.0 %)
+- **Estabilidad:** 142 / 142 hostiles + 150 / 150 fuzz (100.0 %)
 - **Páginas corrientes:** 320 / 320 (100.0 %)
-- **Rendimiento:** 16 / 16 monstruos OK (100.0 %, ~31.5 s totales)
-- **PDFs reales:** 100.0 % en los 1.000 PDFs de internet (2.432 / 2.432) y 99.6–99.9 % en `pdf.js`
-- **Interactividad local:** ~97 % (`pasar` 0.99, `abrir` 0.98, `ampliar` 0.96, `abismo` ~0.6 s)
+- **Rendimiento:** 16 / 16 monstruos OK (100.0 %, ~29.1 s totales)
+- **PDFs reales:** 100.0 % en los 1.000 PDFs de internet (2.428 / 2.428) y 99.9 % en `pdf.js` (784 / 785)
+- **Interactividad local:** 98.9 % (`pasar` 0.99, `abrir` 1.00, `ampliar` 0.98, `scroll` 2 ms, `salto` 3 ms, `zoom` 5 ms, `gigante` 387 ms)
+- **Fidelidad:** 98.1 % (**99.4 %** global en el ranking estricto de 7 ejes)
 
 Más detalles en [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md), [docs/METRICS.md](docs/METRICS.md) y [docs/TASKBOARD.md](docs/TASKBOARD.md).
 
