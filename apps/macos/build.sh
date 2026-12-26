@@ -9,8 +9,10 @@ MACOS_DIR="$CONTENTS/MacOS"
 RES_DIR="$CONTENTS/Resources"
 BUILD_TMP="$SCRIPT_DIR/build"
 
-echo "==> Building NovaPDF release binary (Rust std, 0 external crates)..."
-(cd "$REPO_ROOT" && cargo build --release --locked)
+if [[ "${1:-}" != "--skip-cargo" ]]; then
+  echo "==> Building NovaPDF release binary (Rust std, 0 external crates)..."
+  (cd "$REPO_ROOT" && cargo build --release --locked)
+fi
 
 echo "==> Packaging NovaPDF.app..."
 rm -rf "$APP_DIR" "$BUILD_TMP"
@@ -122,7 +124,27 @@ cat > "$CONTENTS/Info.plist" <<'EOF'
             <string>PDF Document</string>
             <key>CFBundleTypeRole</key>
             <string>Viewer</string>
+            <key>LSHandlerRank</key>
+            <string>Alternate</string>
             <key>LSItemContentTypes</key>
+            <array>
+                <string>com.adobe.pdf</string>
+            </array>
+        </dict>
+    </array>
+    <key>NSServices</key>
+    <array>
+        <dict>
+            <key>NSMenuItem</key>
+            <dict>
+                <key>default</key>
+                <string>Previsualizar con NovaPDF</string>
+            </dict>
+            <key>NSMessage</key>
+            <string>quickLookFromService</string>
+            <key>NSPortName</key>
+            <string>NovaPDF</string>
+            <key>NSSendFileTypes</key>
             <array>
                 <string>com.adobe.pdf</string>
             </array>

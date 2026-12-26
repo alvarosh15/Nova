@@ -704,3 +704,25 @@ fn tile_final_index_cannot_be_extended_by_changing_totals() {
         assert!(decode_jpx(&s, 1).is_err());
     }
 }
+
+#[test]
+fn tiled_grayscale_lifting_respects_shared_memory_budget() {
+    // Odd tile width, partial last column and nonzero reference origin.
+    let mut stream = size([515, 258, 1, 1, 257, 257, 0, 0], &[[7, 1, 1]]);
+    let mut cod = LOSSLESS.to_vec();
+    cod[5] = 1;
+    headers(&mut stream, &cod, &[0x20, 64, 72, 72, 80]);
+    for tile in 0..6 {
+        part(&mut stream, tile, 0, 1, &[], &[]);
+    }
+    stream.extend([255, 217]);
+    let n = 514 * 257;
+    let full = decode_jpx(&stream, n).unwrap();
+    assert_eq!(full, vec![128; n]);
+    // Enough to lift one large tile, but not both simultaneously.
+    assert_eq!(decode(&stream, n, n as u64, 1_100_000).unwrap().data, full);
+    assert!(matches!(
+        decode(&stream, n, n as u64, 500_000),
+        Err(NovaError::LimitExceeded(_))
+    ));
+}

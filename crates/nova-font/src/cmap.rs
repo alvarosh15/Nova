@@ -5,6 +5,7 @@
 //!   never expanded into per-code HashMaps (so a 4-billion-code range uses O(1) memory & time).
 //! - Hex tokens, token counts, and nesting are strictly bounded.
 
+use crate::cmap_tables::PredefinedCidKind;
 use nova_core::{Budget, NovaError, NovaResult};
 use std::borrow::Cow;
 use std::collections::{BinaryHeap, HashMap};
@@ -215,6 +216,8 @@ enum BuiltinMapping {
     Utf8,
     /// 4-byte big-endian UTF-32 (`Uni*-UTF32-H/V`).
     Utf32,
+    /// Predefined legacy CJK CID CMap (`EUC-H/V`, `90ms-RKSJ-H/V`, `GBK-EUC-H/V`, etc.).
+    PredefinedCid(PredefinedCidKind),
 }
 
 /// Parsed or predefined PDF CMap (both character-code-to-CID and `/ToUnicode`).
@@ -397,13 +400,31 @@ impl CMap {
         cmap
     }
 
-    /// Resolves a predefined PDF CMap name (`Identity-H/V`, `UniJIS/UniGB/UniCNS/UniKS-UTF16/UCS2/UTF8/UTF32-H/V`).
+    fn predefined_cid(name: &str, kind: PredefinedCidKind, wmode: u8) -> Self {
+        let mut cmap = Self {
+            name: Some(name.to_string()),
+            wmode,
+            builtin: BuiltinMapping::PredefinedCid(kind),
+            codespace_ranges: kind.codespace_ranges(),
+            ..Self::default()
+        };
+        cmap.finalize();
+        cmap
+    }
+
+    /// Resolves a predefined PDF CMap name (`Identity-H/V`, `UniJIS/UniGB/UniCNS/UniKS-*`,
+    /// or legacy Adobe-Japan1 / Adobe-GB1 CMaps such as `EUC-H/V`, `90ms-RKSJ-H/V`,
+    /// `GBK-EUC-H/V`, `GBKp-EUC-H/V`, `GB-EUC-H/V`, `GBpc-EUC-H/V`, `GBK2K-H/V`).
     pub fn from_predefined(name: &str) -> Option<Self> {
         let clean = name.strip_prefix('/').unwrap_or(name);
         match clean {
             "Identity-H" => return Some(Self::identity_h()),
             "Identity-V" => return Some(Self::identity_v()),
             _ => {}
+        }
+
+        if let Some((kind, wmode)) = PredefinedCidKind::from_name(clean) {
+            return Some(Self::predefined_cid(clean, kind, wmode));
         }
 
         // Predefined Unicode CJK CMaps (ISO 32000-1 Table 118 & Adobe CMap registry).
@@ -557,6 +578,9 @@ impl CMap {
             BuiltinMapping::Utf8 => {
                 return decode_utf8_code(code, byte_len).or(Some(code));
             }
+            BuiltinMapping::PredefinedCid(kind) => {
+                return kind.lookup_cid(code, byte_len);
+            }
             BuiltinMapping::None => {}
         }
         if !self.cid_chars.is_empty()
@@ -625,7 +649,7 @@ impl CMap {
                     .and_then(char::from_u32)
                     .map(String::from);
             }
-            BuiltinMapping::None | BuiltinMapping::Identity => {}
+            BuiltinMapping::None | BuiltinMapping::Identity | BuiltinMapping::PredefinedCid(_) => {}
         }
         if let Some(ref base) = self.base_cmap {
             return base.lookup_unicode(code, byte_len);
@@ -1793,5 +1817,116 @@ endcmap
             "100,000 next_code calls took {:?} (expected < 250 ms)",
             elapsed
         );
+    }
+
+    #[test]
+    fn predefined_legacy_japanese_cmaps_decode_euc_sjis_and_jis() {
+        // `EUC-H`: noembed-eucjp.pdf `<A4A2 A4A4 A4A6 A4A8 A4AA>` -> Hiragana あいうえお
+        let euc_h = CMap::from_predefined("EUC-H").expect("EUC-H");
+        assert!(!euc_h.is_vertical());
+        let cids = euc_h.decode_cids(&[0xA4, 0xA2, 0xA4, 0xA4, 0xA4, 0xA6, 0xA4, 0xA8, 0xA4, 0xAA]);
+        assert_eq!(cids, vec![843, 845, 847, 849, 851]);
+        let decoded: String = cids
+            .iter()
+            .filter_map(|&c| crate::adobe_cid_to_unicode("Japan1", c))
+            .collect();
+        assert_eq!(decoded, "あいうえお");
+        // Half-width ASCII & half-width katakana (`0x8E 0xA1` -> CID 327)
+        assert_eq!(euc_h.decode_cids(b" A"), vec![231, 264]);
+        assert_eq!(euc_h.decode_cids(&[0x8E, 0xA1]), vec![327]);
+
+        // `EUC-V` vertical override differs from `EUC-H` on brackets / prolonged sound mark `ー` (0xA1BC)
+        let euc_v = CMap::from_predefined("EUC-V").expect("EUC-V");
+        assert!(euc_v.is_vertical());
+        assert_ne!(euc_v.lookup_cid(0xA1BC, 2), euc_h.lookup_cid(0xA1BC, 2));
+        assert_eq!(euc_v.lookup_cid(0xA4A2, 2), Some(843));
+
+        // `90ms-RKSJ-H`: noembed-sjis.pdf `<82A0 82A2 82A4 82A6 82A8>` -> Hiragana あいうえお
+        let sjis_h = CMap::from_predefined("90ms-RKSJ-H").expect("90ms-RKSJ-H");
+        assert!(!sjis_h.is_vertical());
+        let sjis_cids =
+            sjis_h.decode_cids(&[0x82, 0xA0, 0x82, 0xA2, 0x82, 0xA4, 0x82, 0xA6, 0x82, 0xA8]);
+        assert_eq!(sjis_cids, vec![843, 845, 847, 849, 851]);
+        assert_eq!(sjis_h.decode_cids(b" ~"), vec![231, 631]);
+
+        // `90msp-RKSJ-H` uses proportional ASCII (`1..=95`) while sharing 2-byte Shift-JIS mappings
+        let sjis_p = CMap::from_predefined("90msp-RKSJ-H").expect("90msp-RKSJ-H");
+        assert_eq!(sjis_p.decode_cids(b" A~"), vec![1, 34, 95]);
+        assert_eq!(sjis_p.lookup_cid(0x82A0, 2), Some(843));
+
+        // `H` / `V` raw 7-bit JIS X 0208 (`0x2422` -> CID 843 = あ)
+        let jis_h = CMap::from_predefined("H").expect("H");
+        assert_eq!(jis_h.decode_cids(&[0x24, 0x22]), vec![843]);
+        assert!(CMap::from_predefined("V").unwrap().is_vertical());
+
+        // Additional RKSJ variants resolve cleanly
+        for name in [
+            "90ms-RKSJ-V",
+            "90msp-RKSJ-V",
+            "83pv-RKSJ-H",
+            "90pv-RKSJ-H",
+            "Add-RKSJ-H",
+            "Ext-RKSJ-H",
+            "RKSJ-H",
+        ] {
+            let cm = CMap::from_predefined(name).unwrap_or_else(|| panic!("missing {name}"));
+            assert_eq!(cm.lookup_cid(0x82A0, 2), Some(843), "wrong CID in {name}");
+        }
+    }
+
+    #[test]
+    fn predefined_legacy_gb1_cmaps_decode_gbk_gbkp_gbeuc_and_gbk2k() {
+        // `GBK-EUC-H`: issue2128r.pdf `<C7B3CCB8D0A3B3A4B5C4F7C8C1A6>` -> "浅谈校长的魅力"
+        let gbk = CMap::from_predefined("GBK-EUC-H").expect("GBK-EUC-H");
+        assert!(!gbk.is_vertical());
+        let bytes_2128 = [
+            0xC7, 0xB3, 0xCC, 0xB8, 0xD0, 0xA3, 0xB3, 0xA4, 0xB5, 0xC4, 0xF7, 0xC8, 0xC1, 0xA6,
+        ];
+        let text_2128: String = gbk
+            .decode_cids(&bytes_2128)
+            .into_iter()
+            .filter_map(|c| crate::adobe_cid_to_unicode("GB1", c))
+            .collect();
+        assert_eq!(text_2128, "浅谈校长的魅力");
+        // Half-width space (`0x20` -> 7716) and half-width ASCII (`0x21..=0x7E` -> `814..=907`)
+        assert_eq!(gbk.decode_cids(b" !~"), vec![7716, 814, 907]);
+
+        // `GBKp-EUC-H`: issue3521.pdf `\xce\xd2\xc3\xc7\xb6\xbc\xca\xc7\xba\xda\xcc\xe5\xd7\xd6` -> "我们都是黑体字"
+        let gbkp = CMap::from_predefined("GBKp-EUC-H").expect("GBKp-EUC-H");
+        let bytes_3521 = [
+            0xCE, 0xD2, 0xC3, 0xC7, 0xB6, 0xBC, 0xCA, 0xC7, 0xBA, 0xDA, 0xCC, 0xE5, 0xD7, 0xD6,
+        ];
+        let text_3521: String = gbkp
+            .decode_cids(&bytes_3521)
+            .into_iter()
+            .filter_map(|c| crate::adobe_cid_to_unicode("GB1", c))
+            .collect();
+        assert_eq!(text_3521, "我们都是黑体字");
+        // Proportional ASCII (`0x20..=0x7E` -> `1..=95`)
+        assert_eq!(gbkp.decode_cids(b" A~"), vec![1, 34, 95]);
+
+        // `GB-EUC-H` / `GBpc-EUC-H` / `GBK-EUC-V` / `GBKp-EUC-V` / `GBK2K-H` / `GBK2K-V`
+        let gb_euc = CMap::from_predefined("GB-EUC-H").expect("GB-EUC-H");
+        assert_eq!(
+            gb_euc
+                .decode_cids(&bytes_3521)
+                .into_iter()
+                .filter_map(|c| crate::adobe_cid_to_unicode("GB1", c))
+                .collect::<String>(),
+            "我们都是黑体字"
+        );
+        let gbpc = CMap::from_predefined("GBpc-EUC-H").expect("GBpc-EUC-H");
+        assert_eq!(gbpc.decode_cids(b" A"), vec![1, 34]);
+
+        let gbk_v = CMap::from_predefined("GBK-EUC-V").expect("GBK-EUC-V");
+        assert!(gbk_v.is_vertical());
+        assert_ne!(gbk_v.lookup_cid(0xA1B6, 2), gbk.lookup_cid(0xA1B6, 2));
+        assert!(CMap::from_predefined("GBKp-EUC-V").unwrap().is_vertical());
+        assert!(CMap::from_predefined("GB-EUC-V").unwrap().is_vertical());
+
+        let gbk2k = CMap::from_predefined("GBK2K-H").expect("GBK2K-H");
+        assert_eq!(gbk2k.lookup_cid(0xA2E3, 2), Some(22353)); // Euro sign in GBK2K
+        assert_eq!(crate::adobe_cid_to_unicode("GB1", 22353), Some('\u{20AC}'));
+        assert!(CMap::from_predefined("GBK2K-V").unwrap().is_vertical());
     }
 }

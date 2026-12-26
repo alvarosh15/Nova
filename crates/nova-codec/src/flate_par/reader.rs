@@ -1,8 +1,8 @@
 //! Single-pass, bounded variant of the speculative splitter. Each worker
 //! expands a segment with symbolic references to its preceding 32 KiB.
-//! Only the consumer resolves these references, in verified stream order.
+//! Only the final window depends on ordered resolution between workers.
 
-use super::{Deflate, PARALLEL_THRESHOLD, SEARCH_BYTES, WINDOW, discover};
+use super::{Deflate, PARALLEL_THRESHOLD, SEARCH_BYTES, WINDOW};
 use crate::FlateDecoder;
 use std::collections::VecDeque;
 use std::io::{self, Read};
@@ -10,62 +10,81 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread::{self, JoinHandle};
 
-const STRIDE: usize = 64 << 10;
+const STRIDE: usize = 112 << 10;
 const INPUT: usize = STRIDE + SEARCH_BYTES;
-const INIT_OUTPUT: usize = 1 << 20;
-const OUTPUT: usize = 8 << 20;
-const AHEAD: usize = 10;
+// Reuse scratch for up to 16x expansion. Beyond that grow on demand.
+// Eight worker-local u16 buffers and ten u8 outputs (including the
+// consumer) stay below the former ten 8 Mi-symbol buffer limit.
+const INIT_OUTPUT: usize = 16 * STRIDE;
+const OUTPUT: usize = 5 << 20;
+const AHEAD: usize = 9;
+
+// Only 256 + WINDOW entries are populated. Keeping an entry for
+// every u16 lets the conversion loop index without per-symbol checks.
+type Lookup = [u8; 1 << 16];
+
+fn new_lookup() -> Arc<Lookup> {
+    let mut lookup = vec![0; 1 << 16];
+    for (i, b) in lookup[..256].iter_mut().enumerate() {
+        *b = i as u8;
+    }
+    Arc::<[u8]>::from(lookup)
+        .try_into()
+        .expect("fixed lookup size")
+}
 
 #[derive(Default)]
 struct Buffers {
     compressed: Vec<u8>,
-    symbols: Vec<u16>,
+    bytes: Vec<u8>,
+    lookup: Option<Arc<Lookup>>,
 }
 
 struct Job {
     buffers: Buffers,
-    start: Option<usize>,
+    previous: mpsc::Receiver<Boundary>,
+    next: mpsc::Sender<Boundary>,
+    max: usize,
     cap: usize,
     send: mpsc::Sender<Option<Chunk>>,
 }
 
+struct Boundary {
+    bit: usize,
+    produced: usize,
+    lookup: Arc<Lookup>,
+}
+
 struct Chunk {
     buffers: Buffers,
-    start: usize,
     end: usize,
-    required: usize,
-    len: usize,
+    history: Arc<Lookup>,
 }
 
 fn expand(
-    mut buffers: Buffers,
-    known: Option<usize>,
+    buffers: &Buffers,
+    symbols: &mut Vec<u16>,
+    start: usize,
     cap: usize,
     seed: &[u16],
     cancel: &AtomicBool,
-) -> Option<Chunk> {
-    if cancel.load(Ordering::Relaxed) {
-        return None;
-    }
+) -> Option<(usize, usize, usize)> {
     let input = &buffers.compressed;
-    let start = match known {
-        Some(bit) => bit,
-        None => discover(input, 0)?,
-    };
     let mut machine = Deflate::segment(input, start, STRIDE * 8, WINDOW).ok()?;
     let mut size = cap.min(INIT_OUTPUT);
-    buffers.symbols.resize(size, 0);
+    symbols.resize(size, 0);
     let mut n = 0;
     loop {
         if cancel.load(Ordering::Relaxed) {
             return None;
         }
-        machine.pump(&mut buffers.symbols, seed, 0, &mut n).ok()?;
+        machine.pump(symbols, seed, 0, &mut n).ok()?;
         if machine.done() || size >= cap {
             break;
         }
         size = (size * 2).min(cap);
-        buffers.symbols.resize(size, 0);
+        symbols.try_reserve_exact(size - symbols.len()).ok()?;
+        symbols.resize(size, 0);
     }
     let (end, last, required) = machine.boundary();
 
@@ -75,13 +94,86 @@ fn expand(
         return None;
     }
 
-    Some(Chunk {
-        buffers,
-        start,
-        end,
-        required,
-        len: n,
-    })
+    Some((end - STRIDE * 8, n, required))
+}
+
+fn resolve(out: &mut [u8], symbols: &[u16], lookup: &Lookup) {
+    let (groups, tail) = symbols.as_chunks::<8>();
+    let (lanes, rest) = out.as_chunks_mut::<8>();
+    for (dst, src) in lanes.iter_mut().zip(groups) {
+        *dst = src.map(|v| lookup[usize::from(v)]);
+    }
+    for (byte, &symbol) in rest.iter_mut().zip(tail) {
+        *byte = lookup[usize::from(symbol)];
+    }
+}
+
+impl Job {
+    fn run(mut self, symbols: &mut Vec<u16>, seed: &[u16], cancel: &AtomicBool) -> Option<Chunk> {
+        // Decode speculatively, but never trust a candidate until the
+        // preceding worker proves its exact bit position. On a false
+        // positive retry this window only, from the verified boundary.
+        let known = match self.previous.try_recv() {
+            Ok(b) => Some(b),
+            Err(mpsc::TryRecvError::Empty) => None,
+            Err(mpsc::TryRecvError::Disconnected) => return None,
+        };
+        let guess = known
+            .as_ref()
+            .map(|b| b.bit)
+            .or_else(|| super::predict(&self.buffers.compressed));
+        let result =
+            guess.and_then(|start| expand(&self.buffers, symbols, start, self.cap, seed, cancel));
+        // FIFO dispatch means the predecessor has already started. A
+        // failed or cancelled job drops its sender, waking its successor.
+        let prior = known.or_else(|| self.previous.recv().ok())?;
+        let (end, len, required) = if guess == Some(prior.bit) {
+            result?
+        } else {
+            expand(&self.buffers, symbols, prior.bit, self.cap, seed, cancel)?
+        };
+        if required > prior.produced || len > self.max - prior.produced {
+            return None;
+        }
+        let symbols = &symbols[..len];
+        // Resolve just the rolling window on the dependency chain. Even
+        // a reference copied across many blocks is a single table lookup.
+        // The consumer returns old tables with the spare buffer. A
+        // slower worker may still be reading one to finish its prefix.
+        let mut history = self
+            .buffers
+            .lookup
+            .take()
+            .filter(|table| Arc::strong_count(table) == 1)
+            .unwrap_or_else(new_lookup);
+        let next = Arc::get_mut(&mut history)?;
+        let n = len.min(WINDOW);
+        next[256..256 + WINDOW - n].copy_from_slice(&prior.lookup[256 + n..256 + WINDOW]);
+        resolve(
+            &mut next[256 + WINDOW - n..256 + WINDOW],
+            &symbols[len - n..],
+            &prior.lookup,
+        );
+        let _ = self.next.send(Boundary {
+            bit: end,
+            produced: prior.produced + len,
+            lookup: Arc::clone(&history),
+        });
+        let bytes = &mut self.buffers.bytes;
+        if bytes.capacity() < len {
+            bytes
+                .try_reserve_exact(len.max(INIT_OUTPUT.min(self.cap)) - bytes.len())
+                .ok()?;
+        }
+        bytes.resize(len, 0);
+        resolve(&mut bytes[..len - n], &symbols[..len - n], &prior.lookup);
+        bytes[len - n..].copy_from_slice(&history[256 + WINDOW - n..256 + WINDOW]);
+        Some(Chunk {
+            buffers: self.buffers,
+            end,
+            history,
+        })
+    }
 }
 
 struct Pool {
@@ -104,6 +196,7 @@ impl Pool {
             let recv = Arc::clone(&recv);
             let cancel = Arc::clone(&cancel);
             pool.handles.push(thread::Builder::new().spawn(move || {
+                let mut symbols = Vec::new();
                 let seed: Vec<u16> = (256..256 + WINDOW as u16).collect();
                 loop {
                     if cancel.load(Ordering::Relaxed) {
@@ -114,8 +207,12 @@ impl Pool {
                     if cancel.load(Ordering::Relaxed) {
                         break;
                     }
-                    let chunk = expand(job.buffers, job.start, job.cap, &seed, &cancel);
-                    let _ = job.send.send(chunk);
+                    let send = job.send.clone();
+                    let chunk = job.run(&mut symbols, &seed, &cancel);
+                    if symbols.capacity() > INIT_OUTPUT {
+                        symbols = Vec::new();
+                    }
+                    let _ = send.send(chunk);
                 }
             })?);
         }
@@ -155,7 +252,8 @@ struct Pipeline<R> {
     // Keep uncommitted input for lossless fallback on a non-seekable source.
     replay: VecDeque<u8>,
     pending: VecDeque<mpsc::Receiver<Option<Chunk>>>,
-    history: Vec<u8>,
+    history: Option<Arc<Lookup>>,
+    boundary: Option<mpsc::Receiver<Boundary>>,
     next_bit: usize,
     wrapped: bool,
     produced: usize,
@@ -197,7 +295,7 @@ impl<R: Read> Pipeline<R> {
                 Ok(n) => at += n,
             }
         }
-        let first = self.replay.is_empty() && self.history.is_empty();
+        let first = self.replay.is_empty() && self.history.is_none();
         self.replay.extend(&input[overlap..]);
         if first {
             let Ok(wrapped) = Deflate::wrapper(input) else {
@@ -210,9 +308,21 @@ impl<R: Read> Pipeline<R> {
             }
         }
         let (send, recv) = mpsc::channel();
+        let (next, boundary) = mpsc::channel();
+        let previous = self.boundary.replace(boundary).unwrap_or_else(|| {
+            let (send, recv) = mpsc::channel();
+            let _ = send.send(Boundary {
+                bit: self.next_bit,
+                produced: 0,
+                lookup: new_lookup(),
+            });
+            recv
+        });
         let job = Job {
             buffers,
-            start: first.then_some(self.next_bit),
+            previous,
+            next,
+            max: self.max,
             cap: OUTPUT.min(self.max - self.produced),
             send,
         };
@@ -226,84 +336,30 @@ impl<R: Read> Pipeline<R> {
     fn next(&mut self, out: &mut Vec<u8>) -> Option<()> {
         // One result receiver per job bounds both queues together.
         while self.pending.len() < AHEAD && self.produced < self.max && self.enqueue() {}
-        // The previous block decoder, not a local header signature,
-        // determines the exact bit position of the next trusted header.
-        let result = self.pending.pop_front()?.recv().ok()?;
-        let chunk = match result {
-            Some(c) if c.start == self.next_bit => c,
-            _ => {
-                // A plausible header inside a payload can preempt the real
-                // one. Retry only this window from the verified position.
-                let seed: Vec<u16> = (256..256 + WINDOW as u16).collect();
-                let buffers = Buffers {
-                    compressed: self.replay.range(..INPUT).copied().collect(),
-                    symbols: vec![],
-                };
-                expand(
-                    buffers,
-                    Some(self.next_bit),
-                    OUTPUT.min(self.max - self.produced),
-                    &seed,
-                    &self.pool.cancel,
-                )?
-            }
-        };
-        if chunk.required > self.produced || chunk.len > self.max - self.produced {
-            return None;
-        }
-        if self.history.is_empty() {
-            // Direct lookup for every u16: 0..256 are literal values,
-            // 256..256+WINDOW refer to the prior window, oldest first.
-            self.history.resize(1 << 16, 0);
-            for (i, b) in self.history[..256].iter_mut().enumerate() {
-                *b = i as u8;
-            }
-        }
-        let symbols = &chunk.buffers.symbols[..chunk.len];
-        out.resize(symbols.len(), 0);
-        let lookup = self.history.first_chunk::<65536>()?;
-        // Long stretches are independent of the preceding window. Narrow
-        // these with contiguous loads instead of per-byte table gathers.
-        let (groups, tail) = symbols.as_chunks::<32>();
-        let (dst, rest) = out.as_chunks_mut::<32>();
-        for (bytes, group) in dst.iter_mut().zip(groups) {
-            if group.iter().fold(0, |mask, &v| mask | v) < 256 {
-                *bytes = group.map(|v| v as u8);
-            } else {
-                *bytes = group.map(|v| lookup[usize::from(v)]);
-            }
-        }
-        for (byte, &symbol) in rest.iter_mut().zip(tail) {
-            *byte = lookup[usize::from(symbol)];
-        }
-        let history = &mut self.history[256..256 + WINDOW];
-        if out.len() >= WINDOW {
-            history.copy_from_slice(&out[out.len() - WINDOW..]);
-        } else {
-            history.copy_within(out.len().., 0);
-            history[WINDOW - out.len()..].copy_from_slice(out);
-        }
+        let mut chunk = self.pending.pop_front()?.recv().ok()??;
+        chunk.buffers.lookup = self.history.replace(chunk.history);
+        std::mem::swap(out, &mut chunk.buffers.bytes);
         self.produced += out.len();
-        self.next_bit = chunk.end - STRIDE * 8;
+        self.next_bit = chunk.end;
         self.replay.drain(..STRIDE);
         let mut reuse = chunk.buffers;
-        if reuse.symbols.capacity() > INIT_OUTPUT {
-            reuse.symbols = Vec::new();
+        if reuse.bytes.capacity() > INIT_OUTPUT {
+            reuse.bytes = Vec::new();
         }
         self.spare = reuse;
         Some(())
     }
 
     fn fallback(mut self) -> Tail<R> {
-        if self.history.is_empty() {
+        let Some(history) = self.history else {
             return FlateDecoder::new(self.replay.chain(self.input), self.max);
-        }
+        };
         self.replay.drain(..self.next_bit / 8);
         FlateDecoder::resume(
             self.replay.chain(self.input),
             self.max,
             self.produced,
-            self.history[256..256 + WINDOW].to_vec(),
+            history[256..256 + WINDOW].to_vec(),
             self.wrapped,
             (self.next_bit % 8) as u8,
         )
@@ -316,8 +372,9 @@ impl<R: Read> Pipeline<R> {
 /// prefetch within `compressed_len`, never past it.
 ///
 /// Streams below 2 MiB use [`FlateDecoder`] directly. Larger streams use
-/// up to eight background workers and ten initially 1 MiB chunks (two bytes per
-/// symbolic sample). If speculation fails, sequential decoding resumes
+/// up to eight background workers and nine queued chunks. Each worker
+/// reuses a symbolic window and up to 5 Mi samples of scratch space.
+/// If speculation fails, sequential decoding resumes
 /// at the last verified boundary. Dropping the reader joins all workers.
 /// Read to EOF to detect malformed data or output in excess of `max_output`.
 ///
@@ -357,7 +414,8 @@ impl<R: Read> ParallelFlateReader<R> {
                     input,
                     replay: VecDeque::with_capacity(AHEAD * STRIDE + SEARCH_BYTES),
                     pending: VecDeque::new(),
-                    history: vec![],
+                    history: None,
+                    boundary: None,
                     next_bit: 0,
                     wrapped: false,
                     produced: 0,

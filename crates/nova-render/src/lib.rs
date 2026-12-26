@@ -57,6 +57,7 @@ mod tape;
 mod text;
 mod texture;
 pub mod transparency;
+mod upright;
 pub mod work;
 
 pub use codec_bridge::CodecStreamDecoder;

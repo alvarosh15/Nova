@@ -598,3 +598,26 @@ fn progressive_882_ac_scans_cpu_bomb_and_bulk_eobrun() {
     rst_bad.0.extend([0x80, 0x0F, 0xff, 0xd0, 0x80, 0x07]);
     assert!(decode_dct_image(&rst_bad.finish(), &DctParams::default(), max_mem).is_err());
 }
+
+#[test]
+fn sequential_444_matches_general_scan_at_every_scale() {
+    // A restart interval longer than the scan selects the general MCU
+    // loop without adding a marker or resetting predictors.
+    let encode = |restart| {
+        let mut j = Jpeg::new(0xc0, 17, 9, &[0x11; 3]);
+        j.tables();
+        if restart {
+            j.segment(0xdd, &[0, 7]);
+        }
+        let mcu = "0011 001 101 11 101 00 000  0111 1000000 000  0000 000 ";
+        j.scan(&[3, 1, 2], [0, 63, 0], &mcu.repeat(6));
+        j.finish()
+    };
+    for shift in 0..=3 {
+        let decode =
+            |input: &[u8]| decode_dct_image_scaled(input, &DctParams::default(), 4096, shift);
+        let fast = encode(false);
+        assert_eq!(decode(&fast).unwrap(), decode(&encode(true)).unwrap());
+        assert!(decode(&fast[..fast.len() - 5]).is_err());
+    }
+}

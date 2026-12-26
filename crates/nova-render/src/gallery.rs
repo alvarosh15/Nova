@@ -1,12 +1,14 @@
-//! Images of a content stream decoded in other threads before they are drawn.
+//! Images and fonts of a content stream decoded in other threads before they are used.
 //!
-//! What the operator `Do` is going to receive is looked for in the content, and in that of the forms
-//! among them, together with the size that it will have. Nothing depends on finding everything, or
-//! on being right: whoever needs an image that nobody has started, or not that way, loads it.
+//! What the operators `Do` and `Tf` are going to receive is looked for in the content, and in that
+//! of the forms among them, together with the size that images will have. Nothing depends on
+//! finding everything, or on being right: whoever needs an image or a font that nobody has started,
+//! or not that way, loads it.
 
 use crate::content::{Operand, Scanned, scan};
 use crate::image::{Image, ImageData};
 use crate::resources::ResourceLoader;
+use crate::text::OutlineFont;
 use nova_core::{Budget, Matrix, pool::default_threads};
 use nova_parse::lexer::{is_regular, is_whitespace};
 use nova_parse::{ObjRef, PdfDict, PdfDoc, PdfObj, PdfStream};
@@ -16,9 +18,9 @@ use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread::{Builder, Scope};
 
-/// Threads that decode images, if there are twice as many processors.
+/// Threads that load images and fonts, if there are twice as many processors.
 const LOADERS: usize = 4;
-/// Bytes of images that may be waiting to be drawn before another one is started.
+/// Bytes of images and fonts that may be waiting to be used before another one is started.
 const MAX_WAITING_BYTES: usize = 96 << 20;
 /// Stored bytes of the forms that are looked at, how many of them, and how deep.
 const MAX_FORM_BYTES: u64 = 256 << 10;
@@ -34,10 +36,31 @@ const MAX_TOKEN: usize = 256;
 /// An image and how many times its resolution has been halved.
 pub(crate) type ImageKey = (ObjRef, u8);
 
-/// Image that has been loaded, and the bytes that it was decoded from.
-pub(crate) struct Loaded {
-    pub(crate) image: Arc<Image>,
-    pub(crate) decoded: usize,
+/// What is loaded.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum Key {
+    Image(ImageKey),
+    Font(ObjRef),
+}
+
+enum Item {
+    Image(Arc<Image>),
+    Font(Box<OutlineFont>),
+}
+
+/// Something that has been loaded, and the bytes that it was decoded from.
+struct Loaded {
+    item: Item,
+    decoded: usize,
+}
+
+impl Loaded {
+    fn byte_size(&self) -> usize {
+        match &self.item {
+            Item::Image(image) => image.byte_size(),
+            Item::Font(_) => self.decoded,
+        }
+    }
 }
 
 enum Slot {
@@ -48,25 +71,25 @@ enum Slot {
 
 #[derive(Default)]
 struct State {
-    slots: HashMap<ImageKey, Slot>,
-    queue: VecDeque<ImageKey>,
-    /// Of the images that nobody has asked for yet.
+    slots: HashMap<Key, Slot>,
+    queue: VecDeque<Key>,
+    /// Of what nobody has asked for yet.
     waiting_bytes: usize,
     loaders: usize,
     /// Whether nothing else will be added to the queue.
     is_complete: bool,
-    /// Whether nobody will ask for any other image.
+    /// Whether nobody will ask for anything else.
     is_closed: bool,
 }
 
-/// Images of the content stream that is running.
+/// Images and fonts of the content stream that is running.
 #[derive(Default)]
 pub(crate) struct Gallery {
     state: Mutex<State>,
     changed: Condvar,
 }
 
-/// Where the images of a content stream are looked for.
+/// Where the images and fonts of a content stream are looked for.
 #[derive(Clone, Copy)]
 pub(crate) struct Search<'a> {
     pub(crate) doc: &'a PdfDoc,
@@ -74,14 +97,27 @@ pub(crate) struct Search<'a> {
     /// Matrix at the start of the content.
     pub(crate) ctm: Matrix,
     pub(crate) budget: Budget,
+    /// Fonts that are loaded already.
+    pub(crate) fonts: &'a HashSet<ObjRef>,
 }
 
 impl Search<'_> {
-    /// Whether the content may draw images at all, and there is who loads them.
+    /// Whether the content may use something that takes time to load, and there is who does it.
     fn is_worthwhile(&self) -> bool {
-        let objects = self.doc.dict_get(self.resources, "XObject");
-        let objects = objects.as_ref().ok().and_then(PdfObj::as_dict);
-        objects.is_some_and(|objects| !objects.is_empty()) && default_threads() > 1
+        let entries = |category| self.doc.dict_get(self.resources, category).ok();
+        let objects = entries("XObject");
+        let objects = objects.as_ref().and_then(PdfObj::as_dict);
+        let has_objects = objects.is_some_and(|objects| !objects.is_empty());
+        let has_fonts = || {
+            let fonts = entries("Font");
+            let fonts = fonts.as_ref().and_then(PdfObj::as_dict);
+            // One can only be loaded when it is needed.
+            fonts.is_some_and(|fonts| {
+                let new = fonts.iter().filter_map(|(_, font)| font.as_ref());
+                new.filter(|key| !self.fonts.contains(key)).nth(1).is_some()
+            })
+        };
+        default_threads() > 1 && (has_objects || has_fonts())
     }
 }
 
@@ -93,8 +129,8 @@ pub(crate) enum Content<'a> {
 }
 
 impl Gallery {
-    /// Starts to load the images that `content` draws, except those in `known`. It has to be closed
-    /// for the threads of `scope` to end soon.
+    /// Starts to load the fonts that `content` uses and the images that it draws, except those in
+    /// `known`. It has to be closed for the threads of `scope` to end soon.
     pub(crate) fn open<'scope, 'env: 'scope>(
         scope: &'scope Scope<'scope, 'env>,
         search: Search<'env>,
@@ -105,6 +141,8 @@ impl Gallery {
             return None;
         }
         let gallery = Arc::new(Self::default());
+        let fonts = search.fonts.iter().map(|key| Key::Font(*key));
+        let known = known.map(Key::Image).chain(fonts);
         let known = known.map(|key| (key, Slot::Done(None)));
         gallery.lock().slots.extend(known);
         let looking = Arc::clone(&gallery);
@@ -134,8 +172,8 @@ impl Gallery {
         state.unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Puts an image in the queue. `true` if there should be another thread for it.
-    fn push(&self, key: ImageKey) -> bool {
+    /// Puts something in the queue. `true` if there should be another thread for it.
+    fn push(&self, key: Key) -> bool {
         let mut state = self.lock();
         if state.slots.contains_key(&key) || state.queue.contains(&key) {
             return false;
@@ -148,15 +186,15 @@ impl Gallery {
         is_short
     }
 
-    /// Loads images until there are no more.
+    /// Loads whatever is in the queue until there is nothing else.
     fn load(&self, search: Search<'_>) {
-        /// Marks an image as done, also if loading it fails in any way.
-        struct Loading<'a>(&'a Gallery, ImageKey, Option<Loaded>);
+        /// Marks something as done, also if loading it fails in any way.
+        struct Loading<'a>(&'a Gallery, Key, Option<Loaded>);
         impl Drop for Loading<'_> {
             fn drop(&mut self) {
                 let loaded = self.2.take();
                 let mut state = self.0.lock();
-                state.waiting_bytes += loaded.as_ref().map_or(0, |l| l.image.byte_size());
+                state.waiting_bytes += loaded.as_ref().map_or(0, Loaded::byte_size);
                 state.slots.insert(self.1, Slot::Done(loaded));
                 drop(state);
                 self.0.changed.notify_all();
@@ -167,20 +205,32 @@ impl Gallery {
         while let Some(key) = self.next() {
             let mut loading = Loading(self, key, None);
             let before = loader.decoded();
-            let object = doc.resolve_ref(key.0);
-            let stream = object.as_ref().ok().and_then(|o| o.as_stream());
-            let data = stream.map(ImageData::Stream);
-            let image = data.and_then(|data| Image::load(&loader, data, None, key.1).ok());
-            // The names of colour spaces are only known where it is drawn.
-            let image = image.filter(|image| !image.needs_resources);
-            loading.2 = image.map(|image| Loaded {
-                image: Arc::new(image),
+            let item = match key {
+                Key::Image((key, halvings)) => {
+                    let object = doc.resolve_ref(key);
+                    let stream = object.as_ref().ok().and_then(|o| o.as_stream());
+                    let data = stream.map(ImageData::Stream);
+                    let image =
+                        data.and_then(|data| Image::load(&loader, data, None, halvings).ok());
+                    // The names of colour spaces are only known where it is drawn.
+                    let image = image.filter(|image| !image.needs_resources);
+                    image.map(|image| Item::Image(Arc::new(image)))
+                }
+                Key::Font(key) => {
+                    let object = doc.resolve_ref(key);
+                    let dict = object.as_ref().ok().and_then(|o| o.as_dict());
+                    let font = dict.and_then(|dict| OutlineFont::load(&loader, dict).ok()?);
+                    font.map(|font| Item::Font(Box::new(font)))
+                }
+            };
+            loading.2 = item.map(|item| Loaded {
+                item,
                 decoded: loader.decoded() - before,
             });
         }
     }
 
-    fn next(&self) -> Option<ImageKey> {
+    fn next(&self) -> Option<Key> {
         let mut state = self.lock();
         loop {
             if state.is_closed || state.queue.is_empty() && state.is_complete {
@@ -196,8 +246,26 @@ impl Gallery {
         }
     }
 
-    /// The image `key`, as soon as it is loaded. `None` if the caller has to load it.
-    pub(crate) fn take(&self, key: ImageKey) -> Option<Loaded> {
+    /// The image `key`, as soon as it is loaded, and the bytes that it was decoded from. `None` if
+    /// the caller has to load it.
+    pub(crate) fn image(&self, key: ImageKey) -> Option<(Arc<Image>, usize)> {
+        let loaded = self.take(Key::Image(key))?;
+        match loaded.item {
+            Item::Image(image) => Some((image, loaded.decoded)),
+            Item::Font(_) => None,
+        }
+    }
+
+    /// The same with the font `key`.
+    pub(crate) fn font(&self, key: ObjRef) -> Option<(Box<OutlineFont>, usize)> {
+        let loaded = self.take(Key::Font(key))?;
+        match loaded.item {
+            Item::Font(font) => Some((font, loaded.decoded)),
+            Item::Image(_) => None,
+        }
+    }
+
+    fn take(&self, key: Key) -> Option<Loaded> {
         let mut state = self.lock();
         while matches!(state.slots.get(&key), Some(Slot::Loading)) {
             state = self.wait(state);
@@ -207,7 +275,7 @@ impl Gallery {
         let Some(Slot::Done(loaded)) = state.slots.insert(key, Slot::Done(None)) else {
             return None;
         };
-        state.waiting_bytes -= loaded.as_ref().map_or(0, |l| l.image.byte_size());
+        state.waiting_bytes -= loaded.as_ref().map_or(0, Loaded::byte_size);
         drop(state);
         self.changed.notify_all();
         loaded
@@ -223,7 +291,7 @@ impl Gallery {
     }
 }
 
-/// Search for the images of a content stream.
+/// Search for the images and fonts of a content stream.
 struct Look<'a, 'scope, 'env> {
     gallery: &'a Arc<Gallery>,
     scope: &'scope Scope<'scope, 'env>,
@@ -234,20 +302,34 @@ struct Look<'a, 'scope, 'env> {
 }
 
 impl<'scope, 'env: 'scope> Look<'_, 'scope, 'env> {
-    /// Puts the images that a content draws in the queue, and those of the forms among them.
+    /// Puts what a content uses in the queue, and what the forms among it use.
     fn look(&mut self, content: Content<'_>, resources: &PdfDict, ctm: Matrix, depth: usize) {
-        let Ok(objects) = self.search.doc.dict_get(resources, "XObject") else {
-            return;
+        let entries = |category| self.search.doc.dict_get(resources, category).ok();
+        let (objects, fonts) = (entries("XObject"), entries("Font"));
+        let find = |entries: &Option<PdfObj>, name: &[u8]| {
+            let entries = entries.as_ref().and_then(PdfObj::as_dict);
+            entries.and_then(|e| e.get(name)).and_then(PdfObj::as_ref)
         };
         let mut tracker = Tracker::new(ctm);
-        // The same object may be drawn in many places.
-        let mut last = None;
-        let mut draw = |name: &[u8], m: Matrix| {
-            let object = objects.as_dict().and_then(|o| o.get(name));
-            if let Some(key) = object.and_then(PdfObj::as_ref)
-                && last.replace((key, [m.a, m.b, m.c, m.d])) != Some((key, [m.a, m.b, m.c, m.d]))
-            {
-                self.draw(key, resources, m, depth);
+        // The same object may be drawn in many places, and the same font used in many lines.
+        let (mut last, mut last_font) = (None, None);
+        let mut draw = |used: Used<'_>| {
+            match used {
+                Used::Object(name, m) => {
+                    if let Some(key) = find(&objects, name)
+                        && last.replace((key, [m.a, m.b, m.c, m.d]))
+                            != Some((key, [m.a, m.b, m.c, m.d]))
+                    {
+                        self.draw(key, resources, m, depth);
+                    }
+                }
+                Used::Font(name) => {
+                    if let Some(key) = find(&fonts, name)
+                        && last_font.replace(key) != Some(key)
+                    {
+                        self.push(Key::Font(key));
+                    }
+                }
             }
             !self.gallery.lock().is_closed
         };
@@ -282,7 +364,8 @@ impl<'scope, 'env: 'scope> Look<'_, 'scope, 'env> {
         let kind = doc.dict_get(&stream.dict, "Subtype").ok();
         match kind.as_ref().and_then(PdfObj::as_name) {
             Some(b"Image") => {
-                self.push((key, Image::halvings(&self.loader, &stream.dict, ctm)));
+                let halvings = Image::halvings(&self.loader, &stream.dict, ctm);
+                self.push(Key::Image((key, halvings)));
             }
             Some(b"Form") if depth < MAX_FORM_DEPTH => {
                 let ctm = self.loader.matrix(&stream.dict, "Matrix").concat(ctm);
@@ -314,17 +397,25 @@ impl<'scope, 'env: 'scope> Look<'_, 'scope, 'env> {
         }
     }
 
-    fn push(&self, key: ImageKey) {
+    fn push(&self, key: Key) {
         if self.gallery.push(key) {
             let (gallery, search) = (Arc::clone(self.gallery), self.search);
             let thread = Builder::new().name("nova-image".into());
-            // Without it, whoever needs the images loads them.
+            // Without it, whoever needs something loads it.
             let _ = thread.spawn_scoped(self.scope, move || gallery.load(search));
         }
     }
 }
 
-/// The only operators of a content stream that tell where external objects are drawn.
+/// What a content stream uses.
+enum Used<'a> {
+    /// External object, and the matrix that it is drawn with.
+    Object(&'a [u8], Matrix),
+    Font(&'a [u8]),
+}
+
+/// The only operators of a content stream that tell where external objects are drawn, and which
+/// fonts it uses.
 struct Tracker {
     ctm: Matrix,
     saved: Vec<Matrix>,
@@ -338,16 +429,16 @@ impl Tracker {
         }
     }
 
-    /// Calls `draw` with the name of each object that `text` draws, and the matrix that it does it
-    /// with, for as long as it returns `true`. With `more`, the text goes on. Returns how much has
-    /// been read of it, up to the last operator, or `None` if it has been stopped.
+    /// Calls `draw` with each object that `text` draws and each font that it selects, for as long as
+    /// it returns `true`. With `more`, the text goes on. Returns how much has been read of it, up to
+    /// the last operator, or `None` if it has been stopped.
     ///
     /// Anything out of the ordinary is skipped as if it was not there.
     fn read(
         &mut self,
         text: &[u8],
         more: bool,
-        mut draw: impl FnMut(&[u8], Matrix) -> bool,
+        mut draw: impl FnMut(Used<'_>) -> bool,
     ) -> Option<usize> {
         let (mut at, mut read) = (0, 0);
         let (mut numbers, mut count) = ([0.0; 6], 0);
@@ -364,7 +455,7 @@ impl Tracker {
                 let length = rest.iter().take_while(|b| is_regular(**b)).count();
                 // A content may end with an operator.
                 if !more && length == rest.len() && rest == b"Do" {
-                    let _ = name.is_none_or(|name| draw(name, self.ctm));
+                    let _ = name.is_none_or(|name| draw(Used::Object(name, self.ctm)));
                 }
                 at += length.max(1);
                 continue;
@@ -391,7 +482,12 @@ impl Tracker {
                     self.ctm = Matrix::new(a, b, c, d, e, f).concat(self.ctm);
                 }
                 Scanned::Operator(b"Do") => {
-                    if name.is_some_and(|name| !draw(name, self.ctm)) {
+                    if name.is_some_and(|name| !draw(Used::Object(name, self.ctm))) {
+                        return None;
+                    }
+                }
+                Scanned::Operator(b"Tf") => {
+                    if name.is_some_and(|name| !draw(Used::Font(name))) {
                         return None;
                     }
                 }
@@ -444,9 +540,12 @@ mod tests {
     fn drawn(content: &str, size: usize) -> Vec<(String, [f64; 6])> {
         let mut tracker = Tracker::new(Matrix::new(2.0, 0.0, 0.0, -2.0, 0.0, 100.0));
         let mut found = Vec::new();
-        let mut draw = |name: &[u8], m: Matrix| {
-            let name = String::from_utf8(name.to_vec()).unwrap();
-            found.push((name, [m.a, m.b, m.c, m.d, m.e, m.f]));
+        let mut draw = |used: Used<'_>| {
+            let text = |name: &[u8]| String::from_utf8(name.to_vec()).unwrap();
+            found.push(match used {
+                Used::Object(name, m) => (text(name), [m.a, m.b, m.c, m.d, m.e, m.f]),
+                Used::Font(name) => (text(name), [0.0; 6]),
+            });
             true
         };
         let mut text = Vec::new();
@@ -462,7 +561,7 @@ mod tests {
     #[test]
     fn objects_are_found_with_their_matrix() {
         let content = "/Im0 Do q 3 0 0 4 5 6 cm/Im1 Do q 1 1 1 0 0 0 cm /Im2 Do Q\r\n/G gs/Im3  Do\n\
-                       Q /Im4 Do(/A Do)Tj [(/B) 3]TJ <</C /D>> /E Dot /F DoX Do /Im#35 Do Q /Im6 Do";
+                       Q /Im4 Do /F1 8 Tf(/A Do)Tj [(/B) 3]TJ 1 0 Tf <</C /D>> /E Dot /F DoX Do /Im#35 Do Q /Im6 Do";
         let page = [2.0, 0.0, 0.0, -2.0, 0.0, 100.0];
         let inner = [6.0, 0.0, 0.0, -8.0, 10.0, 88.0];
         let expected = [
@@ -471,6 +570,7 @@ mod tests {
             ("Im2", [6.0, -8.0, 6.0, 0.0, 10.0, 88.0]),
             ("Im3", inner),
             ("Im4", page),
+            ("F1", [0.0; 6]),
             ("Im6", page),
         ]
         .map(|(name, m)| (name.to_owned(), m));
@@ -483,7 +583,9 @@ mod tests {
 
     #[test]
     fn nonsense_takes_little_time() {
-        for text in ["1", "(", "/", "/a", "<", "q ", "q(", "\\", "x", "[/A Do"] {
+        for text in [
+            "1", "(", "/", "/a", "<", "q ", "q(", "\\", "x", "[/A Do", "/A Tf",
+        ] {
             let start = std::time::Instant::now();
             drawn(&text.repeat(1 << 18), 1 << 13);
             assert!(start.elapsed().as_secs() < 5, "{text}");
@@ -505,5 +607,57 @@ mod tests {
         assert!(read == content);
         let copied: Vec<u8> = pieces.try_iter().flatten().collect();
         assert!(copied == content[..MAX_BYTES]);
+    }
+
+    #[test]
+    fn fonts_are_loaded_if_there_are_several_new_ones() {
+        // Objects are found although there is no table of them.
+        let font = "/Type /Font /Subtype /Type1 /BaseFont /Helvetica";
+        let file = format!(
+            "%PDF-1.7\n1 0 obj << /Type /Catalog /Pages << /Type /Pages /Count 0 /Kids [] >> >>\n\
+             endobj\n2 0 obj << {font} >>\nendobj\n3 0 obj << {font} >>\nendobj\n\
+             4 0 obj << /Type /Font /Subtype /Type3 >>\nendobj\n5 0 obj 7\nendobj\n\
+             6 0 obj << /Font << /A 2 0 R /B 3 0 R /C 4 0 R /D 5 0 R /E 2 0 R /F 9 0 R >> >>\n\
+             endobj\ntrailer << /Root 1 0 R >>\n"
+        );
+        let decoder = Arc::new(crate::CodecStreamDecoder);
+        let doc = PdfDoc::from_bytes(file.into_bytes(), decoder, Budget::default()).unwrap();
+        let key = |number| ObjRef::new(number, 0);
+        let resources = doc.resolve_ref(key(6)).unwrap();
+        let loaded = |known: &[u32], content: &str| {
+            let fonts = known.iter().map(|number| key(*number)).collect();
+            let search = Search {
+                doc: &doc,
+                resources: resources.as_dict().unwrap(),
+                ctm: Matrix::IDENTITY,
+                budget: Budget::default(),
+                fonts: &fonts,
+            };
+            std::thread::scope(|scope| {
+                let content = Content::Whole(content.as_bytes());
+                let gallery = Gallery::open(scope, search, content, std::iter::empty())?;
+                // Otherwise some of them might not have been started yet.
+                let mut state = gallery.lock();
+                while !state.is_complete || !state.queue.is_empty() {
+                    state = gallery.wait(state);
+                }
+                drop(state);
+                let found = (2..10).filter(|number| gallery.font(key(*number)).is_some());
+                let found: Vec<u32> = found.collect();
+                // They are given only once.
+                assert!((2..10).all(|number| gallery.font(key(number)).is_none()));
+                gallery.close();
+                Some(found)
+            })
+        };
+        if default_threads() < 2 {
+            return assert_eq!(loaded(&[], "/A 1 Tf"), None);
+        }
+        let all = "/A 1 Tf /B 1 Tf /C 1 Tf /D 1 Tf /E 1 Tf /F 1 Tf /G 1 Tf /A 1 Tf";
+        assert_eq!(loaded(&[], all), Some(vec![2, 3]));
+        assert_eq!(loaded(&[], "/B 1 Tf "), Some(vec![3]));
+        assert_eq!(loaded(&[2], all), Some(vec![3]));
+        // Only one is left.
+        assert_eq!(loaded(&[2, 3, 4, 5], all), None);
     }
 }

@@ -10,7 +10,7 @@
 //! segment as usual. Both ways give the same result, so it does not depend on which one it was.
 
 use crate::batch::{Batch, Paint};
-use crate::content::{Operand, name, numbers, string};
+use crate::content::{Operand, ShownText, name, numbers, string};
 use crate::dots::{GlyphSource, Line, Placed, PlacedGlyphs, Spacing};
 use crate::raster::IRect;
 use crate::resources::device_space;
@@ -265,7 +265,8 @@ pub(crate) fn segments(tape: &Tape, out: &mut Vec<Segment>) {
         let mut next = i + 1;
         let mut painted = 0;
         let kind = match step {
-            Step::Path { verbs, .. } => {
+            Step::Path(path) => {
+                let path = tape.path(*path);
                 let paints = match tape.steps.get(next) {
                     Some(Step::Operator { at, length, .. }) => {
                         simple_painting(tape.name(*at, *length)).is_some()
@@ -273,14 +274,11 @@ pub(crate) fn segments(tape: &Tape, out: &mut Vec<Segment>) {
                     _ => false,
                 };
                 next += usize::from(paints);
-                let is_simple = paints && is_clear && verbs.len() < MAX_VERBS;
+                let is_short = !path.has_strands() && tape.verbs(path).len() < MAX_VERBS;
+                let is_simple = paints && is_clear && is_short;
                 is_clear = paints;
                 painted = 1;
                 if is_simple { Kind::Simple } else { Kind::Other }
-            }
-            Step::Strand { .. } => {
-                is_clear = false;
-                Kind::Other
             }
             Step::Operator {
                 at,
@@ -376,25 +374,25 @@ impl Runner {
             saved: Vec::new(),
             used: Fields::default(),
             inherits_fill: false,
-            batch: Batch::default(),
+            batch: Batch::unhurried(),
             work: 0,
         };
         let mut args = Vec::new();
         let mut steps = tape.steps[steps].iter();
         while let Some(step) = steps.next() {
             match step {
-                Step::Path {
-                    verbs, operators, ..
-                } => {
+                Step::Path(path) => {
                     let Some(Step::Operator { at, length, .. }) = steps.next() else {
                         return None;
                     };
                     let (fill, stroke) = simple_painting(tape.name(*at, *length))?;
-                    run.work += (u64::from(*operators) + 1) * OPERATOR_COST;
-                    let verbs = &tape.verbs[verbs.start as usize..verbs.end as usize];
-                    run.shape(verbs, fill, stroke)?;
+                    let path = tape.path(*path);
+                    if path.has_strands() {
+                        return None;
+                    }
+                    run.work += (u64::from(path.operators) + 1) * OPERATOR_COST;
+                    run.shape(tape.verbs(path), fill, stroke)?;
                 }
-                Step::Strand { .. } => return None,
                 Step::Operator {
                     at,
                     length,
@@ -649,14 +647,15 @@ impl Run<'_> {
                 self.show(text)?;
             }
             b"TJ" => {
-                for item in args.last().and_then(Operand::array)? {
-                    if let Some(bytes) = item.as_str_bytes() {
-                        self.show(bytes)?;
-                    } else if let Some(gap) = item.as_f64().filter(|v| v.is_finite()) {
-                        self.used.spacing = true;
-                        let (_, size) = self.look.font?;
-                        let distance = -gap / 1000.0 * size;
-                        self.advance(distance * self.look.spacing.h_scale)?;
+                for item in args.last().and_then(Operand::shown)? {
+                    match item {
+                        ShownText::Text(bytes) => self.show(bytes)?,
+                        ShownText::Gap(gap) => {
+                            self.used.spacing = true;
+                            let (_, size) = self.look.font?;
+                            let distance = -gap / 1000.0 * size;
+                            self.advance(distance * self.look.spacing.h_scale)?;
+                        }
                     }
                 }
             }

@@ -161,9 +161,23 @@ fn decode_with_mapping(
         packet::preflight(tile, &mut limits)?;
     }
     let mut data = filled(size as usize, 0u8)?;
-    for tile in tiles {
+    let threads = if tiles.len() > 1 && area >= 131072 {
+        nova_core::pool::default_threads().min(8)
+    } else {
+        1
+    };
+    let mut remaining = tiles.as_slice();
+    while let Some((tile, rest)) = remaining.split_first() {
         let available = limits.memory;
-        let mut planes = packet::decode(&tile, &mut limits)?;
+        if threads > 1 && !rest.is_empty() {
+            let count = lift_tiles(remaining, threads, &mut limits, &mapping, &grid, &mut data)?;
+            if count > 0 {
+                remaining = &remaining[count..];
+                continue;
+            }
+        }
+        remaining = rest;
+        let mut planes = packet::decode(tile, &mut limits)?;
         // Each component needs one lifting row or column. Packet
         // scratch has been released, and independent planes can run
         // concurrently when their combined scratch fits.
@@ -194,7 +208,7 @@ fn decode_with_mapping(
         if tile.mct {
             wavelet::inverse_color(&mut planes, tile.components[0].coding.reversible);
         }
-        mapping.write(&grid, &tile, &planes, &mut data);
+        mapping.write(&grid, tile, &planes, &mut data);
         limits.memory = available;
     }
     let color_space = mapping.finish(&mut data);
@@ -206,4 +220,57 @@ fn decode_with_mapping(
         color_space,
         data,
     })
+}
+
+// A single-component tile has no cross-component work to share.
+// Charge packets in order, then lift independent planes together.
+// Preserve the original write order for subsampled grids.
+fn lift_tiles(
+    tiles: &[Tile<'_>],
+    threads: usize,
+    limits: &mut Limits,
+    mapping: &boxes::Mapping,
+    grid: &Grid,
+    data: &mut [u8],
+) -> NovaResult<usize> {
+    let available = limits.memory;
+    let mut space = available;
+    let mut allowances = [0; 8];
+    let mut batch = 0;
+    for (slot, tile) in allowances.iter_mut().zip(tiles).take(threads) {
+        if tile.bounds.area() < 16384 {
+            break;
+        }
+        let Some(bytes) = packet::batch_bytes(tile) else {
+            break;
+        };
+        let Some(left) = space.checked_sub(bytes) else {
+            break;
+        };
+        *slot = bytes;
+        space = left;
+        batch += 1;
+    }
+    if batch < 2 {
+        return Ok(0);
+    }
+    let group = &tiles[..batch];
+    let mut planes: [Vec<Vec<f64>>; 8] = std::array::from_fn(|_| Vec::new());
+    for (i, tile) in group.iter().enumerate() {
+        // Only the tile currently decoding packets can use unreserved
+        // space for temporary parallel Tier-1 work.
+        limits.memory = allowances[i] + space;
+        planes[i] = packet::decode(tile, limits)?;
+    }
+    let results: [std::sync::OnceLock<NovaResult<()>>; 8] =
+        std::array::from_fn(|_| std::sync::OnceLock::new());
+    nova_core::pool::par_chunks_mut(&mut planes[..batch], 1, threads, |i, p| {
+        results[i].get_or_init(|| wavelet::inverse(&mut p[0][0], &group[i].components[0]));
+    });
+    for ((tile, p), result) in group.iter().zip(planes).zip(results) {
+        result.into_inner().ok_or_else(limit)??;
+        mapping.write(grid, tile, &p, data);
+    }
+    limits.memory = available;
+    Ok(batch)
 }

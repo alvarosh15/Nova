@@ -1,6 +1,7 @@
 //! Interpretation of resource dictionaries: functions (ISO 32000-1 §7.10), colour spaces (§8.6),
 //! shadings (§8.7.4.5) and graphics state parameter dictionaries (§8.4.5).
 
+use crate::gallery::Gallery;
 use crate::icc::{Additive, Profile};
 use crate::pattern::Pattern;
 use crate::shading::{Shading, ShadingKind};
@@ -139,6 +140,8 @@ pub struct ResourceLoader<'a> {
     decoded: Cell<usize>,
     /// Set when a colour space is looked up by its name in some resources.
     pub(crate) names_used: Cell<bool>,
+    /// Loads fonts in other threads.
+    gallery: RefCell<Option<Arc<Gallery>>>,
 }
 
 impl<'a> ResourceLoader<'a> {
@@ -153,7 +156,18 @@ impl<'a> ResourceLoader<'a> {
             unblended: RefCell::default(),
             decoded: Cell::new(0),
             names_used: Cell::new(false),
+            gallery: RefCell::default(),
         }
+    }
+
+    /// Sets where the fonts that nobody has asked for yet may be.
+    pub(crate) fn set_gallery(&self, gallery: Option<Arc<Gallery>>) {
+        self.gallery.replace(gallery);
+    }
+
+    /// Fonts that have been loaded.
+    pub(crate) fn known_fonts(&self) -> HashSet<ObjRef> {
+        self.fonts.borrow().keys().copied().collect()
     }
 
     /// Contents of a stream that something is going to be built from.
@@ -798,7 +812,17 @@ impl<'a> ResourceLoader<'a> {
         if let Some(known) = key.and_then(|k| self.fonts.borrow().get(&k).cloned()) {
             return Ok(known);
         }
-        let font = Rc::new(Font::load(self, obj)?);
+        let gallery = self.gallery.borrow().clone();
+        let ahead = gallery
+            .zip(key)
+            .and_then(|(gallery, key)| gallery.font(key));
+        let font = Rc::new(match ahead {
+            Some((font, decoded)) => {
+                self.add_decoded(decoded);
+                Font::Outline(font)
+            }
+            None => Font::load(self, obj)?,
+        });
         if let Some(key) = key {
             self.fonts.borrow_mut().insert(key, Rc::clone(&font));
         }

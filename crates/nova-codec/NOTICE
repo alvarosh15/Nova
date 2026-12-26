@@ -4,13 +4,21 @@ The implementations are original Rust. The following publications define the
 interoperability values used in the code and tests. No third-party decoder or
 cryptographic implementation is included.
 
+P. Deutsch and J.-L. Gailly, ZLIB Compressed Data Format Specification
+version 3.3, RFC 1950 (May 1996); P. Deutsch, DEFLATE Compressed Data Format
+Specification version 1.3, RFC 1951 (May 1996), including fixed Huffman code
+lengths and dynamic code-length order in §3.2.6–§3.2.7; T. Boutell et al.,
+PNG (Portable Network Graphics) Specification Version 1.0, RFC 2083 (March
+1997), §6 filter predictors.
+https://www.rfc-editor.org/rfc/rfc1950
+https://www.rfc-editor.org/rfc/rfc1951
+https://www.rfc-editor.org/rfc/rfc2083
+
 International Telecommunication Union, Telecommunication Standardization Sector
 (ITU-T), Recommendation T.4 (07/2003), Standardization of Group 3 facsimile
 terminals for document transmission. Tables 2, 3a and 3b supply the terminating
 and make-up code assignments represented as sentinel-prefixed integers in
 src/ccitt.rs. Tables 4 and 5 define two-dimensional and literal coding.
-© ITU 2004. All rights reserved. No part of this publication may be reproduced,
-by any means whatsoever, without the prior written permission of ITU.
 https://www.itu.int/rec/T-REC-T.4-200307-I/en
 
 ITU-T Recommendation T.6 (11/1988), Facsimile coding schemes and coding

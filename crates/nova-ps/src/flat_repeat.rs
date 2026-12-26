@@ -2,8 +2,8 @@
 //!
 //! Eliminates AST tree-walking, dynamic `Stmt`/`IfElse` dispatch, redundant subexpressions
 //! (via dominator-scoped CSE), wasted post-escape iterations (via exact `GuardExit` fixed-point
-//! termination), and >60% of trigonometric evaluations in `sin*sin > u` traps (via mathematically
-//! exact `TrigMulCmp` short-circuiting), while preserving 100% IEEE-754 bit-exactness and
+//! termination), and redundant trigonometric evaluations in bounded `sin`/`cos` product
+//! comparisons (via mathematically exact `TrigMulCmp` short-circuiting), while preserving 100% IEEE-754 bit-exactness and
 //! exact bit-identical Brent cycle detection.
 
 use std::collections::HashMap;

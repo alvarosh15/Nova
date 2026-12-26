@@ -15,6 +15,7 @@ use crate::shape::EdgeSink;
 use crate::text::Outline;
 use nova_core::path::{FillRule, Path};
 use nova_core::{Budget, Matrix, NovaResult, Point, Rect};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 
 /// Size in pixels from which a glyph is not flattened as a whole.
@@ -154,6 +155,52 @@ impl Flat {
         &self.lines[from..to.max(from)]
     }
 
+    /// Whether no two lines cross and the winding number is never other than zero and one, or minus
+    /// one. It may be so even if this returns `false`, which it does when in doubt.
+    fn is_clearly_simple(&self) -> bool {
+        /// Lines at one height.
+        const MAX_ACROSS: usize = 32;
+        /// Distance, in pixels, that rounding errors do not reach.
+        const NEAR: f64 = 1e-9;
+        let mut heights: Vec<f64> = self.lines.iter().flat_map(|l| [l.y0, l.y1]).collect();
+        heights.sort_unstable_by(f64::total_cmp);
+        heights.dedup();
+        let mut coming = self.lines.iter().peekable();
+        let mut across: Vec<&Line> = Vec::new();
+        let mut sides: Vec<(f64, f64, f64)> = Vec::new();
+        let (mut least, mut most) = (0.0f64, 0.0f64);
+        // Between two heights the lines keep their order, unless they cross.
+        for slab in heights.windows(2) {
+            let (top, bottom) = (slab[0], slab[1]);
+            across.retain(|l| l.y1 > top);
+            while let Some(line) = coming.next_if(|l| l.y0 <= top) {
+                across.push(line);
+            }
+            if across.len() > MAX_ACROSS {
+                return false;
+            }
+            sides.clear();
+            sides.extend(across.iter().map(|l| {
+                let x_at = |y: f64| l.x0 + (y - l.y0) * l.slope;
+                (x_at(top), x_at(bottom), l.dir)
+            }));
+            sides.sort_unstable_by(|a, b| (a.0 + a.1).total_cmp(&(b.0 + b.1)));
+            let crosses = |p: &[(f64, f64, f64)]| p[1].0 < p[0].0 - NEAR || p[1].1 < p[0].1 - NEAR;
+            if sides.windows(2).any(crosses) {
+                return false;
+            }
+            let mut winding = 0.0;
+            for side in &sides {
+                winding += side.2;
+                (least, most) = (least.min(winding), most.max(winding));
+            }
+            if winding != 0.0 || most - least > 1.0 {
+                return false;
+            }
+        }
+        true
+    }
+
     /// Fills `changes`, with a column more to the left of `area` and two to the right.
     fn add_up(&self, at: Point, area: IRect, changes: &mut Vec<f64>) {
         let (stride, height) = (area.width() + PAD, area.height());
@@ -258,6 +305,9 @@ pub(crate) fn is_simple(path: &Path, bounds: Rect, budget: &Budget) -> bool {
     let Some(flat) = Flat::from_edges(&edges) else {
         return true;
     };
+    if flat.is_clearly_simple() {
+        return true;
+    }
     let mut scanner = Scanner::default();
     let mut changes = Vec::new();
     let mut exact = Vec::new();
@@ -295,6 +345,8 @@ pub(crate) struct Stamp {
     /// Text space to device space, except for the position.
     matrix: Matrix,
     flat: OnceLock<Option<Flat>>,
+    /// Whether some chunk of a batch counts what computing the lines costs.
+    is_counted: AtomicBool,
 }
 
 impl Stamp {
@@ -305,7 +357,18 @@ impl Stamp {
             outline: Arc::clone(outline),
             matrix,
             flat: OnceLock::new(),
+            is_counted: AtomicBool::new(false),
         })
+    }
+
+    /// Segments whose lines have to be computed, the first time that it is called.
+    pub(crate) fn count(&self) -> usize {
+        // Most of the times it only reads.
+        let is_counted = &self.is_counted;
+        if is_counted.load(Ordering::Relaxed) || is_counted.swap(true, Ordering::Relaxed) {
+            return 0;
+        }
+        self.path().verbs.len()
     }
 
     pub(crate) fn path(&self) -> &Path {
@@ -432,5 +495,123 @@ mod tests {
         assert!(outline(glyph(false)).is_simple(&budget));
         let too_large = Rect::new(0.0, 0.0, MAX_SIDE + 1.0, 1.0);
         assert!(Stamp::new(&outline(glyph(false)), Matrix::IDENTITY, too_large).is_none());
+    }
+
+    #[test]
+    fn new_glyphs_are_counted_once() {
+        let outline = outline(glyph(false));
+        let bounds = Rect::new(0.0, 0.0, 9.0, 9.0);
+        let stamp = Stamp::new(&outline, Matrix::IDENTITY, bounds).unwrap();
+        assert_eq!(stamp.count(), outline.path.verbs.len());
+        assert_eq!((stamp.count(), stamp.count()), (0, 0));
+    }
+
+    /// Lines of some closed contours.
+    fn flat(contours: &[&[(f64, f64)]]) -> Flat {
+        let mut edges = Vec::new();
+        for contour in contours {
+            for (i, a) in contour.iter().enumerate() {
+                let b = contour[(i + 1) % contour.len()];
+                let (from, to, dir) = if a.1 < b.1 { (*a, b, 1) } else { (b, *a, -1) };
+                edges.extend((from.1 != to.1).then_some(Edge {
+                    x0: from.0,
+                    y0: from.1,
+                    x1: to.0,
+                    y1: to.1,
+                    dir,
+                }));
+            }
+        }
+        Flat::from_edges(&edges).unwrap()
+    }
+
+    #[test]
+    fn outlines_are_simple_without_a_doubt_only_if_they_are() {
+        let square = [(1.0, 1.0), (9.0, 1.0), (9.0, 9.0), (1.0, 9.0)];
+        let part = |x0: f64, x1: f64| [(x0, 3.0), (x1, 3.0), (x1, 6.0), (x0, 6.0)];
+        let reversed = |mut points: [(f64, f64); 4]| {
+            points.reverse();
+            points
+        };
+        let is_simple = |contours: &[&[(f64, f64)]]| flat(contours).is_clearly_simple();
+        assert!(is_simple(&[&square]) && is_simple(&[&reversed(square)]));
+        // A hole, which may touch the edge.
+        assert!(is_simple(&[&square, &reversed(part(2.0, 5.0))]));
+        assert!(is_simple(&[&reversed(square), &part(1.0, 5.0)]));
+        // Two apart, that may share an edge, and with opposite directions.
+        assert!(is_simple(&[&part(0.0, 2.0), &part(2.0, 5.0)]));
+        assert!(!is_simple(&[&part(0.0, 2.0), &reversed(part(3.0, 5.0))]));
+        // One inside of the other, one that comes out, and one that crosses itself.
+        assert!(!is_simple(&[&square, &part(2.0, 5.0)]));
+        assert!(!is_simple(&[&square, &part(7.0, 12.0)]));
+        assert!(!is_simple(&[&square, &reversed(part(7.0, 12.0))]));
+        assert!(!is_simple(&[&[
+            (0.0, 0.0),
+            (5.0, 5.0),
+            (5.0, 0.0),
+            (0.0, 5.0)
+        ]]));
+        // Too many lines at the same height are left to the general way.
+        let row: Vec<_> = (0..17)
+            .map(|i| part(f64::from(i) * 3.0, f64::from(i) * 3.0 + 1.0))
+            .collect();
+        let row: Vec<&[(f64, f64)]> = row.iter().map(|p| &p[..]).collect();
+        assert!(is_simple(&row[..16]) && !is_simple(&row));
+        // Wherever each one of many random triangles and its hole are, the sum of their areas is
+        // that of the shape only if they do not overlap.
+        let mut seed = 77u64;
+        let mut unit = || {
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (seed >> 40) as f64 / (1u64 << 24) as f64
+        };
+        let budget = Budget::default();
+        let (mut simple, mut others) = (0, 0);
+        for _ in 0..3000 {
+            let mut path = Path::new();
+            for _ in 0..2 {
+                let (x, y) = (unit() * 20.0, unit() * 20.0);
+                let mut at = || (x + unit() * 12.0, y + unit() * 12.0);
+                let first = at();
+                path.move_to(first.0, first.1);
+                for (x, y) in [at(), at()] {
+                    path.line_to(x, y);
+                }
+                path.close();
+            }
+            let rect = IRect::new(0, 0, 33, 33);
+            let mut edges = Vec::new();
+            EdgeSink::new(&mut edges, Vec::new(), rect, &budget)
+                .path(&path.verbs, Matrix::IDENTITY)
+                .unwrap();
+            let flat = Flat::from_edges(&edges).unwrap();
+            if !flat.is_clearly_simple() {
+                others += 1;
+                continue;
+            }
+            simple += 1;
+            let mut exact = vec![0.0f32; rect.area()];
+            for band in bands(rect) {
+                let rule = FillRule::NonZero;
+                Scanner::default().scan(&edges, None, rule, band, |y, runs| {
+                    for run in runs {
+                        let row = &mut exact[y as usize * rect.width()..][..rect.width()];
+                        row[run.x0 as usize..run.x1 as usize].fill(run.cover);
+                    }
+                });
+            }
+            flat.scan(
+                Point::new(0.0, 0.0),
+                rect,
+                &mut Cells::default(),
+                |y, row| {
+                    let exact = &exact[y as usize * rect.width()..];
+                    let error = row.iter().zip(exact).map(|(a, b)| (a - b).abs());
+                    assert!(error.fold(0.0, f32::max) < 1e-5, "{path:?}");
+                },
+            );
+        }
+        assert!(simple > 300 && others > 300, "{simple} {others}");
     }
 }

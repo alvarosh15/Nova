@@ -6,13 +6,18 @@ use std::time::Instant;
 // RFC 1951 §3.2.7. Each dynamic block starts with a length-258 match
 // spanning the previous block, then alternates literal data and matches.
 fn dynamic_stream(blocks: usize) -> (Vec<u8>, Vec<u8>) {
+    dynamic_stream_with_distance(blocks, false)
+}
+
+fn dynamic_stream_with_distance(blocks: usize, full_window: bool) -> (Vec<u8>, Vec<u8>) {
+    let last_distance = if full_window { 29 } else { 5 };
     let mut w = Writer::default();
     let mut plain = Vec::new();
     let mut state = 17u32;
     for block in 0..blocks {
         w.field(4 | u16::from(block + 1 == blocks), 3);
         w.field(29, 5);
-        w.field(5, 5);
+        w.field(last_distance, 5);
         w.field(14, 4);
         // Code-length alphabet 0,1,7,8 each two bits.
         for i in 0..18 {
@@ -29,15 +34,19 @@ fn dynamic_stream(blocks: usize) -> (Vec<u8>, Vec<u8>) {
                 2,
             );
         }
-        for i in 0..6 {
-            w.huffman(u16::from(i == 0 || i == 5), 2);
+        for i in 0..=last_distance {
+            w.huffman(u16::from(i == 0 || i == last_distance), 2);
         }
         for run in 0..80 {
             if !plain.is_empty() {
                 w.huffman(255, 8);
-                let distance = if run % 3 == 1 {
+                let distance = if run % 3 == 1 || (full_window && plain.len() < 32768) {
                     w.huffman(0, 1);
                     1
+                } else if full_window {
+                    w.huffman(1, 1);
+                    w.field(8191, 13);
+                    32768
                 } else {
                     w.huffman(1, 1);
                     w.field(1, 1);
@@ -522,4 +531,28 @@ fn batch_rejects_reserved_codes_after_a_valid_prefix() {
         assert!(reader.read(&mut got).is_err());
         assert_eq!(reader.read(&mut got).unwrap(), 0);
     }
+}
+
+#[test]
+fn predicted_headers_and_full_distance_history() {
+    use std::io::Read;
+    let (wrapped, plain) = dynamic_stream_with_distance(150, true);
+    assert!(wrapped.len() >= 2 << 20);
+    // Each bit alignment in the wide candidate filter, including
+    // headers whose code-length alphabet crosses a word boundary.
+    for phase in 0..32 {
+        let mut bytes = vec![0; 128 << 10];
+        for (i, &byte) in wrapped[2..1026].iter().enumerate() {
+            let at = i + phase / 8;
+            let bits = u16::from(byte) << (phase % 8);
+            bytes[at] |= bits as u8;
+            bytes[at + 1] |= (bits >> 8) as u8;
+        }
+        assert_eq!(crate::flate_par::predict(&bytes), Some(phase));
+    }
+    let mut reader =
+        crate::ParallelFlateReader::new(&wrapped[..], wrapped.len() as u64, plain.len());
+    let mut actual = vec![];
+    reader.read_to_end(&mut actual).unwrap();
+    assert_eq!(actual, plain);
 }

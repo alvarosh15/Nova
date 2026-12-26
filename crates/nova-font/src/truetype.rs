@@ -818,14 +818,10 @@ impl TrueTypeFont {
         };
 
         let requires_bytecode_hinting = requires_bytecode_hinting(
-            &[
-                names.family.as_deref(),
-                names.full_name.as_deref(),
-                names.postscript_name.as_deref(),
-            ],
             fpgm.as_deref(),
             &glyf_data,
             &loca_data,
+            &sorted_loca_offsets,
             index_to_loc_format,
             num_glyphs,
         );
@@ -1093,6 +1089,7 @@ impl TrueTypeFont {
             points: 0,
             vm_ops_left: MAX_OPS_GLYPH,
             visiting: Vec::new(),
+            flags_scratch: Vec::new(),
         };
         let gp = self.extract_glyf_points(gid, 0, &mut tracker)?;
         emit_glyph_points(&gp, &mut path)?;
@@ -1284,15 +1281,16 @@ impl TrueTypeFont {
         }
         let instructions = &glyph[inst_start..pos];
 
-        // Parse point flags with repeat expansion (0x08).
-        let mut flags = Vec::with_capacity(num_points);
-        while flags.len() < num_points {
+        // Parse point flags with repeat expansion (0x08), reusing scratch buffer.
+        tracker.flags_scratch.clear();
+        tracker.flags_scratch.reserve(num_points);
+        while tracker.flags_scratch.len() < num_points {
             if pos >= glyph.len() {
                 return Err(NovaError::Font("truncated TrueType glyph flags".into()));
             }
             let f = glyph[pos];
             pos += 1;
-            flags.push(f);
+            tracker.flags_scratch.push(f);
             if (f & 0x08) != 0 {
                 if pos >= glyph.len() {
                     return Err(NovaError::Font(
@@ -1301,21 +1299,21 @@ impl TrueTypeFont {
                 }
                 let repeat = usize::from(glyph[pos]);
                 pos += 1;
-                if flags.len() + repeat > num_points {
+                if tracker.flags_scratch.len() + repeat > num_points {
                     return Err(NovaError::Font(
                         "TrueType glyph flag repeat exceeds point count".into(),
                     ));
                 }
-                for _ in 0..repeat {
-                    flags.push(f);
-                }
+                tracker
+                    .flags_scratch
+                    .resize(tracker.flags_scratch.len() + repeat, f);
             }
         }
 
         // Parse X deltas.
         let mut xs = Vec::with_capacity(num_points);
         let mut cur_x = 0i32;
-        for &f in &flags {
+        for &f in &tracker.flags_scratch {
             let short = (f & 0x02) != 0;
             let same_or_pos = (f & 0x10) != 0;
             let dx = if short {
@@ -1342,7 +1340,7 @@ impl TrueTypeFont {
         // Parse Y deltas.
         let mut ys = Vec::with_capacity(num_points);
         let mut cur_y = 0i32;
-        for &f in &flags {
+        for &f in &tracker.flags_scratch {
             let short = (f & 0x04) != 0;
             let same_or_pos = (f & 0x20) != 0;
             let dy = if short {
@@ -1366,7 +1364,11 @@ impl TrueTypeFont {
             ys.push(f64::from(cur_y));
         }
 
-        let mut on_curve: Vec<bool> = flags.iter().map(|&f| (f & 0x01) != 0).collect();
+        let mut on_curve: Vec<bool> = tracker
+            .flags_scratch
+            .iter()
+            .map(|&f| (f & 0x01) != 0)
+            .collect();
         if self.requires_bytecode_hinting && !instructions.is_empty() {
             self.vm().execute_glyph_with_budget(
                 instructions,
@@ -1494,8 +1496,8 @@ impl TrueTypeFont {
             };
 
             if comp_gid < self.num_glyphs {
-                let comp = self.extract_glyf_points(comp_gid, depth + 1, tracker)?;
-                let (tx, ty) = if (flags & ARGS_ARE_XY_VALUES) != 0 {
+                let is_xy = (flags & ARGS_ARE_XY_VALUES) != 0;
+                let (tx_xy, ty_xy) = if is_xy {
                     let (dx, dy) = (f64::from(arg1_raw), f64::from(arg2_raw));
                     if (flags & SCALED_COMPONENT_OFFSET) != 0
                         && (flags & UNSCALED_COMPONENT_OFFSET) == 0
@@ -1505,39 +1507,64 @@ impl TrueTypeFont {
                         (dx, dy)
                     }
                 } else {
-                    let parent_idx = usize::try_from(arg1_raw).ok();
-                    let comp_idx = usize::try_from(arg2_raw).ok();
-                    match (parent_idx, comp_idx) {
-                        (Some(pi), Some(ci)) if pi < combined.xs.len() && ci < comp.xs.len() => {
-                            let cx = a * comp.xs[ci] + c * comp.ys[ci];
-                            let cy = b * comp.xs[ci] + d * comp.ys[ci];
-                            (combined.xs[pi] - cx, combined.ys[pi] - cy)
-                        }
-                        _ => (0.0, 0.0),
-                    }
+                    (0.0, 0.0)
                 };
 
-                let base_pt = combined.xs.len();
-                let is_id = a == 1.0 && b == 0.0 && c == 0.0 && d == 1.0;
-                combined.xs.reserve(comp.xs.len());
-                combined.ys.reserve(comp.ys.len());
-                combined.on_curve.reserve(comp.on_curve.len());
-                if is_id {
-                    for i in 0..comp.xs.len() {
-                        combined.xs.push(comp.xs[i] + tx);
-                        combined.ys.push(comp.ys[i] + ty);
-                    }
+                // Fast path: directly decode an un-instructed simple component into `combined`
+                // without intermediate Vec allocations (common for CJK stroke-constructed fonts).
+                let appended_fast = if is_xy {
+                    self.try_append_simple_component(
+                        comp_gid,
+                        depth + 1,
+                        (a, b, c, d, tx_xy, ty_xy),
+                        &mut combined,
+                        tracker,
+                    )?
                 } else {
-                    for i in 0..comp.xs.len() {
-                        let x = comp.xs[i];
-                        let y = comp.ys[i];
-                        combined.xs.push(a * x + c * y + tx);
-                        combined.ys.push(b * x + d * y + ty);
+                    false
+                };
+
+                if !appended_fast {
+                    let comp = self.extract_glyf_points(comp_gid, depth + 1, tracker)?;
+                    let (tx, ty) = if is_xy {
+                        (tx_xy, ty_xy)
+                    } else {
+                        let parent_idx = usize::try_from(arg1_raw).ok();
+                        let comp_idx = usize::try_from(arg2_raw).ok();
+                        match (parent_idx, comp_idx) {
+                            (Some(pi), Some(ci))
+                                if pi < combined.xs.len() && ci < comp.xs.len() =>
+                            {
+                                let cx = a * comp.xs[ci] + c * comp.ys[ci];
+                                let cy = b * comp.xs[ci] + d * comp.ys[ci];
+                                (combined.xs[pi] - cx, combined.ys[pi] - cy)
+                            }
+                            _ => (0.0, 0.0),
+                        }
+                    };
+
+                    let base_pt = combined.xs.len();
+                    let is_id = a == 1.0 && b == 0.0 && c == 0.0 && d == 1.0;
+                    combined.xs.reserve(comp.xs.len());
+                    combined.ys.reserve(comp.ys.len());
+                    combined.on_curve.reserve(comp.on_curve.len());
+                    if is_id {
+                        for i in 0..comp.xs.len() {
+                            combined.xs.push(comp.xs[i] + tx);
+                            combined.ys.push(comp.ys[i] + ty);
+                        }
+                    } else {
+                        for i in 0..comp.xs.len() {
+                            let x = comp.xs[i];
+                            let y = comp.ys[i];
+                            combined.xs.push(a * x + c * y + tx);
+                            combined.ys.push(b * x + d * y + ty);
+                        }
                     }
-                }
-                combined.on_curve.extend_from_slice(&comp.on_curve);
-                for ep in comp.end_pts {
-                    combined.end_pts.push(base_pt + ep);
+                    combined.on_curve.extend_from_slice(&comp.on_curve);
+                    for ep in comp.end_pts {
+                        combined.end_pts.push(base_pt + ep);
+                    }
                 }
             }
 
@@ -1567,6 +1594,241 @@ impl TrueTypeFont {
 
         Ok(combined)
     }
+
+    /// Fast zero-allocation component append when `comp_gid` is a simple glyph without bytecode
+    /// instructions (or bytecode hinting is disabled). Returns `Ok(true)` if handled directly,
+    /// `Ok(false)` if the caller should fall back to `extract_glyf_points`.
+    fn try_append_simple_component(
+        &self,
+        comp_gid: u16,
+        depth: usize,
+        xform: (f64, f64, f64, f64, f64, f64),
+        combined: &mut GlyphPoints,
+        tracker: &mut CompositeTracker,
+    ) -> NovaResult<bool> {
+        if depth > tracker.max_depth {
+            return Err(NovaError::LimitExceeded(
+                "TrueType composite glyph recursion depth exceeded".into(),
+            ));
+        }
+        if tracker.visiting.contains(&comp_gid) {
+            return Err(NovaError::Font(format!(
+                "cyclic TrueType composite glyph reference at GID {comp_gid}"
+            )));
+        }
+
+        let glyph = self.glyf_slice(comp_gid)?;
+        if glyph.is_empty() {
+            return Ok(true);
+        }
+        if glyph.len() < 10 {
+            return Err(NovaError::Font(format!(
+                "truncated TrueType glyph header for GID {comp_gid}"
+            )));
+        }
+        let num_contours = read_i16(glyph, 0)?;
+        if num_contours < 0 {
+            return Ok(false);
+        }
+        let num_contours = num_contours as usize;
+        if num_contours == 0 {
+            return Ok(true);
+        }
+
+        let inst_len_pos = 10 + num_contours * 2;
+        if inst_len_pos + 2 > glyph.len() {
+            return Err(NovaError::Font(
+                "truncated TrueType endPtsOfContours".into(),
+            ));
+        }
+        let instruction_len = usize::from(read_u16(glyph, inst_len_pos)?);
+        if self.requires_bytecode_hinting && instruction_len > 0 {
+            return Ok(false);
+        }
+
+        tracker.contours = tracker.contours.saturating_add(num_contours);
+        if tracker.contours > MAX_GLYPH_CONTOURS {
+            return Err(NovaError::LimitExceeded(
+                "TrueType glyph total contour budget exceeded".into(),
+            ));
+        }
+
+        let base_pt = combined.xs.len();
+        let mut pos = 10usize;
+        let mut prev_end: Option<usize> = None;
+        combined.end_pts.reserve(num_contours);
+        for _ in 0..num_contours {
+            let ep = usize::from(read_u16(glyph, pos)?);
+            pos += 2;
+            if let Some(prev) = prev_end
+                && ep < prev
+            {
+                return Err(NovaError::Font(
+                    "non-monotonic TrueType endPtsOfContours".into(),
+                ));
+            }
+            prev_end = Some(ep);
+            combined.end_pts.push(base_pt + ep);
+        }
+
+        let num_points = prev_end.unwrap_or(0) + 1;
+        tracker.points = tracker.points.saturating_add(num_points);
+        if tracker.points > MAX_GLYPH_POINTS {
+            return Err(NovaError::LimitExceeded(
+                "TrueType glyph total point budget exceeded".into(),
+            ));
+        }
+
+        pos = (inst_len_pos + 2)
+            .checked_add(instruction_len)
+            .ok_or_else(|| NovaError::Font("TrueType instructionLength overflow".into()))?;
+        if pos > glyph.len() {
+            return Err(NovaError::Font(
+                "truncated TrueType glyph instructions".into(),
+            ));
+        }
+
+        tracker.flags_scratch.clear();
+        tracker.flags_scratch.reserve(num_points);
+        while tracker.flags_scratch.len() < num_points {
+            if pos >= glyph.len() {
+                return Err(NovaError::Font("truncated TrueType glyph flags".into()));
+            }
+            let f = glyph[pos];
+            pos += 1;
+            tracker.flags_scratch.push(f);
+            if (f & 0x08) != 0 {
+                if pos >= glyph.len() {
+                    return Err(NovaError::Font(
+                        "truncated TrueType glyph flag repeat count".into(),
+                    ));
+                }
+                let repeat = usize::from(glyph[pos]);
+                pos += 1;
+                if tracker.flags_scratch.len() + repeat > num_points {
+                    return Err(NovaError::Font(
+                        "TrueType glyph flag repeat exceeds point count".into(),
+                    ));
+                }
+                tracker
+                    .flags_scratch
+                    .resize(tracker.flags_scratch.len() + repeat, f);
+            }
+        }
+
+        let (a, b, c, d, tx, ty) = xform;
+        let is_id = a == 1.0 && b == 0.0 && c == 0.0 && d == 1.0;
+
+        combined.xs.reserve(num_points);
+        combined.ys.reserve(num_points);
+        combined.on_curve.reserve(num_points);
+
+        let mut cur_x = 0i32;
+        if is_id {
+            for &f in &tracker.flags_scratch {
+                let short = (f & 0x02) != 0;
+                let same_or_pos = (f & 0x10) != 0;
+                let dx = if short {
+                    if pos >= glyph.len() {
+                        return Err(NovaError::Font("truncated TrueType short X coord".into()));
+                    }
+                    let byte = i32::from(glyph[pos]);
+                    pos += 1;
+                    if same_or_pos { byte } else { -byte }
+                } else if same_or_pos {
+                    0
+                } else {
+                    if pos + 2 > glyph.len() {
+                        return Err(NovaError::Font("truncated TrueType i16 X coord".into()));
+                    }
+                    let delta = i32::from(read_i16(glyph, pos)?);
+                    pos += 2;
+                    delta
+                };
+                cur_x = cur_x.wrapping_add(dx);
+                combined.xs.push(f64::from(cur_x) + tx);
+            }
+            let mut cur_y = 0i32;
+            for &f in &tracker.flags_scratch {
+                let short = (f & 0x04) != 0;
+                let same_or_pos = (f & 0x20) != 0;
+                let dy = if short {
+                    if pos >= glyph.len() {
+                        return Err(NovaError::Font("truncated TrueType short Y coord".into()));
+                    }
+                    let byte = i32::from(glyph[pos]);
+                    pos += 1;
+                    if same_or_pos { byte } else { -byte }
+                } else if same_or_pos {
+                    0
+                } else {
+                    if pos + 2 > glyph.len() {
+                        return Err(NovaError::Font("truncated TrueType i16 Y coord".into()));
+                    }
+                    let delta = i32::from(read_i16(glyph, pos)?);
+                    pos += 2;
+                    delta
+                };
+                cur_y = cur_y.wrapping_add(dy);
+                combined.ys.push(f64::from(cur_y) + ty);
+            }
+        } else {
+            for &f in &tracker.flags_scratch {
+                let short = (f & 0x02) != 0;
+                let same_or_pos = (f & 0x10) != 0;
+                let dx = if short {
+                    if pos >= glyph.len() {
+                        return Err(NovaError::Font("truncated TrueType short X coord".into()));
+                    }
+                    let byte = i32::from(glyph[pos]);
+                    pos += 1;
+                    if same_or_pos { byte } else { -byte }
+                } else if same_or_pos {
+                    0
+                } else {
+                    if pos + 2 > glyph.len() {
+                        return Err(NovaError::Font("truncated TrueType i16 X coord".into()));
+                    }
+                    let delta = i32::from(read_i16(glyph, pos)?);
+                    pos += 2;
+                    delta
+                };
+                cur_x = cur_x.wrapping_add(dx);
+                combined.xs.push(f64::from(cur_x));
+            }
+            let mut cur_y = 0i32;
+            for (k, &f) in tracker.flags_scratch.iter().enumerate() {
+                let short = (f & 0x04) != 0;
+                let same_or_pos = (f & 0x20) != 0;
+                let dy = if short {
+                    if pos >= glyph.len() {
+                        return Err(NovaError::Font("truncated TrueType short Y coord".into()));
+                    }
+                    let byte = i32::from(glyph[pos]);
+                    pos += 1;
+                    if same_or_pos { byte } else { -byte }
+                } else if same_or_pos {
+                    0
+                } else {
+                    if pos + 2 > glyph.len() {
+                        return Err(NovaError::Font("truncated TrueType i16 Y coord".into()));
+                    }
+                    let delta = i32::from(read_i16(glyph, pos)?);
+                    pos += 2;
+                    delta
+                };
+                cur_y = cur_y.wrapping_add(dy);
+                let x = combined.xs[base_pt + k];
+                let y = f64::from(cur_y);
+                combined.xs[base_pt + k] = a * x + c * y + tx;
+                combined.ys.push(b * x + d * y + ty);
+            }
+        }
+        combined
+            .on_curve
+            .extend(tracker.flags_scratch.iter().map(|&f| (f & 0x01) != 0));
+        Ok(true)
+    }
 }
 
 #[derive(Default)]
@@ -1583,17 +1845,17 @@ fn emit_glyph_points(gp: &GlyphPoints, out: &mut Path) -> NovaResult<()> {
         return Ok(());
     }
     out.verbs.reserve(num_points + gp.end_pts.len() * 2);
-    let mut pts: Vec<(Point, bool)> = Vec::with_capacity(num_points.min(128));
     let mut contour_start = 0usize;
     for &ep in &gp.end_pts {
         if ep >= num_points || ep < contour_start {
             return Err(NovaError::Font("invalid TrueType contour bounds".into()));
         }
-        pts.clear();
-        for i in contour_start..=ep {
-            pts.push((Point::new(gp.xs[i], gp.ys[i]), gp.on_curve[i]));
-        }
-        emit_tt_contour(&pts, out);
+        emit_tt_contour_slices(
+            &gp.xs[contour_start..=ep],
+            &gp.ys[contour_start..=ep],
+            &gp.on_curve[contour_start..=ep],
+            out,
+        );
         contour_start = ep + 1;
     }
     Ok(())
@@ -1606,6 +1868,7 @@ struct CompositeTracker {
     points: usize,
     vm_ops_left: usize,
     visiting: Vec<u16>,
+    flags_scratch: Vec<u8>,
 }
 
 /// Converts a closed TrueType quadratic contour into cubic Bézier verbs on `out`.
@@ -1614,26 +1877,25 @@ struct CompositeTracker {
 /// Given quadratic `(p0, q, p2)`:
 /// `cp1 = p0 + 2/3 * (q - p0)`
 /// `cp2 = p2 + 2/3 * (q - p2)`
-fn emit_tt_contour(pts: &[(Point, bool)], out: &mut Path) {
-    let n = pts.len();
+fn emit_tt_contour_slices(xs: &[f64], ys: &[f64], on_curve: &[bool], out: &mut Path) {
+    let n = xs.len();
     if n == 0 {
         return;
     }
     if n == 1 {
-        let p = pts[0].0;
-        out.move_to(p.x, p.y);
+        out.move_to(xs[0], ys[0]);
         out.close();
         return;
     }
 
     // Determine starting on-curve point and starting iteration index.
-    let (start_pt, start_idx, end_idx) = if pts[0].1 {
-        (pts[0].0, 1usize, n)
-    } else if pts[n - 1].1 {
-        (pts[n - 1].0, 0usize, n - 1)
+    let (start_pt, start_idx, end_idx) = if on_curve[0] {
+        (Point::new(xs[0], ys[0]), 1usize, n)
+    } else if on_curve[n - 1] {
+        (Point::new(xs[n - 1], ys[n - 1]), 0usize, n - 1)
     } else {
         // Both first and last points are off-curve -> implied midpoint is on-curve start!
-        let mid = midpoint(pts[n - 1].0, pts[0].0);
+        let mid = midpoint(Point::new(xs[n - 1], ys[n - 1]), Point::new(xs[0], ys[0]));
         (mid, 0usize, n)
     };
 
@@ -1641,8 +1903,9 @@ fn emit_tt_contour(pts: &[(Point, bool)], out: &mut Path) {
     let mut cur = start_pt;
     let mut pending_ctrl: Option<Point> = None;
 
-    for &(p, on_curve) in &pts[start_idx..end_idx] {
-        if on_curve {
+    for i in start_idx..end_idx {
+        let p = Point::new(xs[i], ys[i]);
+        if on_curve[i] {
             if let Some(q) = pending_ctrl.take() {
                 emit_quad_as_cubic(out, cur, q, p);
             } else {
@@ -3106,69 +3369,99 @@ mod tests {
     }
 
     #[test]
-    fn truetype_skips_grid_fitting_on_normal_fonts_and_executes_on_tricky_fonts() {
+    fn truetype_skips_grid_fitting_on_normal_fonts_and_executes_on_stroke_constructed_fonts() {
         use nova_core::path::PathVerb;
 
-        // Build a 4-point square (131,0)-(311,0)-(311,100)-(131,100) with glyph instructions:
+        // Build a 4-point square (131,0)-(311,0)-(311,100)-(131,100):
         // SVTCA[x], PUSHB[1] 0, PUSHW[1] 256 (4 px in 26.6 -> +16 FUnits at upem=1024/ppem=256),
         // SHPIX, IUP[x].
         let inst: &[u8] = &[0x01, 0xB0, 0x00, 0xB8, 0x01, 0x00, 0x38, 0x31];
-        let mut g0 = Vec::new();
-        g0.extend_from_slice(&1i16.to_be_bytes()); // num_contours = 1
-        g0.extend_from_slice(&131i16.to_be_bytes()); // xMin
-        g0.extend_from_slice(&0i16.to_be_bytes()); // yMin
-        g0.extend_from_slice(&311i16.to_be_bytes()); // xMax
-        g0.extend_from_slice(&100i16.to_be_bytes()); // yMax
-        g0.extend_from_slice(&3u16.to_be_bytes()); // endPtsOfContours[0] = 3
-        g0.extend_from_slice(&(inst.len() as u16).to_be_bytes());
-        g0.extend_from_slice(inst);
-        // 4 on-curve points, 16-bit X and Y deltas
-        g0.extend_from_slice(&[0x01, 0x01, 0x01, 0x01]);
-        for dx in [131i16, 180, 0, -180] {
-            g0.extend_from_slice(&dx.to_be_bytes());
-        }
-        for dy in [0i16, 0, 100, 0] {
-            g0.extend_from_slice(&dy.to_be_bytes());
-        }
-
-        let build_named_font = |family: &str| -> TrueTypeFont {
-            let mut head = vec![0u8; 54];
-            head[18..20].copy_from_slice(&1024u16.to_be_bytes());
-            head[50..52].copy_from_slice(&1i16.to_be_bytes());
-
-            let mut maxp = vec![0u8; 32];
-            maxp[0..4].copy_from_slice(&0x0001_0000u32.to_be_bytes());
-            maxp[4..6].copy_from_slice(&1u16.to_be_bytes());
-
-            let mut loca = Vec::new();
-            loca.extend_from_slice(&0u32.to_be_bytes());
-            loca.extend_from_slice(&(g0.len() as u32).to_be_bytes());
-
-            // Minimal `name` table with a single Mac Roman family record (nameID = 1).
-            let mut name_tbl = Vec::new();
-            name_tbl.extend_from_slice(&0u16.to_be_bytes()); // format
-            name_tbl.extend_from_slice(&1u16.to_be_bytes()); // count
-            name_tbl.extend_from_slice(&18u16.to_be_bytes()); // stringOffset (6 + 12)
-            name_tbl.extend_from_slice(&1u16.to_be_bytes()); // platformID = Mac
-            name_tbl.extend_from_slice(&0u16.to_be_bytes()); // encodingID = Roman
-            name_tbl.extend_from_slice(&0u16.to_be_bytes()); // languageID
-            name_tbl.extend_from_slice(&1u16.to_be_bytes()); // nameID = Family
-            name_tbl.extend_from_slice(&(family.len() as u16).to_be_bytes());
-            name_tbl.extend_from_slice(&0u16.to_be_bytes()); // offset
-            name_tbl.extend_from_slice(family.as_bytes());
-
-            let sfnt = build_sfnt(&[
-                (*b"head", head),
-                (*b"maxp", maxp),
-                (*b"loca", loca),
-                (*b"glyf", g0.clone()),
-                (*b"name", name_tbl),
-            ]);
-            TrueTypeFont::parse(&sfnt).unwrap()
+        let build_simple = |glyph_inst: &[u8]| -> Vec<u8> {
+            let mut g = Vec::new();
+            g.extend_from_slice(&1i16.to_be_bytes()); // num_contours = 1
+            g.extend_from_slice(&131i16.to_be_bytes()); // xMin
+            g.extend_from_slice(&0i16.to_be_bytes()); // yMin
+            g.extend_from_slice(&311i16.to_be_bytes()); // xMax
+            g.extend_from_slice(&100i16.to_be_bytes()); // yMax
+            g.extend_from_slice(&3u16.to_be_bytes()); // endPtsOfContours[0] = 3
+            g.extend_from_slice(&(glyph_inst.len() as u16).to_be_bytes());
+            g.extend_from_slice(glyph_inst);
+            g.extend_from_slice(&[0x01, 0x01, 0x01, 0x01]);
+            for dx in [131i16, 180, 0, -180] {
+                g.extend_from_slice(&dx.to_be_bytes());
+            }
+            for dy in [0i16, 0, 100, 0] {
+                g.extend_from_slice(&dy.to_be_bytes());
+            }
+            g
         };
 
-        let min_x_of = |font: &TrueTypeFont| -> f64 {
-            let outline = font.glyph_outline(0, &Budget::default()).unwrap();
+        // 1. Normal hinted simple font (no stroke-constructed composite architecture):
+        //    preserves exact unhinted X = 131.0 regardless of family name.
+        let g_hinted = build_simple(inst);
+        let mut head = vec![0u8; 54];
+        head[18..20].copy_from_slice(&1024u16.to_be_bytes());
+        head[50..52].copy_from_slice(&1i16.to_be_bytes());
+
+        let mut maxp = vec![0u8; 32];
+        maxp[0..4].copy_from_slice(&0x0001_0000u32.to_be_bytes());
+        maxp[4..6].copy_from_slice(&1u16.to_be_bytes());
+
+        let mut loca = Vec::new();
+        loca.extend_from_slice(&0u32.to_be_bytes());
+        loca.extend_from_slice(&(g_hinted.len() as u32).to_be_bytes());
+
+        let sfnt_normal = build_sfnt(&[
+            (*b"head", head.clone()),
+            (*b"maxp", maxp),
+            (*b"loca", loca),
+            (*b"glyf", g_hinted),
+            (*b"fpgm", vec![0xB0, 0x00, 0x2C, 0x2D]),
+        ]);
+        let normal = TrueTypeFont::parse(&sfnt_normal).unwrap();
+
+        // 2. Structurally stroke-constructed font (non-empty `fpgm` + unhinted simple stroke
+        //    primitive GID 0 + instructed composite GID 1 with WE_HAVE_INSTRUCTIONS, no `name`
+        //    table at all): executes composite bytecode (+16 FUnits -> 147.0).
+        let g_stroke = build_simple(&[]);
+        let mut g_comp = Vec::new();
+        g_comp.extend_from_slice(&(-1i16).to_be_bytes());
+        g_comp.extend_from_slice(&131i16.to_be_bytes());
+        g_comp.extend_from_slice(&0i16.to_be_bytes());
+        g_comp.extend_from_slice(&311i16.to_be_bytes());
+        g_comp.extend_from_slice(&100i16.to_be_bytes());
+        // ARGS_ARE_XY_VALUES (0x0002) | WE_HAVE_INSTRUCTIONS (0x0100)
+        g_comp.extend_from_slice(&0x0102u16.to_be_bytes());
+        g_comp.extend_from_slice(&0u16.to_be_bytes()); // comp_gid = 0
+        g_comp.extend_from_slice(&[0u8, 0u8]); // dx=0, dy=0
+        g_comp.extend_from_slice(&(inst.len() as u16).to_be_bytes());
+        g_comp.extend_from_slice(inst);
+
+        let mut glyf2 = g_stroke.clone();
+        let g1_off = glyf2.len() as u32;
+        glyf2.extend_from_slice(&g_comp);
+        let g_end = glyf2.len() as u32;
+
+        let mut maxp2 = vec![0u8; 32];
+        maxp2[0..4].copy_from_slice(&0x0001_0000u32.to_be_bytes());
+        maxp2[4..6].copy_from_slice(&2u16.to_be_bytes());
+
+        let mut loca2 = Vec::new();
+        loca2.extend_from_slice(&0u32.to_be_bytes());
+        loca2.extend_from_slice(&g1_off.to_be_bytes());
+        loca2.extend_from_slice(&g_end.to_be_bytes());
+
+        let sfnt_stroke = build_sfnt(&[
+            (*b"head", head),
+            (*b"maxp", maxp2),
+            (*b"loca", loca2),
+            (*b"glyf", glyf2),
+            (*b"fpgm", vec![0xB0, 0x00, 0x2C, 0x2D]),
+        ]);
+        let stroke_constructed = TrueTypeFont::parse(&sfnt_stroke).unwrap();
+
+        let min_x_of = |font: &TrueTypeFont, gid: u16| -> f64 {
+            let outline = font.glyph_outline(gid, &Budget::default()).unwrap();
             let mut min_x = f64::INFINITY;
             for v in &outline.path.verbs {
                 if let PathVerb::MoveTo(p) | PathVerb::LineTo(p) = *v {
@@ -3178,13 +3471,8 @@ mod tests {
             min_x
         };
 
-        // Normal hinted font ("Arial"): preserves exact unhinted X = 131.0 (no grid-fitting shift).
-        let normal = build_named_font("Arial");
-        assert!((min_x_of(&normal) - 131.0).abs() < 1e-6);
-
-        // Tricky stroke-constructed font ("DFKaiShu"): executes bytecode (+16 FUnits -> 147.0).
-        let tricky = build_named_font("DFKaiShu");
-        assert!((min_x_of(&tricky) - 147.0).abs() < 1e-6);
+        assert!((min_x_of(&normal, 0) - 131.0).abs() < 1e-6);
+        assert!((min_x_of(&stroke_constructed, 1) - 147.0).abs() < 1e-6);
     }
 
     #[test]
@@ -3226,11 +3514,13 @@ mod tests {
         g1.extend_from_slice(&500i16.to_be_bytes());
         g1.extend_from_slice(&500i16.to_be_bytes());
         for i in 0..200usize {
-            let flags: u16 = if i + 1 < 200 { 0x0022 } else { 0x0002 }; // ARGS_ARE_XY_VALUES | MORE_COMPONENTS
+            // ARGS_ARE_XY_VALUES | MORE_COMPONENTS (and WE_HAVE_INSTRUCTIONS on final part)
+            let flags: u16 = if i + 1 < 200 { 0x0022 } else { 0x0102 };
             g1.extend_from_slice(&flags.to_be_bytes());
             g1.extend_from_slice(&0u16.to_be_bytes()); // comp_gid = 0
             g1.extend_from_slice(&[0u8, 0u8]); // dx=0, dy=0
         }
+        g1.extend_from_slice(&0u16.to_be_bytes()); // 0 composite trailing instructions
 
         let mut glyf = g0.clone();
         let g1_off = glyf.len() as u32;
@@ -3251,26 +3541,12 @@ mod tests {
         loca.extend_from_slice(&g1_off.to_be_bytes());
         loca.extend_from_slice(&g_end.to_be_bytes());
 
-        let family = "DFKaiShu";
-        let mut name_tbl = Vec::new();
-        name_tbl.extend_from_slice(&0u16.to_be_bytes());
-        name_tbl.extend_from_slice(&1u16.to_be_bytes());
-        name_tbl.extend_from_slice(&18u16.to_be_bytes());
-        name_tbl.extend_from_slice(&1u16.to_be_bytes());
-        name_tbl.extend_from_slice(&0u16.to_be_bytes());
-        name_tbl.extend_from_slice(&0u16.to_be_bytes());
-        name_tbl.extend_from_slice(&1u16.to_be_bytes());
-        name_tbl.extend_from_slice(&(family.len() as u16).to_be_bytes());
-        name_tbl.extend_from_slice(&0u16.to_be_bytes());
-        name_tbl.extend_from_slice(family.as_bytes());
-
         let sfnt = build_sfnt(&[
             (*b"head", head),
             (*b"maxp", maxp),
             (*b"loca", loca),
             (*b"glyf", glyf),
             (*b"fpgm", fpgm),
-            (*b"name", name_tbl),
         ]);
         let font = TrueTypeFont::parse(&sfnt).unwrap();
 

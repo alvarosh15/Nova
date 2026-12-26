@@ -12,10 +12,10 @@ use crate::curve::flatten;
 use crate::pattern::extent;
 use crate::pool::par_jobs;
 use crate::raster::{CoverageMask, FLATNESS, IRect};
-use crate::rope::{Cut, Segments};
+use crate::rope::{Cut, Piece, Segments};
 use crate::scan::Edge;
 use crate::shape::{EdgeOut, EdgeSink};
-use crate::stroke::{Scratch, stroke};
+use crate::stroke::{FrameStroke, Offset, Scratch, stroke};
 use nova_core::path::{PathVerb, StrokeStyle};
 use nova_core::pool::default_threads;
 use nova_core::{Budget, Matrix, Point, Rect};
@@ -30,8 +30,8 @@ const ONE: i64 = 1 << BITS;
 const NOTHING: f64 = 1e-6;
 /// Paths with fewer segments are left to the scan converter, and those with few for the pixels
 /// where they are.
-const MIN_VERBS: usize = 1 << 13;
-const PIXELS_PER_VERB: usize = 16;
+const MIN_VERBS: usize = 1 << 12;
+const PIXELS_PER_VERB: usize = 128;
 /// Segments that each thread takes at a time.
 const PART_VERBS: usize = 1 << 14;
 /// Strips that boxes may form.
@@ -40,6 +40,74 @@ const MAX_STRIPS: usize = 1 << 14;
 #[inline(always)]
 fn to_fixed(v: f64) -> i64 {
     (v * ONE as f64).round_ties_even() as i64
+}
+
+/// Coverage of a pixel with some area of polygons that have all of them the same orientation.
+#[inline(always)]
+fn area_to_cover(area: f64) -> f32 {
+    let cover = area.abs().min(1.0);
+    if cover < NOTHING { 0.0 } else { cover as f32 }
+}
+
+/// Direction of an edge: how much each coordinate changes when the other one does.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub(crate) struct Slope {
+    x_per_y: f64,
+    y_per_x: f64,
+}
+
+impl Slope {
+    /// Direction of a vector. The edges that are nearly parallel to an axis cross the lines along
+    /// it anywhere, because it does not change the areas.
+    pub(crate) fn new(x: f64, y: f64) -> Self {
+        let ratio = |a: f64, b: f64| Some(a / b).filter(|v| v.abs() < 1e12).unwrap_or(0.0);
+        Self {
+            x_per_y: ratio(x, y),
+            y_per_x: ratio(y, x),
+        }
+    }
+
+    /// The same with ordinates in units of the sums.
+    fn in_units(self) -> Self {
+        Self {
+            x_per_y: self.x_per_y / ONE as f64,
+            y_per_x: self.y_per_x * ONE as f64,
+        }
+    }
+}
+
+/// Areas of a polygon inside four pixels, two by two, the first of which is between 0 and 1 along
+/// both axes. For each row, that of the first one and that of the second one.
+#[derive(Debug, Clone, Copy, Default)]
+struct Quarters([[f64; 2]; 2]);
+
+impl Quarters {
+    /// Adds what an edge leaves to its right.
+    ///
+    /// Nobody can foresee which pixels it crosses, so it is always cut in both rows, although there
+    /// may be nothing in one of them, and all four areas are computed.
+    #[inline(always)]
+    fn edge(&mut self, a: Point, b: Point, slope: Slope) {
+        let middle = Point::new(a.x + (1.0 - a.y) * slope.x_per_y, 1.0);
+        let either = |first: bool, p: Point, q: Point| if first { p } else { q };
+        let (above_a, above_b) = (a.y <= 1.0, b.y <= 1.0);
+        let pieces = [
+            [either(above_a, a, middle), either(above_b, b, middle)],
+            [either(above_a, middle, a), either(above_b, middle, b)],
+        ];
+        for ([a, b], [first, second]) in pieces.into_iter().zip(&mut self.0) {
+            let height = b.y - a.y;
+            // Distances to the line between both columns, only before it.
+            let (from, to) = ((1.0 - a.x).max(0.0), (1.0 - b.x).max(0.0));
+            let before = match a.x <= 1.0 && b.x <= 1.0 {
+                true => height,
+                false => (from - to) * slope.y_per_x,
+            };
+            let own = 0.5 * before * (from + to);
+            *first += own;
+            *second += height * (2.0 - 0.5 * (a.x + b.x)) - own;
+        }
+    }
 }
 
 /// Sums of a surface.
@@ -91,9 +159,7 @@ impl Tally {
         let mut sum = 0i64;
         row.iter().map(move |change| {
             sum = sum.wrapping_add(*change);
-            // The orientation of the polygons is the same for all of them.
-            let cover = (sum as f64 * (1.0 / ONE as f64)).abs().min(1.0);
-            if cover < NOTHING { 0.0 } else { cover as f32 }
+            area_to_cover(sum as f64 * (1.0 / ONE as f64))
         })
     }
 
@@ -202,6 +268,120 @@ impl Tally {
             Self::add(row, column as usize, middle, dir * (height - done));
             (x, done) = (next, height);
             column += 1.0;
+        }
+    }
+
+    /// Adds the same as [`Tally::line`] for an edge with a known direction, which has to be entirely
+    /// inside of the surface.
+    #[inline]
+    fn side(&mut self, a: (f64, i64), b: (f64, i64), slope: &Slope) {
+        let (first, last) = (a.1 >> BITS, b.1 >> BITS);
+        let (min, max) = (a.0.min(b.0), a.0.max(b.0));
+        let step = (last - first).signum();
+        let (mut from, mut row) = (a, first);
+        while row != last {
+            let y = row.max(row + step) << BITS;
+            let x = a.0 + (y - a.1) as f64 * slope.x_per_y;
+            let to = (x.clamp(min, max), y);
+            self.side_in_row(row as usize, from, to, slope);
+            (from, row) = (to, row + step);
+        }
+        // It may end between two rows.
+        if from.1 != b.1 {
+            self.side_in_row(row as usize, from, b, slope);
+        }
+    }
+
+    #[inline(always)]
+    fn side_in_row(&mut self, row: usize, a: (f64, i64), b: (f64, i64), slope: &Slope) {
+        let width = self.rect.width();
+        self.used[row] = true;
+        let row = &mut self.changes[row * width..][..width];
+        let (first, last) = (a.0 as usize, b.0 as usize);
+        let mut from = a;
+        let mut until = |from: (f64, i64), column: usize, x: f64| {
+            let y =
+                a.1.saturating_add(((x - a.0) * slope.y_per_x).round_ties_even() as i64);
+            let to = (x, y.clamp(a.1.min(b.1), a.1.max(b.1)));
+            Self::add(
+                row,
+                column,
+                0.5 * (from.0 + x) - column as f64,
+                to.1 - from.1,
+            );
+            to
+        };
+        for column in first..last {
+            from = until(from, column, (column + 1) as f64);
+        }
+        for column in (last + 1..=first).rev() {
+            from = until(from, column, column as f64);
+        }
+        let x = 0.5 * (from.0 + b.0) - last as f64;
+        Self::add(row, last, x, b.1 - from.1);
+    }
+
+    /// Adds the outlines of the stroke of a rectangle that are inside of the four pixels from
+    /// `corner` on, relative to the surface. There has to be at least one column after them.
+    #[inline(always)]
+    fn small_outlines(
+        &mut self,
+        [column, row]: [usize; 2],
+        corners: &[Point; 4],
+        outlines: [&[Offset]; 2],
+    ) {
+        let origin = Point::new(
+            f64::from(self.rect.x0) + column as f64,
+            f64::from(self.rect.y0) + row as f64,
+        );
+        let corners = corners.map(|c| Point::new(c.x - origin.x, c.y - origin.y));
+        let place = |o: &Offset| {
+            let c = corners[o.corner & 3];
+            Point::new(c.x + o.at.x, c.y + o.at.y)
+        };
+        let mut areas = Quarters::default();
+        for outline in outlines {
+            let Some(last) = outline.last() else {
+                continue;
+            };
+            let mut a = place(last);
+            for o in outline {
+                let b = place(o);
+                areas.edge(a, b, o.slope);
+                a = b;
+            }
+        }
+        let width = self.rect.width();
+        for (row, areas) in (row..).zip(areas.0) {
+            let at = row * width + column;
+            let [first, second] = areas.map(to_fixed);
+            // The second row may not exist, but then there is nothing in it.
+            if let Some([a, b, c]) = self.changes.get_mut(at..at + 3) {
+                *a = a.wrapping_add(first);
+                *b = b.wrapping_add(second - first);
+                *c = c.wrapping_sub(second);
+            }
+        }
+    }
+
+    /// Adds one of the outlines of the stroke of a rectangle, entirely inside of the surface.
+    #[inline]
+    fn outline(&mut self, corners: &[Point; 4], outline: &[Offset], slopes: &[Slope; 2]) {
+        let place = |tally: &Self, o: &Offset| {
+            let c = corners[o.corner & 3];
+            tally.place(Point::new(c.x + o.at.x, c.y + o.at.y))
+        };
+        let Some(last) = outline.last() else {
+            return;
+        };
+        let mut a = place(self, last);
+        for o in outline {
+            let b = place(self, o);
+            match o.side {
+                Some(side) => self.side(a, b, &slopes[side]),
+                None => self.line(a, b),
+            }
+            a = b;
         }
     }
 
@@ -323,6 +503,22 @@ impl Specks {
         let mut alpha = [0.0; MAX_PIXELS];
         if rect.area() == 1 {
             alpha[0] = area.min(1.0) as f32;
+            return Some((rect, alpha));
+        }
+        if rect.width() <= 2 && rect.height() <= 2 {
+            let origin = Point::new(f64::from(rect.x0), f64::from(rect.y0));
+            let place = |p: &Point| Point::new(p.x - origin.x, p.y - origin.y);
+            let mut areas = Quarters::default();
+            let mut a = place(&points[points.len() - 1]);
+            for p in points.iter() {
+                let b = place(p);
+                areas.edge(a, b, Slope::new(b.x - a.x, b.y - a.y));
+                a = b;
+            }
+            let pixels = areas.0.iter().flat_map(|row| &row[..rect.width()]);
+            for (out, area) in alpha[..rect.area()].iter_mut().zip(pixels) {
+                *out = area_to_cover(*area);
+            }
             return Some((rect, alpha));
         }
         self.tally.reset(rect);
@@ -472,6 +668,15 @@ struct Part {
     painted: f64,
 }
 
+/// Working memory of a thread.
+#[derive(Default)]
+struct Room {
+    scratch: Scratch,
+    points: Vec<Point>,
+    verbs: Vec<PathVerb>,
+    unpacked: Vec<PathVerb>,
+}
+
 /// Coverage of the stroke of a crowded path inside `window`, and fraction of it that is painted.
 /// `None` if it does not pay, or if the outlines of its subpaths could overlap.
 pub(crate) fn stroke_apart(
@@ -506,15 +711,78 @@ pub(crate) fn stroke_apart(
         })
         .collect();
     let hopeless = AtomicBool::new(false);
-    let run = |part: &mut Part, sink: &mut EdgeSink<'_, Tally>, room: &mut (Scratch, Vec<_>)| {
-        let (scratch, verbs) = room;
-        let verbs = path.part(&part.verbs, verbs);
-        let strips = Some(&mut part.strips);
-        let seen = window.to_rect();
-        match stroke(verbs, style, matrix, seen, budget, scratch, sink, strips) {
-            Ok(painted) => part.painted = painted,
+    let frames = FrameStroke::new(style, matrix);
+    let slopes = frames.as_ref().map(|f| f.sides.map(Slope::in_units));
+    let seen = window.to_rect();
+    let (max_x, max_y) = (window.width() as f64, window.height() as f64);
+    let max_fixed_y = (window.height() as i64) * ONE;
+    // Rectangles that are not strictly inside after fixed-point quantization are painted via `any`.
+    let is_inside = |r: Rect| {
+        let (x0, y0) = (r.x0 - seen.x0, r.y0 - seen.y0);
+        let (x1, y1) = (r.x1 - seen.x0, r.y1 - seen.y0);
+        x0 >= 0.0
+            && y0 >= 0.0
+            && x1 < max_x
+            && y1 < max_y
+            && to_fixed(y0) >= 0
+            && to_fixed(y1) < max_fixed_y
+    };
+    let run = |part: &mut Part, tally: &mut Tally, room: &mut Room| {
+        let Part {
+            verbs,
+            strips,
+            painted,
+        } = part;
+        let Room {
+            scratch,
+            points,
+            verbs: all,
+            unpacked,
+        } = room;
+        let mut any = |verbs: &[PathVerb], tally: &mut Tally, strips: &mut Strips| {
+            let mut sink = EdgeSink::new(tally, std::mem::take(points), window, budget);
+            let strips = Some(strips);
+            let result = stroke(
+                verbs, style, matrix, seen, budget, scratch, &mut sink, strips,
+            );
+            *points = sink.into_points();
+            result.map(|part| *painted = part)
+        };
+        let result = path.part(verbs, all, |piece| {
+            let (Piece::Frames(pieces), Some(frames), Some(slopes)) = (piece, &frames, &slopes)
+            else {
+                return any(piece.verbs(unpacked), tally, strips);
+            };
+            for frame in pieces {
+                let given = frame.corners();
+                let corners = frames.corners(given);
+                let r = frames.device_box(&corners);
+                let known = frames.outlines(given, r).filter(|_| is_inside(r));
+                let Some((outlines, bounds)) = known else {
+                    let frame = Piece::Frames(std::slice::from_ref(frame));
+                    any(frame.verbs(unpacked), tally, strips)?;
+                    continue;
+                };
+                strips.add(bounds);
+                let (x, y) = (r.x0 - seen.x0, r.y0 - seen.y0);
+                let corner = [x as usize, y as usize];
+                let last = [(r.x1 - seen.x0) as usize, (r.y1 - seen.y0) as usize];
+                let is_small = last[0] - corner[0] < 2 && last[1] - corner[1] < 2;
+                if is_small && corner[0] + 3 <= window.width() {
+                    tally.small_outlines(corner, &corners, outlines);
+                    tally.used[corner[1]] = true;
+                    tally.used[last[1]] = true;
+                    continue;
+                }
+                for outline in outlines {
+                    tally.outline(&corners, outline, slopes);
+                }
+            }
+            Ok(())
+        });
+        if result.is_err() {
             // It is found again, always the same one, by who does it the other way.
-            Err(_) => part.strips.give_up(),
+            part.strips.give_up();
         }
         if part.strips.is_hopeless() {
             hopeless.store(true, Ordering::Relaxed);
@@ -537,11 +805,10 @@ pub(crate) fn stroke_apart(
         threads,
         || (),
         |(), (own, tally)| {
-            let mut sink = EdgeSink::new(tally, Vec::new(), window, budget);
-            let mut room = (Scratch::default(), Vec::new());
+            let mut room = Room::default();
             while !hopeless.load(Ordering::Relaxed) {
                 match next(own) {
-                    Some(part) => run(part, &mut sink, &mut room),
+                    Some(part) => run(part, tally, &mut room),
                     None => return,
                 }
             }
@@ -568,8 +835,11 @@ pub(crate) fn stroke_apart(
 mod tests {
     use super::*;
     use crate::raster::{Winding, rasterize_mask};
+    use crate::rope::{Frame, Rope, Strand};
     use nova_core::path::{FillRule, LineJoin, Path};
     use std::f64::consts::TAU;
+    use std::ops::Range;
+    use std::sync::Arc;
 
     struct Random(u64);
 
@@ -731,23 +1001,18 @@ mod tests {
         path
     }
 
-    fn exact_stroke(path: &Path, style: &StrokeStyle, budget: &Budget) -> CoverageMask {
+    fn exact_stroke(
+        verbs: &[PathVerb],
+        style: &StrokeStyle,
+        m: Matrix,
+        window: IRect,
+        budget: &Budget,
+    ) -> CoverageMask {
         let mut outline = Path::new();
-        let (seen, scratch) = (WINDOW.to_rect(), &mut Scratch::default());
-        let m = Matrix::IDENTITY;
-        stroke(
-            &path.verbs,
-            style,
-            m,
-            seen,
-            budget,
-            scratch,
-            &mut outline,
-            None,
-        )
-        .unwrap();
+        let (seen, scratch) = (window.to_rect(), &mut Scratch::default());
+        stroke(verbs, style, m, seen, budget, scratch, &mut outline, None).unwrap();
         let origin = [Point::new(0.0, 0.0)];
-        rasterize_mask(&outline, &origin, Winding::Union, WINDOW, budget).unwrap()
+        rasterize_mask(&outline, &origin, Winding::Union, window, budget).unwrap()
     }
 
     #[test]
@@ -762,7 +1027,8 @@ mod tests {
         let (mask, painted) =
             stroke_apart(Segments::Verbs(&path.verbs), &style, m, WINDOW, &budget).unwrap();
         assert_eq!(painted, 1.0);
-        assert_same(&mask, &exact_stroke(&path, &style, &budget), WINDOW, 1e-4);
+        let exact = exact_stroke(&path.verbs, &style, m, WINDOW, &budget);
+        assert_same(&mask, &exact, WINDOW, 1e-4);
 
         // The same path in none of these cases.
         let with = |change: &dyn Fn(&mut StrokeStyle)| {
@@ -774,7 +1040,7 @@ mod tests {
         assert!(with(&|s| s.line_width = 0.5).is_none(), "they overlap");
         assert!(with(&|s| s.dash_array = vec![0.1, 0.1]).is_none());
         assert!(with(&|s| s.line_join = LineJoin::Round).is_some());
-        let few = &path.verbs[..5000];
+        let few = &path.verbs[..MIN_VERBS - 1];
         assert!(stroke_apart(Segments::Verbs(few), &style, m, WINDOW, &budget).is_none());
         let huge = IRect::new(0, 0, 5000, 5000);
         assert!(stroke_apart(Segments::Verbs(&path.verbs), &style, m, huge, &budget).is_none());
@@ -787,5 +1053,150 @@ mod tests {
         let mut twice = path.clone();
         twice.verbs.extend_from_slice(&path.verbs[8000..8005]);
         assert!(stroke_apart(Segments::Verbs(&twice.verbs), &style, m, WINDOW, &budget).is_none());
+    }
+
+    /// Rectangles in some rows and columns, `step` apart, whose sides are at least `least` and at
+    /// most two thirds of it.
+    fn rectangles(places: Range<i32>, step: f64, least: f64) -> (Rope, Vec<PathVerb>) {
+        let mut random = Random(0x0DDB_1A5E_5BAD_5EED);
+        let mut rope = Rope::default();
+        let mut verbs = Vec::new();
+        for row in places.clone() {
+            let mut frames = Vec::new();
+            for column in places.clone() {
+                let (x, y) = (f64::from(column) * step, f64::from(row) * step);
+                let [w, h] = [0.0; 2].map(|_| least + (0.67 * step - least) * random.unit());
+                let corners = [(0.0, 0.0), (w, 0.0), (w, h), (0.0, h)];
+                let mut frame = Vec::new();
+                for i in 0..4 {
+                    // Every other one goes the other way.
+                    let (dx, dy) = corners[if column & 1 == 0 { i } else { 3 - i }];
+                    let p = Point::new(x + dx, y + dy);
+                    frame.push(match i {
+                        0 => PathVerb::MoveTo(p),
+                        _ => PathVerb::LineTo(p),
+                    });
+                }
+                frame.push(PathVerb::Close);
+                frames.push(Frame::new(&frame, 0).unwrap());
+                verbs.extend(frame);
+            }
+            rope.push(Arc::new(Strand::frames(frames)));
+        }
+        assert_eq!(rope.len(), verbs.len());
+        (rope, verbs)
+    }
+
+    /// Sum of the strokes of some rectangles computed one by one, because all together they would be
+    /// too many in some pixels for the scan converter to be exact.
+    fn sum_of_strokes(
+        rectangles: &[PathVerb],
+        style: &StrokeStyle,
+        m: Matrix,
+        window: IRect,
+    ) -> CoverageMask {
+        let mut sum = CoverageMask {
+            rect: window,
+            alpha: vec![0.0; window.area()],
+        };
+        for rectangle in rectangles.chunks(5) {
+            let one = exact_stroke(rectangle, style, m, window, &Budget::default());
+            let r = one.rect;
+            for (y, row) in (r.y0..r.y1).zip(one.alpha.chunks(r.width().max(1))) {
+                let from = (y - window.y0) as usize * window.width();
+                let all = sum.alpha[from + (r.x0 - window.x0) as usize..].iter_mut();
+                all.zip(row).for_each(|(all, alpha)| *all += alpha);
+            }
+        }
+        sum
+    }
+
+    #[test]
+    fn strokes_of_rectangles_are_the_same_as_the_exact_coverage() {
+        let budget = Budget::default();
+        let window = IRect::new(-7, 4, 253, 184);
+        let joins = [LineJoin::Miter, LineJoin::Round, LineJoin::Bevel];
+        // Upright, turned, flipped and oblique.
+        let matrices = [
+            Matrix::new(1.0, 0.0, 0.0, 1.0, 90.0, 40.0),
+            Matrix::new(0.8, 0.6, -0.6, 0.8, 90.0, 40.0),
+            Matrix::new(0.0, 1.5, 1.5, 0.0, 90.0, 40.0),
+            Matrix::new(0.9, 0.2, 0.5, -1.1, 90.0, 120.0),
+        ];
+        for (join, m) in joins.iter().flat_map(|j| matrices.map(|m| (*j, m))) {
+            for step in [0.8, 2.6, 7.5] {
+                let style = |width: f64| StrokeStyle {
+                    line_width: width * step,
+                    line_join: join,
+                    ..StrokeStyle::default()
+                };
+                let sum = |path, style, m| stroke_apart(path, style, m, window, &budget);
+                // Some of them are outside.
+                let aside = Matrix { e: 0.0, ..m };
+                let (rope, verbs) = rectangles(-8..24, step, 0.4 * step);
+                let thin = style(0.1);
+                let (one, _) = sum(Segments::Rope(&rope), &thin, aside).expect("they are apart");
+                let (other, _) = sum(Segments::Verbs(&verbs), &thin, aside).expect("so are these");
+                assert_same(&one, &other, window, 1e-5);
+                let exact = sum_of_strokes(&verbs, &thin, aside, window);
+                assert!(exact.alpha.iter().any(|a| *a > 0.0));
+                assert_same(&one, &exact, window, 1e-5);
+                if step > 2.6 {
+                    continue;
+                }
+                // Many have no hole.
+                let (rope, verbs) = rectangles(0..30, step, 0.0);
+                let wide = style(0.3);
+                let (mask, _) = sum(Segments::Rope(&rope), &wide, m).expect("they are apart");
+                let exact = sum_of_strokes(&verbs, &wide, m, window);
+                assert_same(&mask, &exact, window, 1e-5);
+                // Now they overlap.
+                assert!(sum(Segments::Rope(&rope), &style(1.0), m).is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn frame_stroke_on_exact_fixed_point_boundary_does_not_panic() {
+        let budget = Budget::default();
+        let style = StrokeStyle {
+            line_width: 0.1,
+            ..StrokeStyle::default()
+        };
+        for window in [IRect::new(0, 0, 64, 64), IRect::new(-16, -16, 48, 48)] {
+            // Place the last rectangle's stroked bottom edge within 1e-12 px of `window.y1`
+            // so `to_fixed(r.y1 - seen.y0)` rounds to `window.height() * ONE`.
+            let top = f64::from(window.y1) - 0.05 - 1e-12;
+            let mut rope = Rope::default();
+            let mut verbs = Vec::new();
+            let mut frames = Vec::new();
+            for i in 0..1_000 {
+                let (x, y) = if i == 999 {
+                    (f64::from(window.x0) + 10.0, top - 0.5)
+                } else {
+                    let col = (i % 50) as f64;
+                    let row = (i / 50) as f64;
+                    (
+                        f64::from(window.x0) + 2.0 + col * 1.1,
+                        f64::from(window.y0) + 2.0 + row * 1.1,
+                    )
+                };
+                let mut r = nova_core::path::Path::new();
+                r.push_rect(x, y, 0.5, 0.5);
+                verbs.extend_from_slice(&r.verbs);
+                frames.push(Frame::new(&r.verbs, 0).unwrap());
+            }
+            rope.push(Arc::new(Strand::frames(frames)));
+            let (mask, _) = stroke_apart(
+                Segments::Rope(&rope),
+                &style,
+                Matrix::IDENTITY,
+                window,
+                &budget,
+            )
+            .expect("disjoint rectangles");
+            let exact = sum_of_strokes(&verbs, &style, Matrix::IDENTITY, window);
+            assert_same(&mask, &exact, window, 1e-5);
+        }
     }
 }

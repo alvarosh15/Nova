@@ -20,8 +20,14 @@ pub(super) fn inverse(plane: &mut [f64], c: &Component<'_>) -> NovaResult<()> {
             synthesize(row, 1, odd_x, c.coding.reversible)?;
             let low = (w + 1 - odd_x) / 2;
             scratch[..w].copy_from_slice(row);
-            for (i, dst) in row.iter_mut().enumerate() {
-                *dst = scratch[i / 2 + if i % 2 == odd_x { 0 } else { low }];
+            let (lo, hi) = scratch[..w].split_at(low);
+            let (a, b) = if odd_x == 0 { (lo, hi) } else { (hi, lo) };
+            let (pairs, tail) = row.as_chunks_mut::<2>();
+            for ((pair, &x), &y) in pairs.iter_mut().zip(a).zip(b) {
+                *pair = [x, y];
+            }
+            if let Some(last) = tail.first_mut() {
+                *last = a[w / 2];
             }
         }
         // Lift entire rows at once while the low and high bands are

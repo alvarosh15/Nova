@@ -72,11 +72,9 @@ impl Font {
         let dict = object
             .as_dict()
             .ok_or_else(|| bad("font is not a dictionary"))?;
-        let subtype = loader.doc.dict_get(dict, "Subtype")?;
-        Ok(match subtype.as_name() {
-            Some(b"Type3") => Self::Type3(Type3Font::load(loader, dict)?),
-            Some(b"Type0") => Self::Outline(Box::new(OutlineFont::composite(loader, dict)?)),
-            _ => Self::Outline(Box::new(OutlineFont::simple(loader, dict)?)),
+        Ok(match OutlineFont::load(loader, dict)? {
+            Some(font) => Self::Outline(Box::new(font)),
+            None => Self::Type3(Type3Font::load(loader, dict)?),
         })
     }
 
@@ -480,6 +478,16 @@ struct CompositeCodes {
 }
 
 impl OutlineFont {
+    /// `None` for fonts of type 3.
+    pub(crate) fn load(loader: &ResourceLoader<'_>, dict: &PdfDict) -> NovaResult<Option<Self>> {
+        let subtype = loader.doc.dict_get(dict, "Subtype")?;
+        match subtype.as_name() {
+            Some(b"Type3") => Ok(None),
+            Some(b"Type0") => Self::composite(loader, dict).map(Some),
+            _ => Self::simple(loader, dict).map(Some),
+        }
+    }
+
     fn simple(loader: &ResourceLoader<'_>, dict: &PdfDict) -> NovaResult<Self> {
         let descriptor = loader.doc.dict_get(dict, "FontDescriptor")?;
         let empty = PdfDict::new();
@@ -488,11 +496,15 @@ impl OutlineFont {
         let Some(embedded) = embedded else {
             return Self::simple_with(loader, dict, descriptor, None, note);
         };
-        let font = Self::simple_with(loader, dict, descriptor, Some(embedded), note)?;
-        let Codes::Simple(chars) = &font.codes else {
+        let is_truetype = matches!(embedded, EmbeddedFont::TrueType(_));
+        let mut font = Self::simple_with(loader, dict, descriptor, Some(embedded), note)?;
+        let Codes::Simple(chars) = &mut font.codes else {
             return Ok(font);
         };
         if chars.iter().any(|c| c.gid.is_some()) {
+            if is_truetype {
+                show_undefined(chars);
+            }
             return Ok(font);
         }
         // Its tables may be damaged in a way that only shows when no character has a glyph.
@@ -821,6 +833,20 @@ impl OutlineFont {
             }
         };
         Ok(Outline::new(path).map(Arc::new))
+    }
+}
+
+/// Gives the glyph 0 of a TrueType program, which stands for the undefined ones, to the characters
+/// without a glyph that the font says that take some room.
+///
+/// Spaces are often left out of subsets, and they have to stay empty.
+fn show_undefined(chars: &mut [SimpleChar]) {
+    for (code, c) in chars.iter_mut().enumerate() {
+        let is_blank = matches!(code, 0x09 | 0x0A | 0x0D | 0x20 | 0xA0)
+            || c.unicode.is_some_and(|u| u.is_whitespace());
+        if c.gid.is_none() && c.is_known && c.width > 0.0 && !is_blank {
+            c.gid = Some(0);
+        }
     }
 }
 

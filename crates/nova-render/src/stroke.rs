@@ -9,6 +9,7 @@ use crate::dash::{Dashes, Kind, Vertex};
 use crate::pattern::{corners, extent};
 use crate::raster::FLATNESS;
 use crate::shape::Polygons;
+use crate::tally::Slope;
 use crate::tally::Strips;
 use nova_core::path::{LineCap, LineJoin, PathVerb, StrokeStyle};
 use nova_core::{Budget, Matrix, NovaError, NovaResult, Point, Rect};
@@ -213,6 +214,189 @@ pub(crate) fn stroke(
         subpath(line, false)?;
     }
     Ok(painted)
+}
+
+/// Vertex of the outline of the stroke of a rectangle.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Offset {
+    /// Corner of the rectangle that it belongs to, and position relative to it in device space.
+    pub(crate) corner: usize,
+    pub(crate) at: Point,
+    /// Side of the rectangle that is parallel to the segment that ends here, if there is one: 0 for
+    /// those along the first axis of its user space and 1 for the others.
+    pub(crate) side: Option<usize>,
+    /// Direction of that segment.
+    pub(crate) slope: Slope,
+}
+
+/// What the strokes of all the rectangles with some matrix and style have in common.
+///
+/// Their sides must follow the axes of user space. The outline goes around the outer side, and then
+/// around the hole the other way, as the polygons of [`stroke`] do.
+pub(crate) struct FrameStroke {
+    matrix: Matrix,
+    /// Size of the units of user space along each axis where lines are measured, and the shortest
+    /// that the sides can be for the outline to be this one.
+    scale: [f64; 2],
+    reach: [f64; 2],
+    /// Whether the outer side is the outline when there is no hole.
+    is_square: bool,
+    /// Half of the width, if the boxes of the outlines are to be measured like that.
+    half: Option<f64>,
+    outer: Vec<Offset>,
+    inner: Vec<Offset>,
+    /// Directions of the sides along each axis of user space.
+    pub(crate) sides: [Slope; 2],
+}
+
+impl FrameStroke {
+    /// `None` if the strokes have to be computed one by one.
+    pub(crate) fn new(style: &StrokeStyle, ctm: Matrix) -> Option<Self> {
+        // The same numbers as in `stroke`.
+        let scale = ctm.a.hypot(ctm.b).max(ctm.c.hypot(ctm.d));
+        let is_plain = style.dash_array.is_empty() && style.line_width.is_finite();
+        if !is_plain || scale <= 0.0 || !scale.is_finite() {
+            return None;
+        }
+        let place = Matrix::new(scale, 0.0, 0.0, scale, 0.0, 0.0);
+        let to_device = Matrix {
+            a: ctm.a / scale,
+            b: ctm.b / scale,
+            c: ctm.c / scale,
+            d: ctm.d / scale,
+            ..ctm
+        };
+        let is_hairline = style.line_width <= 0.0;
+        let (before, after, half) = match is_hairline {
+            true => (place.concat(to_device), Matrix::IDENTITY, 0.5),
+            false => (place, to_device, style.line_width * scale * 0.5),
+        };
+        // Along each axis, and the directions of the sides in order.
+        let axes = [
+            Point::new(before.a, before.b),
+            Point::new(before.c, before.d),
+        ];
+        let lengths = axes.map(|v| length(v.x, v.y));
+        if !lengths.iter().all(|l| *l > 0.0 && l.is_finite()) || !half.is_finite() {
+            return None;
+        }
+        let along = |i: usize| Point::new(axes[i].x / lengths[i], axes[i].y / lengths[i]);
+        let turns = [along(0), along(1), negated(along(0)), negated(along(1))];
+        let on_device =
+            |v: Point| Point::new(v.x * after.a + v.y * after.c, v.x * after.b + v.y * after.d);
+        let (mut outer, mut inner) = (Vec::new(), Vec::new());
+        let mut reach = [0.0f64; 2];
+        let mut is_left = false;
+        for corner in 0..4 {
+            let (d0, d1) = (turns[(corner + 3) % 4], turns[corner]);
+            let turn = Turn::new(d0, d1, style.line_join, None);
+            let joint = Joint::new(turn, half, style.miter_limit.max(1.0), Vec::new());
+            let [before, after] = joint.reach?;
+            // There is a joint like this one at the other end of each side.
+            let [_, taken] = joint.setbacks;
+            let both = 2.0 * taken.left.max(taken.right);
+            reach[(corner + 3) % 2] = reach[(corner + 3) % 2].max(before).max(both);
+            reach[corner % 2] = reach[corner % 2].max(after).max(both);
+            is_left = joint.is_left;
+            let offset = |v: &Point| Offset {
+                corner,
+                at: on_device(*v),
+                side: None,
+                slope: Slope::default(),
+            };
+            outer.extend(joint.outer.iter().map(offset));
+            inner.push(offset(&joint.inner));
+        }
+        // The outer side goes to the left, and the hole to the right.
+        match is_left {
+            true => inner.reverse(),
+            false => outer.reverse(),
+        }
+        let sides = [Slope::new(ctm.a, ctm.b), Slope::new(ctm.c, ctm.d)];
+        for outline in [&mut outer, &mut inner] {
+            let mut last = *outline.last()?;
+            for v in outline {
+                if v.corner == last.corner {
+                    v.slope = Slope::new(v.at.x - last.at.x, v.at.y - last.at.y);
+                } else {
+                    let is_next = (last.corner + 1) % 4 == v.corner;
+                    let side = if is_next { last.corner } else { v.corner } % 2;
+                    (v.side, v.slope) = (Some(side), sides[side]);
+                }
+                last = *v;
+            }
+        }
+        Some(Self {
+            matrix: ctm,
+            scale: lengths,
+            reach,
+            is_square: dot(turns[0], turns[1]) == 0.0,
+            half: (!is_hairline).then_some(half),
+            outer,
+            inner,
+            sides,
+        })
+    }
+
+    /// Corners in device space of a rectangle with two opposite ones in user space, the second of
+    /// which has the largest coordinates.
+    #[inline(always)]
+    pub(crate) fn corners(&self, [a, b]: [Point; 2]) -> [Point; 4] {
+        let (w, h) = (b.x - a.x, b.y - a.y);
+        let m = self.matrix;
+        let o = m.transform_point(a);
+        let (ux, uy, vx, vy) = (w * m.a, w * m.b, h * m.c, h * m.d);
+        [
+            o,
+            Point::new(o.x + ux, o.y + uy),
+            Point::new(o.x + ux + vx, o.y + uy + vy),
+            Point::new(o.x + vx, o.y + vy),
+        ]
+    }
+
+    /// Box of what the stroke paints in device space.
+    #[inline(always)]
+    pub(crate) fn device_box(&self, corners: &[Point; 4]) -> Rect {
+        let mut r = Rect {
+            x0: f64::INFINITY,
+            y0: f64::INFINITY,
+            x1: f64::NEG_INFINITY,
+            y1: f64::NEG_INFINITY,
+        };
+        for o in &self.outer {
+            let c = corners[o.corner & 3];
+            let (x, y) = (c.x + o.at.x, c.y + o.at.y);
+            r.x0 = r.x0.min(x);
+            r.y0 = r.y0.min(y);
+            r.x1 = r.x1.max(x);
+            r.y1 = r.y1.max(y);
+        }
+        r
+    }
+
+    /// The outlines of the stroke of a rectangle, given like in [`FrameStroke::corners`], and a box
+    /// comparable with those that [`stroke`] gives to its `apart`. `device` is its box in device
+    /// space. `None` if it has to be computed in another way.
+    #[inline(always)]
+    pub(crate) fn outlines(
+        &self,
+        [a, b]: [Point; 2],
+        device: Rect,
+    ) -> Option<([&[Offset]; 2], Rect)> {
+        let [u, v] = self.scale;
+        let has_hole = (b.x - a.x) * u >= self.reach[0] && (b.y - a.y) * v >= self.reach[1];
+        if !has_hole && !self.is_square {
+            return None;
+        }
+        let bounds = self.half.map_or(device, |half| Rect {
+            x0: a.x * u - half,
+            y0: a.y * v - half,
+            x1: b.x * u + half,
+            y1: b.y * v + half,
+        });
+        let hole = if has_hole { &self.inner[..] } else { &[] };
+        Some(([&self.outer, hole], bounds))
+    }
 }
 
 /// Replaces a curve by segments, without its first point, for a line that is `half` wide at each

@@ -16,20 +16,17 @@ import subprocess
 import sys
 
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-ARENA_DIR = os.environ.get(
-    "PDF_ARENA_DIR",
-    os.path.expanduser("~/Developer/.pdf-arena-bench.noindex"),
-)
-ARENA_PY = os.path.join(ARENA_DIR, ".venv", "bin", "python")
+ARENA_DIR = os.environ.get("PDF_ARENA_DIR", "")
+ARENA_PY = os.path.join(ARENA_DIR, ".venv", "bin", "python") if ARENA_DIR else ""
 NOVAPDF_BIN = os.path.join(REPO_ROOT, "target", "release", "novapdf")
-ARENA_BIN = os.path.join(ARENA_DIR, "lectores", "bin", "novapdf")
+ARENA_BIN = os.path.join(ARENA_DIR, "lectores", "bin", "novapdf") if ARENA_DIR else ""
 
 
 def ensure_arena():
-    if not os.path.isdir(os.path.join(ARENA_DIR, "medir")) or not os.path.exists(ARENA_PY):
+    if not ARENA_DIR or not os.path.isdir(os.path.join(ARENA_DIR, "medir")) or not os.path.exists(ARENA_PY):
         raise SystemExit(
-            f"Local pdf-arena bench not found at {ARENA_DIR}. "
-            "Clone devruso-php-caca/pdf-arena there and install numpy+pillow into .venv."
+            "Local pdf-arena bench not found. Set PDF_ARENA_DIR to a local clone of "
+            "devruso-php-caca/pdf-arena with numpy+pillow installed in .venv."
         )
 
 

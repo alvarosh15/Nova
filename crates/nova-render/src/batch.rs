@@ -122,6 +122,8 @@ enum Outline {
 }
 
 struct Item {
+    /// Position in the chunk, dots included.
+    position: u32,
     outline: Outline,
     /// Pixels where it may be visible.
     window: IRect,
@@ -131,12 +133,83 @@ struct Item {
     paint: Paint,
 }
 
+/// Item with four pixels at most and a plain colour, in normal mode. Crowded pages have millions.
+#[derive(Clone, Copy)]
+struct Dot {
+    /// Position in the chunk.
+    position: u32,
+    clip: u32,
+    x: i32,
+    y: i32,
+    width: u8,
+    height: u8,
+    /// Whether it has the colour that its chunk inherits.
+    inherits: bool,
+    /// Of its pixels, row by row.
+    cover: [f32; 4],
+    rgb: [f32; 3],
+    alpha: f32,
+}
+
+impl Dot {
+    /// `None` if it is not so simple.
+    fn new(
+        position: u32,
+        rect: IRect,
+        cover: [f32; 4],
+        ink: (u32, u32),
+        paint: Paint,
+    ) -> Option<Self> {
+        let (clip, ink) = ink;
+        (ink >= INHERITED && paint.mode == BlendMode::Normal).then_some(Self {
+            position,
+            clip,
+            x: rect.x0,
+            y: rect.y0,
+            width: rect.width() as u8,
+            height: rect.height() as u8,
+            inherits: ink == INHERITED,
+            cover,
+            rgb: paint.rgb,
+            alpha: paint.alpha,
+        })
+    }
+
+    #[inline(always)]
+    fn rect(&self) -> IRect {
+        IRect {
+            x0: self.x,
+            y0: self.y,
+            x1: self.x + i32::from(self.width),
+            y1: self.y + i32::from(self.height),
+        }
+    }
+
+    /// First and last bands that it touches.
+    #[inline(always)]
+    fn bands(&self) -> [i32; 2] {
+        [
+            band_of(self.y),
+            band_of(self.y + i32::from(self.height) - 1),
+        ]
+    }
+}
+
 /// Contents of a chunk as they arrive.
 #[derive(Default)]
 struct Draft {
     verbs: Vec<PathVerb>,
     styles: Vec<StrokeStyle>,
     items: Vec<Item>,
+    /// The items that are nothing else, apart from the rest.
+    dots: Vec<Dot>,
+}
+
+impl Draft {
+    /// How many items there are of any kind.
+    fn len(&self) -> usize {
+        self.items.len() + self.dots.len()
+    }
 }
 
 /// Items of a chunk that do not overlap each other, one after another.
@@ -181,20 +254,93 @@ struct Part {
 struct Ready {
     edges: Vec<Edge>,
     parts: Vec<Part>,
-    first_band: i32,
-    /// Items of each band: where they start in `ids`, plus the end of the last one.
+    /// Parts of each band.
+    ids: Bands<u32>,
+    /// Those of each band, in order. The ones between two bands are in both.
+    dots: Bands<Dot>,
+}
+
+/// Elements sorted by the band of rows they belong to.
+struct Bands<T> {
+    first: i32,
+    /// Where the ones of each band start, plus the end of the last one.
     starts: Vec<u32>,
-    ids: Vec<u32>,
+    all: Vec<T>,
+}
+
+impl<T: Copy> Bands<T> {
+    /// `bands` tells the first and last bands of each element.
+    fn new(elements: Vec<T>, bands: impl Fn(&T) -> [i32; 2]) -> Self {
+        let mut limits = elements.iter().map(&bands);
+        let Some([mut first, mut last]) = limits.next() else {
+            return Self {
+                first: 0,
+                starts: Vec::new(),
+                all: elements,
+            };
+        };
+        for [from, to] in limits {
+            first = first.min(from);
+            last = last.max(to);
+        }
+        if first == last {
+            return Self {
+                first,
+                starts: vec![0, elements.len() as u32],
+                all: elements,
+            };
+        }
+        // Each count is two positions ahead, so that they end up where the bands start.
+        let mut starts = vec![0u32; (last - first) as usize + 3];
+        let places = |element: &T| {
+            let [from, to] = bands(element);
+            (from - first) as usize..=(to - first) as usize
+        };
+        for element in &elements {
+            for band in places(element) {
+                starts[band + 2] += 1;
+            }
+        }
+        for i in 2..starts.len() {
+            starts[i] += starts[i - 1];
+        }
+        let mut all = vec![elements[0]; starts[starts.len() - 1] as usize];
+        for element in &elements {
+            for band in places(element) {
+                let at = &mut starts[band + 1];
+                all[*at as usize] = *element;
+                *at += 1;
+            }
+        }
+        starts.pop();
+        Self { first, starts, all }
+    }
+
+    fn band(&self, band: i32) -> &[T] {
+        let Ok(i) = usize::try_from(band - self.first) else {
+            return &[];
+        };
+        match (self.starts.get(i), self.starts.get(i + 1)) {
+            (Some(&from), Some(&to)) => &self.all[from as usize..to as usize],
+            _ => &[],
+        }
+    }
+
+    fn byte_size(&self) -> usize {
+        self.all.capacity() * size_of::<T>() + self.starts.capacity() * size_of::<u32>()
+    }
 }
 
 impl Ready {
-    fn new(draft: &Draft, budget: &Budget) -> NovaResult<Self> {
+    fn new(draft: Draft, budget: &Budget) -> NovaResult<Self> {
         let mut edges = Vec::new();
+        let mut dots = draft.dots;
+        let mut more_dots = Vec::new();
         let mut parts = Vec::with_capacity(draft.items.len());
         let mut scratch = Scratch::default();
         let mut specks = Specks::default();
         let mut points: Vec<Point> = Vec::new();
-        for (position, item) in draft.items.iter().enumerate() {
+        for item in &draft.items {
             let mut paint = item.paint;
             let mut rect = item.window;
             let from = edges.len();
@@ -303,9 +449,21 @@ impl Ready {
                     rule,
                 },
             };
-            if !rect.is_empty() && paint.alpha > 0.0 {
+            if rect.is_empty() || paint.alpha <= 0.0 {
+                continue;
+            }
+            let position = item.position;
+            let dot = match &area {
+                Area::Pixels(cover) => {
+                    Dot::new(position, rect, *cover, (item.clip, item.ink), paint)
+                }
+                _ => None,
+            };
+            if let Some(dot) = dot {
+                more_dots.push(dot);
+            } else {
                 parts.push(Part {
-                    item: position as u32,
+                    item: position,
                     area,
                     rect,
                     clip: item.clip,
@@ -316,48 +474,23 @@ impl Ready {
         }
         // Outlines may be kept for a long time.
         edges.shrink_to_fit();
-
-        let range = |r: IRect| band_of(r.y0)..=band_of(r.y1 - 1);
-        let first_band = parts.iter().map(|p| *range(p.rect).start()).min();
-        let last_band = parts.iter().map(|p| *range(p.rect).end()).max();
-        let first_band = first_band.unwrap_or(0);
-        let bands = last_band.map_or(0, |last| (last - first_band + 1) as usize);
-        let mut starts = vec![0u32; bands + 1];
-        for part in &parts {
-            for band in range(part.rect) {
-                starts[(band - first_band) as usize + 1] += 1;
-            }
+        parts.shrink_to_fit();
+        if dots.is_empty() {
+            dots = more_dots;
+        } else if !more_dots.is_empty() {
+            dots.append(&mut more_dots);
+            dots.sort_by_key(|dot| dot.position);
         }
-        for i in 0..bands {
-            starts[i + 1] += starts[i];
-        }
-        let mut next = starts.clone();
-        let mut ids = vec![0u32; starts[bands] as usize];
-        for (i, part) in parts.iter().enumerate() {
-            for band in range(part.rect) {
-                let at = &mut next[(band - first_band) as usize];
-                ids[*at as usize] = i as u32;
-                *at += 1;
-            }
-        }
+        let range = |i: &u32| {
+            let rect = parts[*i as usize].rect;
+            [band_of(rect.y0), band_of(rect.y1 - 1)]
+        };
         Ok(Self {
+            ids: Bands::new((0..parts.len() as u32).collect(), range),
+            dots: Bands::new(dots, Dot::bands),
             edges,
             parts,
-            first_band,
-            starts,
-            ids,
         })
-    }
-
-    /// Items that touch a band, in order.
-    fn band(&self, band: i32) -> &[u32] {
-        let Ok(i) = usize::try_from(band - self.first_band) else {
-            return &[];
-        };
-        match (self.starts.get(i), self.starts.get(i + 1)) {
-            (Some(&from), Some(&to)) => &self.ids[from as usize..to as usize],
-            _ => &[],
-        }
     }
 
     /// Rough estimation of the memory it uses.
@@ -373,7 +506,8 @@ impl Ready {
         self.edges.capacity() * size_of::<Edge>()
             + self.parts.capacity() * size_of::<Part>()
             + self.parts.iter().map(index).sum::<usize>()
-            + (self.starts.len() + self.ids.len()) * size_of::<u32>()
+            + self.ids.byte_size()
+            + self.dots.byte_size()
     }
 }
 
@@ -464,7 +598,7 @@ impl Chunk {
         self.ready.get_or_init(|| {
             let mut draft = self.draft.lock().unwrap_or_else(PoisonError::into_inner);
             let draft = std::mem::take(&mut *draft);
-            Ready::new(&draft, budget).map_err(|e| match e {
+            Ready::new(draft, budget).map_err(|e| match e {
                 NovaError::LimitExceeded(message) => message,
                 other => other.to_string(),
             })
@@ -599,6 +733,8 @@ pub(crate) struct Batch {
     others: Vec<Outliner>,
     /// Chunks that it knows about.
     sent: usize,
+    /// To find out at once which fills are dots, if the batch is filled in a thread of its own.
+    specks: Option<Box<Specks>>,
 }
 
 /// Where a batch is painted.
@@ -620,7 +756,7 @@ pub(crate) enum Target<'a> {
 
 impl Batch {
     pub(crate) fn is_empty(&self) -> bool {
-        self.chunks.is_empty() && self.draft.items.is_empty()
+        self.chunks.is_empty() && self.draft.len() == 0
     }
 
     /// Whether it is time to paint it.
@@ -630,6 +766,14 @@ impl Batch {
             || size.items >= MAX_ITEMS
             || size.mask_bytes >= MAX_MASK_BYTES
             || size.picture_bytes >= MAX_PICTURE_BYTES
+    }
+
+    /// Empty batch to be filled in a thread with nothing else to do meanwhile.
+    pub(crate) fn unhurried() -> Self {
+        Self {
+            specks: Some(Box::default()),
+            ..Self::default()
+        }
     }
 
     /// Whether it can be painted as part of another one, without a surface of its own.
@@ -676,8 +820,10 @@ impl Batch {
         }
     }
 
-    fn push(&mut self, outline: Outline, clip: &Clip, window: IRect, paint: Paint, cost: usize) {
-        let at = self.draft.items.len() as u32;
+    /// Clip and ink of the next item.
+    #[inline]
+    fn clip_and_ink(&mut self, clip: &Clip) -> (u32, u32) {
+        let at = self.draft.len() as u32;
         let clip = match &clip.node {
             None => NONE,
             Some(node) => {
@@ -702,16 +848,27 @@ impl Batch {
                 self.inks.len() as u32 - 1
             }
         };
+        (clip, ink)
+    }
+
+    fn push(&mut self, outline: Outline, clip: &Clip, window: IRect, paint: Paint, cost: usize) {
+        let (clip, ink) = self.clip_and_ink(clip);
         self.draft.items.push(Item {
+            position: self.draft.len() as u32,
             outline,
             window,
             clip,
             ink,
             paint,
         });
+        self.count_item(cost);
+    }
+
+    #[inline]
+    fn count_item(&mut self, cost: usize) {
         self.size.items += 1;
         self.cost += cost + 256;
-        if self.draft.items.len() >= CHUNK_ITEMS || self.segments >= CHUNK_VERBS {
+        if self.draft.len() >= CHUNK_ITEMS || self.segments >= CHUNK_VERBS {
             self.seal();
         }
     }
@@ -778,6 +935,13 @@ impl Batch {
         window: IRect,
         paint: Paint,
     ) {
+        if self.ink.is_none()
+            && paint.mode == BlendMode::Normal
+            && let Some(specks) = &mut self.specks
+            && let Some((rect, cover)) = specks.fill(&verbs, matrix, window)
+        {
+            return self.pixels(rect, cover, clip, paint);
+        }
         let cost = verbs.len() * 128;
         let outline = Outline::Fill {
             verbs: self.copy(verbs),
@@ -807,7 +971,8 @@ impl Batch {
             };
             return self.fill(verbs, matrix, FillRule::NonZero, clip, window, paint);
         };
-        self.segments += 2;
+        // Glyphs that are new take much longer than the rest.
+        self.segments += 2 + stamp.count();
         self.row.close();
         let cost = stamp.path().verbs.len() * 32;
         self.push(
@@ -846,7 +1011,7 @@ impl Batch {
         match hull.and_then(|hull| self.row.add(hull, paint.rgb)) {
             None => self.row.close(),
             Some(step) => {
-                let at = self.draft.items.len() as u32;
+                let at = self.draft.len() as u32;
                 let rowed = &mut self.rowed;
                 match rowed.ranges.last_mut() {
                     Some(last) if step == Step::Next => last.end = at + 1,
@@ -923,12 +1088,22 @@ impl Batch {
     pub(crate) fn pixels(&mut self, rect: IRect, cover: [f32; 4], clip: &Clip, paint: Paint) {
         debug_assert!(rect.area() <= cover.len());
         self.row.close();
-        self.push(Outline::Pixels(cover), clip, rect, paint, rect.area());
+        let ink = self.clip_and_ink(clip);
+        let position = self.draft.len() as u32;
+        let Some(dot) = Dot::new(position, rect, cover, ink, paint) else {
+            return self.push(Outline::Pixels(cover), clip, rect, paint, rect.area());
+        };
+        if self.draft.dots.is_empty() && !self.chunks.is_empty() {
+            // In crowded pages there will be more.
+            self.draft.dots.reserve(CHUNK_ITEMS);
+        }
+        self.draft.dots.push(dot);
+        self.count_item(rect.area());
     }
 
     /// Closes the current chunk.
     fn seal(&mut self) {
-        if self.draft.items.is_empty() {
+        if self.draft.len() == 0 {
             return;
         }
         let draft = std::mem::take(&mut self.draft);
@@ -939,10 +1114,11 @@ impl Batch {
         };
         let draft_bytes = draft.verbs.capacity() * size_of::<PathVerb>()
             + draft.items.capacity() * size_of::<Item>()
+            + draft.dots.capacity() * size_of::<Dot>()
             + draft.items.first().map_or(0, rope);
         self.chunks.push(Arc::new(Chunk {
-            count: draft.items.len() as u32,
-            total: draft.items.len() + std::mem::take(&mut self.inner),
+            count: draft.len() as u32,
+            total: draft.len() + std::mem::take(&mut self.inner),
             draft: Mutex::new(draft),
             draft_bytes,
             ready: OnceLock::new(),
@@ -1151,6 +1327,7 @@ impl Batch {
 fn plan(chunks: &[Arc<Chunk>], rect: IRect, threads: usize) -> Vec<(IRect, usize)> {
     /// Cost of an edge in pixels painted.
     const EDGE: usize = 128;
+    const DOT: usize = 16;
     let first = band_of(rect.y0);
     let mut plan: Vec<(IRect, usize)> = bands(rect).map(|b| (b, b.area())).collect();
     if threads <= 1 {
@@ -1160,6 +1337,9 @@ fn plan(chunks: &[Arc<Chunk>], rect: IRect, threads: usize) -> Vec<(IRect, usize
         let Some(Ok(ready)) = chunk.ready.get() else {
             continue;
         };
+        for (i, (_, cost)) in plan.iter_mut().enumerate() {
+            *cost += ready.dots.band(first + i as i32).len() * DOT;
+        }
         for part in &ready.parts {
             let area = part.rect.intersect(rect);
             if area.is_empty() {
@@ -1821,6 +2001,29 @@ impl Rows<'_> {
         }
     }
 
+    /// Colours of a rectangle for somebody to write all of them, opaque. From one row to the next
+    /// one there is the width of the band.
+    fn opaque_rect(&mut self, rect: IRect) -> &mut [f32] {
+        let width = self.area.width();
+        if rect.is_empty() {
+            return &mut [];
+        }
+        for y in rect.y0..rect.y1 {
+            self.mark((y - self.area.y0) as usize, rect.x0, rect.x1);
+        }
+        // The same as painting it row by row.
+        self.work += (rect.area() + rect.height()) as u64;
+        let start = |y: i32| (y - self.area.y0) as usize * width;
+        let from = start(rect.y0) + (rect.x0 - self.area.x0) as usize;
+        let to = start(rect.y1 - 1) + (rect.x1 - self.area.x0) as usize;
+        if !self.group_alpha.is_empty() {
+            for row in self.group_alpha[from..to].chunks_mut(width) {
+                row[..rect.width()].fill(1.0);
+            }
+        }
+        &mut self.colors[from * 4..to * 4]
+    }
+
     /// Paints some pixels with an object that does not overlap the previous ones of its row.
     fn blend_apart(&mut self, y: i32, run: Run, paint: &Paint) {
         if run.cover >= 1.0 {
@@ -2312,8 +2515,17 @@ impl<'c> Painter<'c> {
             let previous = chunk.rowed.continues.then_some(clips.first_row[c]);
             let next = chunks.get(c + 1).filter(|c| c.rowed.continues);
             let next = next.map(|_| clips.first_row[c + 1]);
-            for &i in ready.band(band) {
+            let mut dots = ready.dots.band(band);
+            for &i in ready.ids.band(band) {
                 let part = &ready.parts[i as usize];
+                let before = match dots.first() {
+                    Some(dot) if dot.position < part.item => {
+                        dots.partition_point(|dot| dot.position < part.item)
+                    }
+                    _ => 0,
+                };
+                self.dots(&dots[..before], (c, chunk), rows, work)?;
+                dots = &dots[before..];
                 let area = part.rect.intersect(rows.area);
                 if area.is_empty() {
                     continue;
@@ -2346,15 +2558,7 @@ impl<'c> Painter<'c> {
                 {
                     paint.rgb = *rgb;
                 }
-                if let Area::Pixels(covers) = &part.area
-                    && part.ink >= INHERITED
-                    && paint.mode == BlendMode::Normal
-                    && clip.is_none_or(|at| self.live[at].contains(area))
-                {
-                    // Crowded pages have millions of these.
-                    self.enter_clip(id, clip, rows);
-                    rows.blend_few(area, part.rect, covers, &paint);
-                } else if clip.is_none_or(|at| !self.live[at].is_empty()) {
+                if clip.is_none_or(|at| !self.live[at].is_empty()) {
                     self.enter_clip(id, clip, rows);
                     let mut tints = std::mem::take(&mut self.tints);
                     let ink = chunk.inks.get(part.ink as usize);
@@ -2381,6 +2585,75 @@ impl<'c> Painter<'c> {
                 if self.work + self.scanner.work >= WORK_STEP {
                     self.report(work)?;
                 }
+            }
+            self.dots(dots, (c, chunk), rows, work)?;
+        }
+        Ok(())
+    }
+
+    /// Paints some dots of the chunk in the position `c`.
+    fn dots(
+        &mut self,
+        mut dots: &[Dot],
+        (c, chunk): (usize, &Chunk),
+        rows: &mut Rows<'_>,
+        work: &WorkMeter,
+    ) -> NovaResult<()> {
+        let clips = self.clips;
+        let inherited = chunk.inherited.get();
+        while let Some(first) = dots.first() {
+            let count = dots.iter().take_while(|dot| dot.clip == first.clip).count();
+            let (now, rest) = dots.split_at(count);
+            dots = rest;
+            let position = clips.first_item[c] + now[count - 1].position;
+            let id = match first.clip {
+                NONE => NONE,
+                clip => clips.by_chunk[c][clip as usize],
+            };
+            let clip = match id {
+                NONE => None,
+                id => Some(self.clip(id, clips.first_item[c] + first.position, rows.area)?),
+            };
+            let is_hidden = clip.is_some_and(|at| self.live[at].is_empty());
+            if !is_hidden {
+                self.enter_clip(id, clip, rows);
+            }
+            let live = clip.map(|at| &self.live[at]);
+            for dot in now.iter().filter(|_| !is_hidden) {
+                let area = dot.rect().intersect(rows.area);
+                if area.is_empty() {
+                    continue;
+                }
+                let paint = Paint {
+                    rgb: *inherited.filter(|_| dot.inherits).unwrap_or(&dot.rgb),
+                    alpha: dot.alpha,
+                    mode: BlendMode::Normal,
+                };
+                rows.work += area.height() as u64;
+                if live.is_none_or(|clip| clip.contains(area)) {
+                    rows.blend_few(area, dot.rect(), &dot.cover, &paint);
+                    continue;
+                }
+                let brush = Brush {
+                    paint: &paint,
+                    colors: None,
+                    is_rowed: false,
+                };
+                for y in area.y0..area.y1 {
+                    let start = (y - dot.y) as usize * usize::from(dot.width);
+                    self.row.clear();
+                    for x in area.x0..area.x1 {
+                        add_pixel(&mut self.row, x, dot.cover[start + (x - dot.x) as usize]);
+                    }
+                    rows.blend_runs(y, &self.row, live, &brush);
+                }
+            }
+            if id != NONE {
+                self.release(id, position);
+            }
+            self.work += std::mem::take(&mut rows.work);
+            if self.work + self.scanner.work >= WORK_STEP {
+                self.report(work)?;
             }
         }
         Ok(())
@@ -2473,6 +2746,16 @@ impl<'c> Painter<'c> {
                     }
                     rows.blend_runs(y, &self.row, clip, brush);
                 }
+            }
+            Area::Picture { picture, .. }
+                if picture.is_opaque_rect()
+                    && paint.alpha >= 1.0
+                    && paint.mode == BlendMode::Normal
+                    && clip.is_none_or(|clip| clip.contains(area)) =>
+            {
+                let pitch = rows.area.width();
+                let out = rows.opaque_rect(area);
+                picture.render_opaque(area, &mut self.scratch, out, pitch)?;
             }
             Area::Picture { picture, outline } => {
                 let mut pixels = std::mem::take(&mut self.pixels);
@@ -2798,10 +3081,10 @@ mod tests {
             Point::new(self.unit() * 120.0 - 20.0, self.unit() * 110.0 - 10.0)
         }
 
-        /// Triangles, boxes, curves and shapes that cross themselves; many boxes are large.
+        /// Triangles, boxes, curves and shapes that cross themselves; many boxes are large or tiny.
         fn path(&mut self) -> Path {
             let mut path = Path::new();
-            match self.below(4) {
+            match self.below(5) {
                 0 => {
                     let p = self.point();
                     let round = |v: f64| if v > 40.0 { v } else { v.round() };
@@ -2809,6 +3092,14 @@ mod tests {
                     path.push_rect(round(p.x), round(p.y), round(w), round(h));
                 }
                 1 => path.push_rect(-50.0, -50.0, 300.0, 300.0),
+                // Some that touch very few pixels.
+                4 => {
+                    for _ in 0..1 + self.below(2) {
+                        let p = self.point();
+                        let (w, h) = (self.unit() * 1.5, self.unit() * 1.5);
+                        path.push_rect(p.x, p.y, w, h);
+                    }
+                }
                 2 => {
                     let [p, a, b, q] = [0; 4].map(|_| self.point());
                     path.move_to(p.x, p.y);

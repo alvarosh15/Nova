@@ -475,7 +475,8 @@ impl Samples {
         } = scratch;
         let length = n * self.channels();
         sums.clear();
-        sums.resize(length, 0.0);
+        // One more, because `opaque_row` reads them in groups of four.
+        sums.resize(length + 1, 0.0);
         let with_whole = span.last - span.first > MIN_WHOLE_ROWS;
         let mut count = 0;
         let flush = |whole: &mut Vec<u16>, sums: &mut [f32]| {
@@ -594,10 +595,47 @@ fn means<const C: usize>(
     }
 }
 
+/// Opaque pixels from the same means, when the image covers all of them. Each sample has `C`
+/// channels, one or three, but `L` numbers are read at once, because four are computed at a time
+/// but not three. So `sums` has a number more than it needs.
+fn opaque_row<const C: usize, const L: usize>(
+    sums: &[f32],
+    left: usize,
+    columns: &[Span],
+    scale: f32,
+    out: &mut [f32],
+) {
+    /// The last one is a colour multiplied by zero, plus one.
+    const COLOR: [f32; 4] = [BYTE, BYTE, BYTE, 0.0];
+    const ALPHA: [f32; 4] = [0.0, 0.0, 0.0, 1.0];
+    for (px, column) in out.chunks_exact_mut(4).zip(columns) {
+        let (from, to) = ((column.first - left) * C, (column.last - left) * C);
+        let samples = |at: usize| sums.get(at..at + L).and_then(|s| s.first_chunk::<L>());
+        let (Some(first), Some(last)) = (samples(from), samples(to)) else {
+            continue; // they always are there
+        };
+        let (a, b) = (column.first_weight, column.last_weight);
+        // If they are the same one, its second weight is zero.
+        let mut mean: [f32; L] = std::array::from_fn(|c| first[c] * a + last[c] * b);
+        let mut at = from + C;
+        while at < to {
+            if let Some(sample) = samples(at) {
+                mean = std::array::from_fn(|c| mean[c] + sample[c]);
+            }
+            at += C;
+        }
+        let k = column.scale * scale;
+        let color: [f32; 4] = std::array::from_fn(|c| mean[c.min(L - 1)] * k * COLOR[c] + ALPHA[c]);
+        px.copy_from_slice(&color);
+    }
+}
+
+/// Of bytes, to numbers from zero to one.
+const BYTE: f32 = 1.0 / 255.0;
+
 /// From means of bytes to a colour with straight alpha.
 #[inline(always)]
 fn pixel<const C: usize>(mean: [f32; C], is_opaque: bool) -> [f32; 4] {
-    const BYTE: f32 = 1.0 / 255.0;
     if C == 1 {
         let v = mean[0] * BYTE;
         return [v, v, v, 1.0];
@@ -640,16 +678,23 @@ impl Aligned {
     }
 
     /// Computes the pixels of `area`, given relative to the first one of the image. The ones that
-    /// it does not touch stay as they are.
-    fn render(&self, area: IRect, scratch: &mut Scratch, out: &mut [f32]) {
+    /// it does not touch stay as they are. There are `pitch` pixels from one row of `out` to the
+    /// next one.
+    fn render(&self, area: IRect, scratch: &mut Scratch, out: &mut [f32], pitch: usize) {
         match self.samples.channels() {
-            1 => self.render_with::<1>(area, scratch, out),
-            3 => self.render_with::<3>(area, scratch, out),
-            _ => self.render_with::<4>(area, scratch, out),
+            1 => self.render_with::<1, 1>(area, scratch, out, pitch),
+            3 => self.render_with::<3, 4>(area, scratch, out, pitch),
+            _ => self.render_with::<4, 4>(area, scratch, out, pitch),
         }
     }
 
-    fn render_with<const C: usize>(&self, area: IRect, scratch: &mut Scratch, out: &mut [f32]) {
+    fn render_with<const C: usize, const L: usize>(
+        &self,
+        area: IRect,
+        scratch: &mut Scratch,
+        out: &mut [f32],
+        pitch: usize,
+    ) {
         let across = area.x0 as usize..area.x1 as usize;
         let down = area.y0 as usize..area.y1 as usize;
         let (lines, columns) = match self.swap {
@@ -661,6 +706,7 @@ impl Aligned {
             return;
         }
         let is_opaque = self.samples.is_opaque();
+        let is_whole = is_opaque && columns.iter().all(|c| c.coverage == 1.0);
         let width = area.width();
         let block = Block::default();
         let every_row = 0..usize::MAX;
@@ -671,8 +717,11 @@ impl Aligned {
             if j > 0 && *line == lines[j - 1] {
                 // Enlarged images repeat them.
                 match self.swap {
-                    false => out.copy_within((j - 1) * width * 4..j * width * 4, j * width * 4),
-                    true => out.chunks_exact_mut(width * 4).for_each(|row| {
+                    false => {
+                        let from = (j - 1) * pitch * 4;
+                        out.copy_within(from..from + width * 4, from + pitch * 4);
+                    }
+                    true => out.chunks_mut(pitch * 4).for_each(|row| {
                         row.copy_within((j - 1) * 4..j * 4, j * 4);
                     }),
                 }
@@ -689,13 +738,17 @@ impl Aligned {
             };
             match self.swap {
                 false => {
-                    let out = &mut out[j * width * 4..(j + 1) * width * 4];
+                    let out = &mut out[j * pitch * 4..][..width * 4];
+                    if is_whole && line.coverage == 1.0 {
+                        opaque_row::<C, L>(sums, left, columns, line.scale, out);
+                        continue;
+                    }
                     means(sums, left, columns, line.scale, |i, mean, coverage| {
                         out[i * 4..i * 4 + 4].copy_from_slice(&color(mean, coverage));
                     });
                 }
                 true => means(sums, left, columns, line.scale, |i, mean, coverage| {
-                    let at = (i * width + j) * 4;
+                    let at = (i * pitch + j) * 4;
                     out[at..at + 4].copy_from_slice(&color(mean, coverage));
                 }),
             }
@@ -933,6 +986,27 @@ impl Picture {
         self.byte_size
     }
 
+    /// Whether [`Picture::render_opaque`] can be used.
+    pub(crate) fn is_opaque_rect(&self) -> bool {
+        self.is_opaque && self.outline.is_none() && !matches!(self.colors, Plane::Free(_))
+    }
+
+    /// Like [`Picture::render`], over whatever there is in `out`, with `pitch` pixels from one of
+    /// its rows to the next one.
+    pub(crate) fn render_opaque(
+        &self,
+        area: IRect,
+        scratch: &mut Scratch,
+        out: &mut [f32],
+        pitch: usize,
+    ) -> NovaResult<()> {
+        let (x, y) = (self.rect.x0, self.rect.y0);
+        let area = IRect::new(area.x0 - x, area.y0 - y, area.x1 - x, area.y1 - y);
+        let width = self.rect.width();
+        self.colors.render(area, width, scratch, out, pitch);
+        scratch.report()
+    }
+
     /// Colours of the pixels of `area`, which lies inside `rect`: RGBA with straight alpha. In
     /// stencils only the alpha means something. The outline is not taken into account.
     pub(crate) fn render(
@@ -949,7 +1023,7 @@ impl Picture {
         };
         let width = self.rect.width();
         out.fill(0.0);
-        self.colors.render(area, width, scratch, out);
+        self.colors.render(area, width, scratch, out, area.width());
         if self.is_stencil {
             out.chunks_exact_mut(4).for_each(|px| px[3] *= px[0]);
         }
@@ -957,7 +1031,7 @@ impl Picture {
             let mut values = std::mem::take(&mut scratch.opacity);
             values.clear();
             values.resize(out.len(), 0.0);
-            opacity.render(area, width, scratch, &mut values);
+            opacity.render(area, width, scratch, &mut values, area.width());
             for (px, v) in out.chunks_exact_mut(4).zip(values.chunks_exact(4)) {
                 px[3] *= v[0] * v[3];
             }
@@ -1041,15 +1115,24 @@ impl Plane {
         pixels.len() * 4
     }
 
-    /// `area` is relative to the first pixel of the picture, which is `width` pixels wide.
-    fn render(&self, area: IRect, width: usize, scratch: &mut Scratch, out: &mut [f32]) {
+    /// `area` is relative to the first pixel of the picture, which is `width` pixels wide. There
+    /// are `pitch` pixels from one row of `out` to the next one, which only matters if the picture
+    /// is aligned.
+    fn render(
+        &self,
+        area: IRect,
+        width: usize,
+        scratch: &mut Scratch,
+        out: &mut [f32],
+        pitch: usize,
+    ) {
         scratch.row.held = None;
         match self {
-            Self::Aligned(plane) => plane.render(area, scratch, out),
+            Self::Aligned(plane) => plane.render(area, scratch, out, pitch),
             Self::Free(plane) => plane.render(area, out),
             Self::Done(pixels) => {
                 let rows = pixels.chunks_exact(width).skip(area.y0 as usize);
-                for (row, out) in rows.zip(out.chunks_exact_mut(area.width() * 4)) {
+                for (row, out) in rows.take(area.height()).zip(out.chunks_mut(pitch * 4)) {
                     let row = &row[area.x0 as usize..area.x1 as usize];
                     for (px, out) in row.iter().zip(out.chunks_exact_mut(4)) {
                         out.copy_from_slice(&px.map(|v| f32::from(v) * (1.0 / 255.0)));
@@ -1521,7 +1604,10 @@ mod tests {
             Matrix::new(31.0, 0.0, 0.0, -28.4, 3.2, 40.0),
             Matrix::new(0.0, 33.0, 37.0, 0.0, 2.5, 3.1),
             Matrix::new(30.0, 11.0, -9.0, 25.0, 14.0, 6.0),
+            // Many samples for each pixel.
+            Matrix::new(9.0, 0.0, 0.0, 11.0, 4.0, 8.0),
         ];
+        let mut opaque = 0;
         for (doc, _) in &cases() {
             let image = Arc::new(load(doc));
             for ctm in matrices {
@@ -1546,10 +1632,28 @@ mod tests {
                             let start = (y - r.y0) as usize * r.width() + (x0 - r.x0) as usize;
                             assert_eq!(row, &whole.data[start * 4..start * 4 + row.len()]);
                         }
+                        if !picture.is_opaque_rect() {
+                            continue;
+                        }
+                        opaque += 1;
+                        // Over something else, where the rows are longer.
+                        let pitch = area.width() + 3;
+                        let length = (pitch * (area.height() - 1) + area.width()) * 4;
+                        let mut wide = vec![9.0; length];
+                        picture
+                            .render_opaque(area, &mut scratch, &mut wide, pitch)
+                            .unwrap();
+                        let rows = out.chunks_exact(area.width() * 4);
+                        for (row, wide) in rows.zip(wide.chunks(pitch * 4)) {
+                            assert_eq!(row, &wide[..row.len()]);
+                            assert!(wide[row.len()..].iter().all(|v| *v == 9.0));
+                        }
                     }
                 }
             }
         }
+        // Those without alpha, unless they are turned.
+        assert_eq!(opaque, 4 * 3 * 4);
     }
 
     #[test]

@@ -400,14 +400,12 @@ impl Image {
         let filters = Filters::read(loader, dict).ok();
         let last = filters.as_ref().and_then(|f| f.names.last());
         let is_jpeg = last.is_some_and(|n| ImageFilter::from_name(n) == Some(ImageFilter::Dct));
-        // Colour keys and preblended colours only make sense sample by sample.
+        // Masks (color-key, explicit image mask, or soft mask) require sample-accurate alignment
+        // with the unreduced color plane so transparent and opaque samples are never mixed.
         let get = |key: &str| loader.doc.dict_get(dict, key).unwrap_or(PdfObj::Null);
-        let has_key = get("Mask").as_array().is_some();
-        let soft = get("SMask");
-        let has_matte = soft
-            .as_stream()
-            .is_some_and(|s| s.dict.contains_key("Matte"));
-        match is_jpeg && !has_key && !has_matte {
+        let has_mask =
+            !matches!(get("Mask"), PdfObj::Null) || !matches!(get("SMask"), PdfObj::Null);
+        match is_jpeg && !has_mask {
             true => times,
             false => 0,
         }

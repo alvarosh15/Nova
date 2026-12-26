@@ -277,8 +277,10 @@ fn resolve_system_font_uncached(
         return Some(font);
     }
 
+    let symbolic = is_symbolic || (flags & FLAG_SYMBOLIC) != 0;
+
     // 2. Non-embedded CJK font families (Japanese, Simplified/Traditional Chinese, Korean)
-    if let Some(font) = resolve_cjk_family(&norm_full, style) {
+    if let Some(font) = resolve_cjk_family(stripped, &norm_full, style, flags, symbolic) {
         return Some(font);
     }
 
@@ -293,7 +295,6 @@ fn resolve_system_font_uncached(
     }
 
     // 4. Generic fallback for non-symbolic text fonts driven by PDF FontDescriptor flags
-    let symbolic = is_symbolic || (flags & FLAG_SYMBOLIC) != 0;
     if !symbolic {
         if (flags & FLAG_FIXED_PITCH) != 0 {
             return resolve_courier(style, false);
@@ -718,7 +719,13 @@ fn resolve_courier(style: RequestedStyle, prefer_courier_new: bool) -> Option<Ar
     }
 }
 
-fn resolve_cjk_family(norm_full: &str, style: RequestedStyle) -> Option<Arc<EmbeddedFont>> {
+fn resolve_cjk_family(
+    raw_name: &str,
+    norm_full: &str,
+    style: RequestedStyle,
+    flags: u32,
+    is_symbolic: bool,
+) -> Option<Arc<EmbeddedFont>> {
     // Korean
     let is_korean = contains_any(
         norm_full,
@@ -740,7 +747,7 @@ fn resolve_cjk_family(norm_full: &str, style: RequestedStyle) -> Option<Arc<Embe
             "smgothic",
             "smmyungjo",
         ],
-    );
+    ) || contains_any(raw_name, &["바탕", "명조", "굴림", "돋움", "고딕"]);
     if is_korean {
         let is_serif = contains_any(norm_full, &["batang", "myungjo", "myeongjo", "gungsuh"]);
         let files: &[&str] = if is_serif {
@@ -778,7 +785,7 @@ fn resolve_cjk_family(norm_full: &str, style: RequestedStyle) -> Option<Arc<Embe
             "notoserifjp",
             "sourcehanserifjp",
         ],
-    );
+    ) || raw_name.contains("明朝");
     if is_jp_serif {
         let ps_targets: &[&str] = if style.bold {
             &["HiraMinProN-W6", "HiraMinPro-W6"]
@@ -803,7 +810,7 @@ fn resolve_cjk_family(norm_full: &str, style: RequestedStyle) -> Option<Arc<Embe
     // Japanese Sans / Gothic (GothicBBB, MS-Gothic, KozGo, HeiseiKakuGo, Hiragino Sans/Kaku, YuGothic, Meiryo)
     // Prefer native Adobe-Japan1 OpenType CFF Hiragino Sans on macOS (keep `Hiragino Sans GB` in Chinese path).
     let is_jp_sans = !norm_full.contains("gb")
-        && contains_any(
+        && (contains_any(
             norm_full,
             &[
                 "msgothic",
@@ -819,7 +826,7 @@ fn resolve_cjk_family(norm_full: &str, style: RequestedStyle) -> Option<Arc<Embe
                 "notosansjp",
                 "sourcehansansjp",
             ],
-        );
+        ) || contains_any(raw_name, &["ゴシック", "メイリオ", "角ゴ", "丸ゴ"]));
     if is_jp_sans {
         let files: &[&str] = if style.bold {
             &[
@@ -866,6 +873,11 @@ fn resolve_cjk_family(norm_full: &str, style: RequestedStyle) -> Option<Arc<Embe
             "msung",
             "lisong",
         ],
+    ) || contains_any(
+        raw_name,
+        &[
+            "宋体", "宋體", "仿宋", "楷体", "楷體", "細明", "明體", "標楷",
+        ],
     );
     if is_cjk_serif {
         return load_first_available(
@@ -902,7 +914,7 @@ fn resolve_cjk_family(norm_full: &str, style: RequestedStyle) -> Option<Arc<Embe
             "notosanstc",
             "sourcehansans",
         ],
-    );
+    ) || contains_any(raw_name, &["黑体", "黑體", "雅黑", "苹方", "蘋方"]);
     if is_cjk_sans {
         let files: &[&str] = if norm_full.contains("stheiti") || norm_full.contains("heiti") {
             if style.bold {
@@ -939,6 +951,53 @@ fn resolve_cjk_family(norm_full: &str, style: RequestedStyle) -> Option<Arc<Embe
                 "Arial Unicode.ttf",
                 "NotoSansCJK-Regular.ttc",
                 "DroidSansFallbackFull.ttf",
+            ]
+        };
+        return load_first_available(files, &[], style);
+    }
+
+    // Legacy non-UTF-8 CJK PDF font names (e.g. raw GBK/Big5/Shift-JIS multi-byte bytes on
+    // symbolic/CID fonts decoded lossily to multiple `\u{FFFD}`) or unrecognized UTF-8 CJK
+    // ideographic font names: resolve to a broad-coverage system CJK face.
+    // Requiring `is_symbolic` and at least two replacement characters prevents single-byte
+    // Latin-1 accented Western font names (e.g. `/Frutiger-Rom#E1n`) from triggering CJK fallback.
+    let fffd_count = raw_name.chars().filter(|&c| c == '\u{FFFD}').count();
+    let has_cjk_or_legacy_bytes = (is_symbolic && fffd_count >= 2)
+        || raw_name.chars().any(|c| {
+            ('\u{3040}'..='\u{30FF}').contains(&c)
+                || ('\u{3400}'..='\u{9FFF}').contains(&c)
+                || ('\u{AC00}'..='\u{D7AF}').contains(&c)
+        });
+    if has_cjk_or_legacy_bytes {
+        let prefer_sans = (flags & FLAG_SERIF) == 0 || style.bold;
+        let files: &[&str] = if prefer_sans {
+            if style.bold {
+                &[
+                    "STHeiti Medium.ttc",
+                    "Hiragino Sans GB.ttc",
+                    "STHeiti Light.ttc",
+                    "Songti.ttc",
+                    "Arial Unicode.ttf",
+                    "NotoSansCJK-Regular.ttc",
+                ]
+            } else {
+                &[
+                    "STHeiti Light.ttc",
+                    "Hiragino Sans GB.ttc",
+                    "STHeiti Medium.ttc",
+                    "Songti.ttc",
+                    "Arial Unicode.ttf",
+                    "NotoSansCJK-Regular.ttc",
+                ]
+            }
+        } else {
+            &[
+                "Songti.ttc",
+                "STHeiti Light.ttc",
+                "Hiragino Sans GB.ttc",
+                "Arial Unicode.ttf",
+                "NotoSerifCJK-Regular.ttc",
+                "NotoSansCJK-Regular.ttc",
             ]
         };
         return load_first_available(files, &[], style);
@@ -1564,6 +1623,22 @@ mod tests {
         // Unknown symbolic font returns None cleanly.
         assert!(resolve_system_font("CompletelyUnknownSymbolXYZ", true, FLAG_SYMBOLIC).is_none());
         assert!(resolve_system_font("", false, 0).is_none());
+
+        // Legacy raw-byte CJK font names decoded lossily to `\u{FFFD}` (e.g. GBK 黑体)
+        // and UTF-8 CJK font names resolve to a real CJK system font.
+        for legacy in [
+            "\u{FFFD}\u{FFFD}\u{FFFD}\u{FFFD},Bold",
+            "\u{FFFD}\u{FFFD}\u{FFFD}\u{FFFD}",
+            "黑体",
+            "宋体",
+        ] {
+            let font = resolve_system_font(legacy, true, FLAG_SYMBOLIC)
+                .unwrap_or_else(|| panic!("expected CJK system font for `{legacy}`"));
+            assert!(
+                font.glyph_id_for_unicode('我').is_some(),
+                "expected '我' glyph for `{legacy}`"
+            );
+        }
     }
 
     #[test]

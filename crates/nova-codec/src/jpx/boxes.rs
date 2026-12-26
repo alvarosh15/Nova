@@ -273,6 +273,26 @@ impl Mapping {
         let image = grid.image;
         // With full-resolution 8-bit components, one source sample maps
         // to exactly one pixel. Preserve signed rounding before the bias.
+        if let [ch] = self.channels.as_slice() {
+            let src = tile.components[ch.source].source;
+            if !self.indexed
+                && ch.column.is_none()
+                && src.precision.bits == 8
+                && src.dx == 1
+                && src.dy == 1
+            {
+                let w = tile.bounds.width();
+                let start = (tile.bounds.y0 - image.y0) as usize * image.width()
+                    + (tile.bounds.x0 - image.x0) as usize;
+                for (y, row) in planes[ch.source].chunks_exact(w).enumerate() {
+                    let at = start + y * image.width();
+                    for (dst, v) in out[at..at + w].iter_mut().zip(row) {
+                        *dst = (v.round() + 128.) as u8;
+                    }
+                }
+                return;
+            }
+        }
         if !self.indexed
             && self.channels.len() == 3
             && self.channels.iter().all(|ch| {

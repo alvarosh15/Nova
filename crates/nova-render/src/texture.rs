@@ -4,6 +4,7 @@
 //! area, so the copies are as sharp as drawing the content at their size.
 
 use crate::raster::{Canvas, CoverageMask, IRect, threads_for};
+use crate::upright;
 use crate::work::WorkMeter;
 use nova_core::pool::par_chunks_mut;
 use nova_core::{Matrix, NovaResult, Point, Rect};
@@ -12,8 +13,12 @@ use std::rc::Rc;
 
 /// Units per side of a texture, for the coordinates of textures that do not repeat.
 const UNIT_BITS: u32 = 40;
-/// Texels for each pixel of the page, per side. As many points are examined in each pixel.
+/// Texels for each pixel of the page, per side.
 const TEXELS: f64 = 8.0;
+/// Points examined at most in each pixel of the page, per side. What a pixel takes of a texel is
+/// anything, so they have to be more than the texels. Inside of a texture there is no need for so
+/// many: whatever is there is averaged again.
+const POINTS: usize = 12;
 /// Limits of the size of a texture: per side, and logarithm of the total.
 const MIN_SIDE: usize = 64;
 const MAX_BITS: u32 = 20;
@@ -94,22 +99,26 @@ impl Resolution {
                 (steps / DETAIL_STEPS).exp2().max(1.0)
             }
         };
-        // Two points per texel weigh well the ones that a pixel only takes in part.
         let texels = (columns as f64 / size.0).max(rows as f64 / size.1);
-        let grid = (TEXELS / detail).min(2.0 * texels);
+        let grid = match detail <= 1.0 {
+            true => (POINTS as f64).min(4.0 * texels),
+            false => (TEXELS / detail).min(2.0 * texels),
+        };
         Self {
             columns,
             rows,
             width,
             height,
             detail: detail_inside,
-            grid: grid.ceil().clamp(2.0, TEXELS) as usize,
+            grid: grid.ceil().clamp(2.0, POINTS as f64) as usize,
         }
     }
 
-    /// Work units that it takes to copy the texture on `area`.
+    /// Work units that it takes to copy the texture on `area`. Points that are closer than texels
+    /// take much less time.
     pub(crate) fn work(&self, area: IRect) -> u64 {
-        (area.area() as u64).saturating_mul((self.grid * self.grid) as u64)
+        let points = (self.grid * self.grid).min((TEXELS * TEXELS) as usize);
+        (area.area() as u64).saturating_mul(points as u64)
     }
 
     /// Surface where the texture is drawn.
@@ -153,6 +162,15 @@ pub(crate) fn to_unit(m: Matrix, area: Rect) -> Option<Matrix> {
 }
 
 impl Level {
+    /// Number of columns and rows.
+    pub(crate) fn size(&self) -> (usize, usize) {
+        (1 << self.columns, 1 << self.rows)
+    }
+
+    pub(crate) fn row(&self, row: usize) -> &[[f32; 4]] {
+        &self.texels[row << self.columns..][..1 << self.columns]
+    }
+
     /// Averages of the texels in groups, down to the given logarithms of columns and rows.
     fn reduced(&self, columns: u32, rows: u32) -> Self {
         let (columns, rows) = (columns.min(self.columns), rows.min(self.rows));
@@ -181,7 +199,7 @@ impl Level {
 }
 
 /// Colour and alpha of the sum of `count` texels.
-fn settle(sum: [f32; 4], count: f32) -> [f32; 4] {
+pub(crate) fn settle(sum: [f32; 4], count: f32) -> [f32; 4] {
     if sum[3] <= 0.0 {
         return [0.0; 4];
     }
@@ -258,6 +276,9 @@ pub(crate) fn draw(
     let resolution = &place.resolution;
     work.charge(resolution.work(area))?;
     let level = &*texture.level(resolution.columns, resolution.rows);
+    if upright::copy(level, place, area, through, &mut canvas) {
+        return Ok(canvas);
+    }
     let Level { columns, rows, .. } = *level;
     if place.repeats {
         // A copy takes 2^64 units, so arithmetic wraps around where the next one starts.
@@ -330,6 +351,9 @@ fn copy(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::raster::{Winding, rasterize_mask};
+    use nova_core::Budget;
+    use nova_core::path::{FillRule, Path};
 
     #[test]
     fn copies_are_never_enlarged() {
@@ -509,6 +533,42 @@ mod tests {
                 let m = Matrix::new(scale, 0.0, 0.0, -scale, scale, 0.0);
                 let canvas = copies(m, repeats, (4, 2, 3), area, None);
                 assert!(canvas.data.iter().all(|c| (0.0..=1.0).contains(c)));
+            }
+        }
+    }
+
+    #[test]
+    fn slanted_edges_have_the_coverage_of_the_shape() {
+        let mut canvas = Canvas::transparent(IRect::new(0, 0, 4, 4), 1 << 20).unwrap();
+        canvas.data.fill(1.0);
+        let texture = Texture::new(canvas);
+        let area = IRect::new(0, 0, 40, 40);
+        for (n, angle) in [0.1f64, 0.7, 1.2, 2.5].into_iter().enumerate() {
+            for (w, h) in [(24.0, 9.0), (8.0, 3.5), (1.6, 14.0)] {
+                let (sin, cos) = angle.sin_cos();
+                let m = Matrix::new(w * cos, w * sin, -h * sin, h * cos, 20.3, 11.6);
+                let place = Placement {
+                    from_device: m.invert().unwrap(),
+                    repeats: false,
+                    resolution: Resolution::new((w, h), 1.0),
+                };
+                let work = WorkMeter::default();
+                let found = draw(&texture, &place, area, None, 1 << 20, &work).unwrap();
+                let mut path = Path::new();
+                path.push_rect(0.0, 0.0, 1.0, 1.0);
+                let rule = Winding::Fill(FillRule::NonZero);
+                let origin = [Point::new(0.0, 0.0)];
+                let exact =
+                    rasterize_mask(&path.transform(m), &origin, rule, area, &Budget::default())
+                        .unwrap();
+                let mut sum = 0.0;
+                for (i, px) in found.data.chunks_exact(4).enumerate() {
+                    let (x, y) = ((i % 40) as i32, (i / 40) as i32);
+                    let error = px[3] - exact.get(x, y);
+                    sum += error;
+                    assert!(error.abs() < 0.05, "{n} {w} {h} ({x}, {y}): {error}");
+                }
+                assert!(sum.abs() < 0.1, "{n} {w} {h}: {sum}");
             }
         }
     }

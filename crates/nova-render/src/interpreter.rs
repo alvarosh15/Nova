@@ -5,7 +5,7 @@
 
 use crate::ahead::{Done, Look, Scene, Segment, Tint, simple_painting};
 use crate::batch::{Chunk, Paint};
-use crate::content::{Operand, Scanned, name, numbers, scan, string};
+use crate::content::{Operand, Scanned, ShownText, name, numbers, parse_operand, scan, string};
 use crate::dots::{Line, Spacing, bounds_on, dot_rect, is_small, share_dot};
 use crate::gallery::{Content, Gallery, ImageKey, Search, Watched};
 use crate::gradient::Gradient;
@@ -82,6 +82,8 @@ const MAX_CACHED_MASKS: usize = 8;
 const MAX_WARNINGS: usize = 100;
 /// Positions tried when looking for the end of an inline image by decoding its data.
 const MAX_INLINE_ATTEMPTS: usize = 16;
+/// Bytes that have to look like content after an `EI` that is glued to the data.
+const INLINE_LOOKAHEAD: usize = 16;
 
 fn bad(message: impl Into<String>) -> NovaError {
     NovaError::Render(message.into())
@@ -171,16 +173,22 @@ impl Ctx {
         }
     }
 
-    /// Appends many segments to the path, `strand` and `last`, and sets the start of its last
-    /// subpath and its current point.
-    fn add_strand(&mut self, strand: &Arc<Strand>, last: PathVerb, start: Point, current: Point) {
+    /// Appends many segments to the path, those of `strands` and `last`, and sets the start of its
+    /// last subpath and its current point.
+    fn add_strands(
+        &mut self,
+        strands: &[Arc<Strand>],
+        last: &[PathVerb],
+        start: Point,
+        current: Point,
+    ) {
         let verbs = &mut self.path.verbs;
         if !verbs.is_empty() {
             self.rope.push(Arc::new(Strand::new(verbs)));
             verbs.clear();
         }
-        self.rope.push(Arc::clone(strand));
-        verbs.push(last);
+        strands.iter().for_each(|s| self.rope.push(Arc::clone(s)));
+        verbs.extend_from_slice(last);
         set_points(&mut self.path, start, current);
     }
 
@@ -536,11 +544,13 @@ impl<'a> Renderer<'a> {
     fn run_page(&mut self, ctx: &mut Ctx, content: PageContent) -> NovaResult<()> {
         let doc = self.loader.doc;
         let resources = ctx.resources.dict().clone();
+        let fonts = self.loader.known_fonts();
         let search = Search {
             doc,
             resources: &resources,
             ctm: ctx.gs.ctm,
             budget: self.budget,
+            fonts: &fonts,
         };
         let (parts, window) = match content {
             PageContent::Whole(content) => {
@@ -645,8 +655,8 @@ impl<'a> Renderer<'a> {
 
     // ---- Streams and groups -------------------------------------------------------------------
 
-    /// Runs a content stream. `key` identifies it to detect that it invokes itself.
-    /// Runs `f` while the images that `content` draws are loaded in other threads.
+    /// Runs `f` while the images that `content` draws and the fonts that it uses are loaded in other
+    /// threads.
     fn with_gallery<'scope, 'env: 'scope>(
         &mut self,
         scope: &'scope Scope<'scope, 'env>,
@@ -664,11 +674,14 @@ impl<'a> Renderer<'a> {
         let known = self.images.keys().copied();
         let opened = Gallery::open(scope, search, content, known).map(Opened);
         self.gallery = opened.as_ref().map(|opened| Arc::clone(&opened.0));
+        self.loader.set_gallery(self.gallery.clone());
         let result = f(self);
         self.gallery = None;
+        self.loader.set_gallery(None);
         result
     }
 
+    /// Runs a content stream. `key` identifies it to detect that it invokes itself.
     pub(crate) fn run_nested(
         &mut self,
         key: Option<ObjRef>,
@@ -952,27 +965,16 @@ impl<'a> Renderer<'a> {
                     length,
                     operands,
                 } => (*at, *length, operands),
-                Step::Strand {
-                    position,
-                    last,
-                    start,
-                    current,
-                    operators,
-                } => {
-                    *work += u64::from(*operators) * OPERATOR_COST;
-                    let strand = &tape.strands[*position as usize];
-                    ctx.add_strand(strand, *last, *start, *current);
-                    ctx.check_path()?;
-                    continue;
-                }
-                Step::Path {
-                    verbs,
-                    start,
-                    current,
-                    operators,
-                } => {
-                    *work += u64::from(*operators) * OPERATOR_COST;
-                    let verbs = &tape.verbs[verbs.start as usize..verbs.end as usize];
+                Step::Path(path) => {
+                    let path = tape.path(*path);
+                    let (start, current) = (path.start, path.current);
+                    *work += u64::from(path.operators) * OPERATOR_COST;
+                    let verbs = tape.verbs(path);
+                    if path.has_strands() {
+                        ctx.add_strands(tape.strands(path), verbs, start, current);
+                        ctx.check_path()?;
+                        continue;
+                    }
                     // Most paths are painted at once, without having to be kept.
                     if let Some(Step::Operator { at, length, .. }) = steps.peek()
                         && let operator = tape.name(*at, *length)
@@ -990,7 +992,7 @@ impl<'a> Renderer<'a> {
                         continue;
                     }
                     ctx.path.verbs.extend_from_slice(verbs);
-                    set_points(&mut ctx.path, *start, *current);
+                    set_points(&mut ctx.path, start, current);
                     ctx.check_path()?;
                     continue;
                 }
@@ -1096,8 +1098,7 @@ impl<'a> Renderer<'a> {
                 }
                 Token::ArrayEnd | Token::DictEnd => continue,
                 first => {
-                    let object =
-                        parse_object_from(&mut lexer, first, &self.budget, RefMode::Forbid);
+                    let object = parse_operand(&mut lexer, first, &self.budget, more);
                     if more && lexer.pos() >= content.len() {
                         return Ok(start);
                     }
@@ -1569,13 +1570,11 @@ impl<'a> Renderer<'a> {
                 self.show_text(ctx, text)?;
             }
             b"TJ" => {
-                let items = args.last().and_then(Operand::array);
-                let items = items.ok_or_else(|| bad("operator needs an array"))?;
-                for item in items {
-                    if let Some(bytes) = item.as_str_bytes() {
-                        self.show_text(ctx, bytes)?;
-                    } else if let Some(gap) = item.as_f64().filter(|v| v.is_finite()) {
-                        advance_text(ctx, -gap / 1000.0, 0.0);
+                let items = args.last().and_then(Operand::shown);
+                for item in items.ok_or_else(|| bad("operator needs an array"))? {
+                    match item {
+                        ShownText::Text(bytes) => self.show_text(ctx, bytes)?,
+                        ShownText::Gap(gap) => advance_text(ctx, -gap / 1000.0, 0.0),
                     }
                 }
             }
@@ -2370,14 +2369,14 @@ impl<'a> Renderer<'a> {
                     resources.is_none_or(|r| Rc::ptr_eq(r, &ctx.resources))
                 });
                 let loaded = match (&known, key, &self.gallery) {
-                    (None, Some(key), Some(gallery)) => gallery.take(key),
+                    (None, Some(key), Some(gallery)) => gallery.image(key),
                     _ => None,
                 };
                 let mut image = match (known, loaded) {
                     (Some(known), _) => self.settled(known.image)?,
-                    (None, Some(loaded)) => {
-                        self.loader.add_decoded(loaded.decoded);
-                        loaded.image
+                    (None, Some((image, decoded))) => {
+                        self.loader.add_decoded(decoded);
+                        image
                     }
                     (None, None) => {
                         let data = ImageData::Stream(stream);
@@ -2736,38 +2735,58 @@ impl<'a> Renderer<'a> {
             return Ok(end);
         }
 
-        let candidates = (0..data.len().saturating_sub(1))
-            .filter(|&at| is_end(at) && (at == 0 || is_whitespace(data[at - 1])));
-        let mut first = None;
+        // Some producers glue `EI` to the data. Then it has to be followed by what looks like more
+        // content, since encoded data has any bytes.
+        let is_text = |b: &u8| matches!(b, b'\t' | b'\n' | 12 | b'\r' | b' '..=b'~');
+        let after = |at: usize| data[at + 2..].iter().take(INLINE_LOOKAHEAD);
+        let is_content = |at: usize| {
+            after(at).next().is_none_or(|b| is_whitespace(*b)) && after(at).all(is_text)
+        };
+        let candidates = (0..data.len().saturating_sub(1)).filter(|&at| is_end(at));
+        let (mut first, mut glued) = (None, None);
         let mut attempts = 0;
-        for at in candidates.take(MAX_INLINE_ATTEMPTS) {
-            if more && at + 2 >= data.len() {
+        for at in candidates {
+            if more && at + 2 >= data.len() || attempts == MAX_INLINE_ATTEMPTS {
                 break;
             }
+            let is_apart = at == 0 || is_whitespace(data[at - 1]);
+            if !is_apart {
+                if more && after(at).len() < INLINE_LOOKAHEAD {
+                    break;
+                }
+                if !is_content(at) {
+                    continue;
+                }
+            }
             attempts += 1;
-            let length = at.saturating_sub(1);
+            let length = if is_apart { at.saturating_sub(1) } else { at };
             let end = InlineEnd::Found(length, at + 2);
+            let fallback = if is_apart { &mut first } else { &mut glued };
             if !encoded {
                 if expected.is_none_or(|e| length >= e) {
                     return Ok(end);
                 }
-                first.get_or_insert(end);
+                fallback.get_or_insert(end);
                 continue;
             }
-            self.work.charge(length as u64 * 4)?;
-            let source = ImageData::Inline(dict, &data[..length]);
-            match source.decoded_len(&self.loader) {
-                Ok(n) if expected.is_none_or(|e| n >= e) => return Ok(end),
-                Err(e) if is_fatal(&e) => return Err(e),
-                _ => {
-                    first.get_or_insert(end);
+            // What looks like white space may be the last byte of the data.
+            for length in length..=at {
+                self.work.charge(length as u64 * 4)?;
+                let source = ImageData::Inline(dict, &data[..length]);
+                match source.decoded_len(&self.loader) {
+                    Ok(n) if expected.is_none_or(|e| n >= e) => {
+                        return Ok(InlineEnd::Found(length, at + 2));
+                    }
+                    Err(e) if is_fatal(&e) => return Err(e),
+                    _ => {}
                 }
             }
+            fallback.get_or_insert(end);
         }
         if more && attempts < MAX_INLINE_ATTEMPTS {
             return Ok(InlineEnd::Unknown);
         }
-        Ok(first.unwrap_or(InlineEnd::Missing))
+        Ok(first.or(glued).unwrap_or(InlineEnd::Missing))
     }
 
     // ---- Text ---------------------------------------------------------------------------------
@@ -3171,7 +3190,7 @@ mod tests {
 
     #[test]
     fn content_can_be_cut_anywhere() {
-        let cases: [&[u8]; 13] = [
+        let cases: [&[u8]; 17] = [
             b"q 1 0 0 rg 0 0 5 5 re f Q % a comment ( with < things\n0 0 1 rg 5.25 5 +4 -.5 re\nf",
             // Strings and arrays with every kind of delimiter and escape.
             b"/Tag <</A [1 (a\\)(b\\051)) <41 4>] /B<<>>>> BDC 0 1 0 rg 1 1 3 3 re f* EMC\r",
@@ -3194,6 +3213,13 @@ mod tests {
             b"3 3 l 1 1 m 5 1 l 4 l q 2 0 0 1 0 0 cm 2 5 l Q 1 4 l W* 0 1 0 rg f 6 6 re h 5 9 m b \
               7 7 m 9 9 l 0 9 l s n h 1 1 l /N sh f",
             b"/OC /Hidden BDC 0 0 5 5 re f 3 3 m 9 9 l S EMC 1 1 1 0 k 0 0 m 5 0 l 5 5 l (a) f",
+            // Operators inside of arrays that are closed, and of others that are not.
+            b"[3 0 Tc 2 /x foo true]0 d 0 1 0 RG 2 w 1 1 m 9 8 l S [(a) 0 Tc (b) ET] TJ 4 4 2 2 re f",
+            b"[(a) 1 0 0 rg 0 0 5 5 re f [(b) 0 0 1 rg 5 5 re 6 6 2 2 re f [1 [2 g]] 7 0 1 1 re f",
+            // Data with `EI` glued to them, after others that only look like it.
+            b"q 5 0 0 5 1 1 cm BI /W 2 /H 2 /BPC 8 /CS /G /F /RL ID \x03\x10EI \x80\x80EI Q 0 g \
+              7 7 2 2 re f 1 1 m",
+            b"q 5 0 0 5 1 1 cm BI /W 4 /H 1 /BPC 8 /CS /G /F /RL ID \xFD\x10\x80EI",
         ];
         for (i, content) in cases.iter().enumerate() {
             let whole = picture(content, Way::Whole);

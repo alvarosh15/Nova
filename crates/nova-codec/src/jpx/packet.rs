@@ -99,6 +99,22 @@ impl Layout {
         usize::try_from(bytes).map_err(|_| limit())
     }
 }
+// Upper bound for retaining a tile through synthesis. Without BYPASS
+// or TERMALL no segment-end vectors are built. Packet contributions
+// consume disjoint parts of the bodies and are charged twice their size.
+pub(super) fn batch_bytes(tile: &Tile<'_>) -> Option<usize> {
+    let [component] = tile.components.as_slice() else {
+        return None;
+    };
+    if component.coding.style & 5 != 0 || component.coding.levels == 0 {
+        return None;
+    }
+    let base = Layout::measure(tile).ok()?.bytes(tile.layers).ok()?;
+    tile.parts.iter().try_fold(base, |n, part| {
+        n.checked_add(part.body.len().checked_mul(2)?)
+    })
+}
+
 pub(super) fn preflight(tile: &Tile<'_>, limits: &mut Limits) -> NovaResult<()> {
     let l = Layout::measure(tile)?;
     limits.blocks = limits.blocks.checked_sub(l.blocks).ok_or_else(limit)?;

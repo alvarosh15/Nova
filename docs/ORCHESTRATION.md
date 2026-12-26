@@ -58,6 +58,6 @@ Every `delegate_task` prompt MUST include:
 
 ## 5. Local `pdf-arena` Evaluation Protocol
 
-- Keep the local benchmark checkout in a `.noindex` folder outside this repo (e.g. `~/Developer/.pdf-arena-bench.noindex`) so macOS Spotlight never indexes gigabytes of generated PDFs.
+- Keep the local benchmark checkout in a `.noindex` folder outside this repo (pointed to by `$PDF_ARENA_DIR`) so macOS Spotlight never indexes gigabytes of generated PDFs.
 - Always test against **multiple random seeds** (both 992 px and 1008 px) to guarantee zero overfitting.
 - Never let any worker inspect competitor code inside `pdf-arena/lectores/` or `pdf-arena/medir/adaptadores/`. Only use `pdf-arena` generators (`generar.py`, `conforme.py`, `corrientes.py`, `hostil.py`) and measurement runners (`medir/*.py`).

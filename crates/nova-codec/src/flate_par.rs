@@ -52,11 +52,44 @@ fn possible_alphabet(header: u128) -> bool {
     part(0) + part(12) + part(24) + part(36) + part(48) == 128
 }
 
+// Guess the next block in a long stream. Large distance alphabets
+// (at least 25 codes) and at least twelve code lengths are common when using
+// the full sliding window. Check 32 alignments at once before parsing.
+// A less typical header is handled by the ordinary search or by the
+// reader's verified retry if we skipped over the correct boundary.
+pub(crate) fn predict(input: &[u8]) -> Option<usize> {
+    let mut attempts = 0;
+    for i in (0..SEARCH_BYTES).step_by(4) {
+        let bytes = input.get(i..i + 16)?;
+        let word = u128::from_le_bytes(bytes.try_into().ok()?);
+        let bits = word as u64;
+        let mut phases =
+            ((bits >> 2) & !(bits >> 1) & (bits >> 12) & (bits >> 11) & (bits >> 16)) as u32;
+        while phases != 0 {
+            let shift = phases.trailing_zeros() as usize;
+            phases &= phases - 1;
+            if possible_alphabet(word >> shift) {
+                attempts += 1;
+                if attempts > 512 {
+                    return None;
+                }
+                if Deflate::valid_dynamic_header(input, i * 8 + shift) {
+                    return Some(i * 8 + shift);
+                }
+            }
+        }
+    }
+    search(input, 0, attempts)
+}
+
 // Search all eight bit phases for dynamic headers. Stored blocks also
 // have a cheap recognizable signature if they begin on a byte boundary.
 // Fixed blocks lack a distinctive header and can always use the fallback.
 fn discover(input: &[u8], target: usize) -> Option<usize> {
-    let mut attempts = 0;
+    search(input, target, 0)
+}
+
+fn search(input: &[u8], target: usize, mut attempts: usize) -> Option<usize> {
     for (i, bytes) in input
         .get(target..)?
         .windows(16)

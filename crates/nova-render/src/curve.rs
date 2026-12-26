@@ -33,7 +33,12 @@ fn mix(a: Point, b: Point, t: f64) -> Point {
 /// Adds to `out` the ends of the segments that replace a curve, except its first point. They are
 /// about `tolerance` away from it, at most. Curves that are not finite are ignored.
 pub(crate) fn flatten(curve: [Point; 4], tolerance: f64, out: &mut Vec<Point>) {
+    let [a, b, c, d] = curve;
     if curve.iter().all(|p| p.x.is_finite() && p.y.is_finite()) {
+        if a == b && c == d {
+            // It is straight, although it does not go at the same speed.
+            return out.push(d);
+        }
         halve(&Curve::new(curve), tolerance, 0, out);
     }
 }
@@ -314,5 +319,20 @@ mod tests {
         assert!(out.is_empty());
         flatten([p(5.0, 5.0); 4], TOLERANCE, &mut out);
         assert_eq!(out, [p(5.0, 5.0)]);
+    }
+
+    #[test]
+    fn curves_without_curvature_are_one_segment() {
+        let p = |x: f64, y: f64| Point::new(x, y);
+        let (a, b) = (p(3.0, 4.0), p(900.0, 512.5));
+        let mut out = Vec::new();
+        flatten([a, a, b, b], TOLERANCE, &mut out);
+        assert_eq!(out, [b]);
+        // With only one of its ends like that it may turn.
+        for curve in [[a, a, p(20.0, 700.0), b], [a, p(20.0, 700.0), b, b]] {
+            out.clear();
+            flatten(curve, TOLERANCE, &mut out);
+            assert!(out.len() > 4, "{out:?}");
+        }
     }
 }

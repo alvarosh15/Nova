@@ -509,9 +509,31 @@ fn long_content_of_any_kind_is_the_same_as_a_form() {
     // One path that takes several of the pieces in which the content is read.
     let point = |i: u32| format!("{}.{} {}.7 l\n", i % 97, i % 1000, i / 97 % 89);
     let endless: String = (0..100_000).map(point).collect();
+    // Shapes of a pixel or so, with the same colour for longer than any piece, among others.
+    let tiny: String = (0..60_000)
+        .map(|i: u32| {
+            let (x, y, w) = (i * 37 % 9973, i * 61 % 9949, i % 11);
+            let shape = format!(
+                "{}.{:02} {}.{:02} 0.{w} 0.7 re f\n",
+                x / 100,
+                x % 100,
+                y / 100,
+                y % 100
+            );
+            match i % 9000 {
+                100 => format!("{} g {shape}", i / 9000 % 5),
+                2000 => format!("/G0 gs {shape}"),
+                2500 => format!("0.2 0.8 0.4 rg {} 20 9 60 re f /G1 gs {shape}", i / 900),
+                6000 => format!("q 15 15 m 85 30 l 40 90 l h W n 1 0 0 rg {shape}"),
+                6500 => format!("Q {shape}"),
+                _ => shape,
+            }
+        })
+        .collect();
     let contents = [
         varied_content(1, 270_000),
         varied_content(2, 1_060_000),
+        format!("0.3 0.1 0.6 rg {tiny}"),
         format!("q 0.3 w 0 0 m {endless} S Q 0 0 1 rg 5 5 m {endless} f* 1 1 9 9 re f"),
     ];
     for (i, content) in contents.iter().enumerate() {
@@ -522,6 +544,51 @@ fn long_content_of_any_kind_is_the_same_as_a_form() {
         let (found, others) = render(Doc::new().resources(resources).bytes(content)).unwrap();
         assert!(found.pixmap.rgb == expected.pixmap.rgb, "content {i}");
         assert_eq!(warnings, others, "content {i}");
+    }
+}
+
+/// Long paths are kept in another way, and their strokes may be added up.
+#[test]
+fn many_rectangles_in_a_path_are_the_same_as_a_form() {
+    let rectangle = |i: u32| {
+        let (x, y) = (f64::from(i % 90) * 1.1 + 0.3, f64::from(i / 90) * 1.1 - 2.0);
+        let (w, h) = (0.5 + f64::from(i % 7) / 20.0, 0.8 - f64::from(i % 5) / 15.0);
+        match i % 3 {
+            0 => format!("{x:.3} {y:.3} {w:.3} {h:.3} re\n"),
+            // Not in the usual order, or not a rectangle.
+            1 => format!(
+                "{x:.3} {y:.3} m {x:.3} {:.3} l {:.3} {:.3} l {:.3} {y:.3} l h\n",
+                y + h,
+                x + w,
+                y + h,
+                x + w
+            ),
+            _ if i % 1000 < 5 => format!("{x:.3} {y:.3} m {:.3} {:.3} l h\n", x + w, y + h),
+            _ => format!("{x:.3} {y:.3} {w:.3} {h:.3} re "),
+        }
+    };
+    let path: String = (0..9000).map(rectangle).collect();
+    for (state, paint) in [
+        ("0.05 w 1 j", "S"),
+        ("0.2 w", "S"),
+        ("0.1 w 2 j 0.9 0.3 -0.3 0.9 10 0 cm", "S"),
+        ("0.8 w", "S"),
+        ("[0.2 0.1] 0 d 0.05 w", "S"),
+        ("0.05 w 0 1 0 RG", "B*"),
+        ("", "W n 0 0 100 100 re f"),
+    ] {
+        let content = format!("1 0 0 rg {state} {path} {paint} ");
+        let form = Doc::new().resources("/XObject << /X 10 0 R >>").stream(
+            10,
+            "/Subtype /Form /BBox [0 0 100 100]",
+            &content,
+        );
+        let expected = form.render("/X Do").0.pixmap.rgb;
+        let found = Doc::new().render(&content).0.pixmap.rgb;
+        assert!(found.iter().any(|v| *v < 230), "{state} {paint}");
+        let pairs = found.iter().zip(&expected);
+        let worst = pairs.map(|(a, b)| a.abs_diff(*b)).max();
+        assert!(worst <= Some(1), "{state} {paint}: {worst:?}");
     }
 }
 
@@ -1477,6 +1544,155 @@ fn inline_images() {
     Doc::new().render(content).check((50, 50), BLUE, 0);
 }
 
+#[test]
+fn inline_images_with_the_end_glued_to_the_data() {
+    let content = |data: &[u8], after: &str| {
+        let mut content = b"q 80 0 0 80 10 10 cm BI /W 2 /H 2 /BPC 8 /CS /G /F /RL ID ".to_vec();
+        content.extend(data);
+        content.extend(after.as_bytes());
+        content
+    };
+    const NEXT: &str = "EI Q 1 0 0 rg 0 0 5 5 re f";
+    for after in [NEXT, &format!("\n{NEXT}"), "EI"] {
+        let picture = Doc::new().render(content(b"\x01\0\xFF\xFF\0\x80", after));
+        picture.check((30, 70), BLACK, 0);
+        picture.check((70, 70), WHITE, 0);
+        picture.check((30, 30), BLACK, 0);
+        picture.check((2, 2), if after == "EI" { WHITE } else { RED }, 0);
+    }
+    // What follows the first `EI` is not content.
+    let picture = Doc::new().render(content(b"\x03\0EI \x80", NEXT));
+    picture.check((30, 70), BLACK, 0);
+    picture.check((70, 70), [b'E'; 3], 0);
+    picture.check((30, 30), [b'I'; 3], 0);
+    picture.check((2, 2), RED, 0);
+    // It could be, but there would be samples missing.
+    let picture = Doc::new().render(content(b"\x00\x40\x12EI 1 0 0 1 0 0 cm  \x80", NEXT));
+    picture.check((30, 70), [0x40; 3], 0);
+    picture.check((70, 30), [b' '; 3], 0);
+    picture.check((2, 2), RED, 0);
+    // Without any end there is nothing to show.
+    let (picture, warnings) = Doc::new().render_damaged(content(b"\x01\0", " Q 0 0 9 9 re f"));
+    assert!(warnings[0].contains("without EI"), "{warnings:?}");
+    assert_eq!(picture.ink(), 0.0);
+}
+
+#[test]
+fn operators_inside_arrays() {
+    let doc = Doc::new()
+        .resources("/Font << /F << /Type /Font /Subtype /Type1 /BaseFont /Helvetica >> >>");
+    let text = |array: &str| format!("BT /F 40 Tf 10 10 Td {array} ET");
+    let expected = doc.render(text("[(a) -500 (a)] TJ"));
+    assert!(expected.ink() > 100.0);
+    for array in [
+        "[(a) 0 Tc -500 (a)] TJ",
+        "[(a) 0.0 Tc\n-500 foo ET (a) f] TJ",
+        "[Q (a) -500 null true (a)Tj]TJ",
+    ] {
+        let picture = doc.render(text(array));
+        assert!(picture.0.pixmap.rgb == expected.0.pixmap.rgb, "{array}");
+    }
+    // An array without its end does not swallow what follows.
+    let many = format!("[(a) {} 1 0 0 rg 0 0 5 5 re f", "n ".repeat(2000));
+    for content in [
+        "[(a) TJ 1 0 0 rg 0 0 5 5 re f [(a)] n",
+        "[(a) q 1 0 0 rg 0 0 5 5 re f",
+        &many,
+    ] {
+        let (picture, warnings) = doc.render_damaged(content);
+        assert!(warnings[0].contains("unexpected keyword"), "{warnings:?}");
+        picture.check((2, 2), RED, 0);
+    }
+}
+
+/// TrueType program with two glyphs: 0 is a square that fills its em, and 1, that of the character
+/// 165 in its only table of characters, its left half.
+fn small_truetype() -> Vec<u8> {
+    fn words(values: &[i32]) -> Vec<u8> {
+        values
+            .iter()
+            .flat_map(|v| (*v as u16).to_be_bytes())
+            .collect()
+    }
+    // One contour with four points on the curve, given by words relative to the previous one.
+    let glyph = |width: i32| {
+        let mut out = words(&[1, 0, 0, width, 1000, 3, 0]);
+        out.extend([1; 4]);
+        out.extend(words(&[0, 0, width, 0, 0, 1000, 0, -1000]));
+        out
+    };
+    let glyphs = [glyph(1000), glyph(500)];
+    let length = glyphs[0].len() as i32;
+    let mut head = words(&[1, 0, 1, 0, 0, 0, 0x5F0F, 0x3CF5, 0, 1000]);
+    head.extend([0; 16]);
+    head.extend(words(&[0, 0, 1000, 1000, 0, 8, 2, 0, 0]));
+    let mut hhea = words(&[1, 0, 1000, 0, 0, 1000]);
+    hhea.extend([0; 22]);
+    hhea.extend(words(&[2]));
+    let mut maxp = words(&[1, 0, 2, 4, 1]);
+    maxp.extend([0; 22]);
+    let mut cmap = words(&[0, 1, 1, 0, 0, 12]);
+    cmap.extend(words(&[6, 12, 0, 165, 1, 1]));
+    let tables = [
+        (b"cmap", cmap),
+        (b"glyf", glyphs.concat()),
+        (b"head", head),
+        (b"hhea", hhea),
+        (b"hmtx", words(&[1000, 0, 500, 0])),
+        (b"loca", words(&[0, length / 2, length])),
+        (b"maxp", maxp),
+    ];
+    let mut out = words(&[1, 0, tables.len() as i32, 64, 2, 48]);
+    let mut at = out.len() + 16 * tables.len();
+    let mut data = Vec::new();
+    for (name, table) in tables {
+        out.extend(name);
+        out.extend([0; 4]);
+        out.extend((at as u32).to_be_bytes());
+        out.extend((table.len() as u32).to_be_bytes());
+        at += table.len().next_multiple_of(4);
+        data.extend_from_slice(&table);
+        data.resize(data.len().next_multiple_of(4), 0);
+    }
+    out.extend(data);
+    out
+}
+
+#[test]
+fn characters_without_a_glyph_in_a_truetype_font() {
+    let widths = |from: u8, given: &str| {
+        let font = format!(
+            "<< /Type /Font /Subtype /TrueType /BaseFont /Small /Encoding /MacRomanEncoding \
+             /FirstChar {from} /LastChar 165 /FontDescriptor 11 0 R /Widths [{given}] >>"
+        );
+        Doc::new()
+            .resources("/Font << /F 10 0 R >>")
+            .object(10, &font)
+            .object(
+                11,
+                "<< /Type /FontDescriptor /Flags 32 /FontFile2 12 0 R >>",
+            )
+            .stream(12, "", small_truetype())
+    };
+    let given = format!("600 {} 500", "600 ".repeat(164));
+    let doc = widths(0, &given);
+    let ink = |doc: &Doc, text: &str| {
+        doc.render(format!("BT /F 10 Tf 10 10 Td ({text}) Tj ET"))
+            .ink()
+    };
+    // The one that it has, and one that it does not have, in and out of a text object.
+    assert!((ink(&doc, "\\245") - 50.0).abs() < 1.0);
+    assert!((ink(&doc, "\\000") - 100.0).abs() < 1.0);
+    let picture = doc.render("1 0 0 1 50 50 Tm /F 20 Tf (\\000) Tj");
+    picture.check((60, 60), BLACK, 0);
+    // Spaces and the ends of lines are never seen.
+    for text in [" ", "\\t", "\\n", "\\r", "\\312"] {
+        assert_eq!(ink(&doc, text), 0.0, "{text:?}");
+    }
+    // Neither is what the font does not know about.
+    assert_eq!(ink(&widths(165, "500"), "\\000A"), 0.0);
+}
+
 // ---- Document ---------------------------------------------------------------------------------
 
 #[test]
@@ -1562,5 +1778,59 @@ fn crop_box_and_rotation() {
         assert_eq!(points, (f64::from(size.0), f64::from(size.1)), "{rotate}");
         picture.check(corner, RED, 0);
         assert!((picture.ink() * 3.0 - 200.0).abs() < 1.0, "{rotate}");
+    }
+}
+
+/// Fonts are loaded in other threads as soon as their names are seen, if there are several.
+#[test]
+fn fonts_are_the_same_whoever_loads_them() {
+    let truetype = "/Type /Font /Subtype /TrueType /BaseFont /Small /Encoding /MacRomanEncoding \
+                    /FirstChar 165 /LastChar 165 /Widths [500] /FontDescriptor 11 0 R";
+    let standard = "/Type /Font /Subtype /Type1 /BaseFont /Times-Roman";
+    let type3 = "/Type /Font /Subtype /Type3 /FontBBox [0 0 1 1] /FontMatrix [1 0 0 1 0 0] \
+                 /CharProcs << /a 13 0 R >> /Encoding << /Differences [97 /a] >> /FirstChar 97 \
+                 /LastChar 97 /Widths [1] /Resources << /Font << /F1 21 0 R >> >>";
+    let damaged = "/Type /Font /Subtype /Type0 /BaseFont /X /Encoding /Identity-H";
+    let broken = "/Type /Font /Subtype /TrueType /BaseFont /Bad /FontDescriptor 14 0 R";
+    let fonts = [truetype, standard, type3, damaged, broken];
+    let page = |are_references: bool| {
+        let mut doc = Doc::new()
+            .object(
+                11,
+                "<< /Type /FontDescriptor /Flags 32 /FontFile2 12 0 R >>",
+            )
+            .stream(12, "", small_truetype())
+            .stream(13, "", "1 0 d0 BT /F1 0.5 Tf (g) Tj ET 0 0 0.5 0.3 re f")
+            .object(
+                14,
+                "<< /Type /FontDescriptor /Flags 32 /FontFile2 15 0 R >>",
+            )
+            .stream(15, "/Filter /FlateDecode", b"nothing that can be decoded");
+        let mut names = String::from("/F6 99 0 R /F7 /None ");
+        for (i, font) in fonts.iter().enumerate() {
+            doc = doc.object(20 + i as u32, &format!("<< {font} >>"));
+            match are_references {
+                true => names.push_str(&format!("/F{i} {} 0 R ", 20 + i)),
+                false => names.push_str(&format!("/F{i} << {font} >> ")),
+            }
+        }
+        let text = |y: u32| {
+            let line = |i: u32| format!("/F{i} 12 Tf 1 0 0 1 {} {y} Tm (a\\245b) Tj ", i * 12);
+            format!("BT {} ET", (0..8).map(line).collect::<String>())
+        };
+        let resources = format!("/Font << {names} >>");
+        let form = format!("/Subtype /Form /BBox [0 0 100 100] /Resources << {resources} >>");
+        let doc = doc
+            .resources(&format!("{resources} /XObject << /X 16 0 R >>"))
+            .stream(16, &form, text(60));
+        let (picture, warnings) = doc.render_damaged(format!("{} /X Do {0}", text(10)));
+        (picture.0.pixmap.rgb, warnings)
+    };
+    let (expected, warnings) = page(false);
+    assert!(expected.iter().filter(|v| **v < 128).count() > 300);
+    for _ in 0..20 {
+        let (found, others) = page(true);
+        assert!(found == expected);
+        assert_eq!(others, warnings);
     }
 }

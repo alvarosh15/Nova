@@ -4,9 +4,9 @@
 //! operators. [`scan`] reads those without copying anything. It leaves the rest, everything unusual
 //! included, to the [`Lexer`](nova_parse::Lexer), and never gives a different result.
 
-use nova_core::{NovaError, NovaResult};
-use nova_parse::PdfObj;
+use nova_core::{Budget, NovaError, NovaResult};
 use nova_parse::lexer::{MAX_NAME_LEN, is_regular, is_whitespace};
+use nova_parse::{Lexer, PdfObj, RefMode, Token, parse_object_from};
 
 /// Operand waiting for its operator.
 #[derive(Debug, Clone, PartialEq)]
@@ -17,6 +17,58 @@ pub(crate) enum Operand<'c> {
     /// Anything else, or what had to be decoded.
     Object(PdfObj),
     Shared(&'c PdfObj),
+    /// Array for `TJ`, with the content that its strings are in.
+    Shown(&'c [Shown], &'c [u8]),
+}
+
+/// Element of the array of `TJ`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) enum Shown {
+    /// Where a string without escapes starts and ends.
+    Text(u32, u32),
+    Gap(f64),
+}
+
+/// The same with the string itself.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) enum ShownText<'c> {
+    Text(&'c [u8]),
+    Gap(f64),
+}
+
+/// Reads an array of numbers and strings without escapes that is followed by `TJ`. `at` is the
+/// position after its `[`, and the one after its `]` is returned.
+pub(crate) fn shown_array(content: &[u8], mut at: usize, out: &mut Vec<Shown>) -> Option<usize> {
+    // Positions have to fit.
+    u32::try_from(content.len()).ok()?;
+    let from = out.len();
+    let after = loop {
+        match content.get(at) {
+            Some(b']') => break Some(at + 1),
+            Some(b' ' | b'\n' | b'\r') => at += 1,
+            _ => match scan(content, at) {
+                Some((Scanned::Operand(Operand::Number(v)), next)) => {
+                    out.push(Shown::Gap(v));
+                    at = next;
+                }
+                Some((Scanned::Operand(Operand::String(s)), next)) => {
+                    let end = next - 1;
+                    out.push(Shown::Text((end - s.len()) as u32, end as u32));
+                    at = next;
+                }
+                _ => break None,
+            },
+        }
+    };
+    let is_shown = after.is_some_and(|after| {
+        let rest = content[after..].trim_ascii_start();
+        rest.starts_with(b"TJ") && rest.get(2).is_some_and(|b| !is_regular(*b))
+    });
+    if !is_shown {
+        out.truncate(from);
+        return None;
+    }
+    after
 }
 
 impl Operand<'_> {
@@ -53,6 +105,23 @@ impl Operand<'_> {
         self.object()?.as_array()
     }
 
+    /// What an array for `TJ` shows, whatever way it is stored.
+    pub(crate) fn shown(&self) -> Option<impl Iterator<Item = ShownText<'_>>> {
+        let (items, text, objects) = match self {
+            Self::Shown(items, text) => (*items, *text, &[][..]),
+            other => (&[][..], &[][..], other.array()?),
+        };
+        let items = items.iter().map(|item| match *item {
+            Shown::Text(from, to) => ShownText::Text(&text[from as usize..to as usize]),
+            Shown::Gap(v) => ShownText::Gap(v),
+        });
+        let objects = objects.iter().filter_map(|o| match o.as_str_bytes() {
+            Some(text) => Some(ShownText::Text(text)),
+            None => o.as_f64().filter(|v| v.is_finite()).map(ShownText::Gap),
+        });
+        Some(items.chain(objects))
+    }
+
     /// Copy that does not depend on the content.
     pub(crate) fn into_owned(self) -> Operand<'static> {
         match self {
@@ -61,6 +130,15 @@ impl Operand<'_> {
             Self::String(s) => Operand::Object(PdfObj::String(s.to_vec())),
             Self::Object(o) => Operand::Object(o),
             Self::Shared(o) => Operand::Object(o.clone()),
+            Self::Shown(items, text) => {
+                let item = |item: &Shown| match *item {
+                    Shown::Text(from, to) => {
+                        PdfObj::String(text[from as usize..to as usize].to_vec())
+                    }
+                    Shown::Gap(v) => PdfObj::Real(v),
+                };
+                Operand::Object(PdfObj::Array(items.iter().map(item).collect()))
+            }
         }
     }
 }
@@ -152,6 +230,60 @@ pub(crate) fn scan(content: &[u8], mut at: usize) -> Option<(Scanned<'_>, usize)
     }
 }
 
+/// Operators that an array may have among its elements.
+const MAX_STRAY_OPERATORS: usize = 256;
+
+/// Parses the operand that starts with the token `first`, already read, which is not an operator.
+///
+/// Some producers leave operators inside of the arrays of `TJ`. Like most viewers this skips them,
+/// unless the array is not closed before another one starts: then what is missing is its end, and
+/// content goes on after the first operator. With `more`, content is the start of something longer,
+/// and the lexer is left at its end if the array may be closed after it.
+pub(crate) fn parse_operand<'c>(
+    lexer: &mut Lexer<'c>,
+    first: Token<'c>,
+    budget: &Budget,
+    more: bool,
+) -> NovaResult<PdfObj> {
+    let mut again = (first == Token::ArrayStart).then(|| lexer.clone());
+    let result = parse_object_from(lexer, first, budget, RefMode::Forbid);
+    let (Some(again), Err(NovaError::Parse(_))) = (&mut again, &result) else {
+        return result;
+    };
+    if let Some(items) = array_with_operators(again, budget) {
+        lexer.set_pos(again.pos());
+        return Ok(PdfObj::Array(items));
+    }
+    if more && again.rest().is_empty() {
+        lexer.set_pos(again.pos());
+    }
+    result
+}
+
+/// Elements of an array whose `[` has been read, without the operators among them.
+fn array_with_operators(lexer: &mut Lexer<'_>, budget: &Budget) -> Option<Vec<PdfObj>> {
+    let max_items = budget.max_memory_bytes / (2 * size_of::<PdfObj>());
+    let (mut items, mut operators) = (Vec::new(), 0);
+    loop {
+        let item = match lexer.next_token().ok()? {
+            Token::ArrayEnd => return Some(items),
+            Token::ArrayStart | Token::DictEnd | Token::Eof => return None,
+            Token::Keyword(word) if !matches!(word, b"true" | b"false" | b"null") => {
+                operators += 1;
+                if operators > MAX_STRAY_OPERATORS {
+                    return None;
+                }
+                continue;
+            }
+            first => parse_object_from(lexer, first, budget, RefMode::Forbid).ok()?,
+        };
+        if items.len() >= max_items {
+            return None;
+        }
+        items.push(item);
+    }
+}
+
 const EACH: u64 = 0x0101_0101_0101_0101;
 
 /// How many digits there are at the start of eight bytes, the first of which is the lowest one.
@@ -163,16 +295,22 @@ fn digits_at_start(digits: u64) -> u32 {
     others.trailing_zeros() / 8
 }
 
-/// Value of the first `count` digits of eight bytes, which are from one to eight.
+/// Value of eight digits, the first of which is in the lowest byte.
 #[inline(always)]
-fn value_of(digits: u64, count: u32) -> u64 {
-    // Eight digits, with zeros before the first one, added up by pairs.
-    let all = digits << (64 - 8 * count);
-    let pairs = all.wrapping_mul(10).wrapping_add(all >> 8);
+fn value_of(digits: u64) -> u64 {
+    // They are added up by pairs.
+    let pairs = digits.wrapping_mul(10).wrapping_add(digits >> 8);
     const PAIRS: u64 = 0x0000_00FF_0000_00FF;
     let first = (pairs & PAIRS).wrapping_mul(100 + (1_000_000 << 32));
     let second = ((pairs >> 16) & PAIRS).wrapping_mul(1 + (10_000 << 32));
     first.wrapping_add(second) >> 32
+}
+
+/// Value of the first `count` digits of eight bytes, which are from one to eight.
+#[inline(always)]
+fn first_digits(digits: u64, count: u32) -> u64 {
+    // With zeros before the first one.
+    value_of(digits << (64 - 8 * count))
 }
 
 /// Reads a number like `12.3456` or `12`, with seven digits at most at each side.
@@ -208,7 +346,7 @@ pub(crate) fn short_number(content: &[u8], at: usize) -> Option<(f64, usize)> {
     }
     if whole == length {
         // Integers have no negative zero.
-        let value = value_of(digits, whole) as i64;
+        let value = first_digits(digits, whole) as i64;
         return Some(((if negative { -value } else { value }) as f64, end));
     }
     let decimals = length - whole - 1;
@@ -218,9 +356,74 @@ pub(crate) fn short_number(content: &[u8], at: usize) -> Option<(f64, usize)> {
         return None;
     }
     let scale = POW10[decimals as usize];
-    let value = value_of(digits, whole) * u64::from(scale) + value_of(fraction, decimals);
+    let value = first_digits(digits, whole) * u64::from(scale) + first_digits(fraction, decimals);
     let value = value as f64 / f64::from(scale);
     Some((if negative { -value } else { value }, end))
+}
+
+/// Bytes that [`spaced_number`] looks at.
+pub(crate) const SPACED: usize = 17;
+
+/// Reads a number like `-12.3456` or `12` with white space after it, and returns also its length,
+/// that white space included. There may be seven digits at most at each side of the point. The first
+/// byte has to be one of those that numbers start with.
+///
+/// Nearly all the numbers of crowded contents are like that. Whatever is not is left to [`scan`].
+#[inline(always)]
+pub(crate) fn spaced_number(text: &[u8; SPACED]) -> Option<(f64, usize)> {
+    // Signs can be foreseen, so that nothing has to wait for them.
+    if text[0] == b'-' {
+        let (value, length) = spaced_digits::<true>(text.last_chunk()?)?;
+        return Some((value, length + 1));
+    }
+    spaced_digits::<false>(text.first_chunk()?)
+}
+
+/// The same without the sign, which is given.
+#[inline(always)]
+fn spaced_digits<const NEGATIVE: bool>(text: &[u8; 16]) -> Option<(f64, usize)> {
+    /// Upper bit of the first byte up to the space, and maybe of others after it.
+    #[inline(always)]
+    fn blanks(word: u64) -> u64 {
+        word.wrapping_sub(EACH * 0x21) & !word & (EACH * 0x80)
+    }
+    const BLANK: u64 = 1 << b' ' | 1 << b'\n' | 1 << b'\r' | 1 << b'\t' | 1 << 12 | 1;
+    let first = u64::from_le_bytes(*text.first_chunk()?);
+    let second = u64::from_le_bytes(*text.last_chunk()?);
+    // Where the next token starts is what whoever calls has to wait for.
+    let (before, blank) = match blanks(first) {
+        0 => (8, blanks(second)),
+        blank => (0, blank),
+    };
+    if blank == 0 {
+        return None;
+    }
+    let length = before + blank.trailing_zeros() / 8;
+    let is_blank = BLANK >> (text[length as usize & 15] & 63) & 1 == 1;
+
+    let digits = first ^ (EACH * 0x30);
+    let whole = digits_at_start(digits);
+    if length == 0 || whole > 7 || !is_blank {
+        return None;
+    }
+    let whole_value = value_of((digits << 8) << (56 - 8 * whole));
+    let end = length as usize + 1;
+    if whole == length {
+        // Integers have no negative zero.
+        let value = whole_value as i64;
+        return Some(((if NEGATIVE { -value } else { value }) as f64, end));
+    }
+    let decimals = length - whole - 1;
+    let from = whole as usize + 1;
+    let fraction = u64::from_le_bytes(*text[from..].first_chunk()?) ^ (EACH * 0x30);
+    let is_plain = text[from - 1] == b'.' && digits_at_start(fraction) == decimals;
+    if !is_plain || decimals > 7 || length == 1 {
+        return None;
+    }
+    // As many zeros as there may be decimals.
+    let fraction = value_of(fraction & !(u64::MAX << (8 * decimals)));
+    let value = (whole_value * 100_000_000 + fraction) as f64 / 1e8;
+    Some((if NEGATIVE { -value } else { value }, end))
 }
 
 /// Reads a number (§7.3.3) with digits enough to be exact as a quotient of two `f64`.
@@ -413,5 +616,185 @@ mod tests {
         assert_eq!(string(&owned[..2]).unwrap(), b"ab");
         assert_eq!(numbers(&owned).unwrap(), [2.5]);
         assert!(numbers::<2>(&owned).is_err() && name(&owned).is_err());
+    }
+
+    #[test]
+    fn numbers_with_a_space_after_them_are_those_of_the_lexer() {
+        let mut words: Vec<String> = [
+            "0",
+            "-0",
+            "-0.0",
+            "0.",
+            "-5.",
+            ".5",
+            "-.5",
+            ".",
+            "-",
+            "--1",
+            "-+1",
+            "+1",
+            "1-2",
+            "1.2.3",
+            "1..2",
+            "1,5",
+            "12a",
+            "0007",
+            "1234567",
+            "12345678",
+            "9999999.9999999",
+            "1.12345678",
+            "-9999999.9999999",
+            "1e5",
+            "1\u{80}",
+            "0.0000001",
+        ]
+        .map(String::from)
+        .to_vec();
+        let mut seed = 0x2545_F491_4F6C_DD1Du64;
+        for _ in 0..20_000 {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            let (whole, decimals) = ((seed >> 8) % 9, (seed >> 16) % 9);
+            let digits = |count: u64, of: u64| {
+                let digits = of % 10u64.pow(count as u32);
+                format!("{digits:0count$}", count = count as usize)
+            };
+            let sign = if seed & 1 == 0 { "-" } else { "" };
+            let whole = digits(whole.max(1), seed >> 20);
+            let (first, last) = (seed & 6 == 0, seed & 24 == 0);
+            words.push(match (first, last) {
+                (true, true) => format!("{sign}{whole}"),
+                (true, false) => format!("{sign}.{}", digits(decimals.max(1), seed >> 30)),
+                _ => format!("{sign}{whole}.{}", digits(decimals, seed >> 30)),
+            });
+        }
+        let mut read = 0;
+        for word in &words {
+            for end in [
+                " ", "\n", "\r", "\t", "\u{0}", "\u{c}", "/", "(", "]", "\u{1}", "l",
+            ] {
+                // What follows must not matter, digits above all.
+                for rest in ["", "9.9 -9 9", "         "] {
+                    let mut text = [b'5'; SPACED + 32];
+                    let content = [word, end, rest].concat();
+                    text[..content.len()].copy_from_slice(content.as_bytes());
+                    let start = text.first_chunk().unwrap();
+                    let Some((value, length)) = spaced_number(start) else {
+                        continue;
+                    };
+                    read += 1;
+                    assert_eq!(length, word.len() + 1, "{word:?}");
+                    assert!(b"\0\t\n\x0c\r ".contains(&end.as_bytes()[0]));
+                    let token = Lexer::new(word.as_bytes()).next_token().unwrap();
+                    let expected = match token {
+                        Token::Int(v) => v as f64,
+                        Token::Real(v) => v,
+                        other => panic!("{word:?} is {other:?}"),
+                    };
+                    assert_eq!(value.to_bits(), expected.to_bits(), "{word:?}");
+                }
+            }
+        }
+        // Those that are not have too many digits.
+        assert!(read > words.len() * 6 * 3 / 2, "{read}");
+    }
+
+    /// What an array shows, read in some way.
+    fn texts(operand: &Operand<'_>) -> Vec<(Vec<u8>, f64)> {
+        let items = operand.shown().expect("it is an array");
+        items
+            .map(|item| match item {
+                ShownText::Text(text) => (text.to_vec(), 0.0),
+                ShownText::Gap(gap) => (Vec::new(), gap),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn arrays_of_text_are_the_same_in_both_forms() {
+        let mut out = vec![Shown::Gap(7.0)];
+        for text in [
+            &b"[] TJ "[..],
+            b"[(a)]TJ\n",
+            b"[(a) -12.5 (bc)\n()3(d)] \n TJ/",
+            b"[ 1 2 3 ] TJ[",
+            b"[(\xff\x00 [ ] TJ)-.5] TJ ",
+        ] {
+            let after = shown_array(text, 1, &mut out).expect("it is simple");
+            assert_eq!(after, text.iter().rposition(|b| *b == b']').unwrap() + 1);
+            let items = out.split_off(1);
+            let shown = Operand::Shown(&items, text);
+            let budget = Budget::default();
+            let mut lexer = Lexer::new(text);
+            let first = lexer.next_token().unwrap();
+            let object = parse_object_from(&mut lexer, first, &budget, RefMode::Forbid).unwrap();
+            assert_eq!(lexer.pos(), after);
+            let object = Operand::Object(object);
+            assert_eq!(texts(&shown), texts(&object));
+            assert_eq!(texts(&shown.into_owned()), texts(&object));
+        }
+        for text in [
+            &b"[(a)] Tj "[..],
+            b"[(a)] TJx ",
+            b"[(a)] TJ",
+            b"[(a)]",
+            b"[(a)",
+            b"[(a",
+            b"[",
+            b"[(a\\)b)] TJ ",
+            b"[<41>] TJ ",
+            b"[(a) [1] ] TJ ",
+            b"[(a) /N ] TJ ",
+            b"[(a) Tc (b)] TJ ",
+            b"[(a) null] TJ ",
+            b"[0 0] 0 d ",
+        ] {
+            assert_eq!(shown_array(text, 1, &mut out), None);
+            assert_eq!(out, [Shown::Gap(7.0)], "nothing is left");
+        }
+        assert!(Operand::Number(1.0).shown().is_none());
+        assert!(Operand::String(b"a").shown().is_none());
+    }
+
+    #[test]
+    fn arrays_may_have_operators_but_not_too_many() {
+        let read = |text: &[u8], budget: &Budget| {
+            let mut lexer = Lexer::new(text);
+            let first = lexer.next_token().unwrap();
+            let object = parse_operand(&mut lexer, first, budget, false);
+            (object.map(|o| texts(&Operand::Object(o))), lexer.pos())
+        };
+        let budget = Budget::default();
+        let (items, at) = read(b"[(a) 0.5 Tc -3 (b) true] TJ", &budget);
+        let gap = |v| (Vec::new(), v);
+        let text = |t: &[u8]| (t.to_vec(), 0.0);
+        assert_eq!(
+            items.unwrap(),
+            [text(b"a"), gap(0.5), gap(-3.0), text(b"b")]
+        );
+        assert_eq!(at, 24);
+        // The end of the first one is missing.
+        assert!(read(b"[(a) Tc 1 [(b)] TJ", &budget).0.is_err());
+        assert!(read(b"[(a) Tc 1", &budget).0.is_err());
+        assert!(read(b"[(a) Tc >> ]", &budget).0.is_err());
+        let many = |count: usize| [b"[", &b"Tc ".repeat(count)[..], b"]"].concat();
+        assert!(read(&many(MAX_STRAY_OPERATORS), &budget).0.is_ok());
+        assert!(read(&many(MAX_STRAY_OPERATORS + 1), &budget).0.is_err());
+        let little = Budget {
+            max_memory_bytes: 20 * size_of::<PdfObj>(),
+            ..budget
+        };
+        let long = |count: usize| [b"[Tc ", &b"1 ".repeat(count)[..], b"]"].concat();
+        assert!(read(&long(10), &little).0.is_ok());
+        assert!(read(&long(11), &little).0.is_err());
+    }
+
+    #[test]
+    fn spaced_number_rejects_lone_minus_before_whitespace() {
+        assert_eq!(spaced_number(b"-                "), None);
+        assert_eq!(spaced_number(b"-\n               "), None);
+        assert_eq!(spaced_number(b"-.               "), None);
+        assert_eq!(spaced_number(b"-0               "), Some((0.0, 3)));
     }
 }

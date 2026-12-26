@@ -6,7 +6,7 @@ Status legend: `[ ]` Pending · `[~]` In Progress · `[R]` In Review · `[x]` Do
 
 ## Phase 0 — Bootstrap & Local Arena Harness
 - [x] **T0.1** Create `NovaPDF` MIT repo, Rust workspace skeleton (8 crates), and orchestration contracts (`AGENTS.md`, `CLAUDE.md`, `docs/*`). *(Owner: Orchestrator)*
-- [x] **T0.2** Set up local `pdf-arena` benchmark harness (`~/Developer/.pdf-arena-bench.noindex`) + `scripts/bench.py` wrapper to run `conforme`, `corrientes`, `hostil`, `reales`, `interactividad`, and `monstruos` against `target/release/novapdf` and compute live rank vs all 41 rivals. *(Owner: Orchestrator)*
+- [x] **T0.2** Set up local `pdf-arena` benchmark harness (`$PDF_ARENA_DIR`) + `scripts/bench.py` wrapper to run `conforme`, `corrientes`, `hostil`, `reales`, `interactividad`, and `monstruos` against `target/release/novapdf` and compute live rank vs all rivals. *(Owner: Orchestrator)*
 
 ## Phase 1 — Vertical Slice (Open & Render Basic PDFs End-to-End)
 *(Can dispatch T1.1, T1.2, T1.3, T1.4 in parallel!)*

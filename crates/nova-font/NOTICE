@@ -50,12 +50,20 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 ---
 
-## 2. Adobe-Japan1-6 CID-to-Unicode Mapping (`src/cid.rs` — `AJ1_BMP_RUNS`, `AJ1_SUP_ENTRIES`)
+## 2. Adobe CJK CID-to-Unicode & Predefined CMap Tables (`src/cid.rs`, `src/cmap_tables.rs`)
 
-The run-length-encoded Adobe-Japan1-6 CID-to-Unicode tables (`AJ1_BMP_RUNS` and
-`AJ1_SUP_ENTRIES`, covering 13,772 mapped CIDs across the BMP and supplementary planes) in
-`src/cid.rs` are derived from the official Adobe CMap Resources
-(`adobe-type-tools/cmap-resources`, Adobe Technical Note #5078 / `Adobe-Japan1-6`).
+The run-length-encoded CID-to-Unicode tables in `src/cid.rs`:
+- **Adobe-Japan1-6** (`AJ1_BMP_RUNS` and `AJ1_SUP_ENTRIES`, covering 13,772 mapped CIDs across
+  the BMP and supplementary planes; Adobe Technical Note #5078), and
+- **Adobe-GB1-5** (`GB1_BMP_RUNS` and `GB1_SUP_ENTRIES`, covering 30,279 mapped CIDs across
+  the BMP and supplementary planes; Adobe Technical Note #5079 / `Adobe-GB1-UCS2`),
+
+and the predefined legacy CJK CID CMap range tables in `src/cmap_tables.rs`
+(`EUC-H/V`, `H/V`, `90ms-RKSJ-H/V`, `90msp-RKSJ-H/V`, `83pv-RKSJ-H`, `90pv-RKSJ-H/V`,
+`Add-RKSJ-H/V`, `Ext-RKSJ-H/V`, `RKSJ-H/V`, `78-EUC-H/V`, `78-RKSJ-H/V`, `78ms-RKSJ-H/V`,
+`GB-EUC-H/V`, `GBpc-EUC-H/V`, `GBK-EUC-H/V`, `GBKp-EUC-H/V`, and `GBK2K-H/V`)
+
+are derived from the official Adobe CMap Resources (`adobe-type-tools/cmap-resources`).
 
 Upstream repository: <https://github.com/adobe-type-tools/cmap-resources>
 

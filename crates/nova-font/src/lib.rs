@@ -7,6 +7,7 @@
 pub mod cff;
 pub mod cid;
 pub mod cmap;
+mod cmap_tables;
 pub mod encoding;
 pub mod fallback;
 pub mod system;
@@ -15,7 +16,7 @@ mod tt_vm;
 pub mod type1;
 
 pub use cff::CffFont;
-pub use cid::{adobe_cid_to_unicode, adobe_japan1_cid_to_unicode};
+pub use cid::{adobe_cid_to_unicode, adobe_gb1_cid_to_unicode, adobe_japan1_cid_to_unicode};
 pub use cmap::{CMap, CodeSpaceRange};
 pub use encoding::{
     Encoding, StandardEncodingKind, glyph_name_to_char, glyph_name_to_unicode, parse_gid_glyph_name,

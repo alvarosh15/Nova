@@ -365,7 +365,15 @@ impl Trees {
             }
             let mut next = bits;
             let mut left = count;
-            let len = e.read(&mut next, &mut left) - 256;
+            let len = if e.extra() == 0 {
+                // Short lengths and those folded into the primary table
+                // already have their full value.
+                next >>= e.width();
+                left -= e.width();
+                usize::from(e.base()) - 256
+            } else {
+                e.read(&mut next, &mut left) - 256
+            };
             let Some(&d) = self.distance.table.get(next as usize & dmask) else {
                 break;
             };
@@ -374,10 +382,10 @@ impl Trees {
                 break;
             }
             let dist = d.read(&mut next, &mut left);
-            if len <= 16 && dist >= 16 && dist <= pos {
+            if len <= 32 && dist >= len && dist <= pos {
                 // A fixed-width copy avoids a call for short matches. Only
                 // the first len bytes become part of the decoded prefix.
-                buf.copy_within(pos - dist..pos - dist + 16, pos);
+                buf.copy_within(pos - dist..pos - dist + 32, pos);
             } else if dist > pos {
                 let need = (dist - pos).saturating_sub(produced);
                 if need > seeded {

@@ -11,6 +11,9 @@
 //! - Hard ceilings on call depth, stack depth, storage, CVT, FDEFs, IDEFs, and twilight points.
 //! - Checked/wrapping arithmetic with `i64` intermediates; zero panics and zero `unsafe` code.
 
+use std::cell::RefCell;
+use std::sync::atomic::{AtomicU64, Ordering};
+
 const MAX_STORAGE: usize = 8_192;
 const MAX_STACK: usize = 8_192;
 const MAX_FDEFS: usize = 4_096;
@@ -37,80 +40,51 @@ const MIN_PROJ_DOT: i32 = UNIT_ONE / 16;
 const TOUCH_X: u8 = 1;
 const TOUCH_Y: u8 = 2;
 
-/// Minimum `fpgm` byte length for structural detection of stroke-constructed CJK TrueType fonts
-/// whose `name` table has been stripped by a PDF subsetter.
-const STROKE_FPGM_MIN_BYTES: usize = 12_000;
-/// Maximum number of non-empty glyphs inspected by the structural `glyf` scan.
-const STROKE_SCAN_MAX_GLYPHS: usize = 512;
 /// Minimum component count in an instructed composite glyph that unambiguously indicates
 /// multi-stroke ideograph assembly rather than Latin diacritic composition.
 const STROKE_COMPOSITE_MIN_PARTS: usize = 6;
 
-/// Well-known CJK TrueType font family/PostScript names whose outlines are assembled from stroke
-/// primitives via TrueType bytecode and therefore require VM execution even for device-independent
-/// outline extraction.
-const STROKE_CONSTRUCTED_FONT_NAMES: &[&str] = &[
-    "DFKaiSho-SB",
-    "DFKaiShu",
-    "DFKai-SB",
-    "HuaTianKaiTi",
-    "HuaTianSongTi",
-    "Ming(for ISO10646)",
-    "MingLiU",
-    "MingLi43",
-    "NEC FA-",
-    "DLCLiShu",
-    "DLCHayMedium",
-    "DLCHayBold",
-    "DFPOP1",
-    "dfpop1-sb",
-    "標楷體",
-    "細明體",
-    "新細明體",
-];
-
-/// Returns `true` if a TrueType font requires bytecode VM execution to construct valid
-/// device-independent vector outlines.
+/// Returns `true` if a TrueType font structurally requires bytecode VM execution to construct
+/// valid device-independent vector outlines.
 ///
 /// Standard PDF outline extraction skips monochrome pixel-grid hinting on normal fonts (e.g.
 /// Arial, Times New Roman, Calibri) so unhinted vector outlines are preserved faithfully, while
-/// enabling the TrueType VM for stroke-constructed CJK fonts detected either by known family name
-/// or structurally from `fpgm` + `glyf` composite bytecode patterns (even when a PDF subsetter
-/// strips the `name` table).
+/// enabling the TrueType VM for stroke-constructed fonts detected purely from their `fpgm` +
+/// `glyf` composite bytecode architecture (invariant to font renaming, subsetting, and glyph
+/// ordering).
 pub(crate) fn requires_bytecode_hinting(
-    names: &[Option<&str>],
     fpgm: Option<&[u8]>,
     glyf: &[u8],
     loca: &[u8],
+    sorted_loca_offsets: &[usize],
     index_to_loc_format: i16,
     num_glyphs: u16,
 ) -> bool {
-    for name in names.iter().flatten() {
-        if STROKE_CONSTRUCTED_FONT_NAMES
-            .iter()
-            .any(|needle| name.contains(needle))
-        {
-            return true;
-        }
-    }
-
     let Some(fpgm_bytes) = fpgm else {
         return false;
     };
-    if fpgm_bytes.len() < STROKE_FPGM_MIN_BYTES || glyf.is_empty() || loca.is_empty() {
+    if fpgm_bytes.is_empty() || glyf.is_empty() || loca.is_empty() {
         return false;
     }
 
-    has_stroke_constructed_glyf(glyf, loca, index_to_loc_format, num_glyphs)
+    has_stroke_constructed_glyf(
+        glyf,
+        loca,
+        sorted_loca_offsets,
+        index_to_loc_format,
+        num_glyphs,
+    )
 }
 
 /// Structurally detects stroke-constructed TrueType fonts from `glyf` + `loca`:
-/// inspects up to `STROKE_SCAN_MAX_GLYPHS` non-empty glyphs and checks whether composite glyphs
-/// carry `WE_HAVE_INSTRUCTIONS` (`0x0100`) with either multi-stroke assembly (`>= 6` components)
-/// or a pure composite-bytecode architecture (`composite_with_inst > 0 && simple_with_inst == 0`).
+/// scans all non-empty glyphs (supporting both monotonic and non-monotonic `loca` tables) and
+/// checks whether composite glyphs carry `WE_HAVE_INSTRUCTIONS` (`0x0100`) with either
+/// multi-stroke assembly (`>= 6` components) or a pure composite-bytecode architecture
+/// (`composite_with_inst > 0 && simple_with_inst == 0`).
 fn has_stroke_constructed_glyf(
     glyf: &[u8],
     loca: &[u8],
+    sorted_loca_offsets: &[usize],
     index_to_loc_format: i16,
     num_glyphs: u16,
 ) -> bool {
@@ -121,7 +95,6 @@ fn has_stroke_constructed_glyf(
     const WE_HAVE_A_TWO_BY_TWO: u16 = 0x0080;
     const WE_HAVE_INSTRUCTIONS: u16 = 0x0100;
 
-    let mut checked = 0usize;
     let mut simple_with_inst = 0usize;
     let mut composite_with_inst = 0usize;
     let mut max_composite_parts_with_inst = 0usize;
@@ -146,10 +119,17 @@ fn has_stroke_constructed_glyf(
                 as usize;
             (s, e)
         };
+        let end = if end < start && !sorted_loca_offsets.is_empty() {
+            match sorted_loca_offsets.binary_search(&start) {
+                Ok(idx) if idx + 1 < sorted_loca_offsets.len() => sorted_loca_offsets[idx + 1],
+                _ => continue,
+            }
+        } else {
+            end
+        };
         if end <= start || end > glyf.len() || end - start < 10 {
             continue;
         }
-        checked += 1;
         let glyph = &glyf[start..end];
         let num_contours = i16::from_be_bytes([glyph[0], glyph[1]]);
         if num_contours >= 0 {
@@ -183,7 +163,7 @@ fn has_stroke_constructed_glyf(
                 } else if (flags & WE_HAVE_A_TWO_BY_TWO) != 0 {
                     pos += 8;
                 }
-                if (flags & MORE_COMPONENTS) == 0 || parts >= 64 {
+                if (flags & MORE_COMPONENTS) == 0 || parts >= 1024 {
                     break;
                 }
             }
@@ -194,9 +174,6 @@ fn has_stroke_constructed_glyf(
                     return true;
                 }
             }
-        }
-        if checked >= STROKE_SCAN_MAX_GLYPHS {
-            break;
         }
     }
 
@@ -331,6 +308,7 @@ impl Zone {
 /// Cached post-`fpgm` + post-`prep` state for a `TrueTypeFont` at a chosen reference `ppem`.
 #[derive(Debug, Clone)]
 pub(crate) struct PreparedVm {
+    id: u64,
     fpgm: Vec<u8>,
     /// Direct-indexed FDEF byte ranges inside `fpgm` for `fn_id in 0..fdefs.len()`.
     fdefs: Vec<Option<(usize, usize)>>,
@@ -343,6 +321,74 @@ pub(crate) struct PreparedVm {
     units_per_em: u16,
     ppem: i32,
     stack_cap: usize,
+}
+
+static NEXT_VM_ID: AtomicU64 = AtomicU64::new(1);
+
+/// Reusable per-thread execution scratch buffers so instructed glyph runs avoid repeated
+/// heap allocations and skip copying unmodified `cvt`/`storage`/`twilight` tables.
+#[derive(Default)]
+struct VmScratch {
+    last_vm_id: u64,
+    cvt: Vec<i32>,
+    cvt_dirty: bool,
+    storage: Vec<i32>,
+    storage_dirty: bool,
+    twilight: Zone,
+    twilight_dirty: bool,
+    glyph: Zone,
+    stack: Vec<i32>,
+}
+
+impl VmScratch {
+    fn prepare_for(&mut self, vm: &PreparedVm) {
+        if self.last_vm_id != vm.id {
+            self.cvt.clear();
+            self.cvt.extend_from_slice(&vm.cvt);
+            self.cvt_dirty = false;
+
+            self.storage.clear();
+            self.storage.extend_from_slice(&vm.storage);
+            self.storage_dirty = false;
+
+            self.twilight.copy_from(&vm.twilight);
+            self.twilight_dirty = false;
+            self.last_vm_id = vm.id;
+        } else {
+            if self.cvt_dirty {
+                self.cvt.clear();
+                self.cvt.extend_from_slice(&vm.cvt);
+                self.cvt_dirty = false;
+            }
+            if self.storage_dirty {
+                self.storage.clear();
+                self.storage.extend_from_slice(&vm.storage);
+                self.storage_dirty = false;
+            }
+            if self.twilight_dirty {
+                self.twilight.copy_from(&vm.twilight);
+                self.twilight_dirty = false;
+            }
+        }
+        self.stack.clear();
+    }
+}
+
+impl Zone {
+    fn copy_from(&mut self, src: &Zone) {
+        self.org.clear();
+        self.org.extend_from_slice(&src.org);
+        self.cur.clear();
+        self.cur.extend_from_slice(&src.cur);
+        self.on_curve.clear();
+        self.on_curve.extend_from_slice(&src.on_curve);
+        self.touch.clear();
+        self.touch.extend_from_slice(&src.touch);
+    }
+}
+
+thread_local! {
+    static VM_SCRATCH: RefCell<VmScratch> = RefCell::new(VmScratch::default());
 }
 
 /// Choose a device-independent reference ppem for bytecode outline evaluation.
@@ -398,6 +444,11 @@ impl PreparedVm {
         let mut gs = GraphicsState::default();
 
         // 1. Execute `fpgm` (defines FDEFs / IDEFs).
+        let mut init_glyph = Zone::default();
+        let mut init_stack = Vec::with_capacity(stack_cap.min(512));
+        let mut cvt_dirty = false;
+        let mut storage_dirty = false;
+        let mut twilight_dirty = false;
         if !fpgm.is_empty() {
             let mut idef_count = 0usize;
             let mut ctx = ExecCtx {
@@ -411,12 +462,15 @@ impl PreparedVm {
                     limit: max_idefs,
                 }),
                 cvt: &mut cvt,
+                cvt_dirty: &mut cvt_dirty,
                 storage: &mut storage,
+                storage_dirty: &mut storage_dirty,
                 twilight: &mut twilight,
-                glyph: Zone::default(),
+                twilight_dirty: &mut twilight_dirty,
+                glyph: &mut init_glyph,
                 end_pts: &[],
                 gs: GraphicsState::default(),
-                stack: Vec::with_capacity(stack_cap.min(512)),
+                stack: &mut init_stack,
                 stack_cap,
                 units_per_em: upem,
                 ppem,
@@ -428,6 +482,7 @@ impl PreparedVm {
 
         // 2. Execute `prep` (CVT program: sets initial CVT, storage, and default Graphics State).
         if !prep.is_empty() {
+            init_stack.clear();
             let mut ctx = ExecCtx {
                 fpgm,
                 fdefs_ro: &fdefs,
@@ -435,12 +490,15 @@ impl PreparedVm {
                 fdefs_mut: None,
                 idefs_mut: None,
                 cvt: &mut cvt,
+                cvt_dirty: &mut cvt_dirty,
                 storage: &mut storage,
+                storage_dirty: &mut storage_dirty,
                 twilight: &mut twilight,
-                glyph: Zone::default(),
+                twilight_dirty: &mut twilight_dirty,
+                glyph: &mut init_glyph,
                 end_pts: &[],
                 gs: GraphicsState::default(),
-                stack: Vec::with_capacity(stack_cap.min(512)),
+                stack: &mut init_stack,
                 stack_cap,
                 units_per_em: upem,
                 ppem,
@@ -462,6 +520,7 @@ impl PreparedVm {
         }
 
         Self {
+            id: NEXT_VM_ID.fetch_add(1, Ordering::Relaxed),
             fpgm: fpgm.to_vec(),
             fdefs,
             idefs,
@@ -541,84 +600,96 @@ impl PreparedVm {
         }
         let inv_scale = 1.0 / scale_f;
 
-        let mut org = Vec::with_capacity(n + 4);
-        for i in 0..n {
-            let sx = (xs[i] * scale_f).round() as i32;
-            let sy = (ys[i] * scale_f).round() as i32;
-            org.push((sx, sy));
-        }
+        let mut run_with_scratch = |scratch: &mut VmScratch| -> bool {
+            scratch.prepare_for(self);
 
-        // 4 TrueType phantom points: pp0 (left origin), pp1 (advance), pp2 (top), pp3 (bottom).
-        let pp0_x = (f64::from(i32::from(x_min) - i32::from(lsb)) * scale_f).round() as i32;
-        let pp1_x = pp0_x.wrapping_add((advance_width * scale_f).round() as i32);
-        let pp3_y = ((f64::from(self.units_per_em) * scale_f).round() as i32).wrapping_neg();
-        org.push((pp0_x, 0));
-        org.push((pp1_x, 0));
-        org.push((0, 0));
-        org.push((0, pp3_y));
+            let glyph = &mut scratch.glyph;
+            glyph.org.clear();
+            glyph.org.reserve(n + 4);
+            for i in 0..n {
+                let sx = (xs[i] * scale_f).round() as i32;
+                let sy = (ys[i] * scale_f).round() as i32;
+                glyph.org.push((sx, sy));
+            }
 
-        let cur = org.clone();
-        let mut oc = Vec::with_capacity(n + 4);
-        oc.extend_from_slice(on_curve);
-        oc.extend_from_slice(&[false; 4]);
+            // 4 TrueType phantom points: pp0 (left origin), pp1 (advance), pp2 (top), pp3 (bottom).
+            let pp0_x = (f64::from(i32::from(x_min) - i32::from(lsb)) * scale_f).round() as i32;
+            let pp1_x = pp0_x.wrapping_add((advance_width * scale_f).round() as i32);
+            let pp3_y = ((f64::from(self.units_per_em) * scale_f).round() as i32).wrapping_neg();
+            glyph.org.push((pp0_x, 0));
+            glyph.org.push((pp1_x, 0));
+            glyph.org.push((0, 0));
+            glyph.org.push((0, pp3_y));
 
-        let glyph = Zone {
-            org,
-            cur,
-            on_curve: oc,
-            touch: vec![0; n + 4],
+            glyph.cur.clear();
+            glyph.cur.extend_from_slice(&glyph.org);
+
+            glyph.on_curve.clear();
+            glyph.on_curve.extend_from_slice(on_curve);
+            glyph.on_curve.extend_from_slice(&[false; 4]);
+
+            glyph.touch.clear();
+            glyph.touch.resize(n + 4, 0);
+
+            let mut gs = self.default_gs;
+            // Per TrueType spec, per-glyph execution resets vectors, zone/reference pointers, and loop.
+            gs.fv = (UNIT_ONE, 0);
+            gs.pv = (UNIT_ONE, 0);
+            gs.dpv = (UNIT_ONE, 0);
+            gs.zp0 = 1;
+            gs.zp1 = 1;
+            gs.zp2 = 1;
+            gs.rp0 = 0;
+            gs.rp1 = 0;
+            gs.rp2 = 0;
+            gs.loop_count = 1;
+
+            let mut ctx = ExecCtx {
+                fpgm: &self.fpgm,
+                fdefs_ro: &self.fdefs,
+                idefs_ro: &self.idefs,
+                fdefs_mut: None,
+                idefs_mut: None,
+                cvt: &mut scratch.cvt,
+                cvt_dirty: &mut scratch.cvt_dirty,
+                storage: &mut scratch.storage,
+                storage_dirty: &mut scratch.storage_dirty,
+                twilight: &mut scratch.twilight,
+                twilight_dirty: &mut scratch.twilight_dirty,
+                glyph: &mut scratch.glyph,
+                end_pts,
+                gs,
+                stack: &mut scratch.stack,
+                stack_cap: self.stack_cap,
+                units_per_em: self.units_per_em,
+                ppem: self.ppem,
+                ops_left: *ops_left,
+                in_prep: false,
+            };
+
+            let ok = ctx.run_program(instructions, 0).is_ok();
+            *ops_left = ctx.ops_left;
+            if !ok {
+                return false;
+            }
+
+            for i in 0..n {
+                let (cx, cy) = scratch.glyph.cur[i];
+                xs[i] = f64::from(cx) * inv_scale;
+                ys[i] = f64::from(cy) * inv_scale;
+                on_curve[i] = scratch.glyph.on_curve[i];
+            }
+            true
         };
 
-        let mut gs = self.default_gs;
-        // Per TrueType spec, per-glyph execution resets vectors, zone/reference pointers, and loop.
-        gs.fv = (UNIT_ONE, 0);
-        gs.pv = (UNIT_ONE, 0);
-        gs.dpv = (UNIT_ONE, 0);
-        gs.zp0 = 1;
-        gs.zp1 = 1;
-        gs.zp2 = 1;
-        gs.rp0 = 0;
-        gs.rp1 = 0;
-        gs.rp2 = 0;
-        gs.loop_count = 1;
-
-        let mut cvt = self.cvt.clone();
-        let mut storage = self.storage.clone();
-        let mut twilight = self.twilight.clone();
-
-        let mut ctx = ExecCtx {
-            fpgm: &self.fpgm,
-            fdefs_ro: &self.fdefs,
-            idefs_ro: &self.idefs,
-            fdefs_mut: None,
-            idefs_mut: None,
-            cvt: &mut cvt,
-            storage: &mut storage,
-            twilight: &mut twilight,
-            glyph,
-            end_pts,
-            gs,
-            stack: Vec::with_capacity(self.stack_cap.min(512)),
-            stack_cap: self.stack_cap,
-            units_per_em: self.units_per_em,
-            ppem: self.ppem,
-            ops_left: *ops_left,
-            in_prep: false,
-        };
-
-        let ok = ctx.run_program(instructions, 0).is_ok();
-        *ops_left = ctx.ops_left;
-        if !ok {
-            return false;
-        }
-
-        for i in 0..n {
-            let (cx, cy) = ctx.glyph.cur[i];
-            xs[i] = f64::from(cx) * inv_scale;
-            ys[i] = f64::from(cy) * inv_scale;
-            on_curve[i] = ctx.glyph.on_curve[i];
-        }
-        true
+        VM_SCRATCH.with(|cell| {
+            if let Ok(mut scratch) = cell.try_borrow_mut() {
+                run_with_scratch(&mut scratch)
+            } else {
+                let mut fallback = VmScratch::default();
+                run_with_scratch(&mut fallback)
+            }
+        })
     }
 }
 
@@ -637,12 +708,15 @@ struct ExecCtx<'a> {
     fdefs_mut: Option<&'a mut Vec<Option<ByteRange>>>,
     idefs_mut: Option<IdefWriter<'a>>,
     cvt: &'a mut Vec<i32>,
+    cvt_dirty: &'a mut bool,
     storage: &'a mut Vec<i32>,
+    storage_dirty: &'a mut bool,
     twilight: &'a mut Zone,
-    glyph: Zone,
+    twilight_dirty: &'a mut bool,
+    glyph: &'a mut Zone,
     end_pts: &'a [usize],
     gs: GraphicsState,
-    stack: Vec<i32>,
+    stack: &'a mut Vec<i32>,
     stack_cap: usize,
     units_per_em: u16,
     ppem: i32,
@@ -703,15 +777,16 @@ impl<'a> ExecCtx<'a> {
 
     #[inline]
     fn zone(&self, z: u8) -> &Zone {
-        if z == 0 { self.twilight } else { &self.glyph }
+        if z == 0 { self.twilight } else { self.glyph }
     }
 
     #[inline]
     fn zone_mut(&mut self, z: u8) -> &mut Zone {
         if z == 0 {
+            *self.twilight_dirty = true;
             self.twilight
         } else {
-            &mut self.glyph
+            self.glyph
         }
     }
 
@@ -735,6 +810,7 @@ impl<'a> ExecCtx<'a> {
         dot14(p.0, p.1, v.0, v.1)
     }
 
+    #[inline]
     fn move_point(&mut self, zone_id: u8, pt: usize, dist: i32) -> Result<(), ()> {
         let fv = self.gs.fv;
         let pv = self.gs.pv;
@@ -745,8 +821,8 @@ impl<'a> ExecCtx<'a> {
                 (0, dist)
             } else {
                 (
-                    mul_div_round(i64::from(dist), i64::from(fv.0), i64::from(UNIT_ONE)) as i32,
-                    mul_div_round(i64::from(dist), i64::from(fv.1), i64::from(UNIT_ONE)) as i32,
+                    mul_div_pow2_round(dist, fv.0, 14),
+                    mul_div_pow2_round(dist, fv.1, 14),
                 )
             }
         } else {
@@ -770,13 +846,14 @@ impl<'a> ExecCtx<'a> {
         Ok(())
     }
 
+    #[inline]
     fn move_point_orig(&mut self, zone_id: u8, pt: usize, dist: i32) -> Result<(), ()> {
         let fv = self.gs.fv;
         let pv = self.gs.pv;
         let (dx, dy) = if fv == pv {
             (
-                mul_div_round(i64::from(dist), i64::from(fv.0), i64::from(UNIT_ONE)) as i32,
-                mul_div_round(i64::from(dist), i64::from(fv.1), i64::from(UNIT_ONE)) as i32,
+                mul_div_pow2_round(dist, fv.0, 14),
+                mul_div_pow2_round(dist, fv.1, 14),
             )
         } else {
             let denom = projection_divisor(fv, pv);
@@ -796,6 +873,7 @@ impl<'a> ExecCtx<'a> {
         Ok(())
     }
 
+    #[inline]
     fn round(&self, val: i32) -> i32 {
         // Compute in `i64` so negation/addition on `i32::MIN` or `i32::MAX` never overflows.
         let v = i64::from(val);
@@ -1346,10 +1424,16 @@ impl<'a> ExecCtx<'a> {
                     // SHPIX
                     let dist = self.pop()?;
                     let fv = self.gs.fv;
-                    let dx =
-                        mul_div_round(i64::from(dist), i64::from(fv.0), i64::from(UNIT_ONE)) as i32;
-                    let dy =
-                        mul_div_round(i64::from(dist), i64::from(fv.1), i64::from(UNIT_ONE)) as i32;
+                    let (dx, dy) = if fv == (UNIT_ONE, 0) {
+                        (dist, 0)
+                    } else if fv == (0, UNIT_ONE) {
+                        (0, dist)
+                    } else {
+                        (
+                            mul_div_pow2_round(dist, fv.0, 14),
+                            mul_div_pow2_round(dist, fv.1, 14),
+                        )
+                    };
                     let count = self.gs.loop_count;
                     self.gs.loop_count = 1;
                     if count > 0 {
@@ -1497,13 +1581,12 @@ impl<'a> ExecCtx<'a> {
                     }
                     let n = usize::from(code[ip]);
                     ip += 1;
-                    if ip + n > len {
+                    if ip + n > len || self.stack.len() + n > self.stack_cap {
                         return Err(());
                     }
                     self.consume_ops(n)?;
-                    for &b in &code[ip..ip + n] {
-                        self.push(i32::from(b))?;
-                    }
+                    self.stack
+                        .extend(code[ip..ip + n].iter().map(|&b| i32::from(b)));
                     ip += n;
                 }
                 0x41 => {
@@ -1513,36 +1596,35 @@ impl<'a> ExecCtx<'a> {
                     }
                     let n = usize::from(code[ip]);
                     ip += 1;
-                    if ip + n * 2 > len {
+                    if ip + n * 2 > len || self.stack.len() + n > self.stack_cap {
                         return Err(());
                     }
                     self.consume_ops(n)?;
-                    for k in 0..n {
-                        let w = i16::from_be_bytes([code[ip + k * 2], code[ip + k * 2 + 1]]);
-                        self.push(i32::from(w))?;
+                    for chunk in code[ip..ip + n * 2].chunks_exact(2) {
+                        self.stack
+                            .push(i32::from(i16::from_be_bytes([chunk[0], chunk[1]])));
                     }
                     ip += n * 2;
                 }
                 0xB0..=0xB7 => {
                     // PUSHB[n]
                     let n = usize::from(op - 0xB0) + 1;
-                    if ip + n > len {
+                    if ip + n > len || self.stack.len() + n > self.stack_cap {
                         return Err(());
                     }
-                    for &b in &code[ip..ip + n] {
-                        self.push(i32::from(b))?;
-                    }
+                    self.stack
+                        .extend(code[ip..ip + n].iter().map(|&b| i32::from(b)));
                     ip += n;
                 }
                 0xB8..=0xBF => {
                     // PUSHW[n]
                     let n = usize::from(op - 0xB8) + 1;
-                    if ip + n * 2 > len {
+                    if ip + n * 2 > len || self.stack.len() + n > self.stack_cap {
                         return Err(());
                     }
-                    for k in 0..n {
-                        let w = i16::from_be_bytes([code[ip + k * 2], code[ip + k * 2 + 1]]);
-                        self.push(i32::from(w))?;
+                    for chunk in code[ip..ip + n * 2].chunks_exact(2) {
+                        self.stack
+                            .push(i32::from(i16::from_be_bytes([chunk[0], chunk[1]])));
                     }
                     ip += n * 2;
                 }
@@ -1551,8 +1633,10 @@ impl<'a> ExecCtx<'a> {
                     let val = self.pop()?;
                     let idx = self.pop_usize()?;
                     if idx < self.storage.len() {
+                        *self.storage_dirty = true;
                         self.storage[idx] = val;
                     } else if idx < MAX_STORAGE {
+                        *self.storage_dirty = true;
                         self.storage.resize(idx + 1, 0);
                         self.storage[idx] = val;
                     }
@@ -1568,8 +1652,10 @@ impl<'a> ExecCtx<'a> {
                     let val = self.pop()?;
                     let idx = self.pop_usize()?;
                     if idx < self.cvt.len() {
+                        *self.cvt_dirty = true;
                         self.cvt[idx] = val;
                     } else if idx < MAX_CVT {
+                        *self.cvt_dirty = true;
                         self.cvt.resize(idx + 1, 0);
                         self.cvt[idx] = val;
                     }
@@ -1584,8 +1670,10 @@ impl<'a> ExecCtx<'a> {
                         i64::from(self.units_per_em),
                     ) as i32;
                     if idx < self.cvt.len() {
+                        *self.cvt_dirty = true;
                         self.cvt[idx] = scaled;
                     } else if idx < MAX_CVT {
+                        *self.cvt_dirty = true;
                         self.cvt.resize(idx + 1, 0);
                         self.cvt[idx] = scaled;
                     }
@@ -1812,6 +1900,7 @@ impl<'a> ExecCtx<'a> {
                         if target_ppem == self.ppem
                             && let Some(slot) = self.cvt.get_mut(idx)
                         {
+                            *self.cvt_dirty = true;
                             let step = (arg & 0x0F) - 8;
                             let mag = if step >= 0 { step + 1 } else { step };
                             let shift = 6 - self.gs.delta_shift.clamp(0, 6);
@@ -1847,7 +1936,7 @@ impl<'a> ExecCtx<'a> {
                     // MUL (26.6 * 26.6 -> 26.6)
                     let b = self.pop()?;
                     let a = self.pop()?;
-                    let prod = mul_div_round(i64::from(a), i64::from(b), 64) as i32;
+                    let prod = mul_div_pow2_round(a, b, 6);
                     self.push(prod)?;
                 }
                 0x64 => {
@@ -2142,7 +2231,7 @@ impl<'a> ExecCtx<'a> {
             while cur_idx <= end {
                 if (self.glyph.touch[cur_idx] & mask) != 0 {
                     touched_count += 1;
-                    iup_interpolate(&mut self.glyph, prev, cur_idx, prev + 1, cur_idx, is_x);
+                    iup_interpolate(self.glyph, prev, cur_idx, prev + 1, cur_idx, is_x);
                     prev = cur_idx;
                 }
                 cur_idx += 1;
@@ -2172,10 +2261,10 @@ impl<'a> ExecCtx<'a> {
             } else {
                 // Wrap around from last touched point `prev` to `first`.
                 if prev < end {
-                    iup_interpolate(&mut self.glyph, prev, first, prev + 1, end + 1, is_x);
+                    iup_interpolate(self.glyph, prev, first, prev + 1, end + 1, is_x);
                 }
                 if first > start {
-                    iup_interpolate(&mut self.glyph, prev, first, start, first, is_x);
+                    iup_interpolate(self.glyph, prev, first, start, first, is_x);
                 }
             }
         }
@@ -2332,16 +2421,31 @@ fn projection_divisor(fv: (i32, i32), pv: (i32, i32)) -> i32 {
 }
 
 #[inline]
+fn mul_div_pow2_round(a: i32, b: i32, shift: u32) -> i32 {
+    let neg = (a < 0) ^ (b < 0);
+    let prod = u64::from(a.unsigned_abs()) * u64::from(b.unsigned_abs());
+    let q = ((prod + (1u64 << (shift - 1))) >> shift) as i32;
+    if neg { q.wrapping_neg() } else { q }
+}
+
+#[inline]
 fn mul_div_round(a: i64, b: i64, c: i64) -> i64 {
     if c == 0 {
         return 0;
     }
-    let prod = i128::from(a) * i128::from(b);
-    let den = i128::from(c);
-    let neg = (prod < 0) ^ (den < 0);
-    let p_abs = prod.unsigned_abs();
-    let d_abs = den.unsigned_abs();
-    let q = ((p_abs + (d_abs / 2)) / d_abs) as i64;
+    let neg = (a < 0) ^ (b < 0) ^ (c < 0);
+    let ua = a.unsigned_abs();
+    let ub = b.unsigned_abs();
+    let uc = c.unsigned_abs();
+    let q = if let Some(prod) = ua.checked_mul(ub)
+        && let Some(num) = prod.checked_add(uc >> 1)
+    {
+        (num / uc) as i64
+    } else {
+        let prod = u128::from(ua) * u128::from(ub);
+        let den = u128::from(uc);
+        ((prod + (den >> 1)) / den) as i64
+    };
     if neg { q.wrapping_neg() } else { q }
 }
 
@@ -2680,54 +2784,28 @@ mod tests {
     }
 
     #[test]
-    fn stroke_constructed_font_detection_handles_names_and_stripped_structural_glyf() {
-        // Normal hinted fonts must NOT run device-pixel grid-fitting during unscaled PDF extraction.
+    fn stroke_constructed_font_detection_is_purely_structural() {
+        // Empty `glyf`/`loca` or absent `fpgm` must NOT run bytecode hinting.
         assert!(!requires_bytecode_hinting(
-            &[Some("Arial"), Some("ArialMT")],
             Some(&[0x2C, 0x2D]),
             &[],
             &[],
+            &[],
             0,
             0,
         ));
         assert!(!requires_bytecode_hinting(
-            &[Some("Times New Roman"), Some("TimesNewRomanPSMT")],
-            Some(&[0x2C, 0x2D]),
-            &[],
+            None,
+            &[0u8; 32],
+            &[0u8; 4],
             &[],
             0,
-            0,
+            1
         ));
 
-        // Stroke-constructed CJK fonts match by family/PostScript name.
-        assert!(requires_bytecode_hinting(
-            &[Some("DFKai-SB"), Some("DFKaiShu-SB-Estd-BF")],
-            None,
-            &[],
-            &[],
-            0,
-            0,
-        ));
-        assert!(requires_bytecode_hinting(
-            &[Some("PMingLiU")],
-            None,
-            &[],
-            &[],
-            0,
-            0,
-        ));
-        assert!(requires_bytecode_hinting(
-            &[Some("HuaTianKaiTi")],
-            None,
-            &[],
-            &[],
-            0,
-            0,
-        ));
-
-        // Even when the `name` table is completely stripped by a PDF subsetter, a large `fpgm`
-        // paired with a composite glyph carrying WE_HAVE_INSTRUCTIONS (0x0100) is detected structurally.
-        let large_fpgm = vec![0u8; STROKE_FPGM_MIN_BYTES];
+        // Pure composite-bytecode architecture: non-empty `fpgm` (even compact) + instructed
+        // composite glyph + zero instructed simple glyphs.
+        let compact_fpgm = [0xB0u8, 0x00, 0x2C, 0x2D];
         let mut comp_glyph = Vec::new();
         comp_glyph.extend_from_slice(&(-1i16).to_be_bytes()); // composite
         comp_glyph.extend_from_slice(&[0u8; 8]); // bbox
@@ -2742,12 +2820,159 @@ mod tests {
         .concat();
 
         assert!(requires_bytecode_hinting(
-            &[None, None, None],
-            Some(&large_fpgm),
+            Some(&compact_fpgm),
             &comp_glyph,
             &loca,
+            &[],
             0,
             1,
         ));
+
+        // Normal hinted font (instructed simple glyph + 2-component instructed diacritic) must NOT
+        // trigger stroke-constructed VM execution.
+        let mut simple_hinted = Vec::new();
+        simple_hinted.extend_from_slice(&1i16.to_be_bytes()); // 1 contour
+        simple_hinted.extend_from_slice(&[0u8; 8]); // bbox
+        simple_hinted.extend_from_slice(&0u16.to_be_bytes()); // endPts[0]
+        simple_hinted.extend_from_slice(&2u16.to_be_bytes()); // 2 bytes of instructions
+        simple_hinted.extend_from_slice(&[0x01, 0x31]); // instructions
+        let mut glyf_normal = simple_hinted.clone();
+        let g1_off = glyf_normal.len();
+        glyf_normal.extend_from_slice(&comp_glyph);
+        let loca_normal = [
+            0u32.to_be_bytes(),
+            (g1_off as u32).to_be_bytes(),
+            (glyf_normal.len() as u32).to_be_bytes(),
+        ]
+        .concat();
+        assert!(!requires_bytecode_hinting(
+            Some(&compact_fpgm),
+            &glyf_normal,
+            &loca_normal,
+            &[],
+            1,
+            2,
+        ));
+
+        // Multi-stroke (>= 6 components with WE_HAVE_INSTRUCTIONS) IS detected even when simple
+        // glyphs also carry instructions and even with non-monotonic `loca` offsets.
+        let mut multi_stroke = Vec::new();
+        multi_stroke.extend_from_slice(&(-1i16).to_be_bytes());
+        multi_stroke.extend_from_slice(&[0u8; 8]);
+        for i in 0..6u16 {
+            let flags: u16 = if i < 5 { 0x0022 } else { 0x0102 };
+            multi_stroke.extend_from_slice(&flags.to_be_bytes());
+            multi_stroke.extend_from_slice(&0u16.to_be_bytes());
+            multi_stroke.extend_from_slice(&[0u8, 0u8]);
+        }
+        let mut glyf_nonmono = multi_stroke.clone();
+        let simple_off = glyf_nonmono.len();
+        glyf_nonmono.extend_from_slice(&simple_hinted);
+        // Non-monotonic loca: GID 0 at `simple_off`, GID 1 at `0`, terminator at `glyf_nonmono.len()`.
+        let loca_nonmono = [
+            (simple_off as u32).to_be_bytes(),
+            0u32.to_be_bytes(),
+            (glyf_nonmono.len() as u32).to_be_bytes(),
+        ]
+        .concat();
+        let sorted = [0usize, simple_off, glyf_nonmono.len()];
+        assert!(requires_bytecode_hinting(
+            Some(&compact_fpgm),
+            &glyf_nonmono,
+            &loca_nonmono,
+            &sorted,
+            1,
+            2,
+        ));
+    }
+
+    #[test]
+    fn vm_scratch_isolates_cvt_and_storage_mutations_between_glyphs() {
+        let limits = MaxpVmLimits {
+            max_twilight_points: 4,
+            max_storage: 16,
+            max_function_defs: 8,
+            max_instruction_defs: 4,
+            max_stack_elements: 64,
+        };
+        let vm = PreparedVm::init(256, &[], &[], &[100, 200], limits);
+
+        // Glyph 1 mutates CVT[0] -> 9999 and Storage[0] -> 7777.
+        let mut xs1 = [0.0, 10.0];
+        let mut ys1 = [0.0, 10.0];
+        let mut on1 = [true, true];
+        let inst_mutate = [
+            0xB8, 0x00, 0x00, // PUSHW 0
+            0xB8, 0x27, 0x0F, // PUSHW 9999
+            0x44, // WCVTP (cvt[0] = 9999)
+            0xB0, 0x00, // PUSHB 0
+            0xB8, 0x1E, 0x61, // PUSHW 7777
+            0x42, // WS (storage[0] = 7777)
+        ];
+        assert!(vm.execute_glyph(
+            &inst_mutate,
+            &mut xs1,
+            &mut ys1,
+            &mut on1,
+            &[1],
+            0,
+            0,
+            256.0
+        ));
+
+        // Glyph 2 reads CVT[0] (must be original 100*64=6400) and Storage[0] (must be original 0)
+        // and shifts point 0 by (cvt[0] + storage[0]) along X.
+        let mut xs2 = [0.0, 10.0];
+        let mut ys2 = [0.0, 10.0];
+        let mut on2 = [true, true];
+        let inst_read = [
+            0x01, // SVTCA[x]
+            0xB0, 0x00, // PUSHB 0 (point 0)
+            0xB0, 0x00, // PUSHB 0 (cvt idx 0)
+            0x45, // RCVT -> 6400
+            0xB0, 0x00, // PUSHB 0 (storage idx 0)
+            0x43, // RS -> 0
+            0x60, // ADD -> 6400
+            0x38, // SHPIX (moves pt 0 by +100.0 FUnits)
+        ];
+        assert!(vm.execute_glyph(&inst_read, &mut xs2, &mut ys2, &mut on2, &[1], 0, 0, 256.0));
+        assert!(
+            (xs2[0] - 100.0).abs() < 1e-6,
+            "CVT/Storage mutation leaked between glyphs: got xs2[0]={}",
+            xs2[0]
+        );
+    }
+
+    #[test]
+    fn mul_div_pow2_round_matches_mul_div_round_exactly() {
+        let samples = [
+            0i32,
+            1,
+            -1,
+            31,
+            32,
+            33,
+            -31,
+            -32,
+            -33,
+            64,
+            -64,
+            UNIT_ONE,
+            -UNIT_ONE,
+            123_456,
+            -987_654,
+            i32::MAX,
+            i32::MIN,
+        ];
+        for &a in &samples {
+            for &b in &samples {
+                for shift in [6u32, 14] {
+                    let den = 1i64 << shift;
+                    let fast = mul_div_pow2_round(a, b, shift);
+                    let ref_val = mul_div_round(i64::from(a), i64::from(b), den) as i32;
+                    assert_eq!(fast, ref_val, "mismatch for a={a}, b={b}, shift={shift}");
+                }
+            }
+        }
     }
 }

@@ -7,7 +7,7 @@ const LOOK: usize = 10;
 pub(super) struct Huffman {
     // Low byte: code length. Next byte: symbol. Upper half: signed
     // amplitude when the whole coefficient fits in the lookahead.
-    fast: Box<[u32]>,
+    fast: Box<[u32; 1 << LOOK]>,
     ranges: [(u32, usize); 16],
     symbols: Vec<u8>,
 }
@@ -27,7 +27,7 @@ impl Huffman {
             }
         }
         let symbols = s.take(n)?.to_vec();
-        let mut fast = vec![0; 1 << LOOK].into_boxed_slice();
+        let mut fast = Box::new([0; 1 << LOOK]);
         let mut base = 0;
         let mut syms = symbols.iter();
         for (i, &number) in count[..LOOK].iter().enumerate() {
@@ -324,6 +324,45 @@ impl Frame {
             buffer: 0,
             left: 0,
         };
+        // With one block per component per MCU the entropy order
+        // already matches each plane's storage order. Reserve only the
+        // charged capacity and append blocks as the scan supplies them.
+        if !self.progressive && tables.restart == 0 && self.max_h == 1 && self.max_v == 1 {
+            let indices = super::raster::indices(self.shift);
+            for c in &channels {
+                let p = &mut self.planes[c.index];
+                if self.shift == 0 {
+                    p.blocks
+                        .try_reserve_exact(total_mcus)
+                        .map_err(|_| limit())?;
+                } else {
+                    p.reduced
+                        .try_reserve_exact(total_mcus * indices.len())
+                        .map_err(|_| limit())?;
+                }
+            }
+            for _ in 0..total_mcus {
+                for c in &mut channels {
+                    let p = &mut self.planes[c.index];
+                    let mut block = [0; 64];
+                    band.sequential(&mut bits, c, &mut block)?;
+                    match self.shift {
+                        0 => p.blocks.push(block),
+                        1 => p
+                            .reduced
+                            .extend_from_slice(&std::array::from_fn::<_, 16, _>(|i| {
+                                block[indices[i]]
+                            })),
+                        2 => p
+                            .reduced
+                            .extend_from_slice(&[block[0], block[1], block[2], block[4]]),
+                        _ => p.reduced.push(block[0]),
+                    }
+                }
+            }
+            bits.finish(input);
+            return Ok(());
+        }
         let mut eob = 0;
         let mut rst = 0;
         let mut mcu = 0;
@@ -440,11 +479,27 @@ impl Band {
         c: &mut Channel<'_>,
         block: &mut Block,
     ) -> NovaResult<()> {
-        let n = bits.symbol(c.dc)?;
-        if n > self.precision + 3 {
-            return Err(invalid("bad JPEG DC category"));
+        let dc = c.dc.ok_or_else(|| invalid("missing JPEG Huffman table"))?;
+        let entry = bits.lookup(dc);
+        let len = entry as u8;
+        let category = (entry >> 8) as u8;
+        // A DC category has no run nibble. A complete short difference
+        // (including zero) can use the same sign extension as short ACs.
+        if len != 0 && category <= LOOK as u8 - len && len + category <= bits.left {
+            bits.drop_bits(len + category);
+            c.predictor += i32::from((entry >> 16) as i16);
+        } else {
+            let n = if len != 0 && len <= bits.left {
+                bits.drop_bits(len);
+                category
+            } else {
+                bits.long_symbol(dc)?
+            };
+            if n > self.precision + 3 {
+                return Err(invalid("bad JPEG DC category"));
+            }
+            c.predictor += bits.signed(n)?;
         }
-        c.predictor += bits.signed(n)?;
         block[0] = coefficient(c.predictor, 0)?;
         let table = c.ac.ok_or_else(|| invalid("missing JPEG Huffman table"))?;
         let mut k = 1;
