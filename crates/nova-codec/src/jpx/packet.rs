@@ -103,10 +103,7 @@ impl Layout {
 // or TERMALL no segment-end vectors are built. Packet contributions
 // consume disjoint parts of the bodies and are charged twice their size.
 pub(super) fn batch_bytes(tile: &Tile<'_>) -> Option<usize> {
-    let [component] = tile.components.as_slice() else {
-        return None;
-    };
-    if component.coding.style & 5 != 0 || component.coding.levels == 0 {
+    if tile.components.iter().any(|c| c.coding.style & 5 != 0) {
         return None;
     }
     let base = Layout::measure(tile).ok()?.bytes(tile.layers).ok()?;
@@ -515,7 +512,15 @@ fn read_part(
     body.done()
 }
 
-pub(super) fn decode(tile: &Tile<'_>, limits: &mut Limits) -> NovaResult<Vec<Vec<f64>>> {
+pub(super) struct Prepared {
+    list: Vec<Precinct>,
+    work: u64,
+    count: usize,
+    samples: usize,
+    workspace: usize,
+}
+
+pub(super) fn prepare(tile: &Tile<'_>, limits: &mut Limits) -> NovaResult<Prepared> {
     let layout = Layout::measure(tile)?;
     limits.charge(layout.bytes(tile.layers)?)?;
     let mut list = precincts(tile, layout.precincts as usize)?;
@@ -524,21 +529,9 @@ pub(super) fn decode(tile: &Tile<'_>, limits: &mut Limits) -> NovaResult<Vec<Vec
     for part in &tile.parts {
         read_part(tile, part, &mut list, &mut packets, limits)?;
     }
-    // B.11 permits omitted trailing packets. Untouched coefficients are zero.
-    let mut planes: Vec<_> = tile
-        .components
-        .iter()
-        .map(|c| filled(c.bounds.area() as usize, 0.))
-        .collect::<NovaResult<_>>()?;
     // Precharge every pass in codestream order. Workers have no access
     // to the shared budget or destination planes. Use the serial path
     // when the additional bounded scratch space would exceed the budget.
-    struct Job<'a> {
-        c: usize,
-        group: &'a Group,
-        block: &'a Block,
-        result: OnceLock<NovaResult<Vec<f64>>>,
-    }
     let before = limits.operations;
     let mut count = 0usize;
     let mut samples = 0usize;
@@ -556,7 +549,42 @@ pub(super) fn decode(tile: &Tile<'_>, limits: &mut Limits) -> NovaResult<Vec<Vec
             count += 1;
         }
     }
-    let threads = if before - limits.operations >= 100_000 && count >= 4 {
+    Ok(Prepared {
+        list,
+        work: before - limits.operations,
+        count,
+        samples,
+        workspace,
+    })
+}
+
+// A tile in a batch owns its worker and decodes directly into its planes.
+// A standalone tile can spend remaining memory on independent block jobs.
+pub(super) fn reconstruct(
+    tile: &Tile<'_>,
+    prepared: Prepared,
+    limits: Option<&mut Limits>,
+) -> NovaResult<Vec<Vec<f64>>> {
+    let Prepared {
+        list,
+        work,
+        count,
+        samples,
+        workspace,
+    } = prepared;
+    // B.11 permits omitted trailing packets. Untouched coefficients are zero.
+    let mut planes: Vec<_> = tile
+        .components
+        .iter()
+        .map(|c| filled(c.bounds.area() as usize, 0.))
+        .collect::<NovaResult<_>>()?;
+    struct Job<'a> {
+        c: usize,
+        group: &'a Group,
+        block: &'a Block,
+        result: OnceLock<NovaResult<Vec<f64>>>,
+    }
+    let threads = if limits.is_some() && work >= 100_000 && count >= 4 {
         pool::default_threads().min(8).min(count)
     } else {
         1
@@ -564,10 +592,10 @@ pub(super) fn decode(tile: &Tile<'_>, limits: &mut Limits) -> NovaResult<Vec<Vec
     let extra = (samples as u64) * 8
         + (count * size_of::<Job>()) as u64
         + ((threads - 1) * workspace) as u64;
-    let parallel = threads > 1 && extra <= limits.memory as u64;
+    let parallel = threads > 1 && limits.as_ref().is_some_and(|l| extra <= l.memory as u64);
     let mut jobs = Vec::new();
     if parallel {
-        limits.charge(extra as usize)?;
+        limits.ok_or_else(limit)?.charge(extra as usize)?;
         jobs.try_reserve_exact(count).map_err(|_| limit())?;
     }
     for q in &list {

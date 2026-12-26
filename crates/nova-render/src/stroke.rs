@@ -14,6 +14,7 @@ use crate::tally::Strips;
 use nova_core::path::{LineCap, LineJoin, PathVerb, StrokeStyle};
 use nova_core::{Budget, Matrix, NovaError, NovaResult, Point, Rect};
 use std::f64::consts::{FRAC_PI_4, PI, TAU};
+use std::ops::Range;
 
 /// Largest distance in pixels between an arc and the segments that replace it.
 const TOLERANCE: f64 = 1.0 / 30.0;
@@ -24,6 +25,8 @@ const MAX_DASHES: usize = 4_000_000;
 const BLURRED_PERIOD: f64 = 1.0 / 512.0;
 /// Segments of a ribbon. Short ribbons are easier to discard when they are out of sight.
 const MAX_RIBBON: usize = 64;
+/// The same for closed lines that are painted as a whole.
+const MAX_RING: usize = 512;
 /// Pixels that nobody can tell apart.
 const NOTICEABLE: f64 = 1.0 / 256.0;
 /// Sharpest turn that is solved without a polygon of its own.
@@ -551,6 +554,41 @@ impl Turn {
     }
 }
 
+impl Turn {
+    /// Calls `out` with the vertices at both sides of the line, relative to that of the line. The
+    /// inner side goes through the vertex, so the polygon is the sum of both rectangles and the
+    /// join, and no point has less than one turn around it. The first argument of `out` tells
+    /// those at the left.
+    fn pass(self, half: f64, miter_limit: f64, mut out: impl FnMut(bool, Point)) {
+        let mut corner = |d0: Point, d1: Point, kind: LineJoin| {
+            let (sine, cosine) = (cross(d0, d1), dot(d0, d1));
+            if sine.abs() < 1e-10 && cosine > 0.0 {
+                return;
+            }
+            // The outer side is the right one in a turn to the left.
+            let is_left = sine > 0.0;
+            let side = if is_left { -half } else { half };
+            let origin = Point::new(0.0, 0.0);
+            for v in [
+                along(origin, normal(d0), -side),
+                origin,
+                along(origin, normal(d1), -side),
+            ] {
+                out(is_left, v);
+            }
+            join(d0, d1, kind, side, miter_limit, |v| out(!is_left, v));
+        };
+        match self.corner {
+            None => corner(self.before, self.after, self.join),
+            Some([arrives, leaves]) => {
+                corner(self.before, arrives, LineJoin::Round);
+                corner(arrives, leaves, self.join);
+                corner(leaves, self.after, LineJoin::Round);
+            }
+        }
+    }
+}
+
 /// What a line does at a vertex, whatever its position.
 struct Joint {
     turn: Turn,
@@ -559,6 +597,8 @@ struct Joint {
     /// Lengths taken from each of them.
     setbacks: [Setback; 2],
     is_left: bool,
+    /// Whether the outer side has everything that is near the vertex, as in a round join.
+    is_full: bool,
     /// Vertices at the inner and outer sides, relative to that of the line.
     inner: Point,
     outer: Vec<Point>,
@@ -580,8 +620,17 @@ impl Joint {
             reach: None,
             setbacks: [Setback::default(); 2],
             is_left,
+            is_full: false,
             inner: meeting(d0, d1, -side),
             outer,
+        };
+        let is_full = |kind, [d0, d1]: [Point; 2]| match kind {
+            LineJoin::Round => true,
+            LineJoin::Miter => {
+                let cosine = dot(d0, d1).clamp(-1.0, 1.0);
+                1.0 / ((1.0 + cosine) * 0.5).sqrt() <= miter_limit
+            }
+            LineJoin::Bevel => false,
         };
         let mut taken = [0.0; 2];
         joint.reach = match turn.corner {
@@ -589,11 +638,13 @@ impl Joint {
             None => {
                 let out = |v| joint.outer.push(v);
                 join(d0, d1, turn.join, side, miter_limit, out);
+                joint.is_full = is_full(turn.join, [d0, d1]);
                 Some([setback.max(half * sine.abs()); 2])
             }
             Some(corner) => {
                 let limits = (side, miter_limit);
                 let reach = curved(turn, corner, limits, &mut joint.outer, &mut taken);
+                joint.is_full = taken == [0.0; 2] && is_full(turn.join, corner);
                 reach.map(|reach| reach.map(|r| setback.max(r)))
             }
         };
@@ -679,7 +730,12 @@ fn curved(
         };
         join(d0, d1, kind, side, limit, |v| outer.push(v));
     };
-    if turn.join == LineJoin::Round || turns[1].abs() < 1e-9 {
+    // Between a round join and any other one there is this much, and beyond the sides of a segment
+    // where a curve comes back.
+    let sagitta = |angle: f64| half * angle * angle;
+    let back = -turns[0].min(turns[1]).min(turns[2]).min(0.0);
+    let is_smooth = sagitta(turns[1]) * 0.125 + sagitta(back) * 0.5 <= NOTICEABLE;
+    if turn.join == LineJoin::Round || is_smooth {
         add(d0, d1, LineJoin::Round);
     } else {
         let miter = 1.0 / (turns[1] * 0.5).cos();
@@ -723,6 +779,7 @@ impl Default for Joints {
             reach: None,
             setbacks: [Setback::default(); 2],
             is_left: false,
+            is_full: false,
             inner: none,
             outer: Vec::new(),
         }))
@@ -758,13 +815,53 @@ struct Ring {
     tangents: Vec<Tangents>,
     /// Shortest that each segment can be.
     reach: Vec<f64>,
+    /// What the line does at each vertex, and the outer sides of all of them.
+    bends: Vec<Bend>,
+    corners: Vec<Point>,
     /// Vertex of the line that each one of the polygon belongs to, and position relative to it.
     outline: Vec<(u32, Point)>,
+    /// Left side of the outline while it is being built, and how it is at each vertex.
+    left: Vec<(u32, Point)>,
+    inners: Vec<Inner>,
     /// Whether no point is twice inside of the polygon.
     is_simple: bool,
     /// Directions and lengths of the line that is being painted.
     line: Vec<(Point, bool)>,
     lengths: Vec<f64>,
+}
+
+/// A [`Joint`] of a [`Ring`].
+struct Bend {
+    reach: Option<[f64; 2]>,
+    setbacks: [Setback; 2],
+    is_left: bool,
+    is_full: bool,
+    inner: Point,
+    /// Outer side, among the corners of the ring.
+    outer: Range<usize>,
+}
+
+impl Bend {
+    /// Length of the segments before and after that the inner side is short of.
+    fn setback(&self) -> f64 {
+        let [before, _] = self.setbacks;
+        if self.is_left {
+            before.left
+        } else {
+            before.right
+        }
+    }
+}
+
+/// How the inner side of a closed line goes by a vertex.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Inner {
+    /// Through the point where the sides of both segments meet, which they reach.
+    Meets,
+    /// Through the vertex, as in [`Turn::pass`].
+    Passes,
+    /// Between two segments, each one with only what is nearer to it than to the other.
+    Shared,
 }
 
 impl Ring {
@@ -789,50 +886,45 @@ impl Ring {
         is_known
     }
 
-    /// Computes the outline of the line that has been measured. Returns false if some vertex needs a
-    /// polygon of its own.
-    fn build(
+    /// Finds out what the line that has been measured does at each vertex.
+    fn turn(
         &mut self,
         tangents: &[Tangents],
         joints: &mut Joints,
         join: LineJoin,
         half: f64,
         miter_limit: f64,
-    ) -> bool {
+    ) {
         std::mem::swap(&mut self.turns, &mut self.line);
         self.tangents.clear();
         self.tangents.extend_from_slice(tangents);
         let turns = &self.turns;
-        self.outline.clear();
+        self.bends.clear();
+        self.corners.clear();
         self.reach.clear();
         self.reach.resize(turns.len(), 0.0);
         // The line is convex if it always turns to the same side and goes around once, that is, if
         // its direction starts to go up only once.
         let (mut left, mut right, mut rises) = (false, false, 0);
-        let mut inside: Vec<(u32, Point)> = Vec::with_capacity(turns.len() * 2);
-        let mut setbacks: Vec<[Setback; 2]> = Vec::with_capacity(turns.len());
         let mut before = turns.len() - 1;
         for (i, &(d1, smooth)) in turns.iter().enumerate() {
             let d0 = turns[before].0;
-            // The offset of a curve turns like a round join.
-            let kind = if smooth { LineJoin::Round } else { join };
-            let turn = Turn::new(d0, d1, kind, tangents.get(i));
-            let joint = joints.get(turn, half, miter_limit);
-            let Some(reach) = joint.reach else {
-                self.turns.clear();
-                return false;
-            };
-            setbacks.push(joint.setbacks);
-            let at = i as u32;
-            let outer = joint.outer.iter().map(|v| (at, *v));
-            if joint.is_left {
-                self.outline.extend(outer);
-                inside.push((at, joint.inner));
-            } else {
-                self.outline.push((at, joint.inner));
-                inside.extend(outer);
-            }
-            for (i, reach) in [before, i].into_iter().zip(reach) {
+            let joint = joints.get(
+                turn_of(d0, d1, smooth, join, tangents.get(i)),
+                half,
+                miter_limit,
+            );
+            let from = self.corners.len();
+            self.corners.extend_from_slice(&joint.outer);
+            self.bends.push(Bend {
+                reach: joint.reach,
+                setbacks: joint.setbacks,
+                is_left: joint.is_left,
+                is_full: joint.is_full,
+                inner: joint.inner,
+                outer: from..self.corners.len(),
+            });
+            for (i, reach) in [before, i].into_iter().zip(joint.reach.unwrap_or_default()) {
                 self.reach[i] = self.reach[i].max(reach);
             }
             let turn = cross(d0, d1);
@@ -843,21 +935,216 @@ impl Ring {
         }
         // The joints at both ends of each segment have to fit in it.
         for (i, reach) in self.reach.iter_mut().enumerate() {
-            let (first, last) = (setbacks[i][1], setbacks[(i + 1) % setbacks.len()][0]);
+            let next = &self.bends[(i + 1) % self.bends.len()];
+            let (first, last) = (self.bends[i].setbacks[1], next.setbacks[0]);
             *reach = reach
                 .max(first.left + last.left)
                 .max(first.right + last.right);
+            if next.reach.is_none() {
+                *reach = f64::INFINITY;
+            }
         }
-        self.outline.extend([self.outline[0], inside[0]]);
-        self.outline.extend(inside.into_iter().rev());
         self.is_simple = left != right && rises == 1;
-        true
+        self.outline.clear();
     }
 
     fn fits(&self) -> bool {
         let mut lengths = self.lengths.iter().zip(&self.reach);
         lengths.all(|(length, reach)| length >= reach)
     }
+
+    /// Decides how the inner side goes by each vertex.
+    fn choose(&mut self, half: f64) {
+        let n = self.bends.len();
+        let mut inners = std::mem::take(&mut self.inners);
+        inners.clear();
+        // Whether two consecutive joints fit in the segment between them.
+        let share = |i: usize| {
+            let (first, last) = (&self.bends[i], &self.bends[(i + 1) % n]);
+            first.setbacks[1].fits(last.setbacks[0], self.lengths[i])
+        };
+        for i in 0..n {
+            let (before, after) = (self.lengths[(i + n - 1) % n], self.lengths[i]);
+            let reaches = |r: [f64; 2]| r[0] <= before && r[1] <= after;
+            let meets = self.bends[i].reach.is_some_and(reaches)
+                && (i == 0 || inners[i - 1] == Inner::Passes || share(i - 1))
+                && (i + 1 < n || inners[0] == Inner::Passes || share(i));
+            inners.push(if meets { Inner::Meets } else { Inner::Passes });
+        }
+        let is_curve = |b: &Bend| b.is_full && b.reach.is_some();
+        if self.is_simple && self.bends.iter().all(is_curve) {
+            // Any point inside of a convex line is nearer to one of its segments.
+            inners.fill(Inner::Shared);
+        } else if let Some(start) = inners.iter().position(|i| *i == Inner::Meets) {
+            let mut i = start;
+            while i < start + n {
+                let is_short = |i: usize| inners[i % n] == Inner::Passes;
+                let count = (i..start + n).take_while(|i| is_short(*i)).count();
+                if count > 0
+                    && let Some(range) = self.shared(i..i + count, &inners, half)
+                {
+                    range.for_each(|i| inners[i % n] = Inner::Shared);
+                }
+                i += count.max(1);
+            }
+        }
+        self.inners = inners;
+    }
+
+    /// Vertices, `range` among them, whose segments can have on the inner side only what is nearer
+    /// to them than to the others without anything missing from the union. They all turn to the same
+    /// side, by less than half a turn, so what is at that side of all the segments, or lines `i`
+    /// from the one before to the one after, is a convex region `K`.
+    ///
+    /// Let `q` be a point that a segment paints at that side. If it is in `K`, the nearest line to
+    /// `q` has it in its share. If it is not, the point of `K` nearest to `q` is on some line, which
+    /// has `q` at its outer side, or on a vertex, whose join has it. In both cases it is not further
+    /// than half of the width. Only the first and last lines go on beyond their segments, so it has
+    /// to be checked that no `q` is in front of what is not there.
+    fn shared(&self, range: Range<usize>, inners: &[Inner], half: f64) -> Option<Range<usize>> {
+        const MOST: usize = 32;
+        let n = self.bends.len();
+        let is_left = self.bends[range.start % n].is_left;
+        let is_good = |i: usize| {
+            let bend = &self.bends[i % n];
+            bend.is_left == is_left && bend.is_full && bend.reach.is_some()
+        };
+        if !range.clone().all(is_good) {
+            return None;
+        }
+        // One more turn, so that the start can go back.
+        let Range { mut start, mut end } = (range.start + n)..(range.end + n);
+        loop {
+            // Vertices from `start` to `end`, and segments from the one before to the last.
+            if end - start > MOST.min(n - 2) {
+                return None;
+            }
+            let ahead = |i: usize| self.turns[i % n].0;
+            let (first, last) = (ahead(start - 1), ahead(end - 1));
+            let side = |d: Point| {
+                if is_left {
+                    normal(d)
+                } else {
+                    negated(normal(d))
+                }
+            };
+            let mut at = Point::new(0.0, 0.0);
+            // Position of the last vertex, relative to the first one.
+            let mut total = at;
+            for i in start..end {
+                let d = ahead(i);
+                if dot(side(first), d) < 0.0 {
+                    return None;
+                }
+                if i + 1 < end {
+                    total = along(total, d, self.lengths[i % n]);
+                }
+            }
+            // How far what is painted goes in front of the first and last lines.
+            let (mut back, mut front) = (0.0f64, 0.0f64);
+            let mut reach = |q: Point| {
+                back = back.max(-dot(q, first));
+                let from_last = Point::new(q.x - total.x, q.y - total.y);
+                front = front.max(dot(from_last, last));
+            };
+            let mut paints = |a: Point, b: Point, d: Point| {
+                for p in [a, b] {
+                    reach(p);
+                    reach(along(p, side(d), half));
+                }
+            };
+            let [taken, given] = [start, end - 1].map(|i| self.bends[i % n].setback());
+            paints(along(at, first, -taken), at, first);
+            for i in start..end - 1 {
+                let d = ahead(i);
+                let next = along(at, d, self.lengths[i % n]);
+                paints(at, next, d);
+                at = next;
+            }
+            paints(total, along(total, last, given), last);
+            // What the joints at the other ends of both segments may take from them.
+            let most = |setback: Setback| setback.left.max(setback.right);
+            let before = most(self.bends[(start - 1) % n].setbacks[1]);
+            let after = most(self.bends[end % n].setbacks[0]);
+            let is_short = [
+                back > self.lengths[(start - 1) % n] - before,
+                front > self.lengths[(end - 1) % n] - after,
+            ];
+            let can_grow = |i: usize| inners[i % n] == Inner::Meets && is_good(i);
+            match is_short {
+                [false, false] => return Some(start..end),
+                [true, _] if can_grow(start - 1) => start -= 1,
+                [_, true] if can_grow(end) => end += 1,
+                _ => return None,
+            }
+        }
+    }
+
+    /// Computes the outline.
+    fn build(&mut self, join: LineJoin, half: f64, miter_limit: f64) {
+        self.choose(half);
+        let n = self.bends.len();
+        let (right, left) = (&mut self.outline, &mut self.left);
+        right.clear();
+        left.clear();
+        // How much of the width has its share of the segment after a vertex, if they do not have it
+        // all.
+        let bends = &self.bends;
+        let part = |i: usize| {
+            let j = (i + 1) % n;
+            if [self.inners[i], self.inners[j]] != [Inner::Shared; 2] {
+                return None;
+            }
+            let part = self.lengths[i] / (bends[i].setback() + bends[j].setback());
+            (part < 1.0).then_some(part)
+        };
+        let mut is_whole = part(n - 1).is_none();
+        for (i, bend) in bends.iter().enumerate() {
+            let at = i as u32;
+            let (d0, (d1, smooth)) = (self.turns[(i + n - 1) % n].0, self.turns[i]);
+            if self.inners[i] == Inner::Passes {
+                let turn = turn_of(d0, d1, smooth, join, self.tangents.get(i));
+                turn.pass(half, miter_limit, |is_left, v| match is_left {
+                    true => left.push((at, v)),
+                    false => right.push((at, v)),
+                });
+                is_whole = true;
+                continue;
+            }
+            let (inner, outer) = match bend.is_left {
+                true => (&mut *left, &mut *right),
+                false => (&mut *right, &mut *left),
+            };
+            outer.extend(self.corners[bend.outer.clone()].iter().map(|v| (at, *v)));
+            let part = part(i);
+            if is_whole || part.is_none() {
+                inner.push((at, bend.inner));
+            }
+            is_whole = part.is_none();
+            if let Some(part) = part {
+                let side = if bend.is_left { half } else { -half };
+                let ahead = along(Point::new(0.0, 0.0), d1, bend.setback() * part);
+                inner.push((at, along(ahead, normal(d1), side * part)));
+            }
+        }
+        // Both sides are closed, and joined by a cut.
+        let ends = [right.first().copied(), left.first().copied()];
+        right.extend(ends.into_iter().flatten());
+        right.extend(left.drain(..).rev());
+    }
+}
+
+/// Turn at a vertex of a line.
+fn turn_of(
+    d0: Point,
+    d1: Point,
+    smooth: bool,
+    join: LineJoin,
+    tangents: Option<&Tangents>,
+) -> Turn {
+    // The offset of a curve turns like a round join.
+    let kind = if smooth { LineJoin::Round } else { join };
+    Turn::new(d0, d1, kind, tangents)
 }
 
 struct Stroker<'a, P: Polygons> {
@@ -966,16 +1253,23 @@ impl<P: Polygons> Stroker<'_, P> {
     }
 
     /// Strokes a closed line with a single polygon. Returns false, without having painted anything,
-    /// if some vertex needs a polygon of its own.
+    /// if it is too long or too short.
     fn ring(&mut self, points: &[Vertex], tangents: &[Tangents]) -> NovaResult<bool> {
-        if !(3..MAX_RIBBON).contains(&points.len()) {
+        if !(3..MAX_RING).contains(&points.len()) {
             return Ok(false);
         }
         let (ring, joints) = (&mut *self.ring, &mut *self.joints);
-        let is_known = ring.measure(points, tangents)
-            || ring.build(tangents, joints, self.join, self.half, self.miter_limit);
-        if !is_known || !ring.fits() {
-            return Ok(false);
+        let is_known = ring.measure(points, tangents);
+        if !is_known {
+            ring.turn(tangents, joints, self.join, self.half, self.miter_limit);
+        }
+        let fits = ring.fits();
+        if !is_known || !fits {
+            ring.build(self.join, self.half, self.miter_limit);
+            if !fits {
+                // The outline is only good for the lengths of this line.
+                ring.clear();
+            }
         }
         let mut polygon = std::mem::take(&mut self.ribbon.right);
         polygon.clear();
@@ -983,7 +1277,7 @@ impl<P: Polygons> Stroker<'_, P> {
             let p = points[i as usize].at;
             Point::new(p.x + v.x, p.y + v.y)
         }));
-        let is_simple = ring.is_simple;
+        let is_simple = ring.is_simple && fits;
         let result = self.emit(&polygon, is_simple);
         self.ribbon.right = polygon;
         result.map(|()| true)
@@ -1194,33 +1488,18 @@ impl<P: Polygons> Stroker<'_, P> {
         true
     }
 
-    /// The same in any case. The inner side goes through the vertex, so the polygon is the sum of
-    /// both rectangles and the join, and no point has less than one turn around it.
+    /// The same in any case.
     fn pass(&mut self, p: Point, turn: Turn) {
-        self.ribbon.segments += 1;
-        self.ribbon.used = Setback::default();
-        let Some([arrives, leaves]) = turn.corner else {
-            return self.pass_corner(p, turn.before, turn.after, turn.join);
-        };
-        self.pass_corner(p, turn.before, arrives, LineJoin::Round);
-        self.pass_corner(p, arrives, leaves, turn.join);
-        self.pass_corner(p, leaves, turn.after, LineJoin::Round);
-    }
-
-    fn pass_corner(&mut self, p: Point, d0: Point, d1: Point, kind: LineJoin) {
-        let (sine, cosine) = (cross(d0, d1), dot(d0, d1));
-        if sine.abs() < 1e-10 && cosine > 0.0 {
-            return;
-        }
         let ribbon = &mut *self.ribbon;
-        // The outer side is the right one in a turn to the left.
-        let (outer, inner, side) = match sine > 0.0 {
-            true => (&mut ribbon.right, &mut ribbon.left, -self.half),
-            false => (&mut ribbon.left, &mut ribbon.right, self.half),
-        };
-        inner.extend([along(p, normal(d0), -side), p, along(p, normal(d1), -side)]);
-        join(d0, d1, kind, side, self.miter_limit, |v| {
-            outer.push(along(p, v, 1.0));
+        ribbon.segments += 1;
+        ribbon.used = Setback::default();
+        turn.pass(self.half, self.miter_limit, |is_left, v| {
+            let side = if is_left {
+                &mut ribbon.left
+            } else {
+                &mut ribbon.right
+            };
+            side.push(along(p, v, 1.0));
         });
     }
 
@@ -1488,6 +1767,70 @@ mod tests {
             let (max, _) = difference(&path, &style, Matrix::IDENTITY);
             assert!(max < 1e-4, "case {case}: {max}");
         }
+    }
+
+    #[test]
+    fn closed_lines_with_tight_turns_miss_nothing() {
+        let mut seed = 41;
+        let mut shared = 0;
+        for case in 0..400 {
+            // Ovals of any proportions with dents, some of them with sharp turns.
+            let count = 5 + case % 37;
+            let (a, b) = (3.0 + noise(&mut seed) * 20.0, 0.3 + noise(&mut seed) * 14.0);
+            let dent = [0.0, 0.05, 0.4, 1.5][case / 2 % 4];
+            let mut path = Path::new();
+            let mut points = Vec::new();
+            for i in 0..count {
+                let angle = TAU * (i as f64 + noise(&mut seed) * 0.8) / count as f64;
+                let (sin, cos) = angle.sin_cos();
+                let dented = 1.0 + (noise(&mut seed) - 0.5) * dent;
+                let (x, y) = (a * cos * dented, b * sin * dented);
+                points.push(Point::new(
+                    32.0 + 0.8 * x - 0.6 * y,
+                    32.0 + 0.6 * x + 0.8 * y,
+                ));
+            }
+            if case % 3 == 0 {
+                points.reverse();
+            }
+            path.move_to(points[0].x, points[0].y);
+            points[1..].iter().for_each(|p| path.line_to(p.x, p.y));
+            path.close();
+            let style = StrokeStyle {
+                line_width: [1.0, 2.5, 6.0, 15.0][case % 4],
+                line_join: [LineJoin::Miter, LineJoin::Round, LineJoin::Bevel][case / 3 % 3],
+                miter_limit: 4.0,
+                ..StrokeStyle::default()
+            };
+            let mut scratch = Scratch::default();
+            let area = Rect::new(0.0, 0.0, f64::from(SIZE), f64::from(SIZE));
+            let budget = Budget::default();
+            stroke(
+                &path.verbs,
+                &style,
+                Matrix::IDENTITY,
+                area,
+                &budget,
+                &mut scratch,
+                &mut Path::new(),
+                None,
+            )
+            .unwrap();
+            let inners = &scratch.ring.inners;
+            shared += inners.iter().filter(|i| **i == Inner::Shared).count();
+            let (max, _) = difference(&path, &style, Matrix::IDENTITY);
+            // Round joins are not made of the same segments.
+            let limit = if style.line_join == LineJoin::Round {
+                0.04
+            } else {
+                1e-4
+            };
+            assert!(
+                max < limit,
+                "case {case}: {max} {inners:?}\n{style:?}\n{points:?}"
+            );
+        }
+        assert!(shared > 1000, "{shared}");
     }
 
     #[test]

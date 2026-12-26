@@ -5,6 +5,10 @@
 //! number between two sides is known without looking at each height, and what a side does to the
 //! coverage of the pixels that it crosses is the area to its right. This is as exact as the general
 //! method, and much faster.
+//!
+//! Where a few sides share some columns, only those are cut at the heights where something starts,
+//! ends or crosses. Between two of them the lines keep their order, so each one does the same as if
+//! it were alone.
 
 use crate::raster::IRect;
 use crate::scan::{Edge, Run, push_run, weight};
@@ -103,14 +107,14 @@ pub(crate) trait Active: Copy {
 
     /// Leaves in `runs` the coverage of the row between `top` and `bottom`, and may sort `active`,
     /// which has the sides that cross it. Returns the lines and pixels it has dealt with, or `None`
-    /// if the row is not simple. `cells` is memory to work with.
+    /// if the row is not simple. `room` is memory to work with.
     fn sweep(
         active: &mut [Self],
         lines: &[Line],
         rows: (f64, f64),
         rule: FillRule,
         area: IRect,
-        cells: &mut Vec<(f64, f64)>,
+        room: &mut Room,
         runs: &mut Vec<Run>,
     ) -> Option<usize>;
 }
@@ -137,7 +141,7 @@ impl Active for Side {
         _: (f64, f64),
         _: FillRule,
         _: IRect,
-        _: &mut Vec<(f64, f64)>,
+        _: &mut Room,
         _: &mut Vec<Run>,
     ) -> Option<usize> {
         None
@@ -173,10 +177,10 @@ impl Active for Measured {
         rows: (f64, f64),
         rule: FillRule,
         area: IRect,
-        cells: &mut Vec<(f64, f64)>,
+        room: &mut Room,
         runs: &mut Vec<Run>,
     ) -> Option<usize> {
-        sweep(lines, active, rows, rule, area, cells, runs)
+        sweep(lines, active, rows, rule, area, room, runs)
     }
 }
 
@@ -240,6 +244,92 @@ impl Pen<'_> {
             (self.at, self.cover) = (x, self.level);
         }
     }
+
+    /// Adds what is in some columns from `first` on, times `change`. The coverage from there on is
+    /// `level` or, if it is not known, what they add up to.
+    fn add(&mut self, first: f64, cells: &[(f64, f64)], change: f64, level: Option<f64>) {
+        self.go_to(first as i32);
+        let before = self.level;
+        // Height of what is to the left of a column.
+        let mut above = 0.0;
+        for (i, (to_the_right, height)) in cells.iter().enumerate() {
+            if i > 0 {
+                self.go_to(first as i32 + i as i32);
+                self.cover = before;
+            }
+            self.cover += change * (above + to_the_right);
+            above += height;
+        }
+        self.level = level.unwrap_or(before + change * above);
+    }
+
+    /// Goes through a side, whose lines in the row are `own`, that has no other in its columns.
+    /// Returns how many lines and columns there are.
+    #[inline(always)]
+    fn cross(
+        &mut self,
+        side: &Measured,
+        own: &[Line],
+        (top, bottom): (f64, f64),
+        change: f64,
+        level: f64,
+        room: &mut Room,
+    ) -> usize {
+        let height = side.y1 - side.y0;
+        let first = side.lo.floor();
+        let columns = ((side.hi.ceil() - first) as usize).max(1);
+        let work = own.len() + columns;
+        if change == 0.0 {
+            return work;
+        }
+        if columns == 1 {
+            self.go_to(first as i32);
+            let mean = |e: &Line, from: f64, to: f64| 0.5 * (e.x_at(from) + e.x_at(to)) - first;
+            self.cover += change
+                * match own {
+                    // Its abscissas are the extent of the side.
+                    [_] => height * (1.0 - (0.5 * (side.lo + side.hi) - first)),
+                    _ => own
+                        .iter()
+                        .map(|e| {
+                            let (from, to) = (e.y0.max(top), e.y1.min(bottom));
+                            (to - from) * (1.0 - mean(e, from, to))
+                        })
+                        .sum(),
+                };
+        } else if own.len() == 1 {
+            self.go_to(first as i32);
+            let before = self.level;
+            let last = columns - 1;
+            let per_column = height / (side.hi - side.lo);
+            let in_first = first + 1.0 - side.lo;
+            // Height of the side to the left of a column.
+            let mut above = in_first * per_column;
+            self.cover += change * above * (0.5 * in_first);
+            for i in 1..columns {
+                self.go_to(first as i32 + i as i32);
+                let part = if i < last {
+                    above += per_column;
+                    above - 0.5 * per_column
+                } else {
+                    let in_last = side.hi - (first + last as f64);
+                    above + (height - above) * (1.0 - 0.5 * in_last)
+                };
+                self.cover = before + change * part;
+            }
+        } else {
+            let cells = &mut room.cells;
+            cells.clear();
+            cells.resize(columns, (0.0, 0.0));
+            for e in own {
+                let (from, to) = (e.y0.max(top), e.y1.min(bottom));
+                add_segment(cells, first, e.x_at(from), e.x_at(to), to - from);
+            }
+            self.add(first, cells, change, None);
+        }
+        self.level = level;
+        work
+    }
 }
 
 /// Adds to `cells` the area to the right of a segment in each column from `first` on, and its
@@ -269,6 +359,207 @@ fn add_segment(cells: &mut [(f64, f64)], first: f64, a: f64, b: f64, height: f64
     }
 }
 
+/// Memory to sweep a row.
+#[derive(Default)]
+pub(crate) struct Room {
+    /// Area to the right and height of what is in each column.
+    cells: Vec<(f64, f64)>,
+    knot: Knot,
+}
+
+/// Part of a line in a row, with heights relative to its top.
+#[derive(Clone, Copy)]
+struct Strand {
+    y0: f64,
+    y1: f64,
+    x0: f64,
+    slope: f64,
+    min: f64,
+    max: f64,
+    dir: i32,
+    /// What crossing it changes in the coverage, and from what height on.
+    change: f64,
+    from: f64,
+}
+
+impl Strand {
+    #[inline(always)]
+    fn x_at(&self, y: f64) -> f64 {
+        // Not `clamp`, which checks its limits.
+        (self.x0 + (y - self.y0) * self.slope)
+            .max(self.min)
+            .min(self.max)
+    }
+
+    /// Adds to `cells` what is above `y` and has not been added yet.
+    #[inline]
+    fn flush(&mut self, y: f64, cells: &mut [(f64, f64)], first: f64) {
+        if self.change != 0.0 && y > self.from {
+            let (a, b) = (self.x_at(self.from), self.x_at(y));
+            add_segment(cells, first, a, b, self.change * (y - self.from));
+        }
+        self.from = y;
+    }
+}
+
+/// Sides of a row that share some columns.
+#[derive(Default)]
+struct Knot {
+    /// From top to bottom.
+    strands: Vec<Strand>,
+    /// Heights at which something starts or ends.
+    cuts: Vec<f64>,
+    /// Strands that cross a slab from left to right, with their abscissas at both ends of it.
+    across: Vec<(f64, f64, u32)>,
+    pending: Vec<(f64, f64)>,
+    /// How the winding number beyond the sides changes at each height.
+    steps: Vec<(f64, i32)>,
+}
+
+impl Knot {
+    /// Strands of the largest one, and crossings in it. The others are left to the general method.
+    const MAX_STRANDS: usize = 96;
+    const MAX_CROSSINGS: usize = 32;
+    /// Heights that are the same but for rounding errors.
+    const NEAR: f64 = 1e-12;
+
+    /// Takes into account a side to the left of a point, and returns whether the winding number is
+    /// the same at any height there.
+    fn pass(&mut self, side: &Measured) -> bool {
+        for (y, dir) in [(side.y0, side.side.dir), (side.y1, -side.side.dir)] {
+            if y > 0.0 && y < 1.0 {
+                match self.steps.iter_mut().find(|s| s.0 == y) {
+                    Some(step) => step.1 += dir,
+                    None => self.steps.push((y, dir)),
+                }
+            }
+        }
+        self.steps.iter().all(|s| s.1 == 0)
+    }
+
+    /// Adds to `cells`, whose first column is `first`, what some sides do to the coverage, if the
+    /// winding number to their left is `winding`. Returns the amount of work done, or `None` if it
+    /// is too much.
+    fn untie(
+        &mut self,
+        lines: &[Line],
+        sides: &[Measured],
+        top: f64,
+        (rule, winding): (FillRule, i32),
+        cells: &mut [(f64, f64)],
+        first: f64,
+    ) -> Option<usize> {
+        let (strands, cuts) = (&mut self.strands, &mut self.cuts);
+        let (across, pending) = (&mut self.across, &mut self.pending);
+        strands.clear();
+        cuts.clear();
+        across.clear();
+        let count: usize = sides.iter().map(|s| s.count as usize).sum();
+        if count > Self::MAX_STRANDS {
+            return None;
+        }
+        for side in sides {
+            for e in &lines[side.side.at as usize..][..side.count as usize] {
+                let (from, to) = (e.y0.max(top), e.y1.min(top + 1.0));
+                if from >= to {
+                    continue;
+                }
+                let (a, b) = (e.x_at(from), e.x_at(to));
+                let (y0, y1) = (from - top, to - top);
+                cuts.extend([y0, y1]);
+                strands.push(Strand {
+                    y0,
+                    y1,
+                    x0: a,
+                    slope: e.slope,
+                    min: a.min(b),
+                    max: a.max(b),
+                    dir: side.side.dir,
+                    change: 0.0,
+                    from: y0,
+                });
+            }
+        }
+        sort_few(cuts, |a, b| a < b);
+        cuts.dedup_by(|b, a| *b - *a <= Self::NEAR);
+        sort_few(strands, |a, b| a.y0 < b.y0);
+        let mut crossings = Self::MAX_CROSSINGS;
+        let mut work = strands.len();
+        let mut next = 0;
+        for cut in cuts.windows(2) {
+            // Heights closer than the tolerance of the cuts are at one side of the middle.
+            let mid = 0.5 * (cut[0] + cut[1]);
+            across.retain(|&(_, _, i)| {
+                let strand = &mut strands[i as usize];
+                let goes_on = strand.y1 > mid;
+                if !goes_on {
+                    strand.flush(strand.y1, cells, first);
+                }
+                goes_on
+            });
+            while let Some(strand) = strands.get(next).filter(|s| s.y0 < mid) {
+                across.extend((strand.y1 > mid).then_some((0.0, 0.0, next as u32)));
+                next += 1;
+            }
+            pending.push((cut[0], cut[1]));
+            while let Some((y0, y1)) = pending.pop() {
+                for (a, b, i) in across.iter_mut() {
+                    let strand = &strands[*i as usize];
+                    (*a, *b) = (strand.x_at(y0), strand.x_at(y1));
+                }
+                sort_few(across, |a, b| a.0 + a.1 < b.0 + b.1);
+                work += across.len();
+                let crossing = across.windows(2).find_map(|p| {
+                    let (d0, d1) = (p[1].0 - p[0].0, p[1].1 - p[0].1);
+                    // Order lost at the top or at the bottom by a visible amount.
+                    (d0 < -1e-7 || d1 < -1e-7).then(|| y0 + (y1 - y0) * (d0 / (d0 - d1)))
+                });
+                if let Some(y) = crossing.filter(|y| *y > y0 + 1e-9 && *y < y1 - 1e-9) {
+                    crossings = match crossings.checked_sub(1) {
+                        Some(left) => left,
+                        None => {
+                            pending.clear();
+                            return None;
+                        }
+                    };
+                    pending.extend([(y, y1), (y0, y)]);
+                    continue;
+                }
+                let mut before = winding;
+                for &(_, _, i) in across.iter() {
+                    let strand = &mut strands[i as usize];
+                    let after = before + strand.dir;
+                    let change = weight(rule, after) - weight(rule, before);
+                    if change != strand.change {
+                        strand.flush(y0, cells, first);
+                        strand.change = change;
+                    }
+                    before = after;
+                }
+            }
+        }
+        for &(_, _, i) in across.iter() {
+            let strand = &mut strands[i as usize];
+            strand.flush(strand.y1, cells, first);
+        }
+        Some(work)
+    }
+}
+
+/// Sorts elements that are few, or nearly in order.
+#[inline]
+fn sort_few<T: Copy>(all: &mut [T], is_before: impl Fn(&T, &T) -> bool) {
+    for i in 1..all.len() {
+        let element = all[i];
+        let mut j = i;
+        while j > 0 && is_before(&element, &all[j - 1]) {
+            all[j] = all[j - 1];
+            j -= 1;
+        }
+        all[j] = element;
+    }
+}
+
 /// What [`Active::sweep`] does when there are few sides.
 fn sweep(
     lines: &[Line],
@@ -276,12 +567,12 @@ fn sweep(
     (top, bottom): (f64, f64),
     rule: FillRule,
     area: IRect,
-    cells: &mut Vec<(f64, f64)>,
+    room: &mut Room,
     runs: &mut Vec<Run>,
 ) -> Option<usize> {
     sides.iter_mut().for_each(|s| s.measure(lines, top, bottom));
     sort(sides);
-    let (mut reached, right) = (f64::from(area.x0), f64::from(area.x1));
+    let (left, right) = (f64::from(area.x0), f64::from(area.x1));
     let mut pen = Pen {
         runs,
         at: area.x0,
@@ -289,99 +580,67 @@ fn sweep(
         level: weight(rule, 0),
     };
     let mut winding = 0;
-    // Extent and direction of a side that starts or ends in the row, until the one that it meets.
-    let mut open: Option<(f64, f64, i32)> = None;
     let mut work = 0;
-    for side in &*sides {
-        if side.lo >= right {
-            break; // nothing to the right of the area can affect it
-        }
-        if side.lo < reached || side.hi > right {
+    // Nothing to the right of the area can affect it.
+    let count = sides.iter().take_while(|s| s.lo < right).count();
+    let mut rest = &sides[..count];
+    while let Some(side) = rest.first() {
+        if side.lo < left {
             return None;
         }
-        reached = side.hi;
-        let height = side.y1 - side.y0;
-        let (change, level) = match open {
-            None => {
-                let after = winding + side.side.dir;
-                let change = weight(rule, after) - weight(rule, winding);
-                if side.y0 == 0.0 && side.y1 == 1.0 {
-                    winding = after;
-                    (change, weight(rule, winding))
-                } else {
-                    open = Some((side.y0, side.y1, side.side.dir));
-                    (change, pen.level + change * height)
-                }
+        let dir = side.side.dir;
+        let is_alone = |n: usize| rest.get(n).is_none_or(|s| s.lo >= rest[n - 1].hi);
+        let own = |s: &Measured| &lines[s.side.at as usize..][..s.count as usize];
+        if side.y0 == 0.0 && side.y1 == 1.0 && is_alone(1) {
+            if side.hi > right {
+                return None;
             }
-            Some((y0, y1, dir)) if (side.y0, side.y1, side.side.dir) == (y0, y1, -dir) => {
-                open = None;
-                let change = weight(rule, winding) - weight(rule, winding + dir);
-                (change, weight(rule, winding))
-            }
-            Some(_) => return None,
-        };
+            let change = weight(rule, winding + dir) - weight(rule, winding);
+            winding += dir;
+            let level = weight(rule, winding);
+            work += pen.cross(side, own(side), (top, bottom), change, level, room);
+            rest = &rest[1..];
+            continue;
+        }
+        // Two sides that meet at an extreme of the contour.
+        if let Some(other) = rest.get(1)
+            && (other.y0, other.y1, other.side.dir) == (side.y0, side.y1, -dir)
+            && is_alone(1)
+            && is_alone(2)
+            && other.hi <= right
+        {
+            let change = weight(rule, winding + dir) - weight(rule, winding);
+            let (before, height) = (weight(rule, winding), side.y1 - side.y0);
+            let level = before + change * height;
+            work += pen.cross(side, own(side), (top, bottom), change, level, room);
+            work += pen.cross(other, own(other), (top, bottom), -change, before, room);
+            rest = &rest[2..];
+            continue;
+        }
+        let mut reached = side.hi;
+        let mut after = winding + dir * i32::from(side.y0 == 0.0);
+        let mut n = 1;
+        room.knot.steps.clear();
+        let mut is_even = room.knot.pass(side);
+        while let Some(next) = rest.get(n).filter(|s| s.lo < reached || !is_even) {
+            reached = reached.max(next.hi);
+            after += next.side.dir * i32::from(next.y0 == 0.0);
+            is_even = room.knot.pass(next);
+            n += 1;
+        }
+        if reached > right {
+            return None;
+        }
         let first = side.lo.floor();
-        let columns = ((side.hi.ceil() - first) as usize).max(1);
-        work += side.count as usize + columns;
-        if change == 0.0 {
-            continue;
-        }
-        pen.go_to(first as i32);
-        let own = &lines[side.side.at as usize..][..side.count as usize];
-        if columns == 1 {
-            let mean = |e: &Line, from: f64, to: f64| 0.5 * (e.x_at(from) + e.x_at(to)) - first;
-            pen.cover += change
-                * match own {
-                    // Its abscissas are the extent of the side.
-                    [_] => height * (1.0 - (0.5 * (side.lo + side.hi) - first)),
-                    _ => own
-                        .iter()
-                        .map(|e| {
-                            let (from, to) = (e.y0.max(top), e.y1.min(bottom));
-                            (to - from) * (1.0 - mean(e, from, to))
-                        })
-                        .sum(),
-                };
-            pen.level = level;
-            continue;
-        }
-        let before = pen.level;
-        let last = columns - 1;
-        // Height of the side to the left of a column.
-        let mut above = 0.0;
-        if own.len() == 1 {
-            let per_column = height / (side.hi - side.lo);
-            let in_first = first + 1.0 - side.lo;
-            above = in_first * per_column;
-            pen.cover += change * above * (0.5 * in_first);
-            for i in 1..columns {
-                pen.go_to(first as i32 + i as i32);
-                let part = if i < last {
-                    above += per_column;
-                    above - 0.5 * per_column
-                } else {
-                    let in_last = side.hi - (first + last as f64);
-                    above + (height - above) * (1.0 - 0.5 * in_last)
-                };
-                pen.cover = before + change * part;
-            }
-        } else {
-            cells.clear();
-            cells.resize(columns, (0.0, 0.0));
-            for e in own {
-                let (from, to) = (e.y0.max(top), e.y1.min(bottom));
-                add_segment(cells, first, e.x_at(from), e.x_at(to), to - from);
-            }
-            for (i, (to_the_right, height)) in cells.iter().enumerate() {
-                if i > 0 {
-                    pen.go_to(first as i32 + i as i32);
-                    pen.cover = before;
-                }
-                pen.cover += change * (above + to_the_right);
-                above += height;
-            }
-        }
-        pen.level = level;
+        let columns = ((reached.ceil() - first) as usize).max(1);
+        let Room { cells, knot } = room;
+        cells.clear();
+        cells.resize(columns, (0.0, 0.0));
+        work += knot.untie(lines, &rest[..n], top, (rule, winding), cells, first)? + columns;
+        let level = is_even.then(|| weight(rule, after));
+        pen.add(first, cells, 1.0, level);
+        winding = after;
+        rest = &rest[n..];
     }
     pen.go_to(area.x1);
     Some(work)

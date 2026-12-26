@@ -183,6 +183,7 @@ impl Entry {
 struct Tree {
     table: Vec<Entry>,
     root: u8,
+    pairs: Option<Box<[u32; 1 << ROOT_BITS]>>,
 }
 
 impl Tree {
@@ -249,7 +250,37 @@ impl Tree {
                 }
             }
         }
-        Ok(Self { table, root })
+        Ok(Self {
+            table,
+            root,
+            pairs: None,
+        })
+    }
+
+    // Pack one optional literal and one short length into a single
+    // lookup. Both complete codes (including folded length extra bits)
+    // must fit in the primary index. Zero falls back to the full decoder.
+    // Bytes from low to high: bit count, literal count, literal, length.
+    fn prepare_pairs(&mut self) {
+        if self.root != ROOT_BITS {
+            return;
+        }
+        let mut pairs = Box::new([0u32; 1 << ROOT_BITS]);
+        for (i, pair) in pairs.iter_mut().enumerate() {
+            let mut e = self.table[i];
+            let mut width = 0;
+            let mut prefix = 0;
+            if e.base() < 256 {
+                width = e.width();
+                prefix = (u32::from(e.base()) << 16) | 256;
+                *pair = prefix | u32::from(width);
+                e = self.table[i >> width];
+            }
+            if (259..=288).contains(&e.base()) && e.extra() == 0 && e.width() + width <= self.root {
+                *pair = prefix | ((u32::from(e.base()) - 256) << 24) | u32::from(e.width() + width);
+            }
+        }
+        self.pairs = Some(pairs);
     }
 
     #[inline]
@@ -331,6 +362,55 @@ impl Trees {
                 let take = (64 - count) / 8;
                 count += 8 * take;
                 input = &input[usize::from(take)..];
+            }
+            if let Some(pairs) = &self.literal.pairs {
+                let pair = pairs[bits as usize & ((1 << ROOT_BITS) - 1)];
+                if pair != 0 {
+                    let mut next = bits >> (pair as u8);
+                    let mut left = count - pair as u8;
+                    let len = (pair >> 24) as usize;
+                    if len == 0 {
+                        buf[pos] = T::from((pair >> 16) as u8);
+                        pos += 1;
+                        bits = next;
+                        count = left;
+                        continue;
+                    }
+                    let Some(&d) = self.distance.table.get(next as usize & dmask) else {
+                        break;
+                    };
+                    let d = self.distance.resolve(d, next);
+                    if d.base() == Entry::RESERVED {
+                        break;
+                    }
+                    let dist = d.read(&mut next, &mut left);
+                    let at = pos + ((pair >> 8) & 1) as usize;
+                    // With no prefix the copy overwrites this store.
+                    // On invalid history neither symbol is committed, so
+                    // the checked path can still return a valid literal.
+                    buf[pos] = T::from((pair >> 16) as u8);
+                    if dist >= len && dist <= at {
+                        buf.copy_within(at - dist..at - dist + 32, at);
+                    } else if dist > at {
+                        let need = (dist - at).saturating_sub(produced);
+                        if need > seeded {
+                            break;
+                        }
+                        required = required.max(need);
+                        let from = produced.wrapping_sub(dist - at) & (history.len() - 1);
+                        if from + 32 <= history.len() && dist - at >= len {
+                            buf[at..at + 32].copy_from_slice(&history[from..from + 32]);
+                        } else {
+                            copy_match(buf, at, len, dist, history, produced);
+                        }
+                    } else {
+                        copy_local(buf, at, len, dist);
+                    }
+                    bits = next;
+                    count = left;
+                    pos = at + len;
+                    continue;
+                }
             }
             // Subtables only exist at full root width, so their offsets
             // are >= 1024. Only a literal has a high half below 256.
@@ -566,7 +646,11 @@ impl<R: Read> Deflate<R> {
                 Block::Stored(len as usize)
             }
             1 => Block::Fixed,
-            2 => Block::Dynamic(Trees::dynamic(&mut self.bits)?),
+            2 => {
+                let mut trees = Trees::dynamic(&mut self.bits)?;
+                trees.literal.prepare_pairs();
+                Block::Dynamic(trees)
+            }
             _ => return Err(invalid("reserved DEFLATE block type")),
         };
         Ok(())

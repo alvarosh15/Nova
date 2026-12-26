@@ -177,7 +177,8 @@ fn decode_with_mapping(
             }
         }
         remaining = rest;
-        let mut planes = packet::decode(tile, &mut limits)?;
+        let prepared = packet::prepare(tile, &mut limits)?;
+        let mut planes = packet::reconstruct(tile, prepared, Some(&mut limits))?;
         // Each component needs one lifting row or column. Packet
         // scratch has been released, and independent planes can run
         // concurrently when their combined scratch fits.
@@ -222,8 +223,8 @@ fn decode_with_mapping(
     })
 }
 
-// A single-component tile has no cross-component work to share.
-// Charge packets in order, then lift independent planes together.
+// Charge packets and all Tier-1 work in order, then reconstruct whole
+// tiles concurrently without nested thread pools or block result copies.
 // Preserve the original write order for subsampled grids.
 fn lift_tiles(
     tiles: &[Tile<'_>],
@@ -255,21 +256,34 @@ fn lift_tiles(
         return Ok(0);
     }
     let group = &tiles[..batch];
-    let mut planes: [Vec<Vec<f64>>; 8] = std::array::from_fn(|_| Vec::new());
+    let mut jobs = Vec::with_capacity(batch);
     for (i, tile) in group.iter().enumerate() {
-        // Only the tile currently decoding packets can use unreserved
-        // space for temporary parallel Tier-1 work.
-        limits.memory = allowances[i] + space;
-        planes[i] = packet::decode(tile, limits)?;
+        limits.memory = allowances[i];
+        let prepared = packet::prepare(tile, limits);
+        let failed = prepared.is_err();
+        jobs.push((Some(prepared), None));
+        // Preserve the first error in tile order, including a Tier-1
+        // failure preceding a malformed packet in a later tile.
+        if failed {
+            break;
+        }
     }
-    let results: [std::sync::OnceLock<NovaResult<()>>; 8] =
-        std::array::from_fn(|_| std::sync::OnceLock::new());
-    nova_core::pool::par_chunks_mut(&mut planes[..batch], 1, threads, |i, p| {
-        results[i].get_or_init(|| wavelet::inverse(&mut p[0][0], &group[i].components[0]));
+    nova_core::pool::par_chunks_mut(&mut jobs, 1, threads, |i, p| {
+        let tile = &group[i];
+        let (prepared, result) = &mut p[0];
+        *result = Some((|| -> NovaResult<_> {
+            let mut planes = packet::reconstruct(tile, prepared.take().ok_or_else(limit)??, None)?;
+            for (plane, component) in planes.iter_mut().zip(&tile.components) {
+                wavelet::inverse(plane, component)?;
+            }
+            if tile.mct {
+                wavelet::inverse_color(&mut planes, tile.components[0].coding.reversible);
+            }
+            Ok(planes)
+        })());
     });
-    for ((tile, p), result) in group.iter().zip(planes).zip(results) {
-        result.into_inner().ok_or_else(limit)??;
-        mapping.write(grid, tile, &p, data);
+    for (tile, (_, result)) in group.iter().zip(jobs) {
+        mapping.write(grid, tile, &result.ok_or_else(limit)??, data);
     }
     limits.memory = available;
     Ok(batch)

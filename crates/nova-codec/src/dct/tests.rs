@@ -621,3 +621,42 @@ fn sequential_444_matches_general_scan_at_every_scale() {
         assert!(decode(&fast[..fast.len() - 5]).is_err());
     }
 }
+
+#[test]
+fn restart_rows_partial_edges_and_ordered_failures() {
+    // 65 x 33 MCUs, with a clipped last row and column. The predictors
+    // restart at each row even when a worker handles several intervals.
+    for sampling in [&[0x22, 0x11, 0x11][..], &[0x11; 4]] {
+        let edge = if sampling.len() == 4 { 8 } else { 16 };
+        let mut j = Jpeg::new(0xc0, 65 * edge - 1, 33 * edge - 3, sampling);
+        j.tables();
+        j.segment(0xdd, &[0, 65]);
+        let ids = (1..=sampling.len() as u8).collect::<Vec<_>>();
+        let blocks = if sampling.len() == 4 { 4 } else { 6 };
+        let row = format!("0001 1 000 {}", "0000 000 ".repeat(65 * blocks - 1));
+        j.scan(&ids, [0, 63, 0], &row);
+        let mut marker = 0;
+        for i in 0..32 {
+            j.0.extend([255, 255, 0xd0 + i % 8]);
+            marker = j.0.len() - 1;
+            j.bits(&row);
+        }
+        let params = DctParams {
+            color_transform: Some(0),
+        };
+        for shift in 0..=3 {
+            let image = decode_dct_image_scaled(&j.finish(), &params, 8 << 20, shift).unwrap();
+            assert!(
+                image
+                    .data
+                    .chunks_exact(sampling.len())
+                    .all(|p| p[0] == 129 && p[1..].iter().all(|&x| x == 128))
+            );
+        }
+        j.0[marker] ^= 1;
+        assert!(decode_dct(&j.finish(), &params, 8 << 20).is_err());
+        j.0[marker] ^= 1;
+        j.0.truncate(marker + 2);
+        assert!(decode_dct(&j.finish(), &params, 8 << 20).is_err());
+    }
+}

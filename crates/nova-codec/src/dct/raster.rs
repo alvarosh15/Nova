@@ -67,7 +67,7 @@ fn exact(freq: &[[i32; 8]; 8], basis: &Matrix, x: usize, y: usize, shift: u8) ->
 
 fn transform(block: &mut Block, q: &Quant, basis: &Matrix, precision: u8) {
     let shift = precision - 5;
-    if block[1..].iter().all(|&x| x == 0) {
+    if block[1..] == [0; 63] {
         let dc = i32::from(block[0]) * i32::from(q[0]);
         block.fill((128 + ((dc + (1 << (shift - 1))) >> shift)).clamp(0, 255) as i16);
         return;
@@ -182,6 +182,40 @@ impl Frame {
         }
     }
 
+    // With equal sampling the four blocks cover the same rectangle.
+    // Keep them local through conversion, including the untransformed K.
+    fn four_band(
+        &self,
+        my: usize,
+        out: &mut [u8],
+        basis: &Matrix,
+        tables: &[Quant],
+        convert: bool,
+    ) {
+        let row_bytes = self.width * 4;
+        for mx in 0..self.mcus_x {
+            let [a, b, c, k] = std::array::from_fn(|i| {
+                let p = &self.planes[i];
+                let mut block = p.blocks[my * p.stride + mx];
+                transform(&mut block, &tables[i], basis, self.precision);
+                block
+            });
+            let x = mx * 8;
+            let width = (self.width - x).min(8);
+            for (j, row) in out.chunks_exact_mut(row_bytes).enumerate() {
+                for (i, pixel) in row[4 * x..4 * (x + width)].chunks_exact_mut(4).enumerate() {
+                    let t = j * 8 + i;
+                    let [cyan, magenta, yellow] = if convert {
+                        rgb(a[t], b[t], c[t]).map(|v| 255 - v)
+                    } else {
+                        [a[t], b[t], c[t]].map(|v| v as u8)
+                    };
+                    pixel.copy_from_slice(&[cyan, magenta, yellow, k[t] as u8]);
+                }
+            }
+        }
+    }
+
     pub(super) fn render(
         mut self,
         params: &DctParams,
@@ -240,7 +274,11 @@ impl Frame {
             && self.planes[0].h == self.max_h
             && self.planes[0].v == self.max_v
             && self.planes[1..].iter().all(|p| p.h == 1 && p.v == 1);
-        if common {
+        if count == 4 && self.max_h == 1 && self.max_v == 1 {
+            pool::par_chunks_mut(&mut data, self.width * 32, threads, |my, rows| {
+                self.four_band(my, rows, &basis, &quant, convert_color);
+            });
+        } else if common {
             let tables = [&quant[0], &quant[1], &quant[2]];
             pool::par_chunks_mut(
                 &mut data,

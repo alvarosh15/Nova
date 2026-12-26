@@ -12,12 +12,12 @@ use std::thread::{self, JoinHandle};
 
 const STRIDE: usize = 112 << 10;
 const INPUT: usize = STRIDE + SEARCH_BYTES;
-// Reuse scratch for up to 16x expansion. Beyond that grow on demand.
-// Eight worker-local u16 buffers and ten u8 outputs (including the
+// Reuse scratch for up to 15x expansion. Beyond that grow on demand.
+// Eight worker-local u16 buffers and thirteen u8 outputs (including the
 // consumer) stay below the former ten 8 Mi-symbol buffer limit.
-const INIT_OUTPUT: usize = 16 * STRIDE;
+const INIT_OUTPUT: usize = 15 * STRIDE;
 const OUTPUT: usize = 5 << 20;
-const AHEAD: usize = 9;
+const AHEAD: usize = 12;
 
 // Only 256 + WINDOW entries are populated. Keeping an entry for
 // every u16 lets the conversion loop index without per-symbol checks.
@@ -372,7 +372,7 @@ impl<R: Read> Pipeline<R> {
 /// prefetch within `compressed_len`, never past it.
 ///
 /// Streams below 2 MiB use [`FlateDecoder`] directly. Larger streams use
-/// up to eight background workers and nine queued chunks. Each worker
+/// up to eight background workers and twelve queued chunks. Each worker
 /// reuses a symbolic window and up to 5 Mi samples of scratch space.
 /// If speculation fails, sequential decoding resumes
 /// at the last verified boundary. Dropping the reader joins all workers.

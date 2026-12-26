@@ -58,13 +58,19 @@ pub(super) fn inverse(plane: &mut [f64], c: &Component<'_>) -> NovaResult<()> {
                 }
             }
         } else {
-            for x in 0..w {
-                for (i, s) in scratch[..h].iter_mut().enumerate() {
-                    *s = plane[i * stride + x];
+            // Reduced levels can fit multiple columns in the already
+            // budgeted scratch line. Gather adjacent samples together.
+            let span = scratch.len() / h;
+            for x in (0..w).step_by(span) {
+                let lanes = span.min(w - x);
+                let band = &mut scratch[..h * lanes];
+                for (row, dst) in plane.chunks_exact(stride).zip(band.chunks_exact_mut(lanes)) {
+                    dst.copy_from_slice(&row[x..x + lanes]);
                 }
-                synthesize(&mut scratch[..h], 1, odd_y, c.coding.reversible)?;
-                for i in 0..h {
-                    plane[i * stride + x] = scratch[i / 2 + if i % 2 == odd_y { 0 } else { low }];
+                synthesize(band, lanes, odd_y, c.coding.reversible)?;
+                for (i, row) in plane.chunks_exact_mut(stride).take(h).enumerate() {
+                    let at = (i / 2 + if i % 2 == odd_y { 0 } else { low }) * lanes;
+                    row[x..x + lanes].copy_from_slice(&band[at..at + lanes]);
                 }
             }
         }

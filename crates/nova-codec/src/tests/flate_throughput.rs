@@ -556,3 +556,57 @@ fn predicted_headers_and_full_distance_history() {
     reader.read_to_end(&mut actual).unwrap();
     assert_eq!(actual, plain);
 }
+
+#[test]
+fn dynamic_literal_length_pairs_verify_history_before_committing() {
+    // A one-bit literal and a two-bit length can be decoded together.
+    // The literal itself supplies history for the first distance-one copy.
+    for bad in [false, true] {
+        let mut w = Writer::default();
+        w.field(5, 3);
+        w.field(9, 5);
+        w.field(4, 5);
+        w.field(15, 4);
+        for i in 0..19 {
+            w.field(if i < 3 { 0 } else { 4 }, 3);
+        }
+        for i in 0..266 {
+            w.huffman(
+                match i {
+                    65 => 1,
+                    257 => 2,
+                    258 => 3,
+                    256 => 4,
+                    259..=264 => i - 254,
+                    265 => 10,
+                    _ => 0,
+                },
+                4,
+            );
+        }
+        for length in [1, 0, 0, 0, 1] {
+            w.huffman(length, 4);
+        }
+        for i in 0..1024 {
+            w.huffman(0, 1);
+            w.huffman(2, 2);
+            if i == 0 && !bad {
+                w.huffman(0, 1);
+            } else {
+                w.huffman(1, 1);
+                w.field(0, 1);
+            }
+        }
+        w.huffman(14, 4);
+        if bad {
+            use std::io::Read;
+            let mut reader = crate::FlateDecoder::new(w.bytes.as_slice(), 4096);
+            let mut prefix = vec![];
+            assert!(reader.read_to_end(&mut prefix).is_err());
+            assert_eq!(prefix, b"A");
+        } else {
+            assert_eq!(decode_flate(&w.bytes, 4096).unwrap(), vec![b'A'; 4096]);
+            assert!(decode_flate(&w.bytes, 4095).is_err());
+        }
+    }
+}

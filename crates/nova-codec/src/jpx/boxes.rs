@@ -294,7 +294,7 @@ impl Mapping {
             }
         }
         if !self.indexed
-            && self.channels.len() == 3
+            && matches!(self.channels.len(), 3 | 4)
             && self.channels.iter().all(|ch| {
                 let src = tile.components[ch.source].source;
                 ch.column.is_none() && src.precision.bits == 8 && src.dx == 1 && src.dy == 1
@@ -304,6 +304,19 @@ impl Mapping {
             let w = tile.bounds.width();
             let start = (tile.bounds.y0 - image.y0) as usize * image.width()
                 + (tile.bounds.x0 - image.x0) as usize;
+            if self.channels.len() == 4 {
+                let a = &planes[self.channels[3].source];
+                for y in 0..tile.bounds.height() {
+                    let at = (start + y * image.width()) * 4;
+                    for (x, pixel) in out[at..at + w * 4].chunks_exact_mut(4).enumerate() {
+                        let i = y * w + x;
+                        pixel.copy_from_slice(
+                            &[r[i], g[i], b[i], a[i]].map(|v| (v.round() + 128.) as u8),
+                        );
+                    }
+                }
+                return;
+            }
             for y in 0..tile.bounds.height() {
                 let at = (start + y * image.width()) * 3;
                 for (x, pixel) in out[at..at + w * 3].chunks_exact_mut(3).enumerate() {

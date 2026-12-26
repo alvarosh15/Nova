@@ -109,6 +109,7 @@ impl<'a> Mq<'a> {
             self.c = self.c.wrapping_add(u32::from(next) << (16 - self.ct));
         }
     }
+    #[inline]
     fn bit(&mut self, state: &mut u8) -> u8 {
         let (qe, nmps, nlps) = STATES[(*state & 127) as usize];
         let mps = *state & 128;
@@ -127,6 +128,12 @@ impl<'a> Mq<'a> {
             }
         }
         *state = mps ^ if lps { nlps } else { nmps };
+        let shifts = self.a.leading_zeros() as u8 - 16;
+        if self.termination.is_none() && shifts <= self.ct {
+            self.a <<= shifts;
+            self.c <<= shifts;
+            self.ct -= shifts;
+        }
         while self.a < 0x8000 {
             if self.ct == 0 {
                 self.byte_in();
@@ -185,6 +192,7 @@ enum Decoder<'a> {
     Bypass(Raw<'a>),
 }
 impl Decoder<'_> {
+    #[inline]
     fn bit(&mut self, state: &mut u8) -> u8 {
         match self {
             Self::Arithmetic(m) => m.bit(state),
@@ -214,11 +222,9 @@ fn initial() -> [u8; 19] {
 struct Coefficient {
     magnitude: u64,
     sign: i8,
-    visited: bool,
     refined: bool,
     shift: u8,
     low: u16,
-    neighbors: u8,
 }
 impl Coefficient {
     fn update(&mut self, plane: u16, bit: u8) {
@@ -283,35 +289,42 @@ const CONTEXTS: [[u8; 128]; 4] = {
 struct Model {
     stride: usize,
     cells: Vec<Coefficient>,
+    // Four consecutive rows of one stripe per word. Each 16-bit lane
+    // stores H, V and diagonal counts, significance and pass visitation.
+    flags: Vec<u64>,
     states: [u8; 19],
     contexts: &'static [u8; 128],
     style: u8,
     roi: u8,
 }
 impl Model {
-    // A coefficient becomes significant once. Maintain the three
-    // neighbour counts incrementally in one byte (2+2+3 bits).
-    fn mark_neighbors(&mut self, i: usize) {
+    fn mark_neighbors(&mut self, stripe: usize, row: usize) {
         let s = self.stride;
-        let cells = &mut self.cells[i - s - 1..=i + s + 1];
-        cells[s].neighbors += 1;
-        cells[s + 2].neighbors += 1;
-        // Vertical stripe causality excludes contributions from below
-        // the bottom row of a four-row stripe.
-        if self.style & 8 == 0 || (i / s) % 4 != 1 {
-            cells[0].neighbors += 16;
-            cells[1].neighbors += 4;
-            cells[2].neighbors += 16;
+        let f = &mut self.flags[stripe - s - 1..=stripe + s + 1];
+        let lane = 1u64 << (16 * row);
+        let adjacent = (lane << 16) | (lane >> 16);
+        let side = lane + 16 * adjacent;
+        f[s] += side;
+        f[s + 1] += 128 * lane + 4 * adjacent;
+        f[s + 2] += side;
+        // Vertical stripe causality excludes contributions from below.
+        if self.style & 8 == 0 && row == 0 {
+            f[0] += 16 << 48;
+            f[1] += 4 << 48;
+            f[2] += 16 << 48;
         }
-        cells[2 * s].neighbors += 16;
-        cells[2 * s + 1].neighbors += 4;
-        cells[2 * s + 2].neighbors += 16;
+        if row == 3 {
+            f[2 * s] += 16;
+            f[2 * s + 1] += 4;
+            f[2 * s + 2] += 16;
+        }
     }
     fn significant(
         &mut self,
         i: usize,
         plane: u16,
-        causal: bool,
+        stripe: usize,
+        row: usize,
         coder: &mut Decoder<'_>,
     ) -> NovaResult<()> {
         if plane >= 38 && plane < u16::from(self.roi) {
@@ -322,8 +335,13 @@ impl Model {
             Decoder::Arithmetic(mq) => {
                 let sign = |k: usize| self.cells[k].sign;
                 let h = (sign(i - 1) + sign(i + 1)).clamp(-1, 1);
-                let v = (sign(i - self.stride) + if causal { 0 } else { sign(i + self.stride) })
-                    .clamp(-1, 1);
+                let v = (sign(i - self.stride)
+                    + if self.style & 8 != 0 && row == 3 {
+                        0
+                    } else {
+                        sign(i + self.stride)
+                    })
+                .clamp(-1, 1);
                 let predicted = h < 0 || (h == 0 && v < 0);
                 let ctx = if h == 0 {
                     9 + v.unsigned_abs() as usize
@@ -341,7 +359,7 @@ impl Model {
             0
         };
         cell.update(plane, 1);
-        self.mark_neighbors(i);
+        self.mark_neighbors(stripe, row);
         Ok(())
     }
     fn pass<const KIND: u16>(
@@ -352,54 +370,68 @@ impl Model {
     ) -> NovaResult<()> {
         let plane = block.planes - 1 - pass.div_ceil(3);
         let kind = KIND; // cleanup, significance propagation, refinement
-        let vsc = self.style & 8 != 0;
+        const SIGN: u64 = 0x0080_0080_0080_0080;
+        const VISITED: u64 = SIGN << 1;
         for top in (0..block.h).step_by(4) {
             let count = (block.h - top).min(4);
             for x in 0..block.w {
+                let stripe = (top / 4 + 1) * self.stride + x + 1;
+                let flags = self.flags[stripe];
                 let first = (top + 1) * self.stride + x + 1;
+                if kind == 2 {
+                    // Only coefficients significant before propagation
+                    // receive a magnitude refinement bit.
+                    let mut mask = flags & SIGN & !(flags >> 1);
+                    while mask != 0 {
+                        let row = mask.trailing_zeros() as usize / 16;
+                        mask &= mask - 1;
+                        let c = &mut self.cells[first + row * self.stride];
+                        let ctx = if c.refined {
+                            16
+                        } else {
+                            14 + usize::from((flags >> (16 * row)) & 127 != 0)
+                        };
+                        c.update(plane, decoder.bit(&mut self.states[ctx]));
+                        c.refined = true;
+                    }
+                    continue;
+                }
                 let mut start = 0;
-                if kind == 0
-                    && count == 4
-                    && (0..4).all(|row| {
-                        let i = first + row * self.stride;
-                        let c = self.cells[i];
-                        c.sign == 0 && !c.visited && c.neighbors == 0
-                    })
-                {
+                if kind == 1 {
+                    if flags == 0 || flags & SIGN == SIGN {
+                        continue;
+                    }
+                } else if flags == 0 && count == 4 {
                     if decoder.bit(&mut self.states[17]) == 0 {
                         continue;
                     }
                     let high = decoder.bit(&mut self.states[18]);
                     let run = (2 * high + decoder.bit(&mut self.states[18])) as usize;
-                    self.significant(first + run * self.stride, plane, vsc && run == 3, decoder)?;
+                    self.significant(first + run * self.stride, plane, stripe, run, decoder)?;
                     start = run + 1;
+                } else {
+                    self.flags[stripe] &= !VISITED;
+                    if (flags | (flags >> 1)) & SIGN == SIGN {
+                        continue;
+                    }
                 }
                 for row in start..count {
-                    let i = first + row * self.stride;
-                    let causal = vsc && row == 3;
-                    let c = self.cells[i];
-                    if kind == 2 {
-                        if c.sign != 0 && !c.visited {
-                            let ctx = if c.refined {
-                                16
-                            } else {
-                                14 + usize::from(c.neighbors != 0)
-                            };
-                            let bit = decoder.bit(&mut self.states[ctx]);
-                            self.cells[i].update(plane, bit);
-                            self.cells[i].refined = true;
-                        }
-                    } else if c.sign == 0 && !c.visited {
-                        let ctx = self.contexts[c.neighbors as usize] as usize;
-                        if kind == 1 && ctx == 0 {
+                    let shift = 16 * row;
+                    if (flags >> shift) & 384 != 0 {
+                        continue;
+                    }
+                    // Significance in an earlier row can change this
+                    // context during the very same pass.
+                    let neighbors = ((self.flags[stripe] >> shift) & 127) as usize;
+                    if kind == 1 {
+                        if neighbors == 0 {
                             continue;
                         }
-                        if decoder.bit(&mut self.states[ctx]) != 0 {
-                            self.significant(i, plane, causal, decoder)?;
-                        }
-                        self.cells[i].visited = kind == 1;
-                    } else if kind == 0 {
-                        self.cells[i].visited = false;
+                        self.flags[stripe] |= 256 << shift;
+                    }
+                    let ctx = self.contexts[neighbors] as usize;
+                    if decoder.bit(&mut self.states[ctx]) != 0 {
+                        self.significant(first + row * self.stride, plane, stripe, row, decoder)?;
                     }
                 }
             }
@@ -422,6 +454,7 @@ impl Model {
 
 pub(super) fn workspace(block: &Block) -> usize {
     (block.w + 2) * (block.h + 2) * size_of::<Coefficient>()
+        + (block.w + 2) * (block.h.div_ceil(4) + 2) * 8
 }
 
 pub(super) fn decode(
@@ -436,6 +469,7 @@ pub(super) fn decode(
     let mut model = Model {
         stride: block.w + 2,
         cells: vec![Coefficient::default(); (block.w + 2) * (block.h + 2)],
+        flags: vec![0; (block.w + 2) * (block.h.div_ceil(4) + 2)],
         states: initial(),
         contexts: &CONTEXTS[orientation as usize],
         style,

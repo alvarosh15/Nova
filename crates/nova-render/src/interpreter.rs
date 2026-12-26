@@ -52,7 +52,7 @@ const MAX_STORED_CONTENT: u64 = 8 << 10;
 /// From this size the content is long, and it is better to take large pieces.
 const LONG_CONTENT: u64 = 256 << 10;
 /// Bytes of decoded content examined at once, when it is long and when it is not.
-const LONG_WINDOW: usize = 1 << 20;
+const LONG_WINDOW: usize = 1 << 19;
 const SHORT_WINDOW: usize = 1 << 13;
 /// Threads that read long content, and pieces of it that can wait to run.
 const TAPE_READERS: usize = 6;

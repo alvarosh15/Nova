@@ -15,7 +15,7 @@
 //! All that is only needed in the rows that [`sweep`] does not solve.
 
 use crate::raster::IRect;
-use crate::sweep::{Active, Line, Measured, Side};
+use crate::sweep::{Active, Line, Measured, Room, Side};
 use nova_core::path::FillRule;
 
 /// Rows of a band. Bands are aligned to multiples of this number in device space.
@@ -34,7 +34,7 @@ const MAX_CROSSINGS: usize = 128;
 /// Average number of pieces per pixel from which a whole row is integrated along lines.
 const DENSE_ROW: usize = 48;
 /// Sides that are always followed in order, however narrow the area is.
-const MAX_ORDERED: usize = 8;
+const MAX_ORDERED: usize = 128;
 /// Shapes with fewer edges are filtered on the fly instead of indexed by band.
 const INDEXED_EDGES: usize = 256;
 
@@ -302,7 +302,7 @@ pub(crate) struct Scanner {
     crowd: Vec<Side>,
     /// Lines that cross the current row.
     crossing: Vec<u32>,
-    cells: Vec<(f64, f64)>,
+    room: Room,
     pieces: Vec<Piece>,
     /// Column and index of each piece, to sort them.
     keys: Vec<u64>,
@@ -419,8 +419,8 @@ impl Scanner {
                 .for_each(|s| s.side_mut().skip(lines, top));
             let before = self.work;
             self.runs.clear();
-            let (cells, runs) = (&mut self.cells, &mut self.runs);
-            match A::sweep(active, lines, (top, bottom), rule, area, cells, runs) {
+            let (room, runs) = (&mut self.room, &mut self.runs);
+            match A::sweep(active, lines, (top, bottom), rule, area, room, runs) {
                 Some(work) => self.work += work as u64,
                 None => {
                     self.crossing.clear();

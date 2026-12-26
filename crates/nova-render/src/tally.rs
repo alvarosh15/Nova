@@ -67,6 +67,21 @@ impl Slope {
         }
     }
 
+    /// The same for several edges, with their abscissas and ordinates apart.
+    #[inline(always)]
+    fn of_edges(from: &[[f64; EDGES]; 2], to: &[[f64; EDGES]; 2]) -> [[f64; EDGES]; 2] {
+        let mut slopes = [[0.0; EDGES]; 2];
+        for i in 0..EDGES {
+            let (x, y) = (to[0][i] - from[0][i], to[1][i] - from[1][i]);
+            let ratio = |a: f64, b: f64| {
+                let ratio = a / b;
+                if ratio.abs() < 1e12 { ratio } else { 0.0 }
+            };
+            (slopes[0][i], slopes[1][i]) = (ratio(x, y), ratio(y, x));
+        }
+        slopes
+    }
+
     /// The same with ordinates in units of the sums.
     fn in_units(self) -> Self {
         Self {
@@ -81,31 +96,80 @@ impl Slope {
 #[derive(Debug, Clone, Copy, Default)]
 struct Quarters([[f64; 2]; 2]);
 
+/// Edges that [`Quarters`] take together.
+const EDGES: usize = 4;
+
 impl Quarters {
-    /// Adds what an edge leaves to its right.
+    /// Adds what the edges between consecutive points leave to their right, starting with the one
+    /// from the last point to the first one. There are `count`, and `vertex` returns each one with
+    /// the direction of the edge that ends there, or `None` if it has to be found out.
     ///
-    /// Nobody can foresee which pixels it crosses, so it is always cut in both rows, although there
-    /// may be nothing in one of them, and all four areas are computed.
+    /// Nobody can foresee which pixels they cross, so they are always cut in both rows, although
+    /// there may be nothing in one of them, and all four areas are computed. All that is left are
+    /// the same operations for each edge, which the processor can do two by two.
     #[inline(always)]
-    fn edge(&mut self, a: Point, b: Point, slope: Slope) {
-        let middle = Point::new(a.x + (1.0 - a.y) * slope.x_per_y, 1.0);
-        let either = |first: bool, p: Point, q: Point| if first { p } else { q };
-        let (above_a, above_b) = (a.y <= 1.0, b.y <= 1.0);
-        let pieces = [
-            [either(above_a, a, middle), either(above_b, b, middle)],
-            [either(above_a, middle, a), either(above_b, middle, b)],
-        ];
-        for ([a, b], [first, second]) in pieces.into_iter().zip(&mut self.0) {
-            let height = b.y - a.y;
-            // Distances to the line between both columns, only before it.
-            let (from, to) = ((1.0 - a.x).max(0.0), (1.0 - b.x).max(0.0));
-            let before = match a.x <= 1.0 && b.x <= 1.0 {
-                true => height,
-                false => (from - to) * slope.y_per_x,
-            };
-            let own = 0.5 * before * (from + to);
+    fn polygon(&mut self, count: usize, vertex: impl Fn(usize) -> (Point, Option<Slope>)) {
+        let Some((mut last, _)) = count.checked_sub(1).map(&vertex) else {
+            return;
+        };
+        for first in (0..count).step_by(EDGES) {
+            let (mut from, mut to) = ([[0.0; EDGES]; 2], [[0.0; EDGES]; 2]);
+            let mut slopes = [[0.0; EDGES]; 2];
+            let mut is_known = true;
+            for i in 0..EDGES {
+                (from[0][i], from[1][i]) = (last.x, last.y);
+                // The ones that are missing have no length.
+                if first + i < count {
+                    let (next, slope) = vertex(first + i);
+                    if let Some(slope) = slope {
+                        (slopes[0][i], slopes[1][i]) = (slope.x_per_y, slope.y_per_x);
+                    } else {
+                        is_known = false;
+                    }
+                    last = next;
+                }
+                (to[0][i], to[1][i]) = (last.x, last.y);
+            }
+            if !is_known {
+                slopes = Slope::of_edges(&from, &to);
+            }
+            self.edges(&from, &to, &slopes);
+        }
+    }
+
+    #[inline(always)]
+    fn edges(
+        &mut self,
+        [ax, ay]: &[[f64; EDGES]; 2],
+        [bx, by]: &[[f64; EDGES]; 2],
+        [x_per_y, y_per_x]: &[[f64; EDGES]; 2],
+    ) {
+        // Abscissa where each one crosses the line between both rows, if it does.
+        let mut middle = [0.0; EDGES];
+        for i in 0..EDGES {
+            middle[i] = ax[i] + (1.0 - ay[i]) * x_per_y[i];
+        }
+        for (row, [first, second]) in self.0.iter_mut().enumerate() {
+            let (mut own, mut both) = ([0.0; EDGES], [0.0; EDGES]);
+            for i in 0..EDGES {
+                let is_here = |y: f64| (y <= 1.0) == (row == 0);
+                let (a_here, b_here) = (is_here(ay[i]), is_here(by[i]));
+                let x0 = if a_here { ax[i] } else { middle[i] };
+                let y0 = if a_here { ay[i] } else { 1.0 };
+                let x1 = if b_here { bx[i] } else { middle[i] };
+                let y1 = if b_here { by[i] } else { 1.0 };
+                let height = y1 - y0;
+                // Distances to the line between both columns, only before it.
+                let (d0, d1) = ((1.0 - x0).max(0.0), (1.0 - x1).max(0.0));
+                let crossing = (d0 - d1) * y_per_x[i];
+                let before = if x0.max(x1) <= 1.0 { height } else { crossing };
+                own[i] = 0.5 * before * (d0 + d1);
+                both[i] = height * (2.0 - 0.5 * (x0 + x1));
+            }
+            let sum = |v: [f64; EDGES]| (v[0] + v[1]) + (v[2] + v[3]);
+            let own = sum(own);
             *first += own;
-            *second += height * (2.0 - 0.5 * (a.x + b.x)) - own;
+            *second += sum(both) - own;
         }
     }
 }
@@ -341,15 +405,9 @@ impl Tally {
         };
         let mut areas = Quarters::default();
         for outline in outlines {
-            let Some(last) = outline.last() else {
-                continue;
-            };
-            let mut a = place(last);
-            for o in outline {
-                let b = place(o);
-                areas.edge(a, b, o.slope);
-                a = b;
-            }
+            areas.polygon(outline.len(), |i| {
+                (place(&outline[i]), Some(outline[i].slope))
+            });
         }
         let width = self.rect.width();
         for (row, areas) in (row..).zip(areas.0) {
@@ -509,12 +567,7 @@ impl Specks {
             let origin = Point::new(f64::from(rect.x0), f64::from(rect.y0));
             let place = |p: &Point| Point::new(p.x - origin.x, p.y - origin.y);
             let mut areas = Quarters::default();
-            let mut a = place(&points[points.len() - 1]);
-            for p in points.iter() {
-                let b = place(p);
-                areas.edge(a, b, Slope::new(b.x - a.x, b.y - a.y));
-                a = b;
-            }
+            areas.polygon(points.len(), |i| (place(&points[i]), None));
             let pixels = areas.0.iter().flat_map(|row| &row[..rect.width()]);
             for (out, area) in alpha[..rect.area()].iter_mut().zip(pixels) {
                 *out = area_to_cover(*area);

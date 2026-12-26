@@ -726,3 +726,24 @@ fn tiled_grayscale_lifting_respects_shared_memory_budget() {
         Err(NovaError::LimitExceeded(_))
     ));
 }
+
+#[test]
+fn four_channel_tile_batches_match_serial_budget_and_reject_bad_packets() {
+    let mut stream = size([512, 256, 0, 0, 256, 256, 0, 0], &[[7, 1, 1]; 4]);
+    let mut cod = LOSSLESS.to_vec();
+    cod[4] = 1;
+    cod[5] = 2;
+    headers(&mut stream, &cod, &[0x20, 64, 72, 72, 80, 72, 72, 80]);
+    part(&mut stream, 0, 0, 1, &[], &[]);
+    let prefix = stream.len();
+    part(&mut stream, 1, 0, 1, &[], &[]);
+    stream.extend([255, 217]);
+    let n = 512 * 256 * 4;
+    let full = decode_jpx(&stream, n).unwrap();
+    assert_eq!(full, vec![128; n]);
+    assert_eq!(decode(&stream, n, n as u64, 4 << 20).unwrap().data, full);
+    stream.truncate(prefix);
+    part(&mut stream, 1, 0, 1, &[], &[255]);
+    stream.extend([255, 217]);
+    assert!(decode_jpx(&stream, n).is_err());
+}

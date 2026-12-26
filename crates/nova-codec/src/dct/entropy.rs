@@ -3,11 +3,12 @@
 use super::{Block, Frame, Reader, Tables};
 use crate::{NovaResult, invalid, limit};
 
-const LOOK: usize = 10;
+const LOOK: usize = 11;
 pub(super) struct Huffman {
     // Low byte: code length. Next byte: symbol. Upper half: signed
     // amplitude when the whole coefficient fits in the lookahead.
     fast: Box<[u32; 1 << LOOK]>,
+    zero: Option<(u64, u8)>,
     ranges: [(u32, usize); 16],
     symbols: Vec<u8>,
 }
@@ -29,11 +30,15 @@ impl Huffman {
         let symbols = s.take(n)?.to_vec();
         let mut fast = Box::new([0; 1 << LOOK]);
         let mut base = 0;
+        let mut zero = None;
         let mut syms = symbols.iter();
         for (i, &number) in count[..LOOK].iter().enumerate() {
             let len = i + 1;
             let span = 1 << (LOOK - len);
             for &symbol in syms.by_ref().take(number as usize) {
+                if symbol == 0 {
+                    zero = Some(((base as u64) << (64 - LOOK), len as u8));
+                }
                 let size = usize::from(symbol & 15);
                 for (tail, entry) in fast[base..base + span].iter_mut().enumerate() {
                     *entry = len as u32 | u32::from(symbol) << 8;
@@ -58,6 +63,7 @@ impl Huffman {
             (code << (15 - i), offset)
         });
         Ok(Self {
+            zero,
             ranges,
             symbols,
             fast,
@@ -193,11 +199,13 @@ struct Band {
     low: u8,
     precision: u8,
 }
+#[derive(Clone)]
 struct Channel<'a> {
     index: usize,
     dc: Option<&'a Huffman>,
     ac: Option<&'a Huffman>,
     predictor: i32,
+    repeat: (u64, u64, u8),
 }
 
 impl Frame {
@@ -223,10 +231,17 @@ impl Frame {
             if channels.iter().any(|c| c.index == index) || selector >> 4 > 3 || selector & 15 > 3 {
                 return Err(invalid("bad JPEG scan component"));
             }
+            let dc = tables.dc[selector >> 4].as_ref();
+            let ac = tables.ac[selector & 15].as_ref();
+            let repeat = match (dc.and_then(|t| t.zero), ac.and_then(|t| t.zero)) {
+                (Some((a, m)), Some((b, n))) => (a | (b >> m), u64::MAX << (64 - m - n), m + n),
+                _ => (0, 0, 65),
+            };
             channels.push(Channel {
                 index,
-                dc: tables.dc[selector >> 4].as_ref(),
-                ac: tables.ac[selector & 15].as_ref(),
+                dc,
+                ac,
+                repeat,
                 predictor: 0,
             });
         }
@@ -308,6 +323,21 @@ impl Frame {
                 return Err(limit());
             }
         }
+        // A restart exactly at each MCU row resets all DC predictors.
+        // Restrict splitting to complete, sequential scans so that each
+        // worker owns disjoint rows in every coefficient plane.
+        if !self.progressive
+            && count == self.planes.len()
+            && tables.restart == nx
+            && nx == self.mcus_x
+            && ny == self.mcus_y
+            && (count > 1 || (self.max_h == 1 && self.max_v == 1))
+            && ny >= 8
+            && total_mcus >= 2048
+            && self.restart_rows(r, &channels, &band)?
+        {
+            return Ok(());
+        }
         let band_mask: u64 = if self.progressive && band.start > 0 {
             let width = band.end - band.start + 1;
             ((1u64 << width) - 1) << band.start
@@ -324,39 +354,45 @@ impl Frame {
             buffer: 0,
             left: 0,
         };
-        // With one block per component per MCU the entropy order
+        // With one block row per component per MCU the entropy order
         // already matches each plane's storage order. Reserve only the
         // charged capacity and append blocks as the scan supplies them.
-        if !self.progressive && tables.restart == 0 && self.max_h == 1 && self.max_v == 1 {
+        if !self.progressive
+            && tables.restart == 0
+            && (interleaved || self.max_h == 1)
+            && self.max_v == 1
+        {
             let indices = super::raster::indices(self.shift);
             for c in &channels {
                 let p = &mut self.planes[c.index];
                 if self.shift == 0 {
                     p.blocks
-                        .try_reserve_exact(total_mcus)
+                        .try_reserve_exact(p.block_count)
                         .map_err(|_| limit())?;
                 } else {
                     p.reduced
-                        .try_reserve_exact(total_mcus * indices.len())
+                        .try_reserve_exact(p.block_count * indices.len())
                         .map_err(|_| limit())?;
                 }
             }
             for _ in 0..total_mcus {
                 for c in &mut channels {
                     let p = &mut self.planes[c.index];
-                    let mut block = [0; 64];
-                    band.sequential(&mut bits, c, &mut block)?;
-                    match self.shift {
-                        0 => p.blocks.push(block),
-                        1 => p
-                            .reduced
-                            .extend_from_slice(&std::array::from_fn::<_, 16, _>(|i| {
-                                block[indices[i]]
-                            })),
-                        2 => p
-                            .reduced
-                            .extend_from_slice(&[block[0], block[1], block[2], block[4]]),
-                        _ => p.reduced.push(block[0]),
+                    for _ in 0..p.h {
+                        let mut block = [0; 64];
+                        band.sequential(&mut bits, c, &mut block)?;
+                        match self.shift {
+                            0 => p.blocks.push(block),
+                            1 => p
+                                .reduced
+                                .extend_from_slice(&std::array::from_fn::<_, 16, _>(|i| {
+                                    block[indices[i]]
+                                })),
+                            2 => p
+                                .reduced
+                                .extend_from_slice(&[block[0], block[1], block[2], block[4]]),
+                            _ => p.reduced.push(block[0]),
+                        }
                     }
                 }
             }
@@ -467,6 +503,162 @@ impl Frame {
     }
 }
 
+// Find the first entropy marker, skipping stuffed FF bytes and any
+// fill before the marker code. The actual row length is checked again
+// after decoding its exact number of MCUs.
+fn restart_end(input: &[u8], expected: u8) -> Option<usize> {
+    let mut tail = input;
+    loop {
+        let i = tail.iter().position(|&b| b == 255)?;
+        tail = &tail[i + 1..];
+        if let Some(rest) = tail.strip_prefix(&[0]) {
+            tail = rest;
+            continue;
+        }
+        let fill = tail.iter().position(|&b| b != 255)?;
+        return (tail[fill] == expected).then_some(input.len() - tail.len() + fill + 1);
+    }
+}
+
+struct RowPlane<'a> {
+    h: usize,
+    v: usize,
+    blocks: &'a mut [Block],
+    reduced: &'a mut [i16],
+}
+
+impl Frame {
+    fn restart_rows(
+        &mut self,
+        r: &mut Reader<'_>,
+        channels: &[Channel<'_>],
+        band: &Band,
+    ) -> NovaResult<bool> {
+        let nx = self.mcus_x;
+        let ny = self.mcus_y;
+        let workers = nova_core::pool::default_threads().min(8);
+        if workers < 2 {
+            return Ok(false);
+        }
+        let rows = ny.div_ceil(workers);
+        let mut jobs = Vec::with_capacity(workers);
+        let mut tail = r.0;
+        let mut part = tail;
+        let blocks_per_row: usize = self.planes.iter().map(|p| p.stride * p.v).sum();
+        // Even a zero block needs a DC and an AC code. Avoid committing
+        // full coefficient storage on short or misaligned input.
+        if tail.len() < (blocks_per_row * ny).div_ceil(4) {
+            return Ok(false);
+        }
+        for y in 0..ny {
+            if y + 1 < ny {
+                let Some(end) = restart_end(tail, 0xd0 + (y % 8) as u8) else {
+                    return Ok(false);
+                };
+                tail = &tail[end..];
+            }
+            if (y + 1) % rows == 0 || y + 1 == ny {
+                let bytes = if y + 1 == ny {
+                    part
+                } else {
+                    &part[..part.len() - tail.len()]
+                };
+                jobs.push((bytes, Vec::with_capacity(channels.len()), None));
+                part = tail;
+            }
+        }
+        let shift = self.shift;
+        let indices = super::raster::indices(shift);
+        for p in &mut self.planes {
+            let per_worker = p.stride * p.v * rows;
+            if shift == 0 {
+                p.blocks
+                    .try_reserve_exact(p.block_count)
+                    .map_err(|_| limit())?;
+                p.blocks.resize(p.block_count, [0; 64]);
+                for ((_, planes, _), blocks) in jobs.iter_mut().zip(p.blocks.chunks_mut(per_worker))
+                {
+                    planes.push(RowPlane {
+                        h: p.h,
+                        v: p.v,
+                        blocks,
+                        reduced: &mut [],
+                    });
+                }
+            } else {
+                let n = p.block_count * indices.len();
+                p.reduced.try_reserve_exact(n).map_err(|_| limit())?;
+                p.reduced.resize(n, 0);
+                for ((_, planes, _), reduced) in jobs
+                    .iter_mut()
+                    .zip(p.reduced.chunks_mut(per_worker * indices.len()))
+                {
+                    planes.push(RowPlane {
+                        h: p.h,
+                        v: p.v,
+                        blocks: &mut [],
+                        reduced,
+                    });
+                }
+            }
+        }
+        nova_core::pool::par_chunks_mut(&mut jobs, 1, workers, |i, job| {
+            let (input, planes, result) = &mut job[0];
+            *result = Some((|| -> NovaResult<usize> {
+                let mut channels = channels.to_vec();
+                let mut reader = Reader(input);
+                let mut bits = Bits {
+                    reader: &mut reader,
+                    buffer: 0,
+                    left: 0,
+                };
+                for y in 0..rows.min(ny - i * rows) {
+                    for c in &mut channels {
+                        c.predictor = 0;
+                    }
+                    for x in 0..nx {
+                        for c in &mut channels {
+                            let p = &mut planes[c.index];
+                            for dy in 0..p.v {
+                                let at = ((y * p.v + dy) * nx + x) * p.h;
+                                for b in at..at + p.h {
+                                    if shift == 0 {
+                                        band.sequential(&mut bits, c, &mut p.blocks[b])?;
+                                    } else {
+                                        let mut block = [0; 64];
+                                        band.sequential(&mut bits, c, &mut block)?;
+                                        let at = b * indices.len();
+                                        for (dst, &k) in p.reduced[at..].iter_mut().zip(indices) {
+                                            *dst = block[k];
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    bits.finish(input);
+                    let row = i * rows + y;
+                    let rst = 0xd0 + (row % 8) as u8;
+                    if row + 1 < ny {
+                        if bits.reader.marker()? != rst {
+                            return Err(invalid("bad JPEG restart interval"));
+                        }
+                    } else if bits.reader.0.starts_with(&[255, rst]) {
+                        bits.reader.take(2)?;
+                    }
+                }
+                Ok(bits.reader.0.len())
+            })());
+        });
+        let mut left = 0;
+        for (_, _, result) in jobs {
+            left = result.ok_or_else(limit)??;
+        }
+        r.0 = &r.0[r.0.len() - left..];
+        Ok(true)
+    }
+}
+
 fn coefficient(value: i32, low: u8) -> NovaResult<i16> {
     i16::try_from(value << low).map_err(|_| invalid("JPEG coefficient overflow"))
 }
@@ -481,6 +673,14 @@ impl Band {
     ) -> NovaResult<()> {
         let dc = c.dc.ok_or_else(|| invalid("missing JPEG Huffman table"))?;
         let entry = bits.lookup(dc);
+        // A zero DC difference followed by EOB leaves the predictor
+        // unchanged and supplies no AC terms. Both codes must be present.
+        let (prefix, mask, width) = c.repeat;
+        if bits.left >= width && bits.buffer & mask == prefix {
+            bits.drop_bits(width);
+            block[0] = c.predictor as i16;
+            return Ok(());
+        }
         let len = entry as u8;
         let category = (entry >> 8) as u8;
         // A DC category has no run nibble. A complete short difference
