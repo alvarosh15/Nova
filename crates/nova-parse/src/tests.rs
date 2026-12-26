@@ -778,11 +778,15 @@ fn filter_and_parameter_forms() {
         .stream(7, "/Filter[/A 10 0 R]/DecodeParms[null 11 0 R]", "xx")
         .stream(8, "/Filter[/A/B]/DecodeParms[<</K 1>>]", "xx")
         .obj(9, "42")
-        .obj(10, "/B")
-        .obj(11, "<</Globals 12 0 R>>")
+        .obj(10, "/JBIG2Decode")
+        .obj(11, "<</JBIG2Globals 12 0 R>>")
         .stream(12, "", "globals")
         .stream(13, "/Filter 9 0 R", "xx")
-        .stream(14, "/Filter/A/DecodeParms<</K 14 0 R>>", "xx");
+        .stream(
+            14,
+            "/Filter/JBIG2Decode/DecodeParms<</JBIG2Globals 14 0 R>>",
+            "xx",
+        );
     let doc = PdfDoc::from_bytes(pdf.finish(), Arc::new(Recorder), Budget::default()).unwrap();
     let decode = |n| {
         let object = doc.get_object(ObjRef::new(n, 0)).unwrap();
@@ -794,7 +798,7 @@ fn filter_and_parameter_forms() {
     let globals = b"globals".to_vec();
     assert_eq!(
         decode(7).unwrap(),
-        format!(r#"2 ["A", "B"] [None, Some({{"Globals": String({globals:?})}})]"#)
+        format!(r#"2 ["A", "JBIG2Decode"] [None, Some({{"JBIG2Globals": String({globals:?})}})]"#)
     );
     assert_eq!(
         decode(8).unwrap(),
@@ -805,17 +809,131 @@ fn filter_and_parameter_forms() {
 }
 
 #[test]
+fn decode_parms_hostile_repeated_and_unused_stream_refs() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct CountingDecoder {
+        calls: AtomicUsize,
+    }
+    impl StreamDecoder for CountingDecoder {
+        fn decode_stream(
+            &self,
+            raw: &[u8],
+            names: &[&[u8]],
+            _parms: &[Option<&PdfDict>],
+            _budget: &Budget,
+        ) -> NovaResult<Vec<u8>> {
+            if names == [b"Custom"] {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+            }
+            Ok(raw.to_vec())
+        }
+    }
+
+    // 1. Non-JBIG2 stream-valued parameters in /DecodeParms must NEVER be decoded.
+    let mut pdf = minimal();
+    let mut bogus_entries = String::from("<<");
+    for i in 0..32 {
+        bogus_entries.push_str(&format!("/Bogus{i} 50 0 R "));
+    }
+    bogus_entries.push_str(">>");
+    pdf.stream(
+        5,
+        &format!("/Filter/FlateDecode/DecodeParms{bogus_entries}"),
+        "xx",
+    )
+    .stream(50, "/Filter/Custom", vec![b'G'; 40]);
+
+    // 2. Repeated /JBIG2Globals refs across filters deduplicate by ObjRef AND obey the
+    // aggregate decoded-parameter byte budget (`max_stream_output_bytes`).
+    pdf.stream(
+        6,
+        "/Filter[/JBIG2Decode /JBIG2Decode]/DecodeParms[<</JBIG2Globals 50 0 R>> <</JBIG2Globals 50 0 R>>]",
+        "xx",
+    )
+    .stream(
+        7,
+        "/Filter[/JBIG2Decode /JBIG2Decode /JBIG2Decode]/DecodeParms[<</JBIG2Globals 50 0 R>> <</JBIG2Globals 50 0 R>> <</JBIG2Globals 50 0 R>>]",
+        "xx",
+    );
+
+    let decoder = Arc::new(CountingDecoder {
+        calls: AtomicUsize::new(0),
+    });
+    let budget = Budget {
+        max_stream_output_bytes: 100,
+        ..Budget::default()
+    };
+    let doc = PdfDoc::from_bytes(pdf.finish(), decoder.clone(), budget).unwrap();
+
+    // Object 5 has 32 unused stream refs under /FlateDecode -> 0 decodes of stream 50.
+    let obj5 = doc.get_object(ObjRef::new(5, 0)).unwrap();
+    doc.stream_decoded_bytes(obj5.as_stream().unwrap()).unwrap();
+    assert_eq!(decoder.calls.load(Ordering::SeqCst), 0);
+
+    // Object 6 references stream 50 (40 bytes) twice -> 80 <= 100 bytes succeeds and decodes 50 ONCE.
+    let obj6 = doc.get_object(ObjRef::new(6, 0)).unwrap();
+    doc.stream_decoded_bytes(obj6.as_stream().unwrap()).unwrap();
+    assert_eq!(decoder.calls.load(Ordering::SeqCst), 1);
+
+    // Object 7 references stream 50 (40 bytes) three times -> 120 > 100 bytes rejects with LimitExceeded
+    // while still decoding stream 50 only once for this call!
+    decoder.calls.store(0, Ordering::SeqCst);
+    let obj7 = doc.get_object(ObjRef::new(7, 0)).unwrap();
+    let res = doc.stream_decoded_bytes(obj7.as_stream().unwrap());
+    assert!(matches!(res, Err(NovaError::LimitExceeded(_))));
+    assert_eq!(decoder.calls.load(Ordering::SeqCst), 1);
+}
+
+#[test]
 fn stream_budgets() {
     let budget = Budget {
         max_stream_output_bytes: 100,
         ..Budget::default()
     };
     let mut pdf = minimal();
-    pdf.stream(5, "", vec![0; 101]);
+    pdf.stream(5, "", vec![0; 101])
+        .stream(6, "/Filter/Crypt", vec![0; 101])
+        .stream(7, "/Filter[/Crypt]", vec![0; 200])
+        .stream(8, "/Filter/Crypt", vec![0; 100]);
     let doc = PdfDoc::from_bytes(pdf.finish(), Arc::new(NoopDecoder), budget).unwrap();
-    let object = doc.get_object(ObjRef::new(5, 0)).unwrap();
-    let result = doc.stream_decoded_bytes(object.as_stream().unwrap());
-    assert!(matches!(result, Err(NovaError::LimitExceeded(_))));
+    for n in [5, 6, 7] {
+        let object = doc.get_object(ObjRef::new(n, 0)).unwrap();
+        let result = doc.stream_decoded_bytes(object.as_stream().unwrap());
+        assert!(
+            matches!(result, Err(NovaError::LimitExceeded(_))),
+            "stream {n} should exceed max_stream_output_bytes, got {result:?}"
+        );
+    }
+    let obj8 = doc.get_object(ObjRef::new(8, 0)).unwrap();
+    assert_eq!(
+        doc.stream_decoded_bytes(obj8.as_stream().unwrap())
+            .unwrap()
+            .len(),
+        100
+    );
+}
+
+#[test]
+fn user_unit_non_finite_scaled_dimensions_fall_back_to_one() {
+    let huge = format!("1{}.0", "0".repeat(308));
+    let tiny = format!("0.{}1", "0".repeat(325));
+    let mut pdf = Pdf::new();
+    pdf.obj(1, CATALOG)
+        .obj(2, "<</Type/Pages/Kids[3 0 R 4 0 R 5 0 R]/Count 3>>")
+        .obj(
+            3,
+            format!("<</Type/Page/MediaBox[0 0 {huge} {huge}]/UserUnit 10000000000.0>>"),
+        )
+        .obj(
+            4,
+            format!("<</Type/Page/MediaBox[0 0 100 100]/UserUnit {tiny}>>"),
+        )
+        .obj(5, "<</Type/Page/MediaBox[0 0 100 100]/UserUnit 2.5>>");
+    let doc = open(pdf.finish());
+    assert_eq!(doc.page(0).unwrap().user_unit, 1.0);
+    assert_eq!(doc.page(1).unwrap().user_unit, 1.0);
+    assert_eq!(doc.page(2).unwrap().user_unit, 2.5);
 }
 
 // ---- Page trees ----

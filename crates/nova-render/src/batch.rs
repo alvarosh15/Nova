@@ -2368,7 +2368,7 @@ impl<'c> Painter<'c> {
                         colors: colors.transpose()?,
                         is_rowed,
                     };
-                    self.part(ready, part, traced, area, clip, &brush, rows, budget);
+                    self.part(ready, part, traced, area, clip, &brush, rows, budget)?;
                     if let Some(Ink::Group(_)) = ink.map(|ink| &**ink) {
                         self.work += tints.clear(area);
                     }
@@ -2397,7 +2397,7 @@ impl<'c> Painter<'c> {
         brush: &Brush<'_>,
         rows: &mut Rows<'_>,
         budget: &Budget,
-    ) {
+    ) -> NovaResult<()> {
         let clip = clip.map(|at| &self.live[at]);
         let paint = brush.paint;
         // The work must be the same as when scanning, down to the last unit, so that limits do not
@@ -2414,7 +2414,7 @@ impl<'c> Painter<'c> {
             if area.y0 == traced.rect.y0 {
                 self.work += traced.work;
             }
-            return;
+            return Ok(());
         }
         match &part.area {
             Area::Edges { range, index, rule } => {
@@ -2426,7 +2426,7 @@ impl<'c> Painter<'c> {
             }
             Area::Stamp(stamp, at) => {
                 let Some(flat) = stamp.flat(budget) else {
-                    return; // it would not be here
+                    return Ok(()); // it would not be here
                 };
                 if area.y0 == part.rect.y0 {
                     self.work += flat.len() as u64;
@@ -2462,7 +2462,7 @@ impl<'c> Painter<'c> {
                 let (alpha, rect) = match &part.area {
                     Area::Mask(mask) => (&mask.alpha[..], mask.rect),
                     Area::Pixels(alpha) => (&alpha[..], part.rect),
-                    _ => return,
+                    _ => return Ok(()),
                 };
                 for y in area.y0..area.y1 {
                     let start = (y - rect.y0) as usize * rect.width();
@@ -2477,7 +2477,7 @@ impl<'c> Painter<'c> {
             Area::Picture { picture, outline } => {
                 let mut pixels = std::mem::take(&mut self.pixels);
                 pixels.resize(area.area() * 4, 0.0);
-                picture.render(area, &mut self.scratch, &mut pixels);
+                picture.render(area, &mut self.scratch, &mut pixels)?;
                 let stencil = &mut self.row;
                 let own = Brush {
                     paint,
@@ -2524,6 +2524,7 @@ impl<'c> Painter<'c> {
                 self.pixels = pixels;
             }
         }
+        Ok(())
     }
 
     // ---- Clips --------------------------------------------------------------------------------

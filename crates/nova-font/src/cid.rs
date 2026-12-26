@@ -1,11 +1,18 @@
 //! Adobe CJK CID-to-Unicode lookup tables (Adobe Tech Note #5078 / Adobe-Japan1-6).
 //!
+//! Full CID-to-Unicode mapping is provided for **Adobe-Japan1-6** (13,772 mapped CIDs:
+//! 13,259 BMP entries in `AJ1_BMP_RUNS` + 513 supplementary-plane entries in `AJ1_SUP_ENTRIES`),
+//! while `"GB1"`, `"CNS1"`, and `"Korea1"` currently map the common ASCII subset (CIDs `1..=95`,
+//! corresponding to `U+0020..=U+007E`).
+//!
 //! Used when rendering non-embedded CIDFonts (such as `Ryumin-Light` and `GothicBBB-Medium`
 //! with `/Encoding /Identity-H` and no `/ToUnicode` stream) onto system fonts that do not
 //! share the same native CFF ROS collection.
 
-/// Maps an Adobe character collection CID (`"Japan1"`, `"GB1"`, `"CNS1"`, `"Korea1"`)
-/// to its canonical Unicode scalar value.
+/// Maps an Adobe character collection CID to its canonical Unicode scalar value.
+///
+/// Provides full Adobe-Japan1-6 coverage (13,772 mapped CIDs) for `"Japan1"`, and maps the
+/// common ASCII subset (CIDs `1..=95`) for `"GB1"`, `"CNS1"`, and `"Korea1"`.
 pub fn adobe_cid_to_unicode(ordering: &str, cid: u32) -> Option<char> {
     match ordering {
         "Japan1" => adobe_japan1_cid_to_unicode(cid),

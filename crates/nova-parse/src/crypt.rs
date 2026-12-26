@@ -1,7 +1,7 @@
 //! PDF Standard Security Handler wiring (ISO 32000-1 §7.6 & ISO 32000-2 §7.6.4).
 //!
 //! Resolves the trailer `/Encrypt` dictionary with strict node/depth caps (immune to
-//! fan-out bombs such as `cifrado_abanico`), authenticates with the empty user password,
+//! shared encryption object graphs), authenticates with the empty user password,
 //! and decrypts strings and streams by their indirect object reference.
 
 use crate::doc::PdfDoc;

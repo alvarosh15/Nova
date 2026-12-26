@@ -179,6 +179,7 @@ fn render_with<'a>(
     let page = doc.page(index)?;
     let (width, height) = rotated_size(&page);
     let (wpx, hpx) = fit_dimensions(width, height, max_side_px)?;
+    let (width_pt, height_pt) = size_in_points((width, height), page.user_unit)?;
     let (Ok(w), Ok(h)) = (i32::try_from(wpx), i32::try_from(hpx)) else {
         return Err(NovaError::LimitExceeded("page image too large".into()));
     };
@@ -202,8 +203,8 @@ fn render_with<'a>(
     let pixmap = layer.print(paper, &renderer.budget, &renderer.work)?;
     let page = RenderedPage {
         pixmap,
-        width_pt: width * page.user_unit,
-        height_pt: height * page.user_unit,
+        width_pt,
+        height_pt,
     };
     Ok((page, warnings))
 }
@@ -215,6 +216,18 @@ fn rotated_size(page: &PageInfo) -> (f64, f64) {
         (w, h)
     } else {
         (h, w)
+    }
+}
+
+/// Size of a page in points, from its size in units.
+fn size_in_points((width, height): (f64, f64), unit: f64) -> NovaResult<(f64, f64)> {
+    let size = (width * unit, height * unit);
+    if size.0.is_finite() && size.1.is_finite() {
+        Ok(size)
+    } else {
+        Err(NovaError::Render(
+            "the size of the page is not finite".into(),
+        ))
     }
 }
 
@@ -256,6 +269,22 @@ mod tests {
                 (p.x - expected.0).abs() < 1e-9 && (p.y - expected.1).abs() < 1e-9,
                 "{rotate}: {p:?}"
             );
+        }
+    }
+
+    #[test]
+    fn sizes_in_points_are_finite() {
+        assert_eq!(
+            size_in_points((612.0, 792.0), 2.0).unwrap(),
+            (1224.0, 1584.0)
+        );
+        for (size, unit) in [
+            ((612.0, 1.0), 1e307),
+            ((1.0, 1e300), 1e10),
+            ((1.0, 1.0), f64::NAN),
+        ] {
+            let result = size_in_points(size, unit);
+            assert!(matches!(result, Err(NovaError::Render(_))), "{size:?}");
         }
     }
 }

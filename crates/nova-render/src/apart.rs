@@ -14,14 +14,19 @@ use nova_core::{Matrix, Point};
 use std::collections::BTreeMap;
 
 /// Units in a pixel of the positions that are compared.
-const UNITS: f64 = 65536.0;
+const UNITS: f64 = (1u64 << 24) as f64;
 /// Farthest position, in pixels.
 const FARTHEST: f64 = (1u64 << 32) as f64;
-/// Neighbours written with a few decimals overlap a little. It is accepted up to this fraction of
-/// the narrowest of both, and up to this number of units, which are the 512th part of a pixel. In
-/// both cases it changes a pixel by less than half a level out of 255.
-const NARROWEST: i64 = 256;
-const MAX_OVERLAP: i64 = 128;
+/// Neighbours that share an edge overlap a little because of the decimals that they are written
+/// with. It is accepted up to this fraction of the narrowest of both, and up to this number of
+/// units, which are the 2048th part of a pixel.
+///
+/// That bounds the sum of all the overlaps in a pixel, however many strokes there are. Those of the
+/// strokes that lie inside add up to the 1024th part of their widths, which is the 1024th part of
+/// the pixel, and there is one more at each side: the 512th part of the pixel in total, which is
+/// half a level out of 255.
+const NARROWEST: i64 = 1024;
+const MAX_OVERLAP: i64 = 1 << 13;
 
 /// Vertices in device space of a rectangle that contains a stroke, the first two along one of the
 /// sides of the line. `None` if the path is not a single segment.
@@ -238,13 +243,45 @@ mod tests {
     fn overlaps_of_the_last_decimals_do_not_count() {
         let mut row = Row::default();
         row.add(level(1.0, 1.0), INK);
-        assert_eq!(row.add(level(2.0 - 1e-3, 1.0), INK), Some(Step::Next));
-        assert_eq!(row.add(level(3.0 - 1e-2, 1.0), INK), Some(Step::First));
+        assert_eq!(row.add(level(2.0 - 4e-4, 1.0), INK), Some(Step::Next));
+        assert_eq!(row.add(level(3.0 - 1e-3, 1.0), INK), Some(Step::First));
         // They are relative to the width: a thousand of these would hide each other.
         let mut row = Row::default();
         row.add(level(1.0, 1e-3), INK);
         assert_eq!(row.add(level(1.0 + 5e-4, 1e-3), INK), Some(Step::First));
         assert_eq!(row.add(level(1.0 + 5e-4, 1e-3), INK), Some(Step::First));
+    }
+
+    #[test]
+    fn overlaps_do_not_add_up_to_anything_visible() {
+        // Each stroke overlaps the previous one as much as it can.
+        for width in [2.0, 1.0, 0.3, 0.01, 1e-3] {
+            let mut row = Row::default();
+            let (mut y, mut strips) = (1.0, Vec::new());
+            row.add(level(y, width), INK);
+            while y < 5.0 {
+                let place = |overlap: f64| y + width * (1.0 - overlap);
+                let tries = (0..200).rev().map(|i| place(f64::from(i) * 1e-5));
+                let next = { tries }.find(|y| {
+                    let mut other = Row::default();
+                    other.add(level(place(1.0), width), INK);
+                    other.add(level(*y, width), INK) == Some(Step::Next)
+                });
+                y = next.expect("strokes side by side form a row");
+                assert_eq!(row.add(level(y, width), INK), Some(Step::Next));
+                strips.push(y);
+            }
+            // The sum of what the strokes cover of any pixel is that of the pixel, or nearly so.
+            for pixel in 0..40 {
+                let from = 1.5 + f64::from(pixel) * 0.05;
+                let cover = |y: &f64| {
+                    let (a, b) = (y - width * 0.5, y + width * 0.5);
+                    (b.min(from + 1.0) - a.max(from)).max(0.0)
+                };
+                let sum: f64 = strips.iter().map(cover).sum();
+                assert!(sum < 1.0 + 1.0 / 510.0, "{sum} with a width of {width}");
+            }
+        }
     }
 
     #[test]

@@ -111,16 +111,6 @@ impl FontIndex {
         }
     }
 
-    fn find_by_filenames(&self, candidates: &[&str]) -> Option<&PathBuf> {
-        for cand in candidates {
-            let key = cand.to_ascii_lowercase();
-            if let Some(path) = self.by_filename.get(&key) {
-                return Some(path);
-            }
-        }
-        None
-    }
-
     /// Finds the best matching installed font file for a normalized family key and desired style.
     fn find_by_family_stem(
         &self,
@@ -247,23 +237,29 @@ const DIRECT_FONT_DIRS: &[&str] = &[
     "/usr/local/share/fonts",
 ];
 
-fn find_by_filenames_fast(candidates: &[&str]) -> Option<PathBuf> {
-    // Fast path: probe exact known filenames directly in standard top-level font directories
-    // (1-2 `stat` calls instead of walking 350+ OS font files on every fresh process launch).
-    for cand in candidates {
-        for &dir in DIRECT_FONT_DIRS {
-            let path = Path::new(dir).join(cand);
+fn load_first_available_in_dirs(
+    dirs: &[&Path],
+    filenames: &[&str],
+    preferred_ps_names: &[&str],
+    style: RequestedStyle,
+    tried_paths: &mut Vec<PathBuf>,
+) -> Option<Arc<EmbeddedFont>> {
+    for &cand in filenames {
+        for &dir in dirs {
+            let path = dir.join(cand);
             if let Ok(meta) = fs::metadata(&path)
                 && meta.is_file()
                 && meta.len() > 0
                 && meta.len() <= MAX_SYSTEM_FONT_FILE_BYTES
             {
-                return Some(path);
+                if let Some(font) = load_font_face(&path, preferred_ps_names, style) {
+                    return Some(font);
+                }
+                tried_paths.push(path);
             }
         }
     }
-    // Fallback for nested Linux font trees (`/usr/share/fonts/truetype/...`) or case differences.
-    font_index().find_by_filenames(candidates).cloned()
+    None
 }
 
 fn resolve_system_font_uncached(
@@ -956,8 +952,32 @@ fn load_first_available(
     preferred_ps_names: &[&str],
     style: RequestedStyle,
 ) -> Option<Arc<EmbeddedFont>> {
-    let path = find_by_filenames_fast(filenames)?;
-    load_font_face(&path, preferred_ps_names, style)
+    // Pass 1: fast direct probe in standard top-level font directories; if a candidate exists
+    // on disk but fails to parse, continue trying subsequent candidates.
+    let direct_dirs: Vec<&Path> = DIRECT_FONT_DIRS.iter().map(Path::new).collect();
+    let mut tried_paths = Vec::new();
+    if let Some(font) = load_first_available_in_dirs(
+        &direct_dirs,
+        filenames,
+        preferred_ps_names,
+        style,
+        &mut tried_paths,
+    ) {
+        return Some(font);
+    }
+
+    // Pass 2: fallback to full indexed font tree (nested Linux dirs / case differences).
+    let idx = font_index();
+    for &cand in filenames {
+        let key = cand.to_ascii_lowercase();
+        if let Some(path) = idx.by_filename.get(&key)
+            && !tried_paths.iter().any(|p| p == path)
+            && let Some(font) = load_font_face(path, preferred_ps_names, style)
+        {
+            return Some(font);
+        }
+    }
+    None
 }
 
 fn load_font_face(
@@ -1122,33 +1142,107 @@ fn strip_subset_prefix(name: &str) -> &str {
     name
 }
 
+/// Splits a font name into lowercase tokens along punctuation delimiters (`-`, `_`, `,`, space,
+/// `.`, `/`, `+`, `(`, `)`) and CamelCase/acronym boundaries (`CapitalSans` -> `["capital", "sans"]`,
+/// `Arial-BoldMT` -> `["arial", "bold", "mt"]`).
+fn tokenize_font_name(name: &str) -> Vec<String> {
+    let mut tokens = Vec::new();
+    let chars: Vec<char> = name.chars().collect();
+    let mut cur = String::new();
+
+    for i in 0..chars.len() {
+        let ch = chars[i];
+        if matches!(
+            ch,
+            '-' | '_' | ',' | ' ' | '\t' | '.' | '/' | '+' | '(' | ')'
+        ) {
+            if !cur.is_empty() {
+                tokens.push(std::mem::take(&mut cur));
+            }
+            continue;
+        }
+        if !cur.is_empty() && ch.is_ascii_uppercase() {
+            let prev = chars[i - 1];
+            let next_is_lower = chars.get(i + 1).is_some_and(|c| c.is_ascii_lowercase());
+            // Split on `lower -> Upper`, `digit -> Upper`, or acronym end `UPPER -> Upper + lower`.
+            if prev.is_ascii_lowercase()
+                || prev.is_ascii_digit()
+                || (prev.is_ascii_uppercase() && next_is_lower)
+            {
+                tokens.push(std::mem::take(&mut cur));
+            }
+        }
+        cur.push(ch.to_ascii_lowercase());
+    }
+    if !cur.is_empty() {
+        tokens.push(cur);
+    }
+    tokens
+}
+
 fn detect_style(name: &str, flags: u32) -> RequestedStyle {
-    let lower = name.to_ascii_lowercase();
-    let bold = (flags & FLAG_FORCE_BOLD) != 0
-        || contains_any(
-            &lower,
-            &[
-                "bold",
-                "black",
-                "heavy",
-                "demi",
-                "semibold",
-                "extrabold",
-                "ultrabold",
-                "-bd",
-                ",bd",
-                "-b",
-            ],
-        );
-    let italic = (flags & FLAG_ITALIC) != 0
-        || contains_any(
-            &lower,
-            &[
-                "italic", "oblique", "slanted", "inclined", "-it", ",it", "ital",
-            ],
-        );
-    let narrow = contains_any(&lower, &["narrow", "condensed", "compressed"]);
-    let black = lower.contains("black");
+    let tokens = tokenize_font_name(name);
+
+    let mut bold = (flags & FLAG_FORCE_BOLD) != 0;
+    let mut italic = (flags & FLAG_ITALIC) != 0;
+    let mut narrow = false;
+    let mut black = false;
+
+    for (idx, tok) in tokens.iter().enumerate() {
+        match tok.as_str() {
+            "bold" | "heavy" | "demi" | "demibold" | "semibold" | "extrabold" | "ultrabold"
+            | "boldmt" | "boldps" | "boldpsmt" => {
+                bold = true;
+            }
+            "black" => {
+                bold = true;
+                black = true;
+            }
+            "blackitalic" | "blackoblique" => {
+                bold = true;
+                black = true;
+                italic = true;
+            }
+            "italic" | "oblique" | "slanted" | "inclined" | "ital" | "italicmt" | "obliquemt"
+            | "italicps" | "italicpsmt" => {
+                italic = true;
+            }
+            "bolditalic" | "boldoblique" | "bolditalicmt" | "boldobliquemt" | "semibolditalic"
+            | "demibolditalic" | "extrabolditalic" | "heavyitalic" => {
+                bold = true;
+                italic = true;
+            }
+            "narrow" | "condensed" | "compressed" | "cond" => {
+                narrow = true;
+            }
+            "narrowbold" | "condensedbold" => {
+                narrow = true;
+                bold = true;
+            }
+            "narrowitalic" | "condenseditalic" => {
+                narrow = true;
+                italic = true;
+            }
+            "narrowbolditalic" | "condensedbolditalic" => {
+                narrow = true;
+                bold = true;
+                italic = true;
+            }
+            // Short PostScript/style abbreviations are only matched after a family token (`idx > 0`).
+            "b" | "bd" if idx > 0 => {
+                bold = true;
+            }
+            "it" if idx > 0 => {
+                italic = true;
+            }
+            "bi" | "bo" | "bdit" | "bdob" if idx > 0 => {
+                bold = true;
+                italic = true;
+            }
+            _ => {}
+        }
+    }
+
     RequestedStyle {
         bold,
         italic,
@@ -1470,5 +1564,100 @@ mod tests {
         // Unknown symbolic font returns None cleanly.
         assert!(resolve_system_font("CompletelyUnknownSymbolXYZ", true, FLAG_SYMBOLIC).is_none());
         assert!(resolve_system_font("", false, 0).is_none());
+    }
+
+    #[test]
+    fn detect_style_uses_token_boundaries_not_substrings() {
+        // Must NOT trigger false italic ("ital" inside Digital/Capital) or false bold ("-b" inside -Book).
+        for regular in [
+            "Digital-Regular",
+            "CapitalSans",
+            "Frutiger-Book",
+            "Gotham-Book",
+            "BlackadderITC",
+        ] {
+            let st = detect_style(regular, 0);
+            assert!(!st.bold, "`{regular}` falsely detected as bold");
+            assert!(!st.italic, "`{regular}` falsely detected as italic");
+            assert!(!st.black, "`{regular}` falsely detected as black");
+        }
+
+        // Genuine style tokens (hyphen, comma, CamelCase, and short post-family suffixes) still match.
+        let s = detect_style("Arial-BoldMT", 0);
+        assert!(s.bold && !s.italic);
+
+        let s = detect_style("Arial-ItalicMT", 0);
+        assert!(!s.bold && s.italic);
+
+        let s = detect_style("Arial,BoldItalic", 0);
+        assert!(s.bold && s.italic);
+
+        let s = detect_style("Helvetica-B", 0);
+        assert!(s.bold && !s.italic);
+
+        let s = detect_style("Helvetica-Bd", 0);
+        assert!(s.bold && !s.italic);
+
+        let s = detect_style("Helvetica-It", 0);
+        assert!(!s.bold && s.italic);
+
+        let s = detect_style("Helvetica-BI", 0);
+        assert!(s.bold && s.italic);
+
+        let s = detect_style("NimbusRomNo9L-MediItal", 0);
+        assert!(!s.bold && s.italic);
+
+        let s = detect_style("ArialNarrow", 0);
+        assert!(s.narrow && !s.bold && !s.italic);
+
+        let s = detect_style("ArialBlack", 0);
+        assert!(s.bold && s.black && !s.italic);
+    }
+
+    #[test]
+    fn load_first_available_skips_unparseable_candidate_and_uses_next() {
+        let valid_src = Path::new("/System/Library/Fonts/Supplemental/Arial.ttf");
+        let valid_src = if valid_src.exists() {
+            valid_src
+        } else if Path::new("/System/Library/Fonts/Helvetica.ttc").exists() {
+            Path::new("/System/Library/Fonts/Helvetica.ttc")
+        } else {
+            return;
+        };
+
+        let tmp =
+            std::env::temp_dir().join(format!("nova_font_fallback_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+
+        let corrupt_path = tmp.join("CorruptFirst.ttf");
+        fs::write(&corrupt_path, b"not a valid sfnt font file at all").unwrap();
+
+        let ext = valid_src.extension().unwrap().to_str().unwrap();
+        let good_name = format!("GoodSecond.{ext}");
+        let good_path = tmp.join(&good_name);
+        fs::copy(valid_src, &good_path).unwrap();
+
+        let mut tried = Vec::new();
+        let style = RequestedStyle {
+            bold: false,
+            italic: false,
+            narrow: false,
+            black: false,
+        };
+        let loaded = load_first_available_in_dirs(
+            &[tmp.as_path()],
+            &["CorruptFirst.ttf", &good_name],
+            &[],
+            style,
+            &mut tried,
+        );
+        let _ = fs::remove_dir_all(&tmp);
+
+        assert!(
+            loaded.is_some(),
+            "expected fallback to GoodSecond when CorruptFirst fails to parse"
+        );
+        assert_eq!(tried.len(), 1);
     }
 }

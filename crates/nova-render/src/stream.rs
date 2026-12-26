@@ -13,6 +13,7 @@ use nova_core::{NovaError, NovaResult};
 use nova_parse::{PdfDoc, PdfStream};
 use std::collections::BTreeMap;
 use std::io::{self, Read};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel, sync_channel};
 use std::sync::{Mutex, PoisonError};
 use std::thread::Scope;
@@ -300,6 +301,20 @@ impl StreamedRows {
         self.row_bytes.saturating_mul(self.rows)
     }
 
+    /// Memory that it takes to read them: what is decoded ahead, and the last row while it is
+    /// replaced by the next one.
+    pub(crate) fn reader_bytes(&self) -> usize {
+        self.row_bytes
+            .saturating_mul(2)
+            .saturating_add(CHUNK_BYTES * CHUNKS_AHEAD)
+    }
+
+    /// Memory of a [`RowBlock`] with some rows, their filters and the row above them.
+    pub(crate) fn block_bytes(&self, rows: usize) -> usize {
+        let samples = rows.saturating_mul(self.row_bytes.saturating_add(1));
+        samples.saturating_add(self.row_bytes)
+    }
+
     /// Starts to decode the rows in a thread of `scope`.
     pub(crate) fn open<'s>(&self, doc: &'s PdfDoc, scope: &'s Scope<'s, '_>) -> RowReader {
         let stored = doc.stream_raw_reader(&self.stream);
@@ -441,23 +456,57 @@ impl RowReader {
     }
 }
 
+/// Blocks that go through [`in_order`] at a time, at most.
+pub(crate) fn blocks_at_once(threads: usize) -> usize {
+    match threads.saturating_sub(1) {
+        0 => 1,
+        workers => workers * 2 + 1,
+    }
+}
+
+/// Tells the producer of [`in_order`] that there is no use in going on. A thread that panics does it
+/// too: its block does not come back, nor do those that wait for their turn behind it.
+struct Alarm<'a, B> {
+    has_stopped: &'a AtomicBool,
+    /// Where the producer waits for blocks. It gets `None`.
+    give_back: Sender<Option<B>>,
+}
+
+impl<B> Alarm<'_, B> {
+    fn stop(&self) {
+        self.has_stopped.store(true, Ordering::Release);
+        let _ = self.give_back.send(None);
+    }
+}
+
+impl<B> Drop for Alarm<'_, B> {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            self.stop();
+        }
+    }
+}
+
 /// Produces blocks one after another, processes them in parallel, and combines the results in the
 /// order in which they were produced.
 ///
 /// `produce` runs in this thread. It fills the block it is given, which may have been used before,
-/// and returns `false` when there are no more. `process` may change its block. Memory is bounded because there is a fixed number
-/// of blocks, which are reused after combining their results. Every thread ends before returning.
+/// and returns `false` when there are no more. `process` may change its block. Memory is bounded
+/// because there is a fixed number of blocks ([`blocks_at_once`]), which are reused after combining
+/// their results. Every thread ends before returning, also if one of them panics.
+///
+/// The error is the first one in the order of the blocks. Nothing is combined after it.
 pub(crate) fn in_order<B: Default + Send, T: Send>(
     threads: usize,
     mut produce: impl FnMut(&mut B) -> NovaResult<bool>,
-    process: impl Fn(&mut B) -> T + Sync,
+    process: impl Fn(&mut B) -> NovaResult<T> + Sync,
     mut combine: impl FnMut(&B, T) + Send,
 ) -> NovaResult<()> {
     let workers = threads.saturating_sub(1);
     if workers == 0 {
         let mut block = B::default();
         while produce(&mut block)? {
-            let result = process(&mut block);
+            let result = process(&mut block)?;
             combine(&block, result);
         }
         return Ok(());
@@ -466,24 +515,30 @@ pub(crate) fn in_order<B: Default + Send, T: Send>(
     struct Results<B, T, C> {
         next: usize,
         /// Those that arrived before their turn.
-        early: BTreeMap<usize, (B, T)>,
+        early: BTreeMap<usize, (B, NovaResult<T>)>,
+        failure: Option<NovaError>,
         combine: C,
     }
-    let count = workers * 2 + 1;
-    let (give_back, unused) = channel::<B>();
+    let count = blocks_at_once(threads);
+    let (give_back, unused) = channel::<Option<B>>();
     let (jobs, queue) = sync_channel::<(usize, B)>(count);
     let queue = Mutex::new(queue);
+    let has_stopped = AtomicBool::new(false);
     let results = Mutex::new(Results {
         next: 0,
         early: BTreeMap::new(),
+        failure: None,
         combine: &mut combine,
     });
     for _ in 0..count {
-        let _ = give_back.send(B::default());
+        let _ = give_back.send(Some(B::default()));
     }
-    std::thread::scope(|scope| {
+    let produced = std::thread::scope(|scope| {
         for _ in 0..workers {
-            let give_back = give_back.clone();
+            let alarm = Alarm {
+                has_stopped: &has_stopped,
+                give_back: give_back.clone(),
+            };
             let (queue, results, process) = (&queue, &results, &process);
             scope.spawn(move || {
                 loop {
@@ -491,14 +546,28 @@ pub(crate) fn in_order<B: Default + Send, T: Send>(
                     let Ok((position, mut block)) = job else {
                         return;
                     };
+                    if alarm.has_stopped.load(Ordering::Acquire) {
+                        continue; // nobody wants what is left in the queue
+                    }
                     let result = process(&mut block);
                     let mut results = results.lock().unwrap_or_else(PoisonError::into_inner);
                     let results = &mut *results;
+                    if results.failure.is_some() {
+                        continue;
+                    }
                     results.early.insert(position, (block, result));
                     while let Some((block, result)) = results.early.remove(&results.next) {
-                        (results.combine)(&block, result);
+                        match result {
+                            Ok(result) => (results.combine)(&block, result),
+                            Err(e) => {
+                                results.failure = Some(e);
+                                results.early.clear();
+                                alarm.stop();
+                                break;
+                            }
+                        }
                         results.next += 1;
-                        let _ = give_back.send(block);
+                        let _ = alarm.give_back.send(Some(block));
                     }
                 }
             });
@@ -506,8 +575,11 @@ pub(crate) fn in_order<B: Default + Send, T: Send>(
         // Without this one, waiting for a block ends if all the threads fail.
         drop(give_back);
         let mut position = 0;
-        while let Ok(mut block) = unused.recv() {
-            if !produce(&mut block)? || jobs.send((position, block)).is_err() {
+        while let Ok(Some(mut block)) = unused.recv() {
+            if has_stopped.load(Ordering::Acquire)
+                || !produce(&mut block)?
+                || jobs.send((position, block)).is_err()
+            {
                 break;
             }
             position += 1;
@@ -515,7 +587,10 @@ pub(crate) fn in_order<B: Default + Send, T: Send>(
         // The threads finish what is left and end, also when `produce` fails.
         drop(jobs);
         Ok(())
-    })
+    });
+    // What was being processed goes before what could not be produced.
+    let results = results.into_inner().unwrap_or_else(PoisonError::into_inner);
+    results.failure.map_or(produced, Err)
 }
 
 #[cfg(test)]
@@ -534,7 +609,8 @@ mod tests {
             };
             let process = |block: &mut u64| {
                 // Uneven work, so that results arrive out of order.
-                (0..(*block * 7919) % 5000).fold(*block, |a, b| a ^ std::hint::black_box(b) ^ b)
+                let steps = 0..(*block * 7919) % 5000;
+                Ok(steps.fold(*block, |a, b| a ^ std::hint::black_box(b) ^ b))
             };
             in_order(threads, produce, process, |block, result| {
                 assert_eq!(*block, result);
@@ -647,9 +723,79 @@ mod tests {
                 }
             };
             let mut combined = 0;
-            let result = in_order(threads, produce, |_| (), |(), ()| combined += 1);
+            let result = in_order(threads, produce, |_| Ok(()), |(), ()| combined += 1);
             assert!(matches!(result, Err(NovaError::Codec(_))));
             assert_eq!(combined, 9);
         }
+    }
+
+    /// Fills blocks with their positions, up to 500.
+    fn positions() -> impl FnMut(&mut usize) -> NovaResult<bool> {
+        let mut next = 0;
+        move |block| {
+            *block = next;
+            next += 1;
+            Ok(next <= 500)
+        }
+    }
+
+    /// Runs `f` in another thread, which must end soon.
+    fn in_time<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> T {
+        let (send, result) = channel();
+        std::thread::spawn(move || send.send(f()));
+        let limit = std::time::Duration::from_secs(60);
+        result.recv_timeout(limit).expect("it does not end")
+    }
+
+    #[test]
+    fn a_thread_that_panics_does_not_block_the_rest() {
+        // While processing a block, and while combining it, with the results in use.
+        for in_process in [true, false] {
+            for threads in [1, 2, 3, 8] {
+                for position in [0, 3, 250, 499] {
+                    let check = move |now: bool, block: usize| {
+                        assert!(!now || block != position, "expected by the test");
+                    };
+                    let run = move || {
+                        let process = |block: &mut usize| {
+                            check(in_process, *block);
+                            Ok(())
+                        };
+                        let combine = |block: &usize, ()| check(!in_process, *block);
+                        in_order(threads, positions(), process, combine)
+                    };
+                    let result = in_time(move || std::panic::catch_unwind(run).is_err());
+                    assert!(result, "block {position} with {threads} threads");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_first_block_that_fails_gives_the_error() {
+        for threads in [1, 2, 8] {
+            for _ in 0..20 {
+                let mut combined = 0;
+                let process = |block: &mut usize| match *block {
+                    40 | 41 | 43 => Err(NovaError::Codec(format!("block {block}"))),
+                    _ => Ok(()),
+                };
+                let result = in_order(threads, positions(), process, |_, ()| combined += 1);
+                assert!(format!("{:?}", result.unwrap_err()).contains("block 40"));
+                assert_eq!(combined, 40);
+            }
+        }
+        // Also when the blocks end with an error a little later.
+        let mut next = positions();
+        let produce = |block: &mut usize| match next(block) {
+            Ok(_) if *block == 45 => Err(NovaError::Codec("no more blocks".into())),
+            other => other,
+        };
+        let process = |block: &mut usize| match *block {
+            44 => Err(NovaError::Codec("block 44".into())),
+            _ => Ok(()),
+        };
+        let result = in_order(8, produce, process, |_, ()| ());
+        assert!(format!("{:?}", result.unwrap_err()).contains("block 44"));
     }
 }

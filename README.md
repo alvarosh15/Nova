@@ -1,24 +1,68 @@
 # NovaPDF
 
-Motor de renderizado PDF escrito desde cero en **Rust puro (`std` únicamente, cero crates externos)**, diseñado a partir de la especificación ISO 32000-1 para competir en [PDF Arena](https://pdf-arena.com/) con rigor, fidelidad, estabilidad y velocidad real.
+Motor de renderizado PDF 1.7 escrito desde cero en **Rust puro (`std` únicamente, cero crates externos)** y **`#![forbid(unsafe_code)]`** en los 8 crates del workspace, diseñado a partir de la especificación ISO 32000-1 para competir en [PDF Arena](https://pdf-arena.com/) con rigor, fidelidad, estabilidad y velocidad real.
 
 ## Principios
 
-- **100 % desde cero y sin dependencias externas**: solo la biblioteca estándar de Rust (`std`), sin `build.rs`, sin proc-macros y sin envolver MuPDF, PDFium, Poppler ni ningún otro motor.
-- **Cero trampas ni atajos por monstruo**: todas las optimizaciones son generales, validan sus precondiciones matemáticas/estructurales y caen al camino general cuando no se cumplen.
-- **Seguridad y recursos acotados**: sin pánicos ni desbordamientos ante PDFs hostiles o malformados; presupuestos explícitos de memoria, profundidad de recursión e iteraciones.
-- **100 % original**: implementado exclusivamente a partir de especificaciones oficiales (ISO 32000-1, RFC 1951, ITU-T T.4/T.6/T.81/T.88/T.800, OpenType/CFF/Type 1, FIPS 197). Cualquier dato estático de terceros (tablas estándar, fuentes libres de sustitución) se documenta íntegramente en [NOTICE](NOTICE).
+- **100 % desde cero y cero dependencias externas**: `Cargo.lock` contiene exclusivamente los 8 crates internos `nova-*` — solo `std`, sin `build.rs`, sin proc-macros, sin FFI y sin envolver MuPDF, PDFium, Poppler ni ningún otro motor.
+- **100 % Rust seguro (`#![forbid(unsafe_code)]`)**: prohibición explícita de código `unsafe` en todos los crates.
+- **Cero trampas ni atajos por monstruo**: todas las optimizaciones (compilador SSA Type 4, descompresión Flate paralela en streaming, decodificación JPEG escalada en dominio IDCT, caché de formas/sesión, renderizado en bandas) son generales, verifican estrictamente sus precondiciones y caen al camino general exacto si alguna no se cumple.
+- **Seguridad y recursos acotados**: presupuestos explícitos de memoria, profundidad de recursión, trabajo por página e instrucciones de VM ante PDFs hostiles o malformados.
+- **Especificaciones oficiales y atribución transparente**: implementado a partir de ISO 32000-1, RFC 1950/1951, ITU-T T.4/T.6/T.81/T.88/T.800, OpenType/TrueType/CFF/Type 1 y FIPS 197. Todas las tablas estándar de terceros (AGL, Adobe-Japan1, etc.) están documentadas con sus licencias íntegras en [NOTICE](NOTICE).
 
-## Compilación y uso (protocolo PDF Arena)
+## Requisitos y compilación
+
+Requiere **Rust 1.88+** (edición 2024).
 
 ```sh
+# Compilar binario release (protocolo PDF Arena)
 cargo build --release --locked
-./target/release/novapdf fichero.pdf 1000 /tmp/salida 1
+
+# Renderizar página 1 a 1000 px de lado mayor (emite JSON por stdout y escribe /tmp/out_p1.ppm)
+./target/release/novapdf documento.pdf 1000 /tmp/out 1
+
+# Modo sesión persistente (reutiliza RenderSession entre peticiones por stdin)
+./target/release/novapdf --serve documento.pdf
+
+# Ejecutar suite completa de tests y lints
+cargo test --workspace
+cargo clippy --workspace --all-targets -- -D warnings
 ```
 
-## Estructura del workspace
+## Visor nativo para macOS
 
-Consulta [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md), [docs/ORCHESTRATION.md](docs/ORCHESTRATION.md) y [docs/TASKBOARD.md](docs/TASKBOARD.md).
+En [apps/macos/](apps/macos/) se incluye un visor ligero nativo de macOS en Swift + AppKit (sin dependencias externas, drag & drop, Retina 2×, zoom y telemetría de render en tiempo real) que utiliza el modo `--serve` de `novapdf`:
+
+```sh
+./apps/macos/build.sh
+open apps/macos/NovaPDF.app
+```
+
+## Arquitectura (8 crates)
+
+| Crate | Responsabilidad |
+|---|---|
+| `nova-core` | Geometría `f64`, paths, `Pixmap`/PPM, `Budget`, pool con `std::thread::scope` |
+| `nova-codec` | Flate (secuencial, paralelo y streaming), PNG/TIFF predictors, LZW, RLE, ASCIIHex/85, CCITT G3/G4, JPEG baseline/progresivo/escalado, JBIG2 (T.88), JPEG 2000 (T.800), RC4/AES-128/AES-256 (R2–R6) |
+| `nova-ps` | Funciones PDF Tipo 0/2/3/4, compilador SSA con canonicalización, detección exacta de ciclos de Brent y kernels por lotes |
+| `nova-color` | Espacios de color ISO §8.6 (`Device*`, `Cal*`, `Lab`, `Indexed`, `Separation`, `DeviceN`, `ICCBased`, `Pattern`), SWOP v2 y los 16 modos de fusión §11.3 |
+| `nova-font` | TrueType/OpenType/TTC + VM de bytecode acotada, CFF/Type 1C/CID, Type 1, CMap `O(log n)`, Adobe-Japan1, AGL y sustitución de fuentes del sistema |
+| `nova-parse` | Parser PDF 1.7 perezoso (`pread`), XRef clásico/stream, reparación lineal, `ObjStm`, árbol de páginas iterativo y descifrado |
+| `nova-render` | Intérprete de content streams, gráficos vectoriales, sombras 1–7, patrones, perfiles ICC, transparencia en bandas, `RenderSession` |
+| `nova-cli` | Binario `novapdf` compatible con el protocolo de PDF Arena y modo `--serve` |
+
+## Mediciones locales de referencia
+
+Medición local en Apple M1 Pro (arm64, 8 núcleos, 16 GB RAM) contra `pdf-arena` `24d6b88c` (ver histórico detallado en [docs/METRICS.md](docs/METRICS.md)):
+
+- **Conformidad:** 99 / 99 (100.0 %)
+- **Estabilidad:** 127 / 127 hostiles + 150 / 150 fuzz (100.0 %)
+- **Páginas corrientes:** 320 / 320 (100.0 %)
+- **Rendimiento:** 16 / 16 monstruos OK (100.0 %, ~31.5 s totales)
+- **PDFs reales:** 100.0 % en los 1.000 PDFs de internet (2.432 / 2.432) y 99.6–99.9 % en `pdf.js`
+- **Interactividad local:** ~97 % (`pasar` 0.99, `abrir` 0.98, `ampliar` 0.96, `abismo` ~0.6 s)
+
+Más detalles en [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md), [docs/METRICS.md](docs/METRICS.md) y [docs/TASKBOARD.md](docs/TASKBOARD.md).
 
 ## Licencia
 

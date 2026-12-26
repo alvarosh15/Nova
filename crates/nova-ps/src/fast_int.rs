@@ -5,7 +5,7 @@
 //! compiles them into compact flat round tables executed over `[u32; 8]` (ARM64 NEON 2x4-wide)
 //! with zero bytecode dispatch, zero branch mispredictions, and 2x-unrolled register alternation.
 
-use crate::compiler::{FastIntKernel, FastIntOp, ParamLoop, VarBinOpKind, compute_barrett};
+use crate::compiler::{FastIntKernel, FastIntOp, ParamLoop, RegId, VarBinOpKind, compute_barrett};
 
 /// Bitwise logical shift matching ISO 32000-1 PostScript `bitshift` on `u32`.
 #[inline(always)]
@@ -1744,6 +1744,8 @@ fn match_feistel_combine(
 pub(crate) fn optimize_general_fast_int_ops(
     lp: &ParamLoop,
     ops: &mut Vec<FastIntOp>,
+    state_out_kregs: &[u8],
+    final_extra_kregs: &[(u8, RegId)],
     mask_tables: &mut Vec<Vec<u32>>,
     unified_barrett_tables: &mut Vec<Vec<(u32, u32, u32)>>,
 ) {
@@ -1867,6 +1869,15 @@ pub(crate) fn optimize_general_fast_int_ops(
     // Pass B: Peephole superinstruction fusion (`ShiftXorShift`, `MulAdd`, `MulAddParam`)!
     // Count uses of each kreg so we only eliminate single-use intermediates.
     let mut uses = [0u16; 32];
+    // Both the next iteration and the enclosing function read kernel registers.
+    for &r in state_out_kregs
+        .iter()
+        .chain(final_extra_kregs.iter().map(|(r, _)| r))
+    {
+        if (r as usize) < uses.len() {
+            uses[r as usize] = uses[r as usize].saturating_add(1);
+        }
+    }
     for op in ops.iter() {
         for r in fast_op_reads(op) {
             if (r as usize) < uses.len() {

@@ -19,11 +19,189 @@ const MAX_TWILIGHT: usize = 4_096;
 const MAX_CVT: usize = 16_384;
 const MAX_CALL_DEPTH: usize = 64;
 const MAX_OPS_INIT: usize = 200_000;
-const MAX_OPS_GLYPH: usize = 100_000;
+pub(crate) const MAX_OPS_GLYPH: usize = 100_000;
 
-const UNIT_ONE: i32 = 0x4000; // 1.0 in 2.14 fixed-point
+/// 1.0 in TrueType 2.14 signed fixed-point (`1 << 14 = 16384`).
+const UNIT_ONE: i32 = 0x4000;
+/// Singular-projection guard threshold in 2.14 fixed point (`1/16 = 1024`).
+///
+/// For unit projection vector `pv` and freedom vector `fv`, `dot14(fv, pv) == round(cos(theta) * 16384)`.
+/// Moving a point by signed projection distance `d` along `fv` requires displacement
+/// `(d / cos(theta)) * fv = (d * 16384 / dot) * fv`. When `fv` and `pv` are nearly orthogonal
+/// (`|cos(theta)| < 1/16`, i.e. `|dot| < MIN_PROJ_DOT`), dividing by `dot` would cause unbounded
+/// coordinate blowup (or division by zero at 90 degrees). Per OpenType TrueType vector rules,
+/// clamp the singular denominator magnitude to `UNIT_ONE` so the step falls back cleanly to `±d`
+/// along `fv`.
+const MIN_PROJ_DOT: i32 = UNIT_ONE / 16;
+
 const TOUCH_X: u8 = 1;
 const TOUCH_Y: u8 = 2;
+
+/// Minimum `fpgm` byte length for structural detection of stroke-constructed CJK TrueType fonts
+/// whose `name` table has been stripped by a PDF subsetter.
+const STROKE_FPGM_MIN_BYTES: usize = 12_000;
+/// Maximum number of non-empty glyphs inspected by the structural `glyf` scan.
+const STROKE_SCAN_MAX_GLYPHS: usize = 512;
+/// Minimum component count in an instructed composite glyph that unambiguously indicates
+/// multi-stroke ideograph assembly rather than Latin diacritic composition.
+const STROKE_COMPOSITE_MIN_PARTS: usize = 6;
+
+/// Well-known CJK TrueType font family/PostScript names whose outlines are assembled from stroke
+/// primitives via TrueType bytecode and therefore require VM execution even for device-independent
+/// outline extraction.
+const STROKE_CONSTRUCTED_FONT_NAMES: &[&str] = &[
+    "DFKaiSho-SB",
+    "DFKaiShu",
+    "DFKai-SB",
+    "HuaTianKaiTi",
+    "HuaTianSongTi",
+    "Ming(for ISO10646)",
+    "MingLiU",
+    "MingLi43",
+    "NEC FA-",
+    "DLCLiShu",
+    "DLCHayMedium",
+    "DLCHayBold",
+    "DFPOP1",
+    "dfpop1-sb",
+    "標楷體",
+    "細明體",
+    "新細明體",
+];
+
+/// Returns `true` if a TrueType font requires bytecode VM execution to construct valid
+/// device-independent vector outlines.
+///
+/// Standard PDF outline extraction skips monochrome pixel-grid hinting on normal fonts (e.g.
+/// Arial, Times New Roman, Calibri) so unhinted vector outlines are preserved faithfully, while
+/// enabling the TrueType VM for stroke-constructed CJK fonts detected either by known family name
+/// or structurally from `fpgm` + `glyf` composite bytecode patterns (even when a PDF subsetter
+/// strips the `name` table).
+pub(crate) fn requires_bytecode_hinting(
+    names: &[Option<&str>],
+    fpgm: Option<&[u8]>,
+    glyf: &[u8],
+    loca: &[u8],
+    index_to_loc_format: i16,
+    num_glyphs: u16,
+) -> bool {
+    for name in names.iter().flatten() {
+        if STROKE_CONSTRUCTED_FONT_NAMES
+            .iter()
+            .any(|needle| name.contains(needle))
+        {
+            return true;
+        }
+    }
+
+    let Some(fpgm_bytes) = fpgm else {
+        return false;
+    };
+    if fpgm_bytes.len() < STROKE_FPGM_MIN_BYTES || glyf.is_empty() || loca.is_empty() {
+        return false;
+    }
+
+    has_stroke_constructed_glyf(glyf, loca, index_to_loc_format, num_glyphs)
+}
+
+/// Structurally detects stroke-constructed TrueType fonts from `glyf` + `loca`:
+/// inspects up to `STROKE_SCAN_MAX_GLYPHS` non-empty glyphs and checks whether composite glyphs
+/// carry `WE_HAVE_INSTRUCTIONS` (`0x0100`) with either multi-stroke assembly (`>= 6` components)
+/// or a pure composite-bytecode architecture (`composite_with_inst > 0 && simple_with_inst == 0`).
+fn has_stroke_constructed_glyf(
+    glyf: &[u8],
+    loca: &[u8],
+    index_to_loc_format: i16,
+    num_glyphs: u16,
+) -> bool {
+    const ARG_1_AND_2_ARE_WORDS: u16 = 0x0001;
+    const WE_HAVE_A_SCALE: u16 = 0x0008;
+    const MORE_COMPONENTS: u16 = 0x0020;
+    const WE_HAVE_AN_X_AND_Y_SCALE: u16 = 0x0040;
+    const WE_HAVE_A_TWO_BY_TWO: u16 = 0x0080;
+    const WE_HAVE_INSTRUCTIONS: u16 = 0x0100;
+
+    let mut checked = 0usize;
+    let mut simple_with_inst = 0usize;
+    let mut composite_with_inst = 0usize;
+    let mut max_composite_parts_with_inst = 0usize;
+
+    for gid in 0..usize::from(num_glyphs) {
+        let (start, end) = if index_to_loc_format == 0 {
+            let off = gid * 2;
+            if off + 4 > loca.len() {
+                break;
+            }
+            let s = usize::from(u16::from_be_bytes([loca[off], loca[off + 1]])) * 2;
+            let e = usize::from(u16::from_be_bytes([loca[off + 2], loca[off + 3]])) * 2;
+            (s, e)
+        } else {
+            let off = gid * 4;
+            if off + 8 > loca.len() {
+                break;
+            }
+            let s = u32::from_be_bytes([loca[off], loca[off + 1], loca[off + 2], loca[off + 3]])
+                as usize;
+            let e = u32::from_be_bytes([loca[off + 4], loca[off + 5], loca[off + 6], loca[off + 7]])
+                as usize;
+            (s, e)
+        };
+        if end <= start || end > glyf.len() || end - start < 10 {
+            continue;
+        }
+        checked += 1;
+        let glyph = &glyf[start..end];
+        let num_contours = i16::from_be_bytes([glyph[0], glyph[1]]);
+        if num_contours >= 0 {
+            let inst_len_off = 10usize.saturating_add(usize::from(num_contours as u16) * 2);
+            if inst_len_off + 2 <= glyph.len() {
+                let inst_len = u16::from_be_bytes([glyph[inst_len_off], glyph[inst_len_off + 1]]);
+                if inst_len > 0 {
+                    simple_with_inst += 1;
+                }
+            }
+        } else {
+            let mut pos = 10usize;
+            let mut parts = 0usize;
+            let mut has_inst = false;
+            while pos + 4 <= glyph.len() {
+                let flags = u16::from_be_bytes([glyph[pos], glyph[pos + 1]]);
+                pos += 4;
+                parts += 1;
+                if (flags & WE_HAVE_INSTRUCTIONS) != 0 {
+                    has_inst = true;
+                }
+                pos += if (flags & ARG_1_AND_2_ARE_WORDS) != 0 {
+                    4
+                } else {
+                    2
+                };
+                if (flags & WE_HAVE_A_SCALE) != 0 {
+                    pos += 2;
+                } else if (flags & WE_HAVE_AN_X_AND_Y_SCALE) != 0 {
+                    pos += 4;
+                } else if (flags & WE_HAVE_A_TWO_BY_TWO) != 0 {
+                    pos += 8;
+                }
+                if (flags & MORE_COMPONENTS) == 0 || parts >= 64 {
+                    break;
+                }
+            }
+            if has_inst {
+                composite_with_inst += 1;
+                max_composite_parts_with_inst = max_composite_parts_with_inst.max(parts);
+                if max_composite_parts_with_inst >= STROKE_COMPOSITE_MIN_PARTS {
+                    return true;
+                }
+            }
+        }
+        if checked >= STROKE_SCAN_MAX_GLYPHS {
+            break;
+        }
+    }
+
+    composite_with_inst > 0 && simple_with_inst == 0
+}
 
 /// Subset of `maxp` v1.0 limits needed to size VM buffers safely.
 #[derive(Debug, Clone, Copy, Default)]
@@ -167,12 +345,12 @@ pub(crate) struct PreparedVm {
     stack_cap: usize,
 }
 
-/// Choose reference ppem for outline evaluation.
+/// Choose a device-independent reference ppem for bytecode outline evaluation.
 ///
-/// Using `ppem = 256` keeps the entire em-square within the ~512px cut-in used by stroke-based
-/// CJK fonts (e.g. DFKaiShu sets `SCVTCI = 511.984 px`), gives exact integer scaling factors for
-/// 1024/2048 upem (`16` and `8` in 26.6 per FUnit), and limits grid-fitting quantization to
-/// `<= 0.2%` of em.
+/// Using `ppem = 256` provides exact integer 26.6 fixed-point scaling factors for standard
+/// power-of-two em squares (`1024` -> 16, `2048` -> 8 units per FUnit), keeps outline
+/// coordinates comfortably within typical control-value cut-in ranges, and bounds grid-fitting
+/// quantization error to at most ~0.2% of the em square.
 fn reference_ppem(units_per_em: u16) -> i32 {
     if units_per_em == 0 {
         256
@@ -297,10 +475,12 @@ impl PreparedVm {
         }
     }
 
-    /// Runs `instructions` on a glyph's points `(xs, ys, on_curve, end_pts)` in-place.
+    /// Runs `instructions` on a glyph's points `(xs, ys, on_curve, end_pts)` in-place with a
+    /// fresh per-glyph execution budget (`MAX_OPS_GLYPH`).
     ///
     /// Returns `true` if instructions executed cleanly and updated `xs`/`ys`/`on_curve`;
     /// on any bytecode error or budget exhaustion returns `false` leaving inputs untouched.
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn execute_glyph(
         &self,
@@ -313,7 +493,40 @@ impl PreparedVm {
         lsb: i16,
         advance_width: f64,
     ) -> bool {
-        if instructions.is_empty() || xs.is_empty() || xs.len() != ys.len() {
+        let mut ops_left = MAX_OPS_GLYPH;
+        self.execute_glyph_with_budget(
+            instructions,
+            xs,
+            ys,
+            on_curve,
+            end_pts,
+            x_min,
+            lsb,
+            advance_width,
+            &mut ops_left,
+        )
+    }
+
+    /// Runs `instructions` on a glyph's points `(xs, ys, on_curve, end_pts)` in-place, charging
+    /// work against a caller-owned `ops_left` budget (shared across all components of a composite
+    /// glyph).
+    ///
+    /// Returns `true` if instructions executed cleanly and updated `xs`/`ys`/`on_curve`;
+    /// on any bytecode error or budget exhaustion returns `false` leaving inputs untouched.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn execute_glyph_with_budget(
+        &self,
+        instructions: &[u8],
+        xs: &mut [f64],
+        ys: &mut [f64],
+        on_curve: &mut [bool],
+        end_pts: &[usize],
+        x_min: i16,
+        lsb: i16,
+        advance_width: f64,
+        ops_left: &mut usize,
+    ) -> bool {
+        if instructions.is_empty() || xs.is_empty() || xs.len() != ys.len() || *ops_left == 0 {
             return false;
         }
         // INSTCTRL bit 0 disables glyph instructions.
@@ -338,7 +551,7 @@ impl PreparedVm {
         // 4 TrueType phantom points: pp0 (left origin), pp1 (advance), pp2 (top), pp3 (bottom).
         let pp0_x = (f64::from(i32::from(x_min) - i32::from(lsb)) * scale_f).round() as i32;
         let pp1_x = pp0_x.wrapping_add((advance_width * scale_f).round() as i32);
-        let pp3_y = -(f64::from(self.units_per_em) * scale_f).round() as i32;
+        let pp3_y = ((f64::from(self.units_per_em) * scale_f).round() as i32).wrapping_neg();
         org.push((pp0_x, 0));
         org.push((pp1_x, 0));
         org.push((0, 0));
@@ -389,11 +602,13 @@ impl PreparedVm {
             stack_cap: self.stack_cap,
             units_per_em: self.units_per_em,
             ppem: self.ppem,
-            ops_left: MAX_OPS_GLYPH,
+            ops_left: *ops_left,
             in_prep: false,
         };
 
-        if ctx.run_program(instructions, 0).is_err() {
+        let ok = ctx.run_program(instructions, 0).is_ok();
+        *ops_left = ctx.ops_left;
+        if !ok {
             return false;
         }
 
@@ -454,6 +669,16 @@ impl<'a> ExecCtx<'a> {
         } else {
             self.idefs_ro[idx]
         }
+    }
+
+    #[inline]
+    fn consume_ops(&mut self, cost: usize) -> Result<(), ()> {
+        if cost > self.ops_left {
+            self.ops_left = 0;
+            return Err(());
+        }
+        self.ops_left -= cost;
+        Ok(())
     }
 
     #[inline]
@@ -525,13 +750,10 @@ impl<'a> ExecCtx<'a> {
                 )
             }
         } else {
-            let mut dot = dot14(fv.0, fv.1, pv.0, pv.1);
-            if dot.abs() < 0x0400 {
-                dot = if dot < 0 { -UNIT_ONE } else { UNIT_ONE };
-            }
+            let denom = projection_divisor(fv, pv);
             (
-                mul_div_round(i64::from(dist), i64::from(fv.0), i64::from(dot)) as i32,
-                mul_div_round(i64::from(dist), i64::from(fv.1), i64::from(dot)) as i32,
+                mul_div_round(i64::from(dist), i64::from(fv.0), i64::from(denom)) as i32,
+                mul_div_round(i64::from(dist), i64::from(fv.1), i64::from(denom)) as i32,
             )
         };
 
@@ -557,13 +779,10 @@ impl<'a> ExecCtx<'a> {
                 mul_div_round(i64::from(dist), i64::from(fv.1), i64::from(UNIT_ONE)) as i32,
             )
         } else {
-            let mut dot = dot14(fv.0, fv.1, pv.0, pv.1);
-            if dot.abs() < 0x0400 {
-                dot = if dot < 0 { -UNIT_ONE } else { UNIT_ONE };
-            }
+            let denom = projection_divisor(fv, pv);
             (
-                mul_div_round(i64::from(dist), i64::from(fv.0), i64::from(dot)) as i32,
-                mul_div_round(i64::from(dist), i64::from(fv.1), i64::from(dot)) as i32,
+                mul_div_round(i64::from(dist), i64::from(fv.0), i64::from(denom)) as i32,
+                mul_div_round(i64::from(dist), i64::from(fv.1), i64::from(denom)) as i32,
             )
         };
         let z = self.zone_mut(zone_id);
@@ -578,41 +797,43 @@ impl<'a> ExecCtx<'a> {
     }
 
     fn round(&self, val: i32) -> i32 {
-        match self.gs.round_state {
-            RoundState::Off => val,
+        // Compute in `i64` so negation/addition on `i32::MIN` or `i32::MAX` never overflows.
+        let v = i64::from(val);
+        let res = match self.gs.round_state {
+            RoundState::Off => v,
             RoundState::Grid => {
-                if val >= 0 {
-                    (val.wrapping_add(32)) & !63
+                if v >= 0 {
+                    (v + 32) & !63
                 } else {
-                    -((-val).wrapping_add(32) & !63)
+                    -((-v + 32) & !63)
                 }
             }
             RoundState::HalfGrid => {
-                if val >= 0 {
-                    (val & !63).wrapping_add(32)
+                if v >= 0 {
+                    (v & !63) + 32
                 } else {
-                    -((-val & !63).wrapping_add(32))
+                    -((-v & !63) + 32)
                 }
             }
             RoundState::DoubleGrid => {
-                if val >= 0 {
-                    (val.wrapping_add(16)) & !31
+                if v >= 0 {
+                    (v + 16) & !31
                 } else {
-                    -((-val).wrapping_add(16) & !31)
+                    -((-v + 16) & !31)
                 }
             }
             RoundState::DownToGrid => {
-                if val >= 0 {
-                    val & !63
+                if v >= 0 {
+                    v & !63
                 } else {
-                    -((-val) & !63)
+                    -((-v) & !63)
                 }
             }
             RoundState::UpToGrid => {
-                if val >= 0 {
-                    (val.wrapping_add(63)) & !63
+                if v >= 0 {
+                    (v + 63) & !63
                 } else {
-                    -((-val).wrapping_add(63) & !63)
+                    -((-v + 63) & !63)
                 }
             }
             RoundState::Super {
@@ -623,24 +844,24 @@ impl<'a> ExecCtx<'a> {
                 if period <= 0 {
                     return val;
                 }
-                let mask = period - 1;
-                let round_pos = |v: i32| -> i32 {
-                    let mut r = v.wrapping_sub(phase).wrapping_add(threshold);
-                    if (period & mask) == 0 {
+                let p = i64::from(period);
+                let ph = i64::from(phase);
+                let thr = i64::from(threshold);
+                let mask = p - 1;
+                let round_pos = |u: i64| -> i64 {
+                    let mut r = u - ph + thr;
+                    if (p & mask) == 0 {
                         r &= !mask;
                     } else {
-                        r = r.div_euclid(period) * period;
+                        r = r.div_euclid(p) * p;
                     }
-                    r = r.wrapping_add(phase);
-                    if r < 0 { phase } else { r }
+                    r += ph;
+                    if r < 0 { ph } else { r }
                 };
-                if val >= 0 {
-                    round_pos(val)
-                } else {
-                    -round_pos(-val)
-                }
+                if v >= 0 { round_pos(v) } else { -round_pos(-v) }
             }
-        }
+        };
+        res as i32
     }
 
     fn set_super_round(&mut self, selector: i32, is_45: bool) {
@@ -675,6 +896,10 @@ impl<'a> ExecCtx<'a> {
         if depth > MAX_CALL_DEPTH {
             return Err(());
         }
+        if self.ops_left == 0 {
+            return Err(());
+        }
+        self.ops_left -= 1;
         let mut ip = 0usize;
         let len = code.len();
 
@@ -720,7 +945,8 @@ impl<'a> ExecCtx<'a> {
                     let p2 = self.pop_usize()?;
                     let a = *self.zone(self.gs.zp2).cur.get(p1).ok_or(())?;
                     let b = *self.zone(self.gs.zp1).cur.get(p2).ok_or(())?;
-                    let v = unit_vector(a.0 - b.0, a.1 - b.1, (op & 1) != 0);
+                    let v =
+                        unit_vector(a.0.wrapping_sub(b.0), a.1.wrapping_sub(b.1), (op & 1) != 0);
                     self.gs.pv = v;
                     self.gs.dpv = v;
                 }
@@ -730,7 +956,8 @@ impl<'a> ExecCtx<'a> {
                     let p2 = self.pop_usize()?;
                     let a = *self.zone(self.gs.zp2).cur.get(p1).ok_or(())?;
                     let b = *self.zone(self.gs.zp1).cur.get(p2).ok_or(())?;
-                    self.gs.fv = unit_vector(a.0 - b.0, a.1 - b.1, (op & 1) != 0);
+                    self.gs.fv =
+                        unit_vector(a.0.wrapping_sub(b.0), a.1.wrapping_sub(b.1), (op & 1) != 0);
                 }
                 0x86 | 0x87 => {
                     // SDPVTL[a]
@@ -741,21 +968,30 @@ impl<'a> ExecCtx<'a> {
                     let b_cur = *self.zone(self.gs.zp1).cur.get(p2).ok_or(())?;
                     let a_org = *self.zone(self.gs.zp2).org.get(p1).ok_or(())?;
                     let b_org = *self.zone(self.gs.zp1).org.get(p2).ok_or(())?;
-                    self.gs.pv = unit_vector(a_cur.0 - b_cur.0, a_cur.1 - b_cur.1, perp);
-                    self.gs.dpv = unit_vector(a_org.0 - b_org.0, a_org.1 - b_org.1, perp);
+                    self.gs.pv = unit_vector(
+                        a_cur.0.wrapping_sub(b_cur.0),
+                        a_cur.1.wrapping_sub(b_cur.1),
+                        perp,
+                    );
+                    self.gs.dpv = unit_vector(
+                        a_org.0.wrapping_sub(b_org.0),
+                        a_org.1.wrapping_sub(b_org.1),
+                        perp,
+                    );
                 }
                 0x0A => {
-                    // SPVFS
+                    // SPVFS: pop 2.14 y, x and normalize safely to unit length
                     let y = self.pop()?;
                     let x = self.pop()?;
-                    self.gs.pv = (x, y);
-                    self.gs.dpv = (x, y);
+                    let v = normalize_vector_from_stack(x, y);
+                    self.gs.pv = v;
+                    self.gs.dpv = v;
                 }
                 0x0B => {
-                    // SFVFS
+                    // SFVFS: pop 2.14 y, x and normalize safely to unit length
                     let y = self.pop()?;
                     let x = self.pop()?;
-                    self.gs.fv = (x, y);
+                    self.gs.fv = normalize_vector_from_stack(x, y);
                 }
                 0x0C => {
                     // GPV
@@ -784,22 +1020,17 @@ impl<'a> ExecCtx<'a> {
                     let pb0 = *self.zone(self.gs.zp0).cur.get(b0).ok_or(())?;
                     let pa1 = *self.zone(self.gs.zp1).cur.get(a1).ok_or(())?;
                     let pa0 = *self.zone(self.gs.zp1).cur.get(a0).ok_or(())?;
-                    let dax = i64::from(pa1.0) - i64::from(pa0.0);
-                    let day = i64::from(pa1.1) - i64::from(pa0.1);
-                    let dbx = i64::from(pb1.0) - i64::from(pb0.0);
-                    let dby = i64::from(pb1.1) - i64::from(pb0.1);
+                    let dax = i128::from(pa1.0) - i128::from(pa0.0);
+                    let day = i128::from(pa1.1) - i128::from(pa0.1);
+                    let dbx = i128::from(pb1.0) - i128::from(pb0.0);
+                    let dby = i128::from(pb1.1) - i128::from(pb0.1);
                     let disc = dax * dby - day * dbx;
-                    let (nx, ny) = if disc.abs() > 0 {
-                        let c1 = i64::from(pa0.0) * i64::from(pa1.1)
-                            - i64::from(pa0.1) * i64::from(pa1.0);
-                        let c2 = i64::from(pb0.0) * i64::from(pb1.1)
-                            - i64::from(pb0.1) * i64::from(pb1.0);
-                        // Solve via t parameter along A to avoid 96-bit overflow:
-                        let num = (i64::from(pb0.0) - i64::from(pa0.0)) * dby
-                            - (i64::from(pb0.1) - i64::from(pa0.1)) * dbx;
-                        let _ = (c1, c2);
-                        let ix = i64::from(pa0.0) + mul_div_round(num, dax, disc);
-                        let iy = i64::from(pa0.1) + mul_div_round(num, day, disc);
+                    let (nx, ny) = if disc != 0 {
+                        // Solve via t parameter along segment A in i128 to prevent overflow.
+                        let num = (i128::from(pb0.0) - i128::from(pa0.0)) * dby
+                            - (i128::from(pb0.1) - i128::from(pa0.1)) * dbx;
+                        let ix = i128::from(pa0.0) + mul_div_round_i128(num, dax, disc);
+                        let iy = i128::from(pa0.1) + mul_div_round_i128(num, day, disc);
                         (ix as i32, iy as i32)
                     } else {
                         (
@@ -847,7 +1078,7 @@ impl<'a> ExecCtx<'a> {
                 0x1A => self.gs.min_distance = self.pop()?,
                 0x1B => {
                     // ELSE (reached from taken IF branch: skip to matching EIF)
-                    ip = skip_to_else_or_eif(code, ip, false)?;
+                    ip = skip_to_else_or_eif(code, ip, false, &mut self.ops_left)?;
                 }
                 0x1C => {
                     // JMPR
@@ -904,11 +1135,12 @@ impl<'a> ExecCtx<'a> {
                     self.push(v)?;
                 }
                 0x26 => {
-                    // MINDEX
+                    // MINDEX: removing at `len - k` shifts `k - 1` stack elements
                     let k = self.pop_usize()?;
                     if k == 0 || k > self.stack.len() {
                         return Err(());
                     }
+                    self.consume_ops(k)?;
                     let idx = self.stack.len() - k;
                     let v = self.stack.remove(idx);
                     self.push(v)?;
@@ -936,7 +1168,7 @@ impl<'a> ExecCtx<'a> {
                         self.project(*self.zone(self.gs.zp0).cur.get(p2).ok_or(())?, self.gs.pv);
                     let d = (c2.wrapping_sub(c1)) / 2;
                     self.move_point(self.gs.zp1, p1, d)?;
-                    self.move_point(self.gs.zp0, p2, -d)?;
+                    self.move_point(self.gs.zp0, p2, d.wrapping_neg())?;
                 }
                 0x29 => {
                     // UTP
@@ -957,8 +1189,13 @@ impl<'a> ExecCtx<'a> {
                     let count = self.pop()?;
                     let (start, end) = self.get_fdef(fn_id).ok_or(())?;
                     let body = self.fpgm.get(start..end).ok_or(())?;
-                    for _ in 0..count.max(0) {
-                        self.run_program(body, depth + 1)?;
+                    if count > 0 {
+                        if (count as usize) > self.ops_left {
+                            return Err(());
+                        }
+                        for _ in 0..count {
+                            self.run_program(body, depth + 1)?;
+                        }
                     }
                 }
                 0x2B => {
@@ -972,7 +1209,7 @@ impl<'a> ExecCtx<'a> {
                     // FDEF
                     let fn_id = self.pop()?;
                     let body_start = ip;
-                    let body_end = skip_to_endf(code, ip)?;
+                    let body_end = skip_to_endf(code, ip, &mut self.ops_left)?;
                     let fm = self.fdefs_mut.as_mut().ok_or(())?;
                     if let Ok(idx) = usize::try_from(fn_id)
                         && idx < MAX_FDEFS
@@ -988,7 +1225,7 @@ impl<'a> ExecCtx<'a> {
                     // IDEF
                     let opcode = self.pop()?;
                     let body_start = ip;
-                    let body_end = skip_to_endf(code, ip)?;
+                    let body_end = skip_to_endf(code, ip, &mut self.ops_left)?;
                     let writer = self.idefs_mut.as_mut().ok_or(())?;
                     if (0..=255).contains(&opcode) && *writer.count < writer.limit {
                         if writer.table[opcode as usize].is_none() {
@@ -1017,8 +1254,8 @@ impl<'a> ExecCtx<'a> {
                     self.gs.rp0 = p;
                     self.gs.rp1 = p;
                 }
-                0x30 => self.exec_iup(false), // IUP[y]
-                0x31 => self.exec_iup(true),  // IUP[x]
+                0x30 => self.exec_iup(false)?, // IUP[y]
+                0x31 => self.exec_iup(true)?,  // IUP[x]
                 0x32 | 0x33 => {
                     // SHP[a]
                     let (rz, rp) = if (op & 1) == 0 {
@@ -1029,12 +1266,18 @@ impl<'a> ExecCtx<'a> {
                     let z = self.zone(rz);
                     let cur = *z.cur.get(rp).ok_or(())?;
                     let org = *z.org.get(rp).ok_or(())?;
-                    let shift = self.project((cur.0 - org.0, cur.1 - org.1), self.gs.pv);
+                    let shift = self.project(
+                        (cur.0.wrapping_sub(org.0), cur.1.wrapping_sub(org.1)),
+                        self.gs.pv,
+                    );
                     let count = self.gs.loop_count;
                     self.gs.loop_count = 1;
-                    for _ in 0..count {
-                        let p = self.pop_usize()?;
-                        self.move_point(self.gs.zp2, p, shift)?;
+                    if count > 0 {
+                        self.consume_ops(count as usize)?;
+                        for _ in 0..count {
+                            let p = self.pop_usize()?;
+                            self.move_point(self.gs.zp2, p, shift)?;
+                        }
                     }
                 }
                 0x34 | 0x35 => {
@@ -1048,7 +1291,10 @@ impl<'a> ExecCtx<'a> {
                     let z = self.zone(rz);
                     let cur = *z.cur.get(rp).ok_or(())?;
                     let org = *z.org.get(rp).ok_or(())?;
-                    let shift = self.project((cur.0 - org.0, cur.1 - org.1), self.gs.pv);
+                    let shift = self.project(
+                        (cur.0.wrapping_sub(org.0), cur.1.wrapping_sub(org.1)),
+                        self.gs.pv,
+                    );
                     let (start, end) = if self.gs.zp2 == 0 {
                         (0, self.twilight.len())
                     } else {
@@ -1060,6 +1306,7 @@ impl<'a> ExecCtx<'a> {
                         let e = self.end_pts.get(c_idx).copied().ok_or(())? + 1;
                         (s, e.min(self.glyph.len()))
                     };
+                    self.consume_ops(end.saturating_sub(start))?;
                     for p in start..end {
                         if rz == self.gs.zp2 && p == rp {
                             continue;
@@ -1078,12 +1325,16 @@ impl<'a> ExecCtx<'a> {
                     let z = self.zone(rz);
                     let cur = *z.cur.get(rp).ok_or(())?;
                     let org = *z.org.get(rp).ok_or(())?;
-                    let shift = self.project((cur.0 - org.0, cur.1 - org.1), self.gs.pv);
+                    let shift = self.project(
+                        (cur.0.wrapping_sub(org.0), cur.1.wrapping_sub(org.1)),
+                        self.gs.pv,
+                    );
                     let count = if z_arg == 0 {
                         self.twilight.len()
                     } else {
                         self.glyph.len().saturating_sub(4)
                     };
+                    self.consume_ops(count)?;
                     for p in 0..count {
                         if rz == z_arg && p == rp {
                             continue;
@@ -1101,17 +1352,20 @@ impl<'a> ExecCtx<'a> {
                         mul_div_round(i64::from(dist), i64::from(fv.1), i64::from(UNIT_ONE)) as i32;
                     let count = self.gs.loop_count;
                     self.gs.loop_count = 1;
-                    for _ in 0..count {
-                        let p = self.pop_usize()?;
-                        let z = self.zone_mut(self.gs.zp2);
-                        let cur = z.cur.get_mut(p).ok_or(())?;
-                        if fv.0 != 0 {
-                            cur.0 = cur.0.wrapping_add(dx);
-                            z.touch[p] |= TOUCH_X;
-                        }
-                        if fv.1 != 0 {
-                            cur.1 = cur.1.wrapping_add(dy);
-                            z.touch[p] |= TOUCH_Y;
+                    if count > 0 {
+                        self.consume_ops(count as usize)?;
+                        for _ in 0..count {
+                            let p = self.pop_usize()?;
+                            let z = self.zone_mut(self.gs.zp2);
+                            let cur = z.cur.get_mut(p).ok_or(())?;
+                            if fv.0 != 0 {
+                                cur.0 = cur.0.wrapping_add(dx);
+                                z.touch[p] |= TOUCH_X;
+                            }
+                            if fv.1 != 0 {
+                                cur.1 = cur.1.wrapping_add(dy);
+                                z.touch[p] |= TOUCH_Y;
+                            }
                         }
                     }
                 }
@@ -1138,22 +1392,27 @@ impl<'a> ExecCtx<'a> {
 
                     let count = self.gs.loop_count;
                     self.gs.loop_count = 1;
-                    for _ in 0..count {
-                        let p = self.pop_usize()?;
-                        let org_p = self
-                            .project(*self.zone(self.gs.zp2).org.get(p).ok_or(())?, self.gs.dpv);
-                        let cur_p =
-                            self.project(*self.zone(self.gs.zp2).cur.get(p).ok_or(())?, self.gs.pv);
-                        let new_pos = if org_range != 0 {
-                            cur1.wrapping_add(mul_div_round(
-                                i64::from(org_p) - i64::from(org1),
-                                cur_range,
-                                org_range,
-                            ) as i32)
-                        } else {
-                            cur1.wrapping_add(org_p.wrapping_sub(org1))
-                        };
-                        self.move_point(self.gs.zp2, p, new_pos.wrapping_sub(cur_p))?;
+                    if count > 0 {
+                        self.consume_ops(count as usize)?;
+                        for _ in 0..count {
+                            let p = self.pop_usize()?;
+                            let org_p = self.project(
+                                *self.zone(self.gs.zp2).org.get(p).ok_or(())?,
+                                self.gs.dpv,
+                            );
+                            let cur_p = self
+                                .project(*self.zone(self.gs.zp2).cur.get(p).ok_or(())?, self.gs.pv);
+                            let new_pos = if org_range != 0 {
+                                cur1.wrapping_add(mul_div_round(
+                                    i64::from(org_p) - i64::from(org1),
+                                    cur_range,
+                                    org_range,
+                                ) as i32)
+                            } else {
+                                cur1.wrapping_add(org_p.wrapping_sub(org1))
+                            };
+                            self.move_point(self.gs.zp2, p, new_pos.wrapping_sub(cur_p))?;
+                        }
                     }
                 }
                 0x3A | 0x3B => {
@@ -1188,11 +1447,14 @@ impl<'a> ExecCtx<'a> {
                     );
                     let count = self.gs.loop_count;
                     self.gs.loop_count = 1;
-                    for _ in 0..count {
-                        let p = self.pop_usize()?;
-                        let cur_p =
-                            self.project(*self.zone(self.gs.zp1).cur.get(p).ok_or(())?, self.gs.pv);
-                        self.move_point(self.gs.zp1, p, cur_rp0.wrapping_sub(cur_p))?;
+                    if count > 0 {
+                        self.consume_ops(count as usize)?;
+                        for _ in 0..count {
+                            let p = self.pop_usize()?;
+                            let cur_p = self
+                                .project(*self.zone(self.gs.zp1).cur.get(p).ok_or(())?, self.gs.pv);
+                            self.move_point(self.gs.zp1, p, cur_rp0.wrapping_sub(cur_p))?;
+                        }
                     }
                 }
                 0x3D => self.gs.round_state = RoundState::DoubleGrid,
@@ -1214,7 +1476,9 @@ impl<'a> ExecCtx<'a> {
                     } else {
                         let cur_p = self.project(*self.zone(1).cur.get(p).ok_or(())?, self.gs.pv);
                         if round_flag {
-                            if (dist.wrapping_sub(cur_p)).abs() > self.gs.control_value_cut_in {
+                            if (i64::from(dist) - i64::from(cur_p)).abs()
+                                > i64::from(self.gs.control_value_cut_in)
+                            {
                                 dist = cur_p;
                             }
                             dist = self.round(dist);
@@ -1236,6 +1500,7 @@ impl<'a> ExecCtx<'a> {
                     if ip + n > len {
                         return Err(());
                     }
+                    self.consume_ops(n)?;
                     for &b in &code[ip..ip + n] {
                         self.push(i32::from(b))?;
                     }
@@ -1251,6 +1516,7 @@ impl<'a> ExecCtx<'a> {
                     if ip + n * 2 > len {
                         return Err(());
                     }
+                    self.consume_ops(n)?;
                     for k in 0..n {
                         let w = i16::from_be_bytes([code[ip + k * 2], code[ip + k * 2 + 1]]);
                         self.push(i32::from(w))?;
@@ -1361,7 +1627,10 @@ impl<'a> ExecCtx<'a> {
                     let p2 = self.pop_usize()?;
                     let c1 = *self.zone(self.gs.zp0).cur.get(p1).ok_or(())?;
                     let c2 = *self.zone(self.gs.zp1).cur.get(p2).ok_or(())?;
-                    let d = self.project((c2.0 - c1.0, c2.1 - c1.1), self.gs.pv);
+                    let d = self.project(
+                        (c2.0.wrapping_sub(c1.0), c2.1.wrapping_sub(c1.1)),
+                        self.gs.pv,
+                    );
                     self.push(d)?;
                 }
                 0x4A => {
@@ -1370,7 +1639,10 @@ impl<'a> ExecCtx<'a> {
                     let p2 = self.pop_usize()?;
                     let o1 = *self.zone(self.gs.zp0).org.get(p1).ok_or(())?;
                     let o2 = *self.zone(self.gs.zp1).org.get(p2).ok_or(())?;
-                    let d = self.project((o2.0 - o1.0, o2.1 - o1.1), self.gs.dpv);
+                    let d = self.project(
+                        (o2.0.wrapping_sub(o1.0), o2.1.wrapping_sub(o1.1)),
+                        self.gs.dpv,
+                    );
                     self.push(d)?;
                 }
                 0x4B => self.push(self.ppem)?, // MPPEM
@@ -1429,7 +1701,7 @@ impl<'a> ExecCtx<'a> {
                     // IF
                     let cond = self.pop()?;
                     if cond == 0 {
-                        ip = skip_to_else_or_eif(code, ip, true)?;
+                        ip = skip_to_else_or_eif(code, ip, true, &mut self.ops_left)?;
                     }
                 }
                 0x59 => {} // EIF
@@ -1481,10 +1753,15 @@ impl<'a> ExecCtx<'a> {
                         _ => 32,
                     };
                     let n = self.pop_usize()?;
+                    self.consume_ops(n)?;
                     for _ in 0..n {
                         let pt = self.pop_usize()?;
                         let arg = self.pop()?;
-                        let target_ppem = self.gs.delta_base + band + ((arg >> 4) & 0x0F);
+                        let target_ppem = self
+                            .gs
+                            .delta_base
+                            .wrapping_add(band)
+                            .wrapping_add((arg >> 4) & 0x0F);
                         if target_ppem == self.ppem {
                             let step = (arg & 0x0F) - 8;
                             let mag = if step >= 0 { step + 1 } else { step };
@@ -1501,9 +1778,16 @@ impl<'a> ExecCtx<'a> {
                                 i64::from(fv.1),
                                 i64::from(UNIT_ONE),
                             ) as i32;
-                            if let Some(cur) = self.zone_mut(self.gs.zp0).cur.get_mut(pt) {
-                                cur.0 = cur.0.wrapping_add(dx);
-                                cur.1 = cur.1.wrapping_add(dy);
+                            let z = self.zone_mut(self.gs.zp0);
+                            if let Some(cur) = z.cur.get_mut(pt) {
+                                if fv.0 != 0 {
+                                    cur.0 = cur.0.wrapping_add(dx);
+                                    z.touch[pt] |= TOUCH_X;
+                                }
+                                if fv.1 != 0 {
+                                    cur.1 = cur.1.wrapping_add(dy);
+                                    z.touch[pt] |= TOUCH_Y;
+                                }
                             }
                         }
                     }
@@ -1516,10 +1800,15 @@ impl<'a> ExecCtx<'a> {
                         _ => 32,
                     };
                     let n = self.pop_usize()?;
+                    self.consume_ops(n)?;
                     for _ in 0..n {
                         let idx = self.pop_usize()?;
                         let arg = self.pop()?;
-                        let target_ppem = self.gs.delta_base + band + ((arg >> 4) & 0x0F);
+                        let target_ppem = self
+                            .gs
+                            .delta_base
+                            .wrapping_add(band)
+                            .wrapping_add((arg >> 4) & 0x0F);
                         if target_ppem == self.ppem
                             && let Some(slot) = self.cvt.get_mut(idx)
                         {
@@ -1609,10 +1898,13 @@ impl<'a> ExecCtx<'a> {
                     // FLIPPT
                     let count = self.gs.loop_count;
                     self.gs.loop_count = 1;
-                    for _ in 0..count {
-                        let p = self.pop_usize()?;
-                        if let Some(flag) = self.glyph.on_curve.get_mut(p) {
-                            *flag = !*flag;
+                    if count > 0 {
+                        self.consume_ops(count as usize)?;
+                        for _ in 0..count {
+                            let p = self.pop_usize()?;
+                            if let Some(flag) = self.glyph.on_curve.get_mut(p) {
+                                *flag = !*flag;
+                            }
                         }
                     }
                 }
@@ -1622,6 +1914,7 @@ impl<'a> ExecCtx<'a> {
                     let low = self.pop_usize()?;
                     let val = op == 0x81;
                     if low <= high && high < self.glyph.on_curve.len() {
+                        self.consume_ops(high - low + 1)?;
                         for flag in &mut self.glyph.on_curve[low..=high] {
                             *flag = val;
                         }
@@ -1629,11 +1922,12 @@ impl<'a> ExecCtx<'a> {
                 }
                 0x85 => self.gs.scan_control = self.pop()?,
                 0x88 => {
-                    // GETINFO: return basic grayscale/version info (FreeType-compatible: version 35)
+                    // GETINFO: selector bit 0 returns TrueType engine version per OpenType TT spec
+                    // (version 35 = baseline grayscale-capable TrueType 1.66 interpreter).
                     let sel = self.pop()?;
                     let mut res = 0i32;
                     if (sel & 1) != 0 {
-                        res |= 35; // TrueType engine version
+                        res |= 35;
                     }
                     self.push(res)?;
                 }
@@ -1671,16 +1965,21 @@ impl<'a> ExecCtx<'a> {
 
                     let org_rp0 = *self.zone(self.gs.zp0).org.get(self.gs.rp0).ok_or(())?;
                     let org_p = *self.zone(self.gs.zp1).org.get(p).ok_or(())?;
-                    let mut org_dist =
-                        self.project((org_p.0 - org_rp0.0, org_p.1 - org_rp0.1), self.gs.dpv);
+                    let mut org_dist = self.project(
+                        (
+                            org_p.0.wrapping_sub(org_rp0.0),
+                            org_p.1.wrapping_sub(org_rp0.1),
+                        ),
+                        self.gs.dpv,
+                    );
 
-                    if (org_dist.abs().wrapping_sub(self.gs.single_width_value)).abs()
-                        < self.gs.single_width_cut_in
+                    if (i64::from(org_dist).abs() - i64::from(self.gs.single_width_value)).abs()
+                        < i64::from(self.gs.single_width_cut_in)
                     {
                         org_dist = if org_dist >= 0 {
                             self.gs.single_width_value
                         } else {
-                            -self.gs.single_width_value
+                            self.gs.single_width_value.wrapping_neg()
                         };
                     }
 
@@ -1694,8 +1993,8 @@ impl<'a> ExecCtx<'a> {
                             if dist < self.gs.min_distance {
                                 dist = self.gs.min_distance;
                             }
-                        } else if dist > -self.gs.min_distance {
-                            dist = -self.gs.min_distance;
+                        } else if dist > self.gs.min_distance.wrapping_neg() {
+                            dist = self.gs.min_distance.wrapping_neg();
                         }
                     }
 
@@ -1724,13 +2023,13 @@ impl<'a> ExecCtx<'a> {
                     let p = self.pop_usize()?;
                     let mut cvt_dist = self.cvt.get(cvt_idx).copied().unwrap_or(0);
 
-                    if (cvt_dist.abs().wrapping_sub(self.gs.single_width_value)).abs()
-                        < self.gs.single_width_cut_in
+                    if (i64::from(cvt_dist).abs() - i64::from(self.gs.single_width_value)).abs()
+                        < i64::from(self.gs.single_width_cut_in)
                     {
                         cvt_dist = if cvt_dist >= 0 {
                             self.gs.single_width_value
                         } else {
-                            -self.gs.single_width_value
+                            self.gs.single_width_value.wrapping_neg()
                         };
                     }
 
@@ -1744,8 +2043,13 @@ impl<'a> ExecCtx<'a> {
 
                     let org_rp0 = *self.zone(self.gs.zp0).org.get(self.gs.rp0).ok_or(())?;
                     let org_p = *self.zone(self.gs.zp1).org.get(p).ok_or(())?;
-                    let org_dist =
-                        self.project((org_p.0 - org_rp0.0, org_p.1 - org_rp0.1), self.gs.dpv);
+                    let org_dist = self.project(
+                        (
+                            org_p.0.wrapping_sub(org_rp0.0),
+                            org_p.1.wrapping_sub(org_rp0.1),
+                        ),
+                        self.gs.dpv,
+                    );
 
                     if self.gs.auto_flip && (org_dist ^ cvt_dist) < 0 {
                         cvt_dist = cvt_dist.wrapping_neg();
@@ -1754,7 +2058,8 @@ impl<'a> ExecCtx<'a> {
                     let mut dist = if do_round {
                         let mut d = cvt_dist;
                         if self.gs.zp0 == self.gs.zp1
-                            && (d.wrapping_sub(org_dist)).abs() > self.gs.control_value_cut_in
+                            && (i64::from(d) - i64::from(org_dist)).abs()
+                                > i64::from(self.gs.control_value_cut_in)
                         {
                             d = org_dist;
                         }
@@ -1768,8 +2073,8 @@ impl<'a> ExecCtx<'a> {
                             if dist < self.gs.min_distance {
                                 dist = self.gs.min_distance;
                             }
-                        } else if dist > -self.gs.min_distance {
-                            dist = -self.gs.min_distance;
+                        } else if dist > self.gs.min_distance.wrapping_neg() {
+                            dist = self.gs.min_distance.wrapping_neg();
                         }
                     }
 
@@ -1804,7 +2109,7 @@ impl<'a> ExecCtx<'a> {
         Ok(())
     }
 
-    fn exec_iup(&mut self, is_x: bool) {
+    fn exec_iup(&mut self, is_x: bool) -> Result<(), ()> {
         let mask = if is_x { TOUCH_X } else { TOUCH_Y };
         let mut contour_start = 0usize;
         let glyph_pts = self.glyph.len().saturating_sub(4);
@@ -1816,6 +2121,7 @@ impl<'a> ExecCtx<'a> {
             let start = contour_start;
             let end = ep;
             contour_start = ep + 1;
+            self.consume_ops(end - start + 1)?;
 
             // Find first touched point in contour.
             let mut first_touched = None;
@@ -1873,6 +2179,7 @@ impl<'a> ExecCtx<'a> {
                 }
             }
         }
+        Ok(())
     }
 }
 
@@ -1947,35 +2254,81 @@ fn advance_past_push(code: &[u8], op: u8, ip: usize) -> Result<usize, ()> {
     if next > code.len() { Err(()) } else { Ok(next) }
 }
 
-fn skip_to_else_or_eif(code: &[u8], mut ip: usize, stop_at_else: bool) -> Result<usize, ()> {
+fn skip_to_else_or_eif(
+    code: &[u8],
+    mut ip: usize,
+    stop_at_else: bool,
+    ops_left: &mut usize,
+) -> Result<usize, ()> {
     let mut depth = 0usize;
     while ip < code.len() {
+        let cur = ip;
         let op = code[ip];
         ip += 1;
         match op {
             0x58 => depth += 1, // nested IF
-            0x1B if depth == 0 && stop_at_else => return Ok(ip),
+            0x1B if depth == 0 && stop_at_else => {
+                if *ops_left == 0 {
+                    return Err(());
+                }
+                *ops_left -= 1;
+                return Ok(ip);
+            }
             0x59 => {
+                if *ops_left == 0 {
+                    return Err(());
+                }
+                *ops_left -= 1;
                 if depth == 0 {
                     return Ok(ip);
                 }
                 depth -= 1;
+                continue;
             }
             _ => ip = advance_past_push(code, op, ip)?,
         }
+        let step = ip - cur;
+        if step > *ops_left {
+            *ops_left = 0;
+            return Err(());
+        }
+        *ops_left -= step;
     }
     Err(())
 }
 
-fn skip_to_endf(code: &[u8], mut ip: usize) -> Result<usize, ()> {
+fn skip_to_endf(code: &[u8], mut ip: usize, ops_left: &mut usize) -> Result<usize, ()> {
     while ip < code.len() {
+        let cur = ip;
         let op = code[ip];
         if op == 0x2D {
+            if *ops_left == 0 {
+                return Err(());
+            }
+            *ops_left -= 1;
             return Ok(ip);
         }
         ip = advance_past_push(code, op, ip + 1)?;
+        let step = ip - cur;
+        if step > *ops_left {
+            *ops_left = 0;
+            return Err(());
+        }
+        *ops_left -= step;
     }
     Err(())
+}
+
+/// Computes the 2.14 projection denominator `dot(fv, pv)` with singular-projection clamping
+/// when `fv` and `pv` are nearly orthogonal (`|cos(theta)| < 1/16`, i.e. `|dot| < MIN_PROJ_DOT`).
+#[inline]
+fn projection_divisor(fv: (i32, i32), pv: (i32, i32)) -> i32 {
+    let dot = dot14(fv.0, fv.1, pv.0, pv.1);
+    if dot.wrapping_abs() < MIN_PROJ_DOT {
+        if dot < 0 { -UNIT_ONE } else { UNIT_ONE }
+    } else {
+        dot
+    }
 }
 
 #[inline]
@@ -1985,14 +2338,30 @@ fn mul_div_round(a: i64, b: i64, c: i64) -> i64 {
     }
     let prod = i128::from(a) * i128::from(b);
     let den = i128::from(c);
-    let (p_abs, neg) = if (prod < 0) ^ (den < 0) {
-        (prod.unsigned_abs(), true)
-    } else {
-        (prod.unsigned_abs(), false)
-    };
+    let neg = (prod < 0) ^ (den < 0);
+    let p_abs = prod.unsigned_abs();
     let d_abs = den.unsigned_abs();
     let q = ((p_abs + (d_abs / 2)) / d_abs) as i64;
-    if neg { -q } else { q }
+    if neg { q.wrapping_neg() } else { q }
+}
+
+#[inline]
+fn mul_div_round_i128(a: i128, b: i128, c: i128) -> i128 {
+    if c == 0 {
+        return 0;
+    }
+    let neg = (a < 0) ^ (b < 0) ^ (c < 0);
+    let ua = a.unsigned_abs();
+    let ub = b.unsigned_abs();
+    let uc = c.unsigned_abs();
+    // Use f64 fallback only if `ua * ub` would exceed u128.
+    let q = if let Some(prod) = ua.checked_mul(ub) {
+        prod.saturating_add(uc / 2) / uc
+    } else {
+        ((ua as f64) * (ub as f64) / (uc as f64)).round() as u128
+    };
+    let q_i = q as i128;
+    if neg { q_i.wrapping_neg() } else { q_i }
 }
 
 #[inline]
@@ -2001,12 +2370,16 @@ fn dot14(dx: i32, dy: i32, vx: i32, vy: i32) -> i32 {
     if sum >= 0 {
         ((sum + 0x2000) >> 14) as i32
     } else {
-        -((-sum + 0x2000) >> 14) as i32
+        (-((-sum + 0x2000) >> 14)) as i32
     }
 }
 
 fn unit_vector(dx: i32, dy: i32, perpendicular: bool) -> (i32, i32) {
-    let (vx, vy) = if perpendicular { (-dy, dx) } else { (dx, dy) };
+    let (vx, vy) = if perpendicular {
+        (-i64::from(dy), i64::from(dx))
+    } else {
+        (i64::from(dx), i64::from(dy))
+    };
     if vx == 0 && vy == 0 {
         return if perpendicular {
             (0, UNIT_ONE)
@@ -2014,8 +2387,8 @@ fn unit_vector(dx: i32, dy: i32, perpendicular: bool) -> (i32, i32) {
             (UNIT_ONE, 0)
         };
     }
-    let fx = f64::from(vx);
-    let fy = f64::from(vy);
+    let fx = vx as f64;
+    let fy = vy as f64;
     let len = fx.hypot(fy);
     if len == 0.0 || !len.is_finite() {
         return (UNIT_ONE, 0);
@@ -2023,6 +2396,31 @@ fn unit_vector(dx: i32, dy: i32, perpendicular: bool) -> (i32, i32) {
     let ux = (fx * f64::from(UNIT_ONE) / len).round() as i32;
     let uy = (fy * f64::from(UNIT_ONE) / len).round() as i32;
     (ux, uy)
+}
+
+/// Clamps raw stack inputs `(x, y)` to signed 2.14 (`i16`) bounds and normalizes any non-zero
+/// vector to unit length `UNIT_ONE` (defaulting `(0, 0)` safely to `(UNIT_ONE, 0)`).
+fn normalize_vector_from_stack(x: i32, y: i32) -> (i32, i32) {
+    let cx = x.clamp(i32::from(i16::MIN), i32::from(i16::MAX));
+    let cy = y.clamp(i32::from(i16::MIN), i32::from(i16::MAX));
+    if cx == 0 && cy == 0 {
+        return (UNIT_ONE, 0);
+    }
+    if cy == 0 {
+        return if cx > 0 {
+            (UNIT_ONE, 0)
+        } else {
+            (-UNIT_ONE, 0)
+        };
+    }
+    if cx == 0 {
+        return if cy > 0 {
+            (0, UNIT_ONE)
+        } else {
+            (0, -UNIT_ONE)
+        };
+    }
+    unit_vector(cx, cy, false)
 }
 
 #[cfg(test)]
@@ -2136,5 +2534,220 @@ mod tests {
             500.0
         ));
         assert_eq!(xs_err, [10.0, 20.0]);
+    }
+
+    #[test]
+    fn vm_empty_fdef_loopcall_huge_count_hits_budget_cleanly() {
+        use std::time::Instant;
+
+        // FDEF 0: ENDF (empty body)
+        let fpgm = [0xB0, 0x00, 0x2C, 0x2D];
+        let vm = PreparedVm::init(1024, &fpgm, &[], &[], MaxpVmLimits::default());
+        let mut xs = [10.0, 20.0];
+        let mut ys = [30.0, 40.0];
+        let mut on = [true, true];
+
+        // PUSHW[1] 0x7FFF (32767), PUSHW[1] 0x7FFF (32767), MUL (large count), PUSHB[1] 0, LOOPCALL
+        let inst = [
+            0xB8, 0x7F, 0xFF, // count_a = 32767
+            0xB8, 0x7F, 0xFF, // count_b = 32767
+            0x63, // MUL -> ~16M
+            0xB0, 0x00, // fn_id = 0
+            0x2A, // LOOPCALL
+        ];
+        let t0 = Instant::now();
+        assert!(!vm.execute_glyph(&inst, &mut xs, &mut ys, &mut on, &[1], 0, 0, 500.0));
+        assert!(t0.elapsed().as_millis() < 50);
+        assert_eq!(xs, [10.0, 20.0]);
+    }
+
+    #[test]
+    fn vm_hostile_65535_point_iup_loop_hits_work_budget_quickly() {
+        use std::time::Instant;
+
+        let vm = PreparedVm::init(1024, &[], &[], &[], MaxpVmLimits::default());
+        let n = 65_535usize;
+        let mut xs = vec![0.0; n];
+        let mut ys = vec![0.0; n];
+        let mut on = vec![true; n];
+        let end_pts = [n - 1];
+
+        // Touch pt 0, then repeat IUP[x] 10 times: 1st IUP charges 65,535 ops, 2nd exceeds 100,000.
+        let mut inst = vec![0x01, 0xB0, 0x00, 0xB0, 0x40, 0x38];
+        inst.extend(std::iter::repeat_n(0x31u8, 10));
+
+        let t0 = Instant::now();
+        assert!(!vm.execute_glyph(&inst, &mut xs, &mut ys, &mut on, &end_pts, 0, 0, 500.0));
+        let elapsed = t0.elapsed();
+        assert!(
+            elapsed.as_millis() < 50,
+            "65,535-point IUP loop took {:?} (expected < 50 ms)",
+            elapsed
+        );
+    }
+
+    #[test]
+    fn vm_round_i32_min_never_panics_in_any_rounding_mode() {
+        let vm = PreparedVm::init(1024, &[], &[], &[], MaxpVmLimits::default());
+        let mut xs = [0.0, 100.0];
+        let mut ys = [0.0, 100.0];
+        let mut on = [true, true];
+
+        // Construct i32::MIN on stack: (-32768) * (4194304 in 26.6 = 65536*64) via repeated ADD/MUL:
+        // PUSHW -32768 -> -32768; MUL by 64*65536/64: easiest is PUSHW -32768, PUSHW 2048, MUL -> -1048576,
+        // PUSHW 2048*64? Even simpler: -32768, DUP, ADD = -65536; repeat DUP+ADD 16 times -> -2^31 = i32::MIN!
+        let mut inst = vec![0xB8, 0x80, 0x00]; // PUSHW -32768 (-2^15)
+        for _ in 0..16 {
+            inst.push(0x20); // DUP
+            inst.push(0x60); // ADD -> wraps cleanly at 2^31 = i32::MIN
+        }
+        // Exercise ROUND in Grid, HalfGrid, DoubleGrid, DownToGrid, UpToGrid, Super, Super45:
+        let modes: &[&[u8]] = &[
+            &[0x18],             // RTG
+            &[0x19],             // RTHG
+            &[0x3D],             // RTDG
+            &[0x7D],             // RDTG
+            &[0x7C],             // RUTG
+            &[0xB0, 0x45, 0x76], // SROUND
+            &[0xB0, 0x45, 0x77], // S45ROUND
+        ];
+        for mode in modes {
+            inst.extend_from_slice(mode);
+            inst.push(0x20); // DUP i32::MIN
+            inst.push(0x68); // ROUND[0]
+            inst.push(0x21); // POP result
+        }
+        inst.push(0x21); // POP remaining i32::MIN
+
+        assert!(vm.execute_glyph(&inst, &mut xs, &mut ys, &mut on, &[1], 0, 0, 500.0));
+    }
+
+    #[test]
+    fn vm_unnormalized_spvfs_and_sfvfs_normalize_safely() {
+        let vm = PreparedVm::init(1024, &[], &[], &[], MaxpVmLimits::default());
+        let mut xs = [0.0, 100.0];
+        let mut ys = [0.0, 100.0];
+        let mut on = [true, true];
+
+        // 1. SPVFS with (0, 0) -> safely falls back to (UNIT_ONE, 0) without division by zero.
+        // 2. SFVFS with unnormalized (30000, 0) -> normalized to (16384, 0).
+        // 3. SPVFS with (20000, 20000) -> normalized to (~11585, ~11585), then SHPIX pt 0 by 256.
+        let inst = [
+            0xB1, 0x00, 0x00, 0x0A, // PUSHB 0, 0; SPVFS
+            0xB8, 0x75, 0x30, 0xB0, 0x00, 0x0B, // PUSHW 30000, PUSHB 0; SFVFS
+            0xB9, 0x4E, 0x20, 0x4E, 0x20, 0x0A, // PUSHW 20000, 20000; SPVFS
+            0xB0, 0x00, 0xB8, 0x01, 0x00, 0x38, // SHPIX pt 0 by 256 along normalized fv=(1,0)
+        ];
+        assert!(vm.execute_glyph(&inst, &mut xs, &mut ys, &mut on, &[1], 0, 0, 500.0));
+        assert!((xs[0] - 16.0).abs() < 1e-6);
+        assert!((ys[0] - 0.0).abs() < 1e-6);
+
+        // Direct unit check on extreme stack values.
+        assert_eq!(normalize_vector_from_stack(0, 0), (UNIT_ONE, 0));
+        assert_eq!(normalize_vector_from_stack(i32::MAX, 0), (UNIT_ONE, 0));
+        assert_eq!(normalize_vector_from_stack(i32::MIN, 0), (-UNIT_ONE, 0));
+        let (ux, uy) = normalize_vector_from_stack(i32::MAX, i32::MAX);
+        let len = (f64::from(ux)).hypot(f64::from(uy));
+        assert!((len - f64::from(UNIT_ONE)).abs() < 2.0);
+    }
+
+    #[test]
+    fn vm_deltap_marks_point_touched_for_subsequent_iup() {
+        let vm = PreparedVm::init(1024, &[], &[], &[], MaxpVmLimits::default());
+        let mut xs = [0.0, 100.0, 100.0, 0.0];
+        let mut ys = [0.0, 0.0, 100.0, 100.0];
+        let mut on = [true; 4];
+
+        // At ppem = 256: set SDB = 256, SDS = 0 (step = 1 px = 64 in 26.6 = 4 FUnits at upem=1024).
+        // DELTAP1: arg = 0x0F (band offset 0 -> ppem 256, mag = +8 -> +512 in 26.6 = +32 FUnits),
+        // pt = 0, count = 1, then IUP[x]. Because DELTAP marks pt 0 touched along X, IUP shifts
+        // the entire contour by +32 FUnits!
+        let inst = [
+            0x01, // SVTCA[x]
+            0xB8, 0x01, 0x00, 0x5E, // PUSHW 256, SDB
+            0xB0, 0x00, 0x5F, // PUSHB 0, SDS
+            0xB2, 0x0F, 0x00, 0x01, // PUSHB arg=0x0F, pt=0, n=1
+            0x5D, // DELTAP1
+            0x31, // IUP[x]
+        ];
+        assert!(vm.execute_glyph(&inst, &mut xs, &mut ys, &mut on, &[3], 0, 0, 500.0));
+        for (&got, expected) in xs.iter().zip([32.0, 132.0, 132.0, 32.0]) {
+            assert!(
+                (got - expected).abs() < 1e-6,
+                "got {got}, expected {expected}"
+            );
+        }
+    }
+
+    #[test]
+    fn stroke_constructed_font_detection_handles_names_and_stripped_structural_glyf() {
+        // Normal hinted fonts must NOT run device-pixel grid-fitting during unscaled PDF extraction.
+        assert!(!requires_bytecode_hinting(
+            &[Some("Arial"), Some("ArialMT")],
+            Some(&[0x2C, 0x2D]),
+            &[],
+            &[],
+            0,
+            0,
+        ));
+        assert!(!requires_bytecode_hinting(
+            &[Some("Times New Roman"), Some("TimesNewRomanPSMT")],
+            Some(&[0x2C, 0x2D]),
+            &[],
+            &[],
+            0,
+            0,
+        ));
+
+        // Stroke-constructed CJK fonts match by family/PostScript name.
+        assert!(requires_bytecode_hinting(
+            &[Some("DFKai-SB"), Some("DFKaiShu-SB-Estd-BF")],
+            None,
+            &[],
+            &[],
+            0,
+            0,
+        ));
+        assert!(requires_bytecode_hinting(
+            &[Some("PMingLiU")],
+            None,
+            &[],
+            &[],
+            0,
+            0,
+        ));
+        assert!(requires_bytecode_hinting(
+            &[Some("HuaTianKaiTi")],
+            None,
+            &[],
+            &[],
+            0,
+            0,
+        ));
+
+        // Even when the `name` table is completely stripped by a PDF subsetter, a large `fpgm`
+        // paired with a composite glyph carrying WE_HAVE_INSTRUCTIONS (0x0100) is detected structurally.
+        let large_fpgm = vec![0u8; STROKE_FPGM_MIN_BYTES];
+        let mut comp_glyph = Vec::new();
+        comp_glyph.extend_from_slice(&(-1i16).to_be_bytes()); // composite
+        comp_glyph.extend_from_slice(&[0u8; 8]); // bbox
+        // 1 component with WE_HAVE_INSTRUCTIONS (0x0100), gid=0, 8-bit xy args
+        comp_glyph.extend_from_slice(&0x0102u16.to_be_bytes());
+        comp_glyph.extend_from_slice(&0u16.to_be_bytes());
+        comp_glyph.extend_from_slice(&[0u8, 0u8]);
+        let loca = [
+            0u16.to_be_bytes(),
+            ((comp_glyph.len() / 2) as u16).to_be_bytes(),
+        ]
+        .concat();
+
+        assert!(requires_bytecode_hinting(
+            &[None, None, None],
+            Some(&large_fpgm),
+            &comp_glyph,
+            &loca,
+            0,
+            1,
+        ));
     }
 }

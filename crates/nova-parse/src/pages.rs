@@ -812,7 +812,18 @@ impl PdfDoc {
             .dict_get(&page_dict, b"UserUnit")
             .ok()
             .and_then(|v| v.as_f64())
-            .filter(|u| u.is_finite() && *u > 0.0)
+            .filter(|&u| {
+                u.is_finite()
+                    && u > 0.0
+                    && [
+                        media_box.width() * u,
+                        media_box.height() * u,
+                        crop_box.width() * u,
+                        crop_box.height() * u,
+                    ]
+                    .into_iter()
+                    .all(|dim| dim.is_finite() && dim > 0.0)
+            })
             .unwrap_or(1.0);
         let resources = { resources }.find_map(|v| match v {
             PdfObj::Dict(dict) => Some(dict),
@@ -889,7 +900,11 @@ impl PdfDoc {
                 .filter(|n| n.is_finite())?;
         }
         let rect = Rect::new(v[0], v[1], v[2], v[3]);
-        (rect.width() > 0.0 && rect.height() > 0.0).then_some(rect)
+        (rect.width().is_finite()
+            && rect.height().is_finite()
+            && rect.width() > 0.0
+            && rect.height() > 0.0)
+            .then_some(rect)
     }
 }
 

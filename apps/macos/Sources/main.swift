@@ -141,11 +141,19 @@ final class NovaSession {
                 return bundled
             }
         }
-        // 2. Fallback: repo release binary
-        let candidates = [
-            "/Users/alvaro/Developer/NovaPDF/target/release/novapdf",
-            FileManager.default.currentDirectoryPath + "/target/release/novapdf"
-        ]
+        // 2. Fallback: explicit environment override or workspace release binary
+        var candidates: [String] = []
+        if let envPath = ProcessInfo.processInfo.environment["NOVAPDF_BIN"], !envPath.isEmpty {
+            candidates.append(envPath)
+        }
+        candidates.append(FileManager.default.currentDirectoryPath + "/target/release/novapdf")
+        let bundleParent = Bundle.main.bundleURL
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent().path
+        if !bundleParent.isEmpty {
+            candidates.append(bundleParent + "/target/release/novapdf")
+        }
         for path in candidates where FileManager.default.isExecutableFile(atPath: path) {
             return URL(fileURLWithPath: path)
         }

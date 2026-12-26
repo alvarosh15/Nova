@@ -13,7 +13,7 @@
 
 use crate::GlyphOutline;
 use crate::cff::CffFont;
-use crate::tt_vm::{MaxpVmLimits, PreparedVm};
+use crate::tt_vm::{MAX_OPS_GLYPH, MaxpVmLimits, PreparedVm, requires_bytecode_hinting};
 use nova_core::path::Path;
 use nova_core::{Budget, NovaError, NovaResult, Point};
 use std::borrow::Cow;
@@ -237,6 +237,7 @@ pub struct TrueTypeFont {
     raw_prep: Vec<u8>,
     raw_cvt: Vec<i16>,
     maxp_vm: MaxpVmLimits,
+    requires_bytecode_hinting: bool,
     prepared_vm: OnceLock<Box<PreparedVm>>,
 }
 
@@ -816,14 +817,36 @@ impl TrueTypeFont {
             Vec::new()
         };
 
-        let maxp_vm = MaxpVmLimits::from_maxp(maxp);
-        let raw_cvt: Vec<i16> = cvt_bytes
-            .map(|b| {
-                b.chunks_exact(2)
-                    .map(|c| i16::from_be_bytes([c[0], c[1]]))
-                    .collect()
-            })
-            .unwrap_or_default();
+        let requires_bytecode_hinting = requires_bytecode_hinting(
+            &[
+                names.family.as_deref(),
+                names.full_name.as_deref(),
+                names.postscript_name.as_deref(),
+            ],
+            fpgm.as_deref(),
+            &glyf_data,
+            &loca_data,
+            index_to_loc_format,
+            num_glyphs,
+        );
+        let (maxp_vm, raw_fpgm, raw_prep, raw_cvt) = if requires_bytecode_hinting {
+            let maxp_vm = MaxpVmLimits::from_maxp(maxp);
+            let raw_cvt: Vec<i16> = cvt_bytes
+                .map(|b| {
+                    b.chunks_exact(2)
+                        .map(|c| i16::from_be_bytes([c[0], c[1]]))
+                        .collect()
+                })
+                .unwrap_or_default();
+            (
+                maxp_vm,
+                fpgm.unwrap_or_default(),
+                prep.unwrap_or_default(),
+                raw_cvt,
+            )
+        } else {
+            (MaxpVmLimits::default(), Vec::new(), Vec::new(), Vec::new())
+        };
 
         Ok(Self {
             units_per_em,
@@ -847,10 +870,11 @@ impl TrueTypeFont {
             parsed_cmap: OnceLock::new(),
             raw_post: post,
             parsed_post: OnceLock::new(),
-            raw_fpgm: fpgm.unwrap_or_default(),
-            raw_prep: prep.unwrap_or_default(),
+            raw_fpgm,
+            raw_prep,
             raw_cvt,
             maxp_vm,
+            requires_bytecode_hinting,
             prepared_vm: OnceLock::new(),
         })
     }
@@ -1067,6 +1091,7 @@ impl TrueTypeFont {
             contours: 0,
             components: 0,
             points: 0,
+            vm_ops_left: MAX_OPS_GLYPH,
             visiting: Vec::new(),
         };
         let gp = self.extract_glyf_points(gid, 0, &mut tracker)?;
@@ -1342,8 +1367,8 @@ impl TrueTypeFont {
         }
 
         let mut on_curve: Vec<bool> = flags.iter().map(|&f| (f & 0x01) != 0).collect();
-        if !instructions.is_empty() {
-            self.vm().execute_glyph(
+        if self.requires_bytecode_hinting && !instructions.is_empty() {
+            self.vm().execute_glyph_with_budget(
                 instructions,
                 &mut xs,
                 &mut ys,
@@ -1352,6 +1377,7 @@ impl TrueTypeFont {
                 x_min,
                 self.left_side_bearing(gid),
                 self.advance_width(gid),
+                &mut tracker.vm_ops_left,
             );
         }
 
@@ -1520,12 +1546,12 @@ impl TrueTypeFont {
             }
         }
 
-        if has_instructions && pos + 2 <= glyph.len() {
+        if self.requires_bytecode_hinting && has_instructions && pos + 2 <= glyph.len() {
             let instruction_len = usize::from(read_u16(glyph, pos)?);
             pos += 2;
             if instruction_len > 0 && pos + instruction_len <= glyph.len() {
                 let instructions = &glyph[pos..pos + instruction_len];
-                self.vm().execute_glyph(
+                self.vm().execute_glyph_with_budget(
                     instructions,
                     &mut combined.xs,
                     &mut combined.ys,
@@ -1534,6 +1560,7 @@ impl TrueTypeFont {
                     x_min,
                     self.left_side_bearing(gid),
                     self.advance_width(gid),
+                    &mut tracker.vm_ops_left,
                 );
             }
         }
@@ -1577,6 +1604,7 @@ struct CompositeTracker {
     contours: usize,
     components: usize,
     points: usize,
+    vm_ops_left: usize,
     visiting: Vec<u16>,
 }
 
@@ -3074,6 +3102,202 @@ mod tests {
                 .unwrap()
                 .path
                 .is_empty()
+        );
+    }
+
+    #[test]
+    fn truetype_skips_grid_fitting_on_normal_fonts_and_executes_on_tricky_fonts() {
+        use nova_core::path::PathVerb;
+
+        // Build a 4-point square (131,0)-(311,0)-(311,100)-(131,100) with glyph instructions:
+        // SVTCA[x], PUSHB[1] 0, PUSHW[1] 256 (4 px in 26.6 -> +16 FUnits at upem=1024/ppem=256),
+        // SHPIX, IUP[x].
+        let inst: &[u8] = &[0x01, 0xB0, 0x00, 0xB8, 0x01, 0x00, 0x38, 0x31];
+        let mut g0 = Vec::new();
+        g0.extend_from_slice(&1i16.to_be_bytes()); // num_contours = 1
+        g0.extend_from_slice(&131i16.to_be_bytes()); // xMin
+        g0.extend_from_slice(&0i16.to_be_bytes()); // yMin
+        g0.extend_from_slice(&311i16.to_be_bytes()); // xMax
+        g0.extend_from_slice(&100i16.to_be_bytes()); // yMax
+        g0.extend_from_slice(&3u16.to_be_bytes()); // endPtsOfContours[0] = 3
+        g0.extend_from_slice(&(inst.len() as u16).to_be_bytes());
+        g0.extend_from_slice(inst);
+        // 4 on-curve points, 16-bit X and Y deltas
+        g0.extend_from_slice(&[0x01, 0x01, 0x01, 0x01]);
+        for dx in [131i16, 180, 0, -180] {
+            g0.extend_from_slice(&dx.to_be_bytes());
+        }
+        for dy in [0i16, 0, 100, 0] {
+            g0.extend_from_slice(&dy.to_be_bytes());
+        }
+
+        let build_named_font = |family: &str| -> TrueTypeFont {
+            let mut head = vec![0u8; 54];
+            head[18..20].copy_from_slice(&1024u16.to_be_bytes());
+            head[50..52].copy_from_slice(&1i16.to_be_bytes());
+
+            let mut maxp = vec![0u8; 32];
+            maxp[0..4].copy_from_slice(&0x0001_0000u32.to_be_bytes());
+            maxp[4..6].copy_from_slice(&1u16.to_be_bytes());
+
+            let mut loca = Vec::new();
+            loca.extend_from_slice(&0u32.to_be_bytes());
+            loca.extend_from_slice(&(g0.len() as u32).to_be_bytes());
+
+            // Minimal `name` table with a single Mac Roman family record (nameID = 1).
+            let mut name_tbl = Vec::new();
+            name_tbl.extend_from_slice(&0u16.to_be_bytes()); // format
+            name_tbl.extend_from_slice(&1u16.to_be_bytes()); // count
+            name_tbl.extend_from_slice(&18u16.to_be_bytes()); // stringOffset (6 + 12)
+            name_tbl.extend_from_slice(&1u16.to_be_bytes()); // platformID = Mac
+            name_tbl.extend_from_slice(&0u16.to_be_bytes()); // encodingID = Roman
+            name_tbl.extend_from_slice(&0u16.to_be_bytes()); // languageID
+            name_tbl.extend_from_slice(&1u16.to_be_bytes()); // nameID = Family
+            name_tbl.extend_from_slice(&(family.len() as u16).to_be_bytes());
+            name_tbl.extend_from_slice(&0u16.to_be_bytes()); // offset
+            name_tbl.extend_from_slice(family.as_bytes());
+
+            let sfnt = build_sfnt(&[
+                (*b"head", head),
+                (*b"maxp", maxp),
+                (*b"loca", loca),
+                (*b"glyf", g0.clone()),
+                (*b"name", name_tbl),
+            ]);
+            TrueTypeFont::parse(&sfnt).unwrap()
+        };
+
+        let min_x_of = |font: &TrueTypeFont| -> f64 {
+            let outline = font.glyph_outline(0, &Budget::default()).unwrap();
+            let mut min_x = f64::INFINITY;
+            for v in &outline.path.verbs {
+                if let PathVerb::MoveTo(p) | PathVerb::LineTo(p) = *v {
+                    min_x = min_x.min(p.x);
+                }
+            }
+            min_x
+        };
+
+        // Normal hinted font ("Arial"): preserves exact unhinted X = 131.0 (no grid-fitting shift).
+        let normal = build_named_font("Arial");
+        assert!((min_x_of(&normal) - 131.0).abs() < 1e-6);
+
+        // Tricky stroke-constructed font ("DFKaiShu"): executes bytecode (+16 FUnits -> 147.0).
+        let tricky = build_named_font("DFKaiShu");
+        assert!((min_x_of(&tricky) - 147.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn truetype_composite_glyph_shares_single_vm_budget_across_components() {
+        use nova_core::path::PathVerb;
+        use std::time::Instant;
+
+        // FDEF 0: PUSHB 0, POP, ENDF (~4 ops per call)
+        let fpgm = vec![0xB0, 0x00, 0x2C, 0xB0, 0x00, 0x21, 0x2D];
+        // Simple glyph GID 0: LOOPCALL(count=400, fn=0) (~1,600 ops), then SHPIX pt 0 by +256 (+16 FUnits), IUP[x]
+        let inst: &[u8] = &[
+            0xB8, 0x01, 0x90, // PUSHW 400
+            0xB0, 0x00, // PUSHB 0
+            0x2A, // LOOPCALL
+            0x01, 0xB0, 0x00, 0xB8, 0x01, 0x00, 0x38, 0x31,
+        ];
+        let mut g0 = Vec::new();
+        g0.extend_from_slice(&1i16.to_be_bytes());
+        g0.extend_from_slice(&131i16.to_be_bytes());
+        g0.extend_from_slice(&0i16.to_be_bytes());
+        g0.extend_from_slice(&311i16.to_be_bytes());
+        g0.extend_from_slice(&100i16.to_be_bytes());
+        g0.extend_from_slice(&3u16.to_be_bytes());
+        g0.extend_from_slice(&(inst.len() as u16).to_be_bytes());
+        g0.extend_from_slice(inst);
+        g0.extend_from_slice(&[0x01, 0x01, 0x01, 0x01]);
+        for dx in [131i16, 180, 0, -180] {
+            g0.extend_from_slice(&dx.to_be_bytes());
+        }
+        for dy in [0i16, 0, 100, 0] {
+            g0.extend_from_slice(&dy.to_be_bytes());
+        }
+
+        // Composite glyph GID 1: 200 copies of GID 0 (total ~320,000 ops > MAX_OPS_GLYPH = 100,000).
+        let mut g1 = Vec::new();
+        g1.extend_from_slice(&(-1i16).to_be_bytes());
+        g1.extend_from_slice(&0i16.to_be_bytes());
+        g1.extend_from_slice(&0i16.to_be_bytes());
+        g1.extend_from_slice(&500i16.to_be_bytes());
+        g1.extend_from_slice(&500i16.to_be_bytes());
+        for i in 0..200usize {
+            let flags: u16 = if i + 1 < 200 { 0x0022 } else { 0x0002 }; // ARGS_ARE_XY_VALUES | MORE_COMPONENTS
+            g1.extend_from_slice(&flags.to_be_bytes());
+            g1.extend_from_slice(&0u16.to_be_bytes()); // comp_gid = 0
+            g1.extend_from_slice(&[0u8, 0u8]); // dx=0, dy=0
+        }
+
+        let mut glyf = g0.clone();
+        let g1_off = glyf.len() as u32;
+        glyf.extend_from_slice(&g1);
+        let g_end = glyf.len() as u32;
+
+        let mut head = vec![0u8; 54];
+        head[18..20].copy_from_slice(&1024u16.to_be_bytes());
+        head[50..52].copy_from_slice(&1i16.to_be_bytes());
+
+        let mut maxp = vec![0u8; 32];
+        maxp[0..4].copy_from_slice(&0x0001_0000u32.to_be_bytes());
+        maxp[4..6].copy_from_slice(&2u16.to_be_bytes());
+        maxp[20..22].copy_from_slice(&16u16.to_be_bytes());
+
+        let mut loca = Vec::new();
+        loca.extend_from_slice(&0u32.to_be_bytes());
+        loca.extend_from_slice(&g1_off.to_be_bytes());
+        loca.extend_from_slice(&g_end.to_be_bytes());
+
+        let family = "DFKaiShu";
+        let mut name_tbl = Vec::new();
+        name_tbl.extend_from_slice(&0u16.to_be_bytes());
+        name_tbl.extend_from_slice(&1u16.to_be_bytes());
+        name_tbl.extend_from_slice(&18u16.to_be_bytes());
+        name_tbl.extend_from_slice(&1u16.to_be_bytes());
+        name_tbl.extend_from_slice(&0u16.to_be_bytes());
+        name_tbl.extend_from_slice(&0u16.to_be_bytes());
+        name_tbl.extend_from_slice(&1u16.to_be_bytes());
+        name_tbl.extend_from_slice(&(family.len() as u16).to_be_bytes());
+        name_tbl.extend_from_slice(&0u16.to_be_bytes());
+        name_tbl.extend_from_slice(family.as_bytes());
+
+        let sfnt = build_sfnt(&[
+            (*b"head", head),
+            (*b"maxp", maxp),
+            (*b"loca", loca),
+            (*b"glyf", glyf),
+            (*b"fpgm", fpgm),
+            (*b"name", name_tbl),
+        ]);
+        let font = TrueTypeFont::parse(&sfnt).unwrap();
+
+        let t0 = Instant::now();
+        let outline = font.glyph_outline(1, &Budget::default()).unwrap();
+        let elapsed = t0.elapsed();
+        assert!(
+            elapsed.as_millis() < 50,
+            "composite glyph VM budget took {:?} (expected < 50 ms)",
+            elapsed
+        );
+
+        let mut shifted_contours = 0usize;
+        let mut unshifted_contours = 0usize;
+        for v in &outline.path.verbs {
+            if let PathVerb::MoveTo(p) = *v {
+                if (p.x - 147.0).abs() < 1e-6 {
+                    shifted_contours += 1;
+                } else if (p.x - 131.0).abs() < 1e-6 {
+                    unshifted_contours += 1;
+                }
+            }
+        }
+        assert!(shifted_contours > 0, "early components should execute VM");
+        assert!(
+            unshifted_contours > 0,
+            "later components should stop once shared VM budget is exhausted"
         );
     }
 }

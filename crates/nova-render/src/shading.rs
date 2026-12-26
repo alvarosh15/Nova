@@ -739,10 +739,77 @@ fn validate_mesh_bits(bpc_coord: u8, bpc_comp: u8, bpf: Option<u8>) -> NovaResul
     Ok(())
 }
 
+/// Work units of decoding a vertex, apart from those of its components.
+const VERTEX_COST: u64 = 8;
+
 #[derive(Debug, Clone)]
 struct MeshVertex {
     pt: Point,       // device space
     comps: Vec<f64>, // shading space color components (or 1D function parameter t)
+}
+
+impl MeshVertex {
+    fn view(&self) -> Vertex<'_> {
+        Vertex {
+            pt: self.pt,
+            comps: &self.comps,
+        }
+    }
+}
+
+/// A [`MeshVertex`] stored anywhere.
+#[derive(Clone, Copy)]
+struct Vertex<'a> {
+    pt: Point,
+    comps: &'a [f64],
+}
+
+/// Row of vertices of a lattice, with the components of all of them together.
+struct LatticeRow {
+    points: Vec<Point>,
+    comps: Vec<f64>,
+    n_comps: usize,
+}
+
+impl LatticeRow {
+    /// Memory of a row. `None` if it does not fit in any.
+    fn bytes(vertices: usize, n_comps: usize) -> Option<usize> {
+        let comps = n_comps.checked_mul(size_of::<f64>())?;
+        vertices.checked_mul(comps.checked_add(size_of::<Point>())?)
+    }
+
+    fn with_capacity(vertices: usize, n_comps: usize) -> Self {
+        Self {
+            points: Vec::with_capacity(vertices),
+            comps: Vec::with_capacity(vertices * n_comps),
+            n_comps,
+        }
+    }
+
+    /// Replaces the row by the next one. `None` if the data end before.
+    fn read(
+        &mut self,
+        br: &mut BitReader<'_>,
+        vertices: usize,
+        (bpc_coord, bpc_comp): (u8, u8),
+        decode: &[f64],
+        ctm: Matrix,
+    ) -> Option<()> {
+        self.points.clear();
+        self.comps.clear();
+        for _ in 0..vertices {
+            self.points.push(read_point(br, bpc_coord, decode, ctm)?);
+            read_comps_to(br, bpc_comp, self.n_comps, decode, &mut self.comps)?;
+        }
+        Some(())
+    }
+
+    fn vertex(&self, i: usize) -> Vertex<'_> {
+        Vertex {
+            pt: self.points[i],
+            comps: &self.comps[i * self.n_comps..(i + 1) * self.n_comps],
+        }
+    }
 }
 
 fn read_point(br: &mut BitReader<'_>, bpc_coord: u8, decode: &[f64], ctm: Matrix) -> Option<Point> {
@@ -760,21 +827,33 @@ fn read_comps(
     decode: &[f64],
 ) -> Option<Vec<f64>> {
     let mut comps = Vec::with_capacity(n_comps);
+    read_comps_to(br, bpc_comp, n_comps, decode, &mut comps)?;
+    Some(comps)
+}
+
+/// Adds the components of a vertex to `out`.
+fn read_comps_to(
+    br: &mut BitReader<'_>,
+    bpc_comp: u8,
+    n_comps: usize,
+    decode: &[f64],
+    out: &mut Vec<f64>,
+) -> Option<()> {
     for i in 0..n_comps {
         let raw = br.read_bits(bpc_comp)?;
         let dmin = decode[4 + i * 2];
         let dmax = decode[4 + i * 2 + 1];
-        comps.push(decode_val(raw, bpc_comp, dmin, dmax));
+        out.push(decode_val(raw, bpc_comp, dmin, dmax));
     }
-    Some(comps)
+    Some(())
 }
 
 /// Rasterizes a single Gouraud-shaded triangle over what is already in `canvas` (painter's order).
 #[allow(clippy::too_many_arguments)]
 fn rasterize_gouraud_tri(
-    v0: &MeshVertex,
-    v1: &MeshVertex,
-    v2: &MeshVertex,
+    v0: Vertex<'_>,
+    v1: Vertex<'_>,
+    v2: Vertex<'_>,
     shading: &Shading,
     functions: &[Arc<PdfFunction>],
     canvas: &mut Canvas,
@@ -818,9 +897,9 @@ fn rasterize_gouraud_tri(
             ColorSpace::DeviceGray | ColorSpace::DeviceRGB
         ) {
         Some([
-            shading.color_space.to_rgb(&v0.comps, budget)?,
-            shading.color_space.to_rgb(&v1.comps, budget)?,
-            shading.color_space.to_rgb(&v2.comps, budget)?,
+            shading.color_space.to_rgb(v0.comps, budget)?,
+            shading.color_space.to_rgb(v1.comps, budget)?,
+            shading.color_space.to_rgb(v2.comps, budget)?,
         ])
     } else {
         None
@@ -906,6 +985,7 @@ fn render_freeform_gouraud(
             break;
         };
         br.align_byte();
+        work.charge(VERTEX_COST + n_comps as u64)?;
         let v = MeshVertex { pt, comps };
         match flag {
             0 => {
@@ -931,9 +1011,9 @@ fn render_freeform_gouraud(
                 let v1 = MeshVertex { pt: pt1, comps: c1 };
                 let v2 = MeshVertex { pt: pt2, comps: c2 };
                 rasterize_gouraud_tri(
-                    &v,
-                    &v1,
-                    &v2,
+                    v.view(),
+                    v1.view(),
+                    v2.view(),
                     shading,
                     functions,
                     canvas,
@@ -949,9 +1029,9 @@ fn render_freeform_gouraud(
             1 => {
                 if let (Some(vb), Some(vc)) = (v_b.clone(), v_c.clone()) {
                     rasterize_gouraud_tri(
-                        &vb,
-                        &vc,
-                        &v,
+                        vb.view(),
+                        vc.view(),
+                        v.view(),
                         shading,
                         functions,
                         canvas,
@@ -968,9 +1048,9 @@ fn render_freeform_gouraud(
             2 => {
                 if let (Some(va), Some(vc)) = (v_a.clone(), v_c.clone()) {
                     rasterize_gouraud_tri(
-                        &va,
-                        &vc,
-                        &v,
+                        va.view(),
+                        vc.view(),
+                        v.view(),
                         shading,
                         functions,
                         canvas,
@@ -1017,54 +1097,47 @@ fn render_lattice_gouraud(
         return Err(NovaError::Render("Type 5 Decode array too short".into()));
     }
 
-    // Hostile guard: verify at least 2 rows can fit in the bitstream before allocating row ring!
+    // Without two rows there is nothing to paint, whatever `/VerticesPerRow` says.
     let bits_per_vert = (bpc_coord as usize) * 2 + (bpc_comp as usize) * n_comps;
     let total_bits = data.len().saturating_mul(8);
     let max_verts = total_bits / bits_per_vert.max(1);
     let vpr = vertices_per_row as usize;
-    if vpr > max_verts {
-        return Ok(()); // Not even 1 full row in stream; never OOM on huge VerticesPerRow!
+    if vpr > max_verts / 2 {
+        return Ok(());
+    }
+    // Decoded vertices take much more than in the stream.
+    let bytes = LatticeRow::bytes(vpr, n_comps).and_then(|row| row.checked_mul(2));
+    if bytes.is_none_or(|bytes| bytes > budget.max_memory_bytes) {
+        return Err(NovaError::LimitExceeded(
+            "mesh rows need too much memory".into(),
+        ));
     }
 
     let mut br = BitReader::new(data);
-    let mut prev_row: Vec<MeshVertex> = Vec::with_capacity(vpr);
-    let mut curr_row: Vec<MeshVertex> = Vec::with_capacity(vpr);
+    let bits = (bpc_coord, bpc_comp);
+    // Only two rows are in memory at a time, however many there are.
+    let mut above = LatticeRow::with_capacity(vpr, n_comps);
+    let mut below = LatticeRow::with_capacity(vpr, n_comps);
     let mut interp_buf = Vec::with_capacity(n_comps);
     let mut fn_buf = Vec::with_capacity(8);
+    let row_cost = (vpr as u64).saturating_mul(VERTEX_COST + n_comps as u64);
+    let mut read = |row: &mut LatticeRow| -> NovaResult<bool> {
+        work.charge(row_cost)?;
+        Ok(row.read(&mut br, vpr, bits, decode, ctm).is_some())
+    };
 
-    // Streaming 2-row ring: handles millions of lattice vertices with O(vpr) memory!
-    loop {
-        curr_row.clear();
-        for _ in 0..vpr {
-            let Some(pt) = read_point(&mut br, bpc_coord, decode, ctm) else {
-                break;
-            };
-            let Some(comps) = read_comps(&mut br, bpc_comp, n_comps, decode) else {
-                break;
-            };
-            curr_row.push(MeshVertex { pt, comps });
-        }
-        if curr_row.len() < vpr {
-            break;
-        }
-        if !prev_row.is_empty() {
-            for col in 0..(vpr - 1) {
+    if !read(&mut above)? {
+        return Ok(());
+    }
+    while read(&mut below)? {
+        for col in 0..(vpr - 1) {
+            let (a, b) = (above.vertex(col), above.vertex(col + 1));
+            let (c, d) = (below.vertex(col), below.vertex(col + 1));
+            for [v0, v1, v2] in [[a, b, c], [b, d, c]] {
                 rasterize_gouraud_tri(
-                    &prev_row[col],
-                    &prev_row[col + 1],
-                    &curr_row[col],
-                    shading,
-                    functions,
-                    canvas,
-                    budget,
-                    work,
-                    &mut interp_buf,
-                    &mut fn_buf,
-                )?;
-                rasterize_gouraud_tri(
-                    &prev_row[col + 1],
-                    &curr_row[col + 1],
-                    &curr_row[col],
+                    v0,
+                    v1,
+                    v2,
                     shading,
                     functions,
                     canvas,
@@ -1075,7 +1148,7 @@ fn render_lattice_gouraud(
                 )?;
             }
         }
-        std::mem::swap(&mut prev_row, &mut curr_row);
+        std::mem::swap(&mut above, &mut below);
     }
 
     Ok(())
@@ -1272,6 +1345,8 @@ fn render_patch_mesh(
             .flat_map(|i| [span(&|j| net[i][j]), span(&|j| net[j][i])])
             .fold(0.0, f64::max);
         let grid_n = (longest / 8.0).ceil().clamp(4.0, 64.0) as usize;
+        let vertices = (grid_n as u64 + 1).pow(2);
+        work.charge(vertices * (VERTEX_COST + n_comps as u64))?;
         let mut grid: Vec<Vec<MeshVertex>> = Vec::with_capacity(grid_n + 1);
         for iu in 0..=grid_n {
             let u = iu as f64 / grid_n as f64;
@@ -1305,9 +1380,9 @@ fn render_patch_mesh(
         for iu in 0..grid_n {
             for iv in 0..grid_n {
                 rasterize_gouraud_tri(
-                    &grid[iu][iv],
-                    &grid[iu + 1][iv],
-                    &grid[iu][iv + 1],
+                    grid[iu][iv].view(),
+                    grid[iu + 1][iv].view(),
+                    grid[iu][iv + 1].view(),
                     shading,
                     functions,
                     canvas,
@@ -1317,9 +1392,9 @@ fn render_patch_mesh(
                     &mut fn_buf,
                 )?;
                 rasterize_gouraud_tri(
-                    &grid[iu + 1][iv],
-                    &grid[iu + 1][iv + 1],
-                    &grid[iu][iv + 1],
+                    grid[iu + 1][iv].view(),
+                    grid[iu + 1][iv + 1].view(),
+                    grid[iu][iv + 1].view(),
                     shading,
                     functions,
                     canvas,
@@ -1511,6 +1586,95 @@ mod tests {
                 },
             );
             assert!(format!("{:?}", result.unwrap_err()).contains("row 20.5"));
+        }
+    }
+
+    /// Lattice of black vertices with coordinates and components of one bit.
+    fn lattice(vertices_per_row: u32, data: Vec<u8>) -> Shading {
+        Shading {
+            kind: ShadingKind::LatticeGouraud {
+                bits_per_coordinate: 1,
+                bits_per_component: 1,
+                vertices_per_row,
+                decode: [0.0, 50.0]
+                    .repeat(2)
+                    .into_iter()
+                    .chain([0.0, 1.0].repeat(3))
+                    .collect(),
+                functions: Vec::new(),
+                data,
+            },
+            ..shading(ColorSpace::DeviceRGB, Vec::new())
+        }
+    }
+
+    #[test]
+    fn rows_of_a_lattice_have_to_fit_in_memory() {
+        const VERTICES: u32 = 100_000;
+        let budget = |max_memory_bytes| Budget {
+            max_memory_bytes,
+            ..Budget::default()
+        };
+        let render = |shading: &Shading, max_memory_bytes, limit| {
+            let work = WorkMeter::new(limit);
+            let budget = budget(max_memory_bytes);
+            let m = Matrix::IDENTITY;
+            render_shading(shading, m, REGION, &[], false, &budget, &work).map(|c| c.data)
+        };
+        // Five bits for each vertex in the stream, and 40 bytes in memory.
+        let two_rows = vec![0; VERTICES as usize * 2 * 5 / 8];
+        let case = lattice(VERTICES, two_rows.clone());
+        for (bytes, limit, fits) in [
+            (8_000_000, u64::MAX, true),
+            (7_999_999, u64::MAX, false),
+            // Decoding takes work, even if nothing is seen.
+            (8_000_000, 500_000, false),
+        ] {
+            let result = render(&case, bytes, limit);
+            let is_limit = matches!(result, Err(NovaError::LimitExceeded(_)));
+            assert_eq!(
+                (result.is_ok(), is_limit),
+                (fits, !fits),
+                "{bytes}, {limit}"
+            );
+        }
+        // There is nothing to paint without two rows, and no need of memory to know it.
+        for (count, data) in [
+            (VERTICES, two_rows[1..].to_vec()),
+            (u32::MAX, two_rows),
+            (2, Vec::new()),
+        ] {
+            let data = render(&lattice(count, data), 1 << 20, 20_000).unwrap();
+            assert!(data.iter().all(|v| *v == 0.0));
+        }
+    }
+
+    #[test]
+    fn lattices_cover_the_area_between_their_rows() {
+        // Corners (0, 0), (50, 0), (0, 50), (50, 50): red, green, red, green.
+        let bits = "00100 10010 01100 11010 0000";
+        let bits: Vec<u8> = bits
+            .bytes()
+            .filter(|b| *b != b' ')
+            .map(|b| b - b'0')
+            .collect();
+        let data = bits
+            .chunks(8)
+            .map(|b| b.iter().fold(0, |n, b| n << 1 | b))
+            .collect();
+        let work = WorkMeter::default();
+        let (m, budget) = (Matrix::IDENTITY, Budget::default());
+        let canvas = render_shading(&lattice(2, data), m, REGION, &[], false, &budget, &work);
+        let data = canvas.unwrap().data;
+        for (i, px) in data.chunks_exact(4).enumerate() {
+            let x = REGION.x0 + (i % REGION.width()) as i32;
+            let t = (x as f32 + 0.5) / 50.0;
+            let expected = match (0.0..1.0).contains(&t) {
+                true => [1.0 - t, t, 0.0, 1.0],
+                false => [0.0; 4],
+            };
+            let is_near = px.iter().zip(expected).all(|(a, b)| (a - b).abs() < 1e-5);
+            assert!(is_near, "{px:?} instead of {expected:?}");
         }
     }
 }

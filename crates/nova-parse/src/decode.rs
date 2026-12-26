@@ -7,9 +7,9 @@ use nova_core::{Budget, NovaError, NovaResult};
 ///
 /// * `filter_names` holds the `/Filter` names in application order, without the slash.
 /// * `decode_parms` always has the same length as `filter_names`; `None` means "no parameters".
-///   Indirect values inside each dictionary have already been resolved, and a stream value (the
-///   only standard case is `/JBIG2Globals`) is replaced by a [`crate::PdfObj::String`] holding
-///   that stream's decoded bytes.
+///   Indirect values inside each dictionary have already been resolved, and a `/JBIG2Globals`
+///   stream value on `/JBIG2Decode` is replaced by a [`crate::PdfObj::String`] holding that
+///   stream's decoded bytes.
 ///
 /// Implementations must bound their output by `budget.max_stream_output_bytes`.
 pub trait StreamDecoder: Send + Sync {

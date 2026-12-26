@@ -602,6 +602,35 @@ impl<'a> ResourceLoader<'a> {
         found.and_then(|p| p.additive.clone())
     }
 
+    /// Whether the colour of the mean of some samples is close to the mean of their colours, as in
+    /// spaces defined by the light of their components. Between two indices, or two inks, there
+    /// may be anything.
+    pub(crate) fn has_mean_colors(&self, space: &ColorSpace) -> bool {
+        match space {
+            ColorSpace::DeviceGray
+            | ColorSpace::DeviceRGB
+            | ColorSpace::DeviceCMYK
+            | ColorSpace::CalGray { .. }
+            | ColorSpace::CalRGB { .. } => true,
+            ColorSpace::IccBased { alternate, .. } => {
+                self.has_mean_colors(alternate) || self.is_from_profile(alternate)
+            }
+            _ => false,
+        }
+    }
+
+    /// Whether `space` stands for the curves of a profile, instead of being defined by the file.
+    fn is_from_profile(&self, space: &ColorSpace) -> bool {
+        let tint = |space: &ColorSpace| match space {
+            ColorSpace::Separation { tint_transform, .. }
+            | ColorSpace::DeviceN { tint_transform, .. } => Some(Arc::clone(tint_transform)),
+            _ => None,
+        };
+        let profiles = self.profiles.borrow();
+        let mut known = profiles.values().flatten().filter_map(|p| tint(&p.space));
+        tint(space).is_some_and(|tint| known.any(|t| Arc::ptr_eq(&t, &tint)))
+    }
+
     // ---- Shadings -----------------------------------------------------------------------------
 
     pub fn named_shading(&self, resources: &Resources, name: &[u8]) -> NovaResult<Rc<Shading>> {

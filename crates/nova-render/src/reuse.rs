@@ -3,6 +3,9 @@
 //! A form may invoke others several times, so a few nested ones take a time that grows without
 //! limit. When running a group again costs much more than copying it, it is drawn once on a
 //! [`Texture`], with copies of the groups inside, and composited from there as many times as needed.
+//!
+//! Lines without width are one pixel wide wherever they are painted (§8.4.3.2), so what has any of
+//! them, at any depth, is not a smaller copy of anything. It always runs.
 
 use crate::interpreter::{Ctx, Form, Renderer};
 use crate::pattern::{corners, extent, polygon};
@@ -29,6 +32,8 @@ const MIN_TEXELS: f64 = 2.0;
 pub(crate) struct GroupUse {
     runs: u64,
     work: u64,
+    /// Whether it has painted lines without width, itself or something that it invokes.
+    has_hairlines: bool,
 }
 
 /// What the texture of a group depends on, besides the state that it inherits.
@@ -82,17 +87,22 @@ impl Renderer<'_> {
             return self.paint_copy(ctx, &known.texture, &copy);
         }
         let before = self.work_without_copies()?;
+        let hairlines = self.hairlines;
         self.run_form(ctx, Some(key), form)?;
         let work = self.work_without_copies()?.saturating_sub(before);
         let seen = self.group_uses.entry(key).or_default();
         seen.runs += 1;
+        seen.has_hairlines |= hairlines != self.hairlines;
         seen.work = seen.work.saturating_add(work);
         Ok(())
     }
 
     /// How to paint the form as a copy, if it pays and the result has to be the same.
     fn group_copy(&self, ctx: &Ctx, key: ObjRef, form: &Form) -> Option<Copy> {
-        let seen = self.group_uses.get(&key).filter(|u| u.work >= MIN_WORK)?;
+        let seen = self.group_uses.get(&key)?;
+        if seen.work < MIN_WORK || seen.has_hairlines {
+            return None;
+        }
         let (bbox, kind, resources) = (form.bbox?, form.group?, form.resources.as_ref()?);
         let gs = &*ctx.gs;
         // Content that depends on what is painted below, or on where each copy goes, has to run.
@@ -156,7 +166,7 @@ impl Renderer<'_> {
         state.clip = Clip::rect(surface);
         state.reset_transparency();
         let mut inner = ctx.nested(state, form.resources.as_ref());
-        let refused = self.refused;
+        let (refused, hairlines) = (self.refused, self.hairlines);
         let kind = GroupKind {
             isolated: true,
             ..copy.kind
@@ -164,6 +174,11 @@ impl Renderer<'_> {
         let canvas = self.on_own_device(surface, resolution.detail, kind, |r| {
             r.run_nested(Some(key), &mut inner, &form.content)
         })?;
+        if hairlines != self.hairlines {
+            // They were out of sight until now, or the width comes from who invokes the group.
+            self.group_uses.entry(key).or_default().has_hairlines = true;
+            return Ok(None);
+        }
         if refused != self.refused {
             // Content that is part of a cycle depends on where the cycle starts.
             return Ok(None);

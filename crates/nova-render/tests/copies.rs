@@ -6,7 +6,7 @@
 
 mod support;
 
-use nova_core::Budget;
+use nova_core::{Budget, NovaError};
 use nova_parse::PdfDoc;
 use nova_render::{CodecStreamDecoder, render_page};
 use std::sync::Arc;
@@ -146,6 +146,40 @@ fn cells_that_blend_see_what_is_below() {
 }
 
 #[test]
+fn cells_that_blend_see_what_is_below_however_many_there_are() {
+    // Cells that cover the next ones, so that the page is painted whole with any step.
+    let dark = "/Resources << /ExtGState << /D << /BM /Multiply >> >> >>";
+    let page = |step: f64| {
+        let doc = Doc::new().resources("/Pattern << /P 10 0 R >>").stream(
+            10,
+            &tile(1, 4.0, step, dark),
+            "/D gs 0 1 1 rg 0 0 4 4 re f",
+        );
+        doc.bytes("1 1 0 rg 0 0 100 50 re f /Pattern cs /P scn 0 0 100 100 re f")
+    };
+    // From a hundred to a hundred thousand tiles, with 20,000 in between.
+    for step in [4.0, 0.75, 0.7, 0.3] {
+        let (picture, warnings) = render(page(step)).unwrap();
+        assert_eq!(warnings, Vec::<String>::new());
+        let picture = Picture(picture);
+        for x in [5, 50, 95] {
+            picture.check((x, 10), GREEN, 0);
+            picture.check((x, 70), [0, 255, 255], 0);
+        }
+    }
+    // Too many to paint them one by one. The rest of the page would be wrong.
+    for step in [1e-4, 1e-7, 1e-30] {
+        let start = Instant::now();
+        let result = render(page(step)).map(|(_, warnings)| warnings);
+        assert!(
+            matches!(result, Err(NovaError::LimitExceeded(_))),
+            "{result:?}"
+        );
+        assert!(start.elapsed() < Duration::from_secs(20));
+    }
+}
+
+#[test]
 fn turned_and_distorted_cells() {
     // Stripes, compared with the same stripes one by one.
     let matrix = "0.96 0.28 -0.7 0.72 3.3 1.7";
@@ -227,6 +261,29 @@ fn groups_drawn_many_times_look_the_same() {
             let groups = nest(TRIANGLE, depth, Some(flags), LEAF, "").render(content);
             assert_close(&groups, &each, max.max(5), mean + 0.01);
         }
+    }
+}
+
+#[test]
+fn hairlines_of_groups_measure_one_pixel_at_any_size() {
+    let line = "10 10 m 90 20 l 50 80 l S";
+    let states = "/ExtGState << /H << /LW 0 >> >>";
+    for (leaf, before) in [
+        (format!("0 w {line}"), ""),
+        // Set by the page, or by a dictionary.
+        (line.into(), "0 w "),
+        (format!("/H gs {line}"), ""),
+        (format!("0 w 0 0.5 0 RG {line} 5 w 0 0 20 20 re B"), ""),
+    ] {
+        // The same drawing at several sizes, as each level of the groups does.
+        let content = format!(
+            "{before} 0 0.4 0.8 RG 0.7 0 0 0.7 0 0 cm /F Do 0.8 0.3 -0.3 0.7 52 33 cm /F Do"
+        );
+        // Many enough to copy those that have no hairlines.
+        let each = nest(TRIANGLE, 6, None, &leaf, states).render(&content);
+        let groups = nest(TRIANGLE, 6, Some("/I true"), &leaf, states).render(&content);
+        assert!(each.ink() > 200.0);
+        assert_close(&groups, &each.0.pixmap.rgb, 0, 0.0);
     }
 }
 

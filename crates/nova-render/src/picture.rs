@@ -8,7 +8,7 @@
 //! nearly all the work is done on whole rows, where a processor can add many bytes at a time.
 
 use crate::image::{Block, Data, Image, Source};
-use crate::pool::{bands, par_jobs, take};
+use crate::pool::{bands, take, try_par_jobs};
 use crate::raster::{Canvas, CoverageMask, IRect, Winding, rasterize_mask, threads_for};
 use crate::work::WorkMeter;
 use nova_core::path::{FillRule, Path};
@@ -20,6 +20,8 @@ use std::sync::Arc;
 
 /// Rows of samples that are added up with 16 bits.
 const MAX_WHOLE_ROWS: u32 = 257;
+/// Part of the memory that each thread may use to add up samples: as if there were this many.
+const MEMORY_SHARES: usize = 16;
 
 // ---- Placement --------------------------------------------------------------------------------
 
@@ -303,6 +305,16 @@ struct RowBuffer {
     bytes: Vec<u8>,
     pixels: Vec<[u8; 4]>,
     wide: Vec<u16>,
+    /// Why some row could not be converted. Nothing else is added up until it is reported.
+    failure: Option<NovaError>,
+}
+
+impl Scratch {
+    /// The error of what has been added up since the last time, if there was one.
+    fn report(&mut self) -> NovaResult<()> {
+        self.row.held = self.row.held.filter(|_| self.row.failure.is_none());
+        self.row.failure.take().map_or(Ok(()), Err)
+    }
 }
 
 enum Row<'a> {
@@ -366,8 +378,30 @@ impl Samples {
         }
     }
 
+    /// Memory that a thread needs to add up `n` columns of samples.
+    fn scratch_bytes(&self, n: usize) -> usize {
+        let sums = self.channels() * (size_of::<f32>() + size_of::<u16>());
+        let row = match self.format {
+            Format::Stored(channels) => channels,
+            Format::Levels(_) | Format::Bits(_) => 1,
+            Format::Value => 5,
+            Format::Opaque => 4,
+            // Products, and perhaps the pixels of a mask.
+            Format::Alpha => 4 + 8 + 4,
+        };
+        n.saturating_mul(sums + row)
+    }
+
+    /// Checks that every thread has memory to add up `n` columns of samples.
+    fn check_columns(&self, n: usize, budget: &Budget) -> NovaResult<()> {
+        match self.scratch_bytes(n) <= budget.max_memory_bytes / MEMORY_SHARES {
+            true => Ok(()),
+            false => Err(NovaError::LimitExceeded("image row too long".into())),
+        }
+    }
+
     /// Reads `n` samples of a row from column `x` on. Those of images that are not in memory come
-    /// from `block`.
+    /// from `block`. If that is not possible the reason is left in the buffer.
     fn row<'a>(
         &'a self,
         block: &'a Block,
@@ -389,6 +423,7 @@ impl Samples {
                 bytes,
                 pixels,
                 wide,
+                failure,
                 ..
             } = buffer;
             match format {
@@ -398,7 +433,9 @@ impl Samples {
                 }
                 Format::Value | Format::Opaque | Format::Alpha => {
                     pixels.resize(n, [0; 4]);
-                    source.read(block, y, x, pixels);
+                    if let Err(e) = source.read(block, y, x, pixels) {
+                        failure.get_or_insert(e);
+                    }
                     match format {
                         Format::Value => {
                             bytes.clear();
@@ -447,7 +484,7 @@ impl Samples {
             }
         };
         span.for_each(|y, weight| {
-            if weight <= 0.0 || !rows.contains(&y) {
+            if weight <= 0.0 || !rows.contains(&y) || buffer.failure.is_some() {
                 return;
             }
             match self.row(block, y, x, n, buffer) {
@@ -898,7 +935,12 @@ impl Picture {
 
     /// Colours of the pixels of `area`, which lies inside `rect`: RGBA with straight alpha. In
     /// stencils only the alpha means something. The outline is not taken into account.
-    pub(crate) fn render(&self, area: IRect, scratch: &mut Scratch, out: &mut [f32]) {
+    pub(crate) fn render(
+        &self,
+        area: IRect,
+        scratch: &mut Scratch,
+        out: &mut [f32],
+    ) -> NovaResult<()> {
         let area = IRect {
             x0: area.x0 - self.rect.x0,
             y0: area.y0 - self.rect.y0,
@@ -921,6 +963,7 @@ impl Picture {
             }
             scratch.opacity = values;
         }
+        scratch.report()
     }
 
     /// The whole picture.
@@ -932,9 +975,9 @@ impl Picture {
             .map(|band| (band, take(&mut rest, band.area() * 4)))
             .collect();
         let threads = threads_for(self.cost);
-        par_jobs(jobs, threads, Scratch::default, |scratch, (band, out)| {
-            self.render(band, scratch, out);
-        });
+        try_par_jobs(jobs, threads, Scratch::default, |scratch, (band, out)| {
+            self.render(band, scratch, out)
+        })?;
         let coverage = match &self.outline {
             None => CoverageMask::filled(self.rect, 1.0, max)?,
             Some(outline) => {
@@ -1085,6 +1128,8 @@ impl Resampling<'_> {
                 if plane.samples.source().is_streamed() {
                     return self.decode(&plane).map(Plane::Done);
                 }
+                let columns = Span::used(&plane.columns).len();
+                plane.samples.check_columns(columns, self.at.budget)?;
                 Ok(Plane::Aligned(plane))
             }
             Placement::Free(inverse, _) => {
@@ -1145,6 +1190,7 @@ impl Resampling<'_> {
                 is_opaque,
             });
         }
+        samples.check_columns(w, self.at.budget)?;
         let mut pixels = vec![[0u8; 4]; area];
         let threads = threads_for(count as usize);
         let mut rest = &mut pixels[..];
@@ -1153,14 +1199,16 @@ impl Resampling<'_> {
             jobs.push((lines, take(&mut rest, lines.len() * width)));
         }
         let every_row = 0..usize::MAX;
-        par_jobs(jobs, threads, Scratch::default, |scratch, (lines, out)| {
+        try_par_jobs(jobs, threads, Scratch::default, |scratch, (lines, out)| {
             for (line, out) in lines.iter().zip(out.chunks_exact_mut(width)) {
                 let block = Block::default();
                 samples.add_rows(&block, &every_row, line, crop.x.0, w, scratch);
+                scratch.report()?;
                 let put = |i: usize, px: [f32; 4]| out[i] = to_bytes(px);
                 samples.colors(&scratch.sums, crop.x.0, &columns, line.scale, put);
             }
-        });
+            Ok(())
+        })?;
         Ok(Window {
             width,
             height,
@@ -1203,14 +1251,16 @@ impl Resampling<'_> {
             let sum = |&i: &usize| {
                 let line = &lines[i];
                 samples.add_rows(block, &range, line, used.start, used.len(), &mut scratch);
+                scratch.report()?;
                 let mut sums = vec![[0.0f32; 4]; width];
                 samples.means(&scratch.sums, used.start, columns, 1.0, |i, mean| {
                     sums[i] = mean;
                 });
-                (i, sums)
+                Ok((i, sums))
             };
             order[first..end.max(first)].iter().map(sum).collect()
         };
+        let scratch_bytes = samples.scratch_bytes(used.len());
         // Lines that are not complete.
         let mut open: VecDeque<(usize, Vec<[f32; 4]>)> = VecDeque::new();
         let mut close = |(i, sums): (usize, Vec<[f32; 4]>)| {
@@ -1222,9 +1272,10 @@ impl Resampling<'_> {
                 *out = to_bytes(px);
             }
         };
+        let from = (self.at.doc, self.at.budget);
         samples
             .source()
-            .decode(self.at.doc, rows, add, |range, parts: Vec<_>| {
+            .decode(from, rows, scratch_bytes, add, |range, parts: Vec<_>| {
                 for (i, sums) in parts {
                     match open.iter_mut().find(|(j, _)| *j == i) {
                         None => open.push_back((i, sums)),
@@ -1490,7 +1541,7 @@ mod tests {
                     for (y0, y1) in [(r.y0, middle.1), (middle.1, r.y1)] {
                         let area = IRect::new(x0, y0, x1, y1);
                         let mut out = vec![9.0; area.area() * 4];
-                        picture.render(area, &mut scratch, &mut out);
+                        picture.render(area, &mut scratch, &mut out).unwrap();
                         for (row, y) in out.chunks_exact(area.width() * 4).zip(y0..) {
                             let start = (y - r.y0) as usize * r.width() + (x0 - r.x0) as usize;
                             assert_eq!(row, &whole.data[start * 4..start * 4 + row.len()]);

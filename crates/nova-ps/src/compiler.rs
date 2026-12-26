@@ -30,8 +30,8 @@ use crate::flat_repeat::{
     try_build_flat_repeat_kernel,
 };
 use crate::ps::{
-    PsInstr, PsOp, PsProgram, ps_atan, ps_bitshift, ps_cos, ps_cos_x8, ps_round, ps_sin, ps_sin_x8,
-    safe_pow,
+    MAX_INSTRUCTIONS, PsInstr, PsOp, PsProgram, ps_atan, ps_bitshift, ps_cos, ps_cos_x8, ps_round,
+    ps_sin, ps_sin_x8, safe_pow,
 };
 
 /// Maximum symbolic stack depth allowed during compilation before falling back.
@@ -1099,6 +1099,7 @@ struct LoweredBlock {
 
 struct LowerCtx {
     num_inputs: usize,
+    remaining_instructions: usize,
     reg_types: Vec<RegType>,
     /// Defining `RegOp` for each `RegId` (for local peephole canonicalization).
     def_ops: Vec<Option<RegOp>>,
@@ -1110,6 +1111,7 @@ impl LowerCtx {
     fn new(num_inputs: usize) -> Self {
         Self {
             num_inputs,
+            remaining_instructions: MAX_INSTRUCTIONS,
             reg_types: vec![RegType::Real; num_inputs],
             def_ops: vec![None; num_inputs],
             non_neg_zero_input_mask: 0,
@@ -1247,6 +1249,9 @@ impl LowerCtx {
         instrs: &[PsInstr],
         stack: &mut Vec<SymSlot>,
     ) -> Option<LoweredBlock> {
+        // PsProgram can be constructed or edited independently of the parser.
+        // Charge each block before reserving its IR, including nested branches.
+        self.remaining_instructions = self.remaining_instructions.checked_sub(instrs.len())?;
         let mut out: Vec<MetaStmt> = Vec::with_capacity(instrs.len());
         let mut pending_ops: usize = 0;
         let mut pending_peak: usize = stack.len();
@@ -1427,6 +1432,8 @@ impl LowerCtx {
                 continue;
             }
 
+            // One short branch can create a merge for every stack slot.
+            self.remaining_instructions = self.remaining_instructions.checked_sub(1)?;
             let merged_ty = match (t_slot.ty, e_slot.ty) {
                 (a, b) if a == b => a,
                 (RegType::Int, RegType::Real) | (RegType::Real, RegType::Int) => RegType::Real,
@@ -3781,7 +3788,7 @@ fn find_candidate_period(stmts: &[MetaStmt], fps: &[u64], pos: usize) -> Option<
             if matches!(stmts[if1].stmt, Stmt::IfElse { .. }) && fps[if1] == fps[if0] {
                 let period = if1 - if0;
                 if pos + 3 * period <= n
-                    && fps[if0 + 2 * period] == fps[if0]
+                    && fps.get(if0 + 2 * period) == Some(&fps[if0])
                     && ((if0 + 1 >= period && if0 + 1 - period == pos)
                         || (fps[pos + period] == fps[pos] && fps[pos + 2 * period] == fps[pos]))
                 {
@@ -5920,7 +5927,8 @@ fn specialize_param_loop(
     let mut body_int_ranges = int_ranges.to_vec();
     let mut body_real_ranges = real_ranges.to_vec();
 
-    for round in 0..6 {
+    // Round six verifies the last widening without changing the assumed inputs.
+    for round in 0..=6 {
         for i in 0..k {
             body_int_ranges[lp.state_in_regs[i] as usize] = Some(cur_in[i]);
         }
@@ -5942,6 +5950,18 @@ fn specialize_param_loop(
             let out_r =
                 body_int_ranges[lp.state_out_regs[i] as usize].unwrap_or(IntRange::FULL_I32);
             if !out_r.is_subset_of(cur_in[i]) {
+                if round == 6 {
+                    // A long dependency chain may still be propagating a widening.
+                    // Keep guards and expose no speculative facts to later loops.
+                    for &r in lp
+                        .exit_regs
+                        .iter()
+                        .chain(lp.final_extras.iter().map(|(_, r)| r))
+                    {
+                        int_ranges[r as usize] = Some(IntRange::FULL_I32);
+                    }
+                    return;
+                }
                 stable = false;
                 if round >= 3 {
                     // Widen to FULL_I32 if not converging quickly
@@ -6820,6 +6840,8 @@ fn try_build_fast_int_kernel(
     optimize_general_fast_int_ops(
         lp,
         &mut kernel.ops,
+        &kernel.state_out_kregs,
+        &kernel.final_extra_kregs,
         &mut kernel.mask_tables,
         &mut kernel.unified_barrett_tables,
     );
@@ -10079,7 +10101,7 @@ mod tests {
         assert!(max_err_cos < 5e-16, "max_err_cos={max_err_cos:e}");
     }
 
-    /// Builds a two-phase `firmamento`-style Type 4 PostScript function:
+    /// Builds a two-phase trigonometric trap Type 4 PostScript function:
     /// - `phase1` iterations of escape-time iteration WITHOUT trig trap
     /// - `phase2` iterations of escape-time iteration WITH `sin(a*zr + b) * sin(c*zi + d) > 0.85` trap!
     fn build_two_phase_trig_trap_ps(phase1: usize, phase2: usize) -> String {
@@ -10119,7 +10141,7 @@ mod tests {
     }
 
     #[test]
-    fn two_phase_firmamento_trig_trap_bit_identical() {
+    fn two_phase_trig_trap_bit_identical() {
         let budget = Budget {
             max_ps_ops: 50_000_000,
             ..Budget::default()
@@ -10274,8 +10296,8 @@ mod tests {
         let total_pixels = 1_000_000usize;
         let per_thread = (total_pixels / n_threads) & !7;
 
-        // 1. Enigma-scale: 100k mixed Feistel (50k mod + 50k binary)
-        let f_enigma = Arc::new(
+        // 1. 100k mixed Feistel (50k mod + 50k binary)
+        let f_mixed_feistel_100k = Arc::new(
             PostScriptFunction::parse(
                 vec![(0.0, 32748.0), (0.0, 32748.0)],
                 vec![(0.0, 1.0), (0.0, 1.0)],
@@ -10283,11 +10305,11 @@ mod tests {
             )
             .unwrap(),
         );
-        let _ = f_enigma.compile_stats();
+        let _ = f_mixed_feistel_100k.compile_stats();
         let t0 = Instant::now();
         let handles: Vec<_> = (0..n_threads)
             .map(|tid| {
-                let f = Arc::clone(&f_enigma);
+                let f = Arc::clone(&f_mixed_feistel_100k);
                 thread::spawn(move || {
                     let mut pts = [[0.0f64; 2]; 1024];
                     let mut out = [[0.0f64; 4]; 1024];
@@ -10309,13 +10331,13 @@ mod tests {
             })
             .collect();
         let checksum_e: f64 = handles.into_iter().map(|h| h.join().unwrap()).sum();
-        let dt_enigma = t0.elapsed().as_secs_f64();
+        let dt_mixed_feistel_100k = t0.elapsed().as_secs_f64();
         eprintln!(
-            "[BENCH 1M px / 8T] enigma (100k Feistel): {dt_enigma:.3} s (checksum={checksum_e:.3})"
+            "[BENCH 1M px / 8T] mixed_feistel_100k (100k Feistel): {dt_mixed_feistel_100k:.3} s (checksum={checksum_e:.3})"
         );
 
-        // 2. Oraculo-scale: 10k Mandelbrot escape-time on [-2.0, 1.0] x [-1.5, 1.5]
-        let f_oraculo = Arc::new(
+        // 2. 10k Mandelbrot escape-time on [-2.0, 1.0] x [-1.5, 1.5]
+        let f_mandelbrot_escape_10k = Arc::new(
             PostScriptFunction::parse(
                 vec![(-2.5, 2.5), (-2.5, 2.5)],
                 vec![(0.0, 1.0)],
@@ -10323,11 +10345,11 @@ mod tests {
             )
             .unwrap(),
         );
-        let _ = f_oraculo.compile_stats();
+        let _ = f_mandelbrot_escape_10k.compile_stats();
         let t1 = Instant::now();
         let handles: Vec<_> = (0..n_threads)
             .map(|tid| {
-                let f = Arc::clone(&f_oraculo);
+                let f = Arc::clone(&f_mandelbrot_escape_10k);
                 thread::spawn(move || {
                     let mut pts = [[0.0f64; 2]; 1024];
                     let mut out = [[0.0f64; 4]; 1024];
@@ -10351,13 +10373,13 @@ mod tests {
             })
             .collect();
         let checksum_o: f64 = handles.into_iter().map(|h| h.join().unwrap()).sum();
-        let dt_oraculo = t1.elapsed().as_secs_f64();
+        let dt_mandelbrot_escape_10k = t1.elapsed().as_secs_f64();
         eprintln!(
-            "[BENCH 1M px / 8T] oraculo (10k escape):  {dt_oraculo:.3} s (checksum={checksum_o:.3})"
+            "[BENCH 1M px / 8T] mandelbrot_escape_10k (10k escape):  {dt_mandelbrot_escape_10k:.3} s (checksum={checksum_o:.3})"
         );
 
-        // 3. Firmamento-scale: 387 + 9,613 escape-time + `sin*sin > 0.85` trap!
-        let f_firmamento = Arc::new(
+        // 3. 387 + 9,613 escape-time + `sin*sin > 0.85` trap!
+        let f_two_phase_trig_trap = Arc::new(
             PostScriptFunction::parse(
                 vec![(-2.5, 2.5), (-2.5, 2.5)],
                 vec![(0.0, 1.0), (0.0, 1.0)],
@@ -10365,11 +10387,11 @@ mod tests {
             )
             .unwrap(),
         );
-        let _ = f_firmamento.compile_stats();
+        let _ = f_two_phase_trig_trap.compile_stats();
         let t2 = Instant::now();
         let handles: Vec<_> = (0..n_threads)
             .map(|tid| {
-                let f = Arc::clone(&f_firmamento);
+                let f = Arc::clone(&f_two_phase_trig_trap);
                 thread::spawn(move || {
                     let mut pts = [[0.0f64; 2]; 1024];
                     let mut out = [[0.0f64; 4]; 1024];
@@ -10393,9 +10415,9 @@ mod tests {
             })
             .collect();
         let checksum_f: f64 = handles.into_iter().map(|h| h.join().unwrap()).sum();
-        let dt_firmamento = t2.elapsed().as_secs_f64();
+        let dt_two_phase_trig_trap = t2.elapsed().as_secs_f64();
         eprintln!(
-            "[BENCH 1M px / 8T] firmamento (387+9613 trig trap): {dt_firmamento:.3} s (checksum={checksum_f:.3})"
+            "[BENCH 1M px / 8T] two_phase_trig_trap (387+9613 trig trap): {dt_two_phase_trig_trap:.3} s (checksum={checksum_f:.3})"
         );
     }
 
@@ -10647,5 +10669,193 @@ mod tests {
             assert_bit_identical(&f, pt, &budget);
         }
         assert_batch_bit_identical(&f, &pts, &budget);
+    }
+
+    #[test]
+    fn find_candidate_period_two_if_blocks_near_end() {
+        // Regression test (Blocker A-1): two identical `IfElse` blocks near the end of a
+        // statement sequence where `if0 + 2 * period >= n` must not panic out of bounds.
+        let code = b"{ abs sqrt sin dup 0 gt exch 1 index { neg } if exch { neg } if }";
+        let f = PostScriptFunction::parse(vec![(-100.0, 100.0)], vec![(-1.0, 1.0)], code).unwrap();
+        let budget = Budget::default();
+        let inputs = [
+            -100.0, -25.0, -9.0, -4.0, -1.0, -0.25, -0.0, 0.0, 0.25, 1.0, 2.0, 4.0, 9.0, 16.0,
+            25.0, 81.0,
+        ];
+        for &x in &inputs {
+            assert_bit_identical(&f, &[x], &budget);
+        }
+    }
+
+    #[test]
+    fn fast_int_mul_add_fusion_preserves_exported_intermediates() {
+        // Regression test (Blocker A-2): `optimize_general_fast_int_ops` must treat
+        // `state_out_kregs` and `final_extra_kregs` as live uses so `MulAdd`/`MulAddParam`
+        // fusion never drops a `Mul` whose result is exported.
+        let budget = Budget {
+            max_ps_ops: 2_000_000,
+            ..Budget::default()
+        };
+
+        // Case 1: `p = (a & 255) * b` is consumed by `s0 = p + k_i` (`s = s0 & 255`) AND
+        // exported directly in `state_out_kregs` as the next iteration's `a`.
+        let mut code_state_out = String::from("{ cvi 255 and exch cvi 255 and exch ");
+        for i in 0..40 {
+            let k = (i * 37 + 11) % 251;
+            // Stack: [a, b] -> [p, (p + k) & 255]
+            code_state_out.push_str(&format!("exch 255 and mul dup {k} add 255 and "));
+        }
+        code_state_out.push_str("255.0 div exch 66000.0 div exch }");
+
+        let f1 = PostScriptFunction::parse(
+            vec![(0.0, 255.0), (0.0, 255.0)],
+            vec![(0.0, 1.0), (0.0, 1.0)],
+            code_state_out.as_bytes(),
+        )
+        .unwrap();
+        let stats1 = f1.compile_stats();
+        assert!(stats1.is_compiled);
+        assert_eq!(stats1.num_param_loops, 1);
+        assert_eq!(stats1.num_fast_int_kernels, 1);
+        if let super::CompiledProgram::Compiled(ref cf) = *f1.get_compiled_for_test() {
+            let mut saw_general_kernel = false;
+            for stmt in &cf.body {
+                if let super::Stmt::ParamLoop(lp) = stmt
+                    && let Some(ref k) = lp.fast_int_kernel
+                {
+                    assert!(
+                        k.plan.is_none(),
+                        "expected general FastIntKernel (not specialized plan)"
+                    );
+                    assert!(
+                        k.ops.iter().any(|op| matches!(
+                            op,
+                            super::FastIntOp::Mul { dst, .. } if k.state_out_kregs.contains(dst)
+                        )),
+                        "expected Mul feeding state_out_kregs to remain unfused"
+                    );
+                    saw_general_kernel = true;
+                }
+            }
+            assert!(saw_general_kernel);
+        }
+
+        // Case 2: `p = a * b` is consumed by `s = p + k_i`, state updates to
+        // `(s & 255, (a + c_i) & 255)`, and `p` is dropped at the start of every subsequent
+        // iteration — so `p` is NOT in `state_out_kregs`, only exported from the final
+        // iteration via `final_extra_kregs`.
+        let mut code_final_extra = String::from("{ cvi 255 and exch cvi 255 and exch 0 ");
+        for i in 0..40 {
+            let k = (i * 29 + 7) % 251;
+            let c = (i * 13 + 3) % 127;
+            // Stack: [a, b, old_p] -> [s1, a1, p]
+            code_final_extra.push_str(&format!(
+                "pop 1 index mul dup {k} add 255 and 3 -1 roll {c} add 255 and 3 -1 roll "
+            ));
+        }
+        // Stack: [s1, a1, final_p] -> drop a1, output (s1 / 255, final_p / 66000)
+        code_final_extra.push_str("exch pop 66000.0 div exch 255.0 div exch }");
+
+        let f2 = PostScriptFunction::parse(
+            vec![(0.0, 255.0), (0.0, 255.0)],
+            vec![(0.0, 1.0), (0.0, 1.0)],
+            code_final_extra.as_bytes(),
+        )
+        .unwrap();
+        let stats2 = f2.compile_stats();
+        assert!(stats2.is_compiled);
+        assert_eq!(stats2.num_param_loops, 1);
+        assert_eq!(stats2.num_fast_int_kernels, 1);
+        if let super::CompiledProgram::Compiled(ref cf) = *f2.get_compiled_for_test() {
+            let mut saw_final_extra = false;
+            for stmt in &cf.body {
+                if let super::Stmt::ParamLoop(lp) = stmt
+                    && let Some(ref k) = lp.fast_int_kernel
+                {
+                    assert!(
+                        k.plan.is_none(),
+                        "expected general FastIntKernel for final_extra case"
+                    );
+                    assert!(
+                        !k.final_extra_kregs.is_empty(),
+                        "expected non-empty final_extra_kregs (count={}, state_out={:?}, ops={:?})",
+                        lp.count,
+                        k.state_out_kregs,
+                        k.ops
+                    );
+                    assert!(
+                        k.ops.iter().any(|op| matches!(
+                            op,
+                            super::FastIntOp::Mul { dst, .. }
+                                if k.final_extra_kregs.iter().any(|&(kr, _)| kr == *dst)
+                        )),
+                        "expected Mul feeding final_extra_kregs to remain unfused"
+                    );
+                    saw_final_extra = true;
+                }
+            }
+            assert!(saw_final_extra);
+        }
+
+        let pts_batch64: Vec<[f64; 2]> = (0..72)
+            .map(|i| [((i * 17 + 3) % 256) as f64, ((i * 31 + 5) % 256) as f64])
+            .collect();
+        for f in [&f1, &f2] {
+            // Scalar vs eval_reference
+            for pt in &pts_batch64[..16] {
+                assert_bit_identical(f, pt, &budget);
+            }
+            // Batch-8 vs eval_reference
+            assert_batch_bit_identical(f, &pts_batch64[..8], &budget);
+            // Batch-64 + Batch-8 tail vs eval_reference
+            assert_batch_bit_identical(f, &pts_batch64, &budget);
+        }
+    }
+
+    #[test]
+    fn parse_rejects_dup_pop_instruction_bomb() {
+        // Regression test (Blocker A-5): millions of `dup pop` pairs must be rejected
+        // cleanly with `LimitExceeded` rather than exhausting memory.
+        let pairs = crate::ps::MAX_INSTRUCTIONS / 2 + 5;
+        let mut code = String::with_capacity(pairs * 8 + 4);
+        code.push_str("{ ");
+        for _ in 0..pairs {
+            code.push_str("dup pop ");
+        }
+        code.push('}');
+        let res = PostScriptFunction::parse(vec![(0.0, 1.0)], vec![(0.0, 1.0)], code.as_bytes());
+        assert!(
+            matches!(res, Err(NovaError::LimitExceeded(_))),
+            "expected LimitExceeded for instruction bomb, got {res:?}"
+        );
+    }
+
+    #[test]
+    fn param_loop_long_chain_widening_keeps_overflow_guards() {
+        // Regression test (specialize_param_loop fixed-point verification):
+        // An 8-stage integer shift pipeline takes >6 rounds to propagate an upper bound
+        // from input into the final multiplying stage; non-converged widening must retain
+        // overflow guards so compiled execution matches reference f64 promotion on overflow.
+        let budget = Budget {
+            max_ps_ops: 2_000_000,
+            ..Budget::default()
+        };
+        // Stack: [s0, s1, s2, s3, s4, s5, s6, s7] where initial s0..s6 = 0 and s7 = cvi(x).
+        // Each round shifts (s0..s7) -> (s1, s2, s3, s4, s5, s6, s7, (s0 + k_i) * 100000).
+        // On rounds 0..6, s0 is still 0; on round 7+, s0 receives cvi(x) and `(s0 + k_i) * 100000`
+        // overflows i32 when x is large, promoting to f64 in PostScript!
+        let mut code = String::from("{ cvi 0 0 0 0 0 0 0 8 -1 roll ");
+        for i in 0..20 {
+            let k = (i % 7) + 1;
+            code.push_str(&format!("8 -1 roll {k} add 100000 mul "));
+        }
+        code.push_str("8 1 roll pop pop pop pop pop pop pop 1e12 div }");
+
+        let f =
+            PostScriptFunction::parse(vec![(0.0, 100_000.0)], vec![(-1.0, 1.0)], code.as_bytes())
+                .unwrap();
+        for &x in &[0.0, 1.0, 5.0, 100.0, 50_000.0, 100_000.0] {
+            assert_bit_identical(&f, &[x], &budget);
+        }
     }
 }

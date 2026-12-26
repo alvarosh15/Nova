@@ -12,7 +12,9 @@ use crate::gradient::Gradient;
 use crate::image::{Image, ImageData};
 use crate::ink::Ink;
 use crate::ocg::OptionalContent;
-use crate::pattern::{CellKey, Pattern, ShadingPattern, Tiles, corners, extent, polygon};
+use crate::pattern::{
+    CellKey, CellTexture, Pattern, ShadingPattern, Tiles, corners, extent, polygon,
+};
 use crate::picture::{Picture, Place};
 use crate::raster::{Canvas, CoverageMask, IRect, Winding, rasterize_mask};
 use crate::resources::{ExtGState, ResourceLoader, Resources, WeightedCache, device_space};
@@ -25,7 +27,6 @@ use crate::stream::{CONTENT_AHEAD, ContentOutcome, ContentPart, ContentReader, r
 use crate::stroke::{Scratch, stroke};
 use crate::tape::{Step, Tape, Tapes, read_tapes};
 use crate::text::{Font, FontGlyphs, Glyph, Outline, OutlineFont, SharedFont, Type3Font};
-use crate::texture::Texture;
 use crate::transparency::{AlphaMeaning, Compositing, GroupKind, Layer, SoftMaskValues, Source};
 use crate::work::{OPERATOR_COST, WorkMeter};
 use nova_color::{BlendMode, ColorSpace};
@@ -227,6 +228,7 @@ struct Replay {
     from: Invocation,
     chunks: Vec<Arc<Chunk>>,
     work: u64,
+    has_hairlines: bool,
 }
 
 impl Replay {
@@ -284,6 +286,7 @@ struct CachedMask {
     mask: Rc<SoftMask>,
     device: IRect,
     detail: f64,
+    has_hairlines: bool,
 }
 
 /// Image together with the resources that its colour space comes from, if it does not say it itself.
@@ -318,6 +321,8 @@ pub(crate) struct Renderer<'a> {
     problems: u64,
     /// Streams that were not run because they were already running.
     pub(crate) refused: u64,
+    /// Lines without width painted so far, or things that have some of them.
+    pub(crate) hairlines: u64,
     optional_content: OptionalContent,
     layer_bytes: usize,
     /// Layers that enclose the current one, from the outermost one.
@@ -332,7 +337,7 @@ pub(crate) struct Renderer<'a> {
     masks: Vec<CachedMask>,
     replays: WeightedCache<ReplayKey, Rc<Replay>>,
     /// Cells of patterns and groups of this page drawn apart.
-    pub(crate) cells: WeightedCache<CellKey, Rc<Texture>>,
+    pub(crate) cells: WeightedCache<CellKey, CellTexture>,
     pub(crate) groups: WeightedCache<GroupKey, GroupTexture>,
     pub(crate) group_uses: HashMap<ObjRef, GroupUse>,
     /// Work units that copying groups has avoided.
@@ -372,6 +377,7 @@ impl<'a> Renderer<'a> {
             warnings: Vec::new(),
             problems: 0,
             refused: 0,
+            hairlines: 0,
             optional_content: OptionalContent::from_catalog(doc),
             layer_bytes: 0,
             below: Vec::new(),
@@ -477,6 +483,14 @@ impl<'a> Renderer<'a> {
     /// where the damage starts when they are decoded while they run.
     fn page_content(&mut self, page: &PageInfo) -> NovaResult<PageContent> {
         let streams = &page.content_streams;
+        match (page.damaged_contents, streams.len()) {
+            (0, _) => {}
+            (_, 0) => return Err(bad("no content stream of the page can be read")),
+            (1, _) => self.warn("page content: a stream that cannot be read is left out"),
+            (n, _) => self.warn(format!(
+                "page content: {n} streams that cannot be read are left out"
+            )),
+        }
         let stored = streams
             .iter()
             .fold(0u64, |n, s| n.saturating_add(s.data_len));
@@ -1325,9 +1339,14 @@ impl<'a> Renderer<'a> {
                 && c.mask.ctm == mask.ctm
                 && Rc::ptr_eq(&c.mask.tiles.offsets, &mask.tiles.offsets)
         });
-        let values = match known.and_then(|c| c.mask.values.get()) {
-            Some(values) => values.clone(),
+        let known = known.and_then(|c| Some((c.mask.values.get()?.clone(), c.has_hairlines)));
+        let values = match known {
+            Some((values, has_hairlines)) => {
+                self.hairlines += u64::from(has_hairlines);
+                values
+            }
             None => {
+                let hairlines = self.hairlines;
                 let rendered = match self.render_soft_mask(mask) {
                     Ok(values) => Some(Arc::new(values)),
                     Err(e) if is_fatal(&e) => return Err(e),
@@ -1343,6 +1362,7 @@ impl<'a> Renderer<'a> {
                     mask: Rc::clone(mask),
                     device: self.device,
                     detail: self.detail,
+                    has_hairlines: hairlines != self.hairlines,
                 });
                 rendered
             }
@@ -1816,6 +1836,9 @@ impl<'a> Renderer<'a> {
         if !self.can_wait(ctx, color) {
             return self.paint_shape(ctx, &path.verbs, fill, fill.is_none());
         }
+        if fill.is_none() {
+            self.note_stroke(&ctx.gs);
+        }
         self.queue(ctx, Cow::Owned(path.verbs), ctx.gs.ctm, fill)
     }
 
@@ -1870,6 +1893,9 @@ impl<'a> Renderer<'a> {
         with_stroke: bool,
     ) -> NovaResult<()> {
         let gs = &*ctx.gs;
+        if with_stroke {
+            self.note_stroke(gs);
+        }
         let together = fill.is_some() && with_stroke && !gs.is_opaque(true);
         if !together
             && (fill.is_none() || self.can_wait(ctx, &gs.fill))
@@ -1966,6 +1992,11 @@ impl<'a> Renderer<'a> {
         self.layer.nested(rect, kind, &self.budget)
     }
 
+    /// Remembers whether there are lines whose width depends on the device.
+    fn note_stroke(&mut self, gs: &GraphicsState) {
+        self.hairlines += u64::from(gs.stroke_style.line_width <= 0.0);
+    }
+
     /// Style of the strokes. The thinnest line of the page takes more than a pixel of what is drawn
     /// apart to be copied smaller (§8.4.3.2).
     fn line_style<'s>(&self, gs: &'s GraphicsState) -> Cow<'s, StrokeStyle> {
@@ -2029,6 +2060,7 @@ impl<'a> Renderer<'a> {
 
     /// Adds to the batch the stroke of a very long path.
     fn stroke_rope(&mut self, ctx: &Ctx, rope: Rope) -> NovaResult<()> {
+        self.note_stroke(&ctx.gs);
         let paint = Self::plain_paint(ctx, true);
         let clip = &self.clip_of(&ctx.gs)?;
         let window = clip.bounds.intersect(self.layer.rect());
@@ -2419,7 +2451,7 @@ impl<'a> Renderer<'a> {
         // The work of what is being painted now is not part of the form.
         self.layer.settle()?;
         let before = (self.layer.changes(), self.problems);
-        let work = self.work.used();
+        let (work, hairlines) = (self.work.used(), self.hairlines);
         let from = Invocation {
             gs: ctx.gs.share(),
             rect: self.layer.rect(),
@@ -2437,6 +2469,7 @@ impl<'a> Renderer<'a> {
         if let Some(known) = self.replays.get(&place)
             && known.from.is_same(&from)
         {
+            self.hairlines += u64::from(known.has_hairlines);
             batch.repeat(&known.chunks);
             self.work.charge(known.work)?;
             return self.paint_if_full();
@@ -2452,6 +2485,7 @@ impl<'a> Renderer<'a> {
                 from,
                 chunks: batch.since(mark),
                 work: self.work.used() - work,
+                has_hairlines: hairlines != self.hairlines,
             };
             let weight = replay.byte_size();
             self.replays.insert(place, Rc::new(replay), weight);

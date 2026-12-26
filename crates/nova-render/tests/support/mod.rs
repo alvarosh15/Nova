@@ -124,8 +124,41 @@ pub(crate) fn stream(entries: &str, data: &[u8]) -> Vec<u8> {
 }
 
 pub(crate) fn render(file: Vec<u8>) -> NovaResult<(RenderedPage, Vec<String>)> {
-    let doc = PdfDoc::from_bytes(file, Arc::new(CodecStreamDecoder), Budget::default())?;
+    render_within(file, Budget::default())
+}
+
+pub(crate) fn render_within(
+    file: Vec<u8>,
+    budget: Budget,
+) -> NovaResult<(RenderedPage, Vec<String>)> {
+    let doc = PdfDoc::from_bytes(file, Arc::new(CodecStreamDecoder), budget)?;
     render_page_with_warnings(&doc, 0, SIDE)
+}
+
+/// Gray JPEG image of `blocks` by `blocks` blocks of 8 by 8 samples, with very dark and very light
+/// columns in turn: 198, 0, 255, 0, 255, 0, 255 and 58. Their mean, 128, is not in any of them.
+pub(crate) fn striped_jpeg(blocks: u16) -> Vec<u8> {
+    let mut out = vec![0xFF, 0xD8, 0xFF, 0xDB, 0, 67, 0];
+    out.extend([255; 64]);
+    let [high, low] = (blocks * 8).to_be_bytes();
+    out.extend([0xFF, 0xC0, 0, 11, 8, high, low, high, low, 1, 1, 0x11, 0]);
+    // Codes: 0 for a mean without changes; 00, 01 and 10 for 16 zeros, for 11 zeros and a
+    // coefficient of 4 bits, and for the end of the block.
+    out.extend([0xFF, 0xC4, 0, 20, 0x00, 1]);
+    out.extend([0; 16]);
+    out.extend([0xFF, 0xC4, 0, 22, 0x10, 0, 3]);
+    out.extend([0; 14]);
+    out.extend([0xF0, 0xB4, 0x00]);
+    out.extend([0xFF, 0xDA, 0, 8, 1, 1, 0, 0, 63, 0]);
+    // The highest horizontal frequency is 8 times 255.
+    let block = [0, 0, 0, 0, 1, 1, 0, 0, 0, 1, 0];
+    let mut bits = block.repeat(usize::from(blocks) * usize::from(blocks));
+    bits.resize(bits.len().next_multiple_of(8), 1);
+    for byte in bits.chunks(8) {
+        out.push(byte.iter().fold(0, |n, bit| n << 1 | bit));
+    }
+    out.extend([0xFF, 0xD9]);
+    out
 }
 
 pub(crate) struct Picture(pub(crate) RenderedPage);

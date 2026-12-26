@@ -289,6 +289,35 @@ impl Frame {
                 (self.height * p.v).div_ceil(8 * self.max_v),
             )
         };
+        let total_mcus = nx.checked_mul(ny).ok_or_else(limit)?;
+        if self.progressive {
+            let blocks_per_mcu: u64 = if interleaved {
+                channels
+                    .iter()
+                    .map(|c| {
+                        (self.planes[c.index].h as u64)
+                            .saturating_mul(self.planes[c.index].v as u64)
+                    })
+                    .sum()
+            } else {
+                1
+            };
+            let scan_blocks = (total_mcus as u64).saturating_mul(blocks_per_mcu);
+            self.scan_work = self.scan_work.saturating_add(scan_blocks);
+            if self.scan_work > self.max_scan_work {
+                return Err(limit());
+            }
+        }
+        let band_mask: u64 = if self.progressive && band.start > 0 {
+            let width = band.end - band.start + 1;
+            ((1u64 << width) - 1) << band.start
+        } else {
+            0
+        };
+        let band_all_zero_before_scan = self.progressive
+            && band.start > 0
+            && (band.high == 0
+                || (self.planes[channels[0].index].ac_nonzero_mask & band_mask) == 0);
         let input = r.0;
         let mut bits = Bits {
             reader: r,
@@ -297,7 +326,8 @@ impl Frame {
         };
         let mut eob = 0;
         let mut rst = 0;
-        for mcu in 0..nx * ny {
+        let mut mcu = 0;
+        while mcu < total_mcus {
             if tables.restart != 0 && mcu != 0 && mcu % tables.restart == 0 {
                 bits.finish(input);
                 if bits.reader.marker()? != 0xd0 + rst || eob != 0 {
@@ -349,12 +379,37 @@ impl Frame {
                             p.blocks.resize(i + 1, [0; 64]);
                         }
                         if self.progressive {
-                            band.block(&mut bits, c, &mut eob, &mut p.blocks[i])?;
+                            band.block(
+                                &mut bits,
+                                c,
+                                &mut eob,
+                                &mut p.blocks[i],
+                                &mut p.ac_nonzero_mask,
+                            )?;
                         } else {
                             band.sequential(&mut bits, c, &mut p.blocks[i])?;
                         }
                     }
                 }
+            }
+            mcu += 1;
+            // When no future block has any prior nonzero coefficient in this AC band
+            // (always true for first AC scans with Ah == 0, and for all-zero refinement bands),
+            // remaining EOB run blocks consume zero bits and leave coefficients untouched.
+            if band_all_zero_before_scan && eob > 0 {
+                let next_boundary = if tables.restart != 0 {
+                    let rem = mcu % tables.restart;
+                    if rem == 0 {
+                        mcu
+                    } else {
+                        (mcu + (tables.restart - rem)).min(total_mcus)
+                    }
+                } else {
+                    total_mcus
+                };
+                let skip = (eob as usize).min(next_boundary - mcu);
+                mcu += skip;
+                eob -= skip as i32;
             }
         }
         bits.finish(input);
@@ -442,6 +497,7 @@ impl Band {
         c: &mut Channel<'_>,
         eob: &mut i32,
         block: &mut Block,
+        ac_nonzero_mask: &mut u64,
     ) -> NovaResult<()> {
         if self.start == 0 {
             if self.high == 0 {
@@ -489,6 +545,9 @@ impl Band {
                     }
                 } else {
                     *coeff = value;
+                    if value != 0 {
+                        *ac_nonzero_mask |= 1u64 << (k - 1);
+                    }
                     break;
                 }
             }

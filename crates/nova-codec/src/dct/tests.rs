@@ -494,3 +494,107 @@ fn scaled_progressive_box_edges_and_invalid_ac() {
         assert!(decode_dct_image_scaled(&bad.finish(), &DctParams::default(), 192, shift).is_err());
     }
 }
+
+#[test]
+fn progressive_882_ac_scans_cpu_bomb_and_bulk_eobrun() {
+    use std::time::Instant;
+
+    // Helper: progressive 1-component JPEG with compact 1-bit DC=0 and 1-bit EOB14 AC tables.
+    let build_prog = |w: u16, h: u16, restart: Option<u16>| {
+        let mut j = Jpeg::new(0xc2, w, h, &[0x11]);
+        let mut q = [8u8; 65];
+        q[0] = 0;
+        j.segment(0xdb, &q);
+        // DC table 0: 1-bit code `0` -> symbol 0 (DC diff = 0).
+        let mut huff = vec![0u8; 17];
+        huff[1] = 1;
+        huff.push(0);
+        // AC table 0 (tag 0x10): `0` -> 0xE0 (EOB14 = 16384..32767),
+        // `10` -> 0xB0 (EOB11 = 2048..4095), `110` -> 0x00 (EOB0 = 1).
+        let mut ac = [0u8; 17];
+        ac[0] = 0x10;
+        ac[1] = 1;
+        ac[2] = 1;
+        ac[3] = 1;
+        huff.extend(ac);
+        huff.extend([0xE0, 0xB0, 0x00]);
+        j.segment(0xc4, &huff);
+        if let Some(dri) = restart {
+            j.segment(0xdd, &dri.to_be_bytes());
+        }
+        j
+    };
+
+    // 1. Hostile 882-AC-scan progressive JPEG on 1024x1024 (16,384 blocks x 882 AC scans).
+    let mut bomb = build_prog(1024, 1024, None);
+    // DC scan: 16,384 zero bits = 2,048 zero bytes.
+    bomb.segment(0xda, &[1, 1, 0, 0, 0, 0]);
+    bomb.0.extend(std::iter::repeat_n(0u8, 16_384 / 8));
+    // 63 AC bands * 14 bit planes = 882 AC scans, each with a single EOB14 covering 16,384 blocks:
+    // code `0` + 14 zero bits + pad `1` = [0x00, 0x01].
+    for ss in 1..=63u8 {
+        bomb.segment(0xda, &[1, 1, 0, ss, ss, 13]);
+        bomb.0.extend([0x00, 0x01]);
+        for al in (0..13u8).rev() {
+            let approx = ((al + 1) << 4) | al;
+            bomb.segment(0xda, &[1, 1, 0, ss, ss, approx]);
+            bomb.0.extend([0x00, 0x01]);
+        }
+    }
+    let bomb_bytes = bomb.finish();
+    let max_mem = 1024 * 1024 + 16_384 * 128 + 4096;
+    let t0 = Instant::now();
+    let res = decode_dct_image(&bomb_bytes, &DctParams::default(), max_mem);
+    let elapsed = t0.elapsed();
+    assert!(
+        matches!(res, Err(NovaError::LimitExceeded(_))),
+        "expected LimitExceeded for 882-AC-scan progressive bomb, got {res:?}"
+    );
+    assert!(
+        elapsed.as_millis() < 50,
+        "progressive JPEG bomb took {elapsed:?}, expected < 50 ms"
+    );
+
+    // 2. Bulk EOBRUN skip correctness on high == 0 first AC scan (with and without restarts).
+    let mut fast = build_prog(1024, 1024, None);
+    fast.segment(0xda, &[1, 1, 0, 0, 0, 0]);
+    fast.0.extend(std::iter::repeat_n(0u8, 16_384 / 8));
+    fast.segment(0xda, &[1, 1, 0, 1, 63, 0]);
+    fast.0.extend([0x00, 0x01]); // EOB14 = 16,384 blocks
+    let t1 = Instant::now();
+    let img = decode_dct_image(&fast.finish(), &DctParams::default(), max_mem).unwrap();
+    assert!(t1.elapsed().as_millis() < 50);
+    assert_eq!(img.data.len(), 1024 * 1024);
+    assert!(img.data.iter().all(|&px| px == 128));
+
+    // EOB run exceeding scan length (16,385 > 16,384) must still be rejected.
+    let mut overflow = build_prog(1024, 1024, None);
+    overflow.segment(0xda, &[1, 1, 0, 0, 0, 0]);
+    overflow.0.extend(std::iter::repeat_n(0u8, 16_384 / 8));
+    overflow.segment(0xda, &[1, 1, 0, 1, 63, 0]);
+    overflow.0.extend([0x00, 0x03]); // code `0` + 14-bit `1` (16,385) + pad `1`
+    assert!(decode_dct_image(&overflow.finish(), &DctParams::default(), max_mem).is_err());
+
+    // Bulk EOBRUN with DRI restart interval (512x512 = 4096 blocks, restart = 2048).
+    let mut rst_ok = build_prog(512, 512, Some(2048));
+    rst_ok.segment(0xda, &[1, 1, 0, 0, 0, 0]);
+    rst_ok.0.extend(std::iter::repeat_n(0u8, 2048 / 8));
+    rst_ok.0.extend([0xff, 0xd0]);
+    rst_ok.0.extend(std::iter::repeat_n(0u8, 2048 / 8));
+    // AC scan: EOB11 = 2048 (`10` + 11 zeros + pad `111` = [0x80, 0x07]), RST0, EOB11 = 2048.
+    rst_ok.segment(0xda, &[1, 1, 0, 1, 63, 0]);
+    rst_ok.0.extend([0x80, 0x07, 0xff, 0xd0, 0x80, 0x07]);
+    let img_rst = decode_dct_image(&rst_ok.finish(), &DctParams::default(), max_mem).unwrap();
+    assert!(img_rst.data.iter().all(|&px| px == 128));
+
+    // EOB run crossing a restart boundary (2049 > 2048) must be rejected.
+    let mut rst_bad = build_prog(512, 512, Some(2048));
+    rst_bad.segment(0xda, &[1, 1, 0, 0, 0, 0]);
+    rst_bad.0.extend(std::iter::repeat_n(0u8, 2048 / 8));
+    rst_bad.0.extend([0xff, 0xd0]);
+    rst_bad.0.extend(std::iter::repeat_n(0u8, 2048 / 8));
+    rst_bad.segment(0xda, &[1, 1, 0, 1, 63, 0]);
+    // `10` + 11-bit `1` (2049) + pad `111` = 10_000000_00001_111 = [0x80, 0x0F]
+    rst_bad.0.extend([0x80, 0x0F, 0xff, 0xd0, 0x80, 0x07]);
+    assert!(decode_dct_image(&rst_bad.finish(), &DctParams::default(), max_mem).is_err());
+}

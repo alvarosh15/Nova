@@ -143,6 +143,8 @@ struct Plane {
     reduced: Vec<i16>,
     // Last transmitted low bit for each spectral coefficient.
     low: [Option<u8>; 64],
+    // Bitmask of AC spectral indices (1..=63) with any nonzero coefficient in this plane.
+    ac_nonzero_mask: u64,
 }
 
 struct Frame {
@@ -156,6 +158,8 @@ struct Frame {
     mcus_y: usize,
     output_len: usize,
     shift: u8,
+    scan_work: u64,
+    max_scan_work: u64,
     planes: Vec<Plane>,
 }
 
@@ -207,17 +211,22 @@ impl Frame {
                 blocks: Vec::new(),
                 reduced: Vec::new(),
                 low: [None; 64],
+                ac_nonzero_mask: 0,
             });
         }
         s.end()?;
         let mcus_x = width.div_ceil(8 * max_h);
         let mcus_y = height.div_ceil(8 * max_v);
         let mut remaining = max - output_len;
+        let mut total_blocks = 0u64;
         for plane in &mut planes {
             plane.stride = mcus_x * plane.h;
             plane.block_count = plane
                 .stride
                 .checked_mul(mcus_y * plane.v)
+                .ok_or_else(limit)?;
+            total_blocks = total_blocks
+                .checked_add(plane.block_count as u64)
                 .ok_or_else(limit)?;
             let bytes = plane
                 .block_count
@@ -225,6 +234,7 @@ impl Frame {
                 .ok_or_else(limit)?;
             remaining = remaining.checked_sub(bytes).ok_or_else(limit)?;
         }
+        let max_scan_work = total_blocks.saturating_mul(64).max(1_000_000);
         Ok(Self {
             progressive: marker == 0xc2,
             precision,
@@ -236,6 +246,8 @@ impl Frame {
             mcus_y,
             output_len,
             shift: 0,
+            scan_work: 0,
+            max_scan_work,
             planes,
         })
     }

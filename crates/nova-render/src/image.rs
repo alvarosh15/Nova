@@ -10,9 +10,10 @@
 
 use crate::codec_bridge::{CodecStreamDecoder, ImageFilter, dct_params, filter_spec};
 use crate::icc::Additive;
+use crate::interpreter::is_fatal;
 use crate::press::Press;
 use crate::resources::{ResourceLoader, Resources};
-use crate::stream::{RowBlock, RowReader, StreamedRows, in_order};
+use crate::stream::{RowBlock, RowReader, StreamedRows, blocks_at_once, in_order};
 use nova_codec::{
     FilterSpec, JpxColorSpace, decode_dct_image_scaled, decode_jpx_image, decode_jpx_indexed,
 };
@@ -34,6 +35,15 @@ const MIN_SAMPLES_PER_PIXEL: f64 = 1.0;
 
 fn bad(message: &str) -> NovaError {
     NovaError::Render(format!("image: {message}"))
+}
+
+/// The colour of a sample. Those that cannot be computed are black, unless the reason is a limit or
+/// the file: the rest of the page would not be reliable either.
+fn known_color(rgb: NovaResult<[f64; 3]>) -> NovaResult<[f64; 3]> {
+    match rgb {
+        Err(e) if is_fatal(&e) => Err(e),
+        other => Ok(other.unwrap_or_default()),
+    }
 }
 
 /// Where the samples of an image are stored.
@@ -441,6 +451,11 @@ impl Image {
                 Some((*space).clone())
             }
         };
+        // The decoder averages samples, not the colours that they stand for.
+        let halvings = match &space {
+            Some(space) if !loader.has_mean_colors(space) => 0,
+            _ => halvings,
+        };
         while let Some(ColorSpace::IccBased { alternate, .. }) = space {
             space = Some(*alternate);
         }
@@ -497,6 +512,10 @@ impl Image {
             components,
             bits,
         } = layout;
+        // Formats that tell their own layout may give anything (§8.9.6.2).
+        if stencil && (components, bits) != (1, 1) {
+            return Err(bad("a stencil mask needs one bit per sample"));
+        }
         let row_bytes = layout
             .row_bytes()
             .ok_or_else(|| NovaError::LimitExceeded("image row too long".into()))?;
@@ -711,10 +730,10 @@ impl Converter {
             let (lo, step) = steps[0];
             let table = (0..1u32 << bits).map(|v| {
                 let rgb = space.to_rgb(&[lo + f64::from(v) * step], budget);
-                let [r, g, b] = rgb.unwrap_or_default().map(to_byte);
-                [r, g, b, 255]
+                let [r, g, b] = known_color(rgb)?.map(to_byte);
+                Ok([r, g, b, 255])
             });
-            return Ok(Self::Table(table.collect()));
+            return Ok(Self::Table(table.collect::<NovaResult<_>>()?));
         }
         if bits == 8 && space == ColorSpace::DeviceRGB {
             if ranges[..3].iter().all(|r| *r == (0.0, 1.0)) {
@@ -808,11 +827,11 @@ impl Image {
     }
 
     /// Converts the samples of a row from column `x` on.
-    fn convert(&self, row: Option<&[u8]>, x: usize, out: &mut [[u8; 4]]) {
+    fn convert(&self, row: Option<&[u8]>, x: usize, out: &mut [[u8; 4]]) -> NovaResult<()> {
         let Some(row) = row else {
             // Data that ends early leaves the rest of the image unpainted.
             out.fill([0; 4]);
-            return;
+            return Ok(());
         };
         match &self.colors {
             Converter::Table(table) => {
@@ -856,7 +875,7 @@ impl Image {
                         for ((c, v), (lo, step)) in components.iter_mut().zip(&raw).zip(steps) {
                             *c = lo + f64::from(*v) * step;
                         }
-                        let rgb = space.to_rgb(&components, budget).unwrap_or_default();
+                        let rgb = known_color(space.to_rgb(&components, budget))?;
                         let [r, g, b] = rgb.map(to_byte);
                         last = [r, g, b, 255];
                     }
@@ -875,6 +894,7 @@ impl Image {
                 }
             }
         }
+        Ok(())
     }
 }
 
@@ -940,21 +960,28 @@ impl<'a> Source<'a> {
     }
 
     /// Pixels of row `y` starting at column `x`.
-    pub(crate) fn read(self, block: &Block, y: usize, x: usize, out: &mut [[u8; 4]]) {
+    pub(crate) fn read(
+        self,
+        block: &Block,
+        y: usize,
+        x: usize,
+        out: &mut [[u8; 4]],
+    ) -> NovaResult<()> {
         let values = |part: usize, image: &Image, out: &mut [[u8; 4]]| {
-            image.convert(self.stored(block, part, image, y), x, out);
+            image.convert(self.stored(block, part, image, y), x, out)?;
             for px in out {
                 let v = if image.stencil { px[3] } else { px[0] };
                 *px = [v, v, v, 255];
             }
+            Ok(())
         };
         match self {
             Self::Image(image) => image.convert(self.stored(block, 0, image, y), x, out),
             Self::Values(image) => values(0, image, out),
             Self::Masked(image, mask) => {
-                image.convert(self.stored(block, 0, image, y), x, out);
+                image.convert(self.stored(block, 0, image, y), x, out)?;
                 let mut alphas = vec![[0u8; 4]; out.len()];
-                values(1, &mask.image, &mut alphas);
+                values(1, &mask.image, &mut alphas)?;
                 for (px, a) in out.iter_mut().zip(&alphas) {
                     if let (Some(matte), 1..) = (mask.matte, a[0]) {
                         // c = m + (c' - m) / alpha
@@ -966,6 +993,7 @@ impl<'a> Source<'a> {
                     }
                     px[3] = (u16::from(px[3]) * u16::from(a[0]) / 255) as u8;
                 }
+                Ok(())
             }
         }
     }
@@ -974,13 +1002,23 @@ impl<'a> Source<'a> {
     /// parallel. The results reach `combine` in the order of the rows.
     ///
     /// All the data are decoded, needed or not, because damaged images are not painted.
+    ///
+    /// `scratch_bytes` is what each thread needs for `process`. If there is no memory for the
+    /// blocks of all of them there are fewer threads, and an error if not even one can do it.
     pub(crate) fn decode<T: Send>(
         self,
-        doc: &PdfDoc,
+        (doc, budget): (&PdfDoc, &Budget),
         needed: Range<usize>,
-        process: impl Fn(&Block, Range<usize>) -> T + Sync,
+        scratch_bytes: usize,
+        process: impl Fn(&Block, Range<usize>) -> NovaResult<T> + Sync,
         mut combine: impl FnMut(Range<usize>, T) + Send,
     ) -> NovaResult<()> {
+        let fits = |threads: &usize| {
+            self.decoding_bytes(*threads, needed.len(), scratch_bytes) <= budget.max_memory_bytes
+        };
+        let threads = (1..=default_threads()).rev().find(fits);
+        let threads = threads
+            .ok_or_else(|| NovaError::LimitExceeded("image rows need too much memory".into()))?;
         std::thread::scope(|scope| {
             let mut readers = self.parts().map(|part| match part?.data {
                 Data::Memory(_) => None,
@@ -989,7 +1027,7 @@ impl<'a> Source<'a> {
             for reader in readers.iter_mut().flatten() {
                 reader.skip(needed.start)?;
             }
-            self.decode_with(&mut readers, needed, process, &mut combine)?;
+            self.decode_with(threads, &mut readers, needed, process, &mut combine)?;
             readers
                 .into_iter()
                 .flatten()
@@ -997,19 +1035,42 @@ impl<'a> Source<'a> {
         })
     }
 
+    /// Rows that are processed at once.
+    fn rows_at_once(self) -> usize {
+        let parts = self.parts().into_iter().flatten();
+        let row_bytes = parts.fold(0, |n: usize, image| n.saturating_add(image.row_bytes));
+        (BLOCK_BYTES / row_bytes.max(1)).max(1)
+    }
+
+    /// Memory that it takes to decode the image with some threads, of which `needed` rows are used.
+    fn decoding_bytes(self, threads: usize, needed: usize, scratch_bytes: usize) -> usize {
+        let at_once = self.rows_at_once();
+        let blocks = blocks_at_once(threads).min(needed.div_ceil(at_once)).max(1);
+        let streams = self.parts().into_iter().flatten();
+        let streams = streams.filter_map(|image| match &image.data {
+            Data::Memory(_) => None,
+            Data::Stream(rows) => Some(rows),
+        });
+        let reading = streams.fold(0, |n: usize, rows| {
+            let blocks = rows.block_bytes(at_once).saturating_mul(blocks);
+            n.saturating_add(rows.reader_bytes()).saturating_add(blocks)
+        });
+        let busy = threads.saturating_sub(1).clamp(1, blocks);
+        reading.saturating_add(scratch_bytes.saturating_mul(busy))
+    }
+
     fn decode_with<T: Send>(
         self,
+        threads: usize,
         readers: &mut [Option<RowReader>; 2],
         needed: Range<usize>,
-        process: impl Fn(&Block, Range<usize>) -> T + Sync,
+        process: impl Fn(&Block, Range<usize>) -> NovaResult<T> + Sync,
         combine: &mut (impl FnMut(Range<usize>, T) + Send),
     ) -> NovaResult<()> {
-        let parts = self.parts().into_iter().flatten();
-        let row_bytes: usize = parts.map(|image| image.row_bytes).sum();
-        let at_once = (BLOCK_BYTES / row_bytes.max(1)).max(1);
+        let at_once = self.rows_at_once();
         let mut next = needed.start;
         in_order(
-            default_threads(),
+            threads,
             |block: &mut Block| {
                 block.rows = next..needed.end.min(next + at_once);
                 next = block.rows.end;

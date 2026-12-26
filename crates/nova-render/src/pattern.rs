@@ -3,10 +3,11 @@
 //! The content of a tiling pattern runs once for all the visible tiles: each path is repeated at
 //! every tile and filled as a single one, so abutting tiles leave no seams between them.
 //!
-//! That is not possible with too many tiles, and it does not work either when cells are painted
-//! with other patterns, whose tiles multiply at every level. One period of the pattern is drawn
-//! then on a [`Texture`], where the patterns inside may use the same method, and the page takes the
-//! average of what falls in each pixel.
+//! That takes too long with too many tiles, and also when cells are painted with other patterns,
+//! whose tiles multiply at every level. One period of the pattern is drawn then on a [`Texture`],
+//! where the patterns inside may use the same method, and the page takes the average of what falls
+//! in each pixel. Cells that blend with what is below them cannot be drawn apart: all their tiles
+//! are painted, however many they are, within the limits of the page.
 
 use crate::curve::flatten_path;
 use crate::interpreter::{Ctx, Renderer};
@@ -29,6 +30,10 @@ const MAX_EXACT_TILES: f64 = 20_000.0;
 const SMALL_CELL: f64 = 32.0;
 /// Above this number of passes, tiles that overlap are cut in pieces to need fewer.
 const MAX_WHOLE_PASSES: usize = 256;
+/// Work units for each tile when there are too many, and memory for each one and for each pass.
+const TILE_COST: u64 = 256;
+const TILE_BYTES: usize = 64;
+const PASS_BYTES: usize = 256;
 
 fn bad(message: &str) -> NovaError {
     NovaError::Render(format!("pattern: {message}"))
@@ -307,6 +312,13 @@ struct Copies {
     flat: bool,
 }
 
+/// Cell of a pattern drawn apart.
+#[derive(Clone)]
+pub(crate) struct CellTexture {
+    texture: Rc<Texture>,
+    has_hairlines: bool,
+}
+
 /// What the texture of a pattern depends on.
 #[derive(Clone, PartialEq, Eq, Hash)]
 pub(crate) struct CellKey {
@@ -444,6 +456,8 @@ impl Renderer<'_> {
             return Ok(Tiled::Nothing);
         }
         let (many, size) = (count.is_nan() || count > MAX_EXACT_TILES, t.period());
+        // Content that blends with what is below looks different in each place.
+        let may_copy = may_copy && !self.loader.may_blend(t.resources);
         if may_copy && (many || self.copies_pay(t, size)) {
             return Ok(Tiled::Copied(Copies {
                 from_device: to_periods,
@@ -451,10 +465,12 @@ impl Renderer<'_> {
                 flat: is_flat(size, self.detail),
             }));
         }
+        let too_many = || NovaError::LimitExceeded("pattern with too many tiles".into());
+        if count.is_nan() {
+            return Err(too_many());
+        }
         if many {
-            return Err(NovaError::LimitExceeded(
-                "pattern with too many tiles".into(),
-            ));
+            self.work.charge((count as u64).saturating_mul(TILE_COST))?;
         }
 
         let (ni, nj) = ((i1 - i0 + 1.0) as usize, (j1 - j0 + 1.0) as usize);
@@ -494,6 +510,10 @@ impl Renderer<'_> {
         // overlap, and all those before them that they overlap are in earlier passes.
         let (along, across) = (usize::from(px > 1), if py > 1 { px } else { 0 });
         let whole = (ni - 1) * along + (nj - 1) * across + 1;
+        let bytes = ni.saturating_mul(nj).saturating_mul(TILE_BYTES);
+        if bytes.saturating_add(whole.saturating_mul(PASS_BYTES)) > self.budget.max_memory_bytes {
+            return Err(too_many());
+        }
         if whole <= MAX_WHOLE_PASSES || most_x * most_y > 4.0 {
             let mut order: Vec<Vec<(usize, usize)>> = vec![Vec::new(); whole];
             for j in 0..nj {
@@ -529,7 +549,7 @@ impl Renderer<'_> {
     }
 
     /// Whether cells of `size`, in pixels of the current device, are to be copied even if there are
-    /// few. It has to be possible to do it only once, and the copies must look the same.
+    /// few, when that is possible at all. It has to be done only once.
     fn copies_pay(&self, t: &Tiling<'_>, size: (f64, f64)) -> bool {
         let small = size.0.max(size.1) < SMALL_CELL * self.detail;
         let once = t.pattern.key.is_some() && t.pattern.resources.is_some();
@@ -537,7 +557,6 @@ impl Renderer<'_> {
             && once
             && (self.loader.has_tiles(t.resources)
                 || self.detail > 1.0 && is_flat(size, self.detail))
-            && !self.loader.may_blend(t.resources)
     }
 
     /// Runs the cell once for each pass, on the current layer.
@@ -597,8 +616,10 @@ impl Renderer<'_> {
             color: t.pattern.uncoloured.then(|| t.color.rgb.map(f32::to_bits)),
         });
         if let Some(known) = key.as_ref().and_then(|k| self.cells.get(k)) {
-            return Ok(known);
+            self.hairlines += u64::from(known.has_hairlines);
+            return Ok(known.texture);
         }
+        let hairlines = self.hairlines;
         let (dx, dy) = t.pattern.step;
         let (sx, sy) = (resolution.width as f64 / dx, resolution.height as f64 / dy);
         let bbox = t.pattern.bbox;
@@ -622,7 +643,11 @@ impl Renderer<'_> {
         // Content that is part of a cycle depends on where the cycle starts.
         if let Some(key) = key.filter(|_| refused == self.refused) {
             let weight = texture.byte_size();
-            self.cells.insert(key, Rc::clone(&texture), weight);
+            let cell = CellTexture {
+                texture: Rc::clone(&texture),
+                has_hairlines: hairlines != self.hairlines,
+            };
+            self.cells.insert(key, cell, weight);
         }
         Ok(texture)
     }

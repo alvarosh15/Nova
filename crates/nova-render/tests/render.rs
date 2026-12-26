@@ -1394,6 +1394,48 @@ fn masks_that_are_not_stencils_are_opacity() {
 }
 
 #[test]
+fn small_jpeg_images_average_colours_and_not_samples() {
+    // Dark samples are red, light ones blue, and those in between, which it does not have, green.
+    let palette: String = (0..256)
+        .map(|i| match i {
+            0..100 => "FF0000",
+            100..157 => "00FF00",
+            _ => "0000FF",
+        })
+        .collect();
+    let tint = "/FunctionType 4 /Domain [0 1] /Range [0 1 0 1 0 1]";
+    let program = "{ dup 0.39 lt { pop 1 0 0 } { 0.61 gt { 0 0 1 } { 0 1 0 } ifelse } ifelse }";
+    for space in [
+        &format!("[/Indexed /DeviceRGB 255 <{palette}>]"),
+        "[/Separation /A /DeviceRGB 11 0 R]",
+        "[/DeviceN [/A] /DeviceRGB 11 0 R]",
+        "/DeviceGray",
+    ] {
+        let entries = format!(
+            "/Subtype /Image /Width 64 /Height 64 /BitsPerComponent 8 /ColorSpace {space} \
+             /Filter /DCTDecode"
+        );
+        let doc = Doc::new()
+            .resources("/XObject << /I 10 0 R >>")
+            .stream(10, &entries, striped_jpeg(8))
+            .stream(11, tint, program);
+        for side in [32, 16, 8, 4] {
+            let picture = doc.render(format!("{side} 0 0 {side} 0 0 cm /I Do"));
+            for (x, y) in [(0, 0), (side / 2, 1), (side - 1, side - 1)] {
+                let [r, g, b] = picture.at(x, y);
+                match space {
+                    "/DeviceGray" => assert!(r == g && g == b, "{r} {g} {b}"),
+                    _ => assert!(
+                        g == 0 && r.saturating_add(b) >= 254,
+                        "{r} {g} {b} in {space}"
+                    ),
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn image_decode_and_depths() {
     let show = |entries: &str, data: &[u8]| {
         Doc::new()

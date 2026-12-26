@@ -1,0 +1,107 @@
+# Third-Party Data & Specification Attribution — `nova-font`
+
+`nova-font` is a pure-Rust (`std`-only, `#![forbid(unsafe_code)]`) font engine written
+from scratch under the MIT License (see repository root `LICENSE`).
+
+This file documents the provenance and licenses of all standard static data tables bundled
+in `crates/nova-font/`.
+
+---
+
+## 1. Adobe Glyph List (`src/encoding.rs` — `AGL_TABLE`)
+
+The glyph-name-to-Unicode table (`AGL_TABLE`) in `src/encoding.rs` is derived from the
+official Adobe Glyph List / Adobe Glyph List for New Fonts (`adobe-type-tools/agl-aglfn`),
+used alongside the standard 8-bit encoding tables defined in ISO 32000-1 Annex D
+(`WIN_ANSI`, `MAC_ROMAN`, `STANDARD`, `MAC_EXPERT`, `SYMBOL`, `ZAPF_DINGBATS`).
+
+Upstream repository: <https://github.com/adobe-type-tools/agl-aglfn>
+
+```text
+Copyright 2002-2019 Adobe (http://www.adobe.com/).
+
+Redistribution and use in source and binary forms, with or without
+modification, are permitted provided that the following conditions are
+met:
+
+1. Redistributions of source code must retain the above copyright
+   notice, this list of conditions and the following disclaimer.
+
+2. Redistributions in binary form must reproduce the above copyright
+   notice, this list of conditions and the following disclaimer in the
+   documentation and/or other materials provided with the distribution.
+
+3. Neither the name of the copyright holder nor the names of its
+   contributors may be used to endorse or promote products derived from
+   this software without specific prior written permission.
+
+THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS
+IS" AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED
+TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A
+PARTICULAR PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT
+HOLDER OR CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL,
+SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT
+LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE,
+DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY
+THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
+(INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
+OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+```
+
+---
+
+## 2. Adobe-Japan1-6 CID-to-Unicode Mapping (`src/cid.rs` — `AJ1_BMP_RUNS`, `AJ1_SUP_ENTRIES`)
+
+The run-length-encoded Adobe-Japan1-6 CID-to-Unicode tables (`AJ1_BMP_RUNS` and
+`AJ1_SUP_ENTRIES`, covering 13,772 mapped CIDs across the BMP and supplementary planes) in
+`src/cid.rs` are derived from the official Adobe CMap Resources
+(`adobe-type-tools/cmap-resources`, Adobe Technical Note #5078 / `Adobe-Japan1-6`).
+
+Upstream repository: <https://github.com/adobe-type-tools/cmap-resources>
+
+```text
+Copyright 1990-2020 Adobe (http://www.adobe.com/).
+
+Redistribution and use in source and binary forms, with or without
+modification, are permitted provided that the following conditions are
+met:
+
+1. Redistributions of source code must retain the above copyright
+   notice, this list of conditions and the following disclaimer.
+
+2. Redistributions in binary form must reproduce the above copyright
+   notice, this list of conditions and the following disclaimer in the
+   documentation and/or other materials provided with the distribution.
+
+3. Neither the name of the copyright holder nor the names of its
+   contributors may be used to endorse or promote products derived from
+   this software without specific prior written permission.
+
+THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS
+IS" AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED
+TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A
+PARTICULAR PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT
+HOLDER OR CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL,
+SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT
+LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE,
+DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY
+THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
+(INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
+OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+```
+
+---
+
+## 3. CFF Standard Strings & Predefined Charsets (`src/cff.rs`)
+
+`CFF_STANDARD_STRINGS` (391 standard SIDs), `EXPERT_CHARSET`, and `EXPERT_SUBSET_CHARSET`
+in `src/cff.rs` are transcribed from the public specification tables in Adobe Technical
+Note #5176 (*The Compact Font Format Specification*, Appendices A and C).
+
+---
+
+## 4. TrueType Macintosh Standard Glyph Names (`src/truetype.rs`)
+
+`MAC_STANDARD_NAMES` (258 standard Macintosh glyph names) in `src/truetype.rs` is
+transcribed from the public specification table in the Apple TrueType Reference Manual and
+the OpenType `post` Table (Format 2.0) Specification.

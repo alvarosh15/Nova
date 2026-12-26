@@ -9,7 +9,7 @@ use crate::object::{ObjRef, PdfDict, PdfObj, PdfStream};
 use crate::source::{PdfSource, find_bytes};
 use crate::xref::{XrefEntry, XrefTable};
 use nova_core::{Budget, NovaError, NovaResult};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 /// First guess of an object's size; grows geometrically while the lexer runs out of bytes.
@@ -468,23 +468,28 @@ impl Loader {
             || NovaError::LimitExceeded(format!("stream decodes to more than {max_output} bytes"));
         let names_ref: Vec<&[u8]> = names.iter().map(Vec::as_slice).collect();
         let parms_ref: Vec<Option<&PdfDict>> = parms.iter().map(Option::as_ref).collect();
+        // Strip leading /Crypt filter (already handled by `decrypt_stream_bytes` below).
+        let (f_names, f_parms) = if names_ref.first().copied() == Some(b"Crypt") {
+            (&names_ref[1..], &parms_ref[1..])
+        } else {
+            (names_ref.as_slice(), parms_ref.as_slice())
+        };
         if names_ref.is_empty() && stream.data_len > max_output as u64 {
+            return Err(too_long());
+        }
+        // Sole /Crypt streams produce at most their raw ciphertext length (AES-CBC may add up to
+        // 32 bytes of IV + padding, so reject obviously oversized payloads before reading).
+        if f_names.is_empty() && stream.data_len > (max_output as u64).saturating_add(32) {
             return Err(too_long());
         }
         let mut raw = self.raw_bytes(stream)?;
         if let Some(sec) = self.current_security() {
             raw = sec.decrypt_stream_bytes(stream, raw, &names_ref, &parms_ref)?;
         }
-        if names_ref.is_empty() {
-            return Ok(raw);
-        }
-        // Strip leading /Crypt filter (already handled by `decrypt_stream_bytes` above).
-        let (f_names, f_parms) = if names_ref.first().copied() == Some(b"Crypt") {
-            (&names_ref[1..], &parms_ref[1..])
-        } else {
-            (names_ref.as_slice(), parms_ref.as_slice())
-        };
         if f_names.is_empty() {
+            if raw.len() > max_output {
+                return Err(too_long());
+            }
             return Ok(raw);
         }
         let decoded = self
@@ -525,20 +530,44 @@ impl Loader {
             single => vec![single],
         };
         let mut parms = Vec::with_capacity(names.len());
-        for i in 0..names.len() {
+        let mut decoded_streams: HashMap<ObjRef, Vec<u8>> = HashMap::new();
+        let mut total_param_bytes = 0usize;
+        let max_param_bytes = self.budget.max_stream_output_bytes;
+        for (i, filter_name) in names.iter().enumerate() {
             let entry = given.get(i).map_or(Ok(PdfObj::Null), resolve)?;
             let PdfObj::Dict(entry) = entry else {
                 parms.push(None);
                 continue;
             };
+            let is_jbig2 = filter_name.as_slice() == b"JBIG2Decode";
             let mut pairs = Vec::with_capacity(entry.len());
-            for (key, value) in entry.iter() {
-                let value = match resolve(value)? {
-                    PdfObj::Stream(inner) if depth == 0 => {
-                        PdfObj::String(self.decode(&inner, resolve, depth + 1)?)
-                    }
-                    PdfObj::Stream(_) => {
-                        return Err(parse_error("nested streams in decode parameters"));
+            for (key, raw_value) in entry.iter() {
+                let needs_stream_decode = is_jbig2 && key == b"JBIG2Globals";
+                let value = match resolve(raw_value)? {
+                    PdfObj::Stream(inner) if needs_stream_decode => {
+                        if depth != 0 {
+                            return Err(parse_error("nested streams in decode parameters"));
+                        }
+                        let bytes = if let Some(obj_ref) = raw_value.as_ref() {
+                            if let Some(cached) = decoded_streams.get(&obj_ref) {
+                                cached.clone()
+                            } else {
+                                let decoded = self.decode(&inner, resolve, depth + 1)?;
+                                decoded_streams.insert(obj_ref, decoded.clone());
+                                decoded
+                            }
+                        } else {
+                            self.decode(&inner, resolve, depth + 1)?
+                        };
+                        total_param_bytes = total_param_bytes
+                            .checked_add(bytes.len())
+                            .filter(|&n| n <= max_param_bytes)
+                            .ok_or_else(|| {
+                                NovaError::LimitExceeded(format!(
+                                    "decode parameters exceed {max_param_bytes} bytes"
+                                ))
+                            })?;
+                        PdfObj::String(bytes)
                     }
                     other => other,
                 };

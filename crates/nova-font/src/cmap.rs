@@ -7,7 +7,7 @@
 
 use nova_core::{Budget, NovaError, NovaResult};
 use std::borrow::Cow;
-use std::collections::HashMap;
+use std::collections::{BinaryHeap, HashMap};
 
 const MAX_HEX_DIGITS: usize = 256;
 const MAX_CMAP_TOKENS: usize = 500_000;
@@ -46,20 +46,159 @@ enum BfRangeTarget {
     Array(Vec<String>),
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct BfRange {
-    byte_len: u8,
     start: u32,
     end: u32,
-    target: BfRangeTarget,
+    /// Original range start code so offsets into `bf_targets[target_id]` remain valid after splitting.
+    origin_start: u32,
+    target_id: usize,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct CidRange {
-    byte_len: u8,
     start: u32,
     end: u32,
     start_cid: u32,
+}
+
+#[derive(Debug, Clone, Default)]
+struct CodespaceBucket {
+    /// 256-bit presence mask of valid first bytes across all codespace ranges of this length.
+    first_byte_mask: [u64; 4],
+    /// Disjoint, sorted contiguous integer intervals `[lo, hi]` for O(log n) matching.
+    exact_1d: Vec<(u32, u32)>,
+    /// Deduplicated non-contiguous hyper-rectangle ranges, sorted by `(low_bytes[0], high_bytes[0])`.
+    hyper: Vec<CodeSpaceRange>,
+    /// Prefix maximum of `high_bytes[0]` over `hyper` for early exit during search.
+    hyper_prefix_max_b0: Vec<u8>,
+}
+
+#[derive(Debug, Clone, Default)]
+struct CodespaceIndex {
+    /// Length of `CMap::codespace_ranges` when this index was built (guards against direct mutation).
+    source_len: usize,
+    /// Shortest codespace byte length (`1..=4`), or `0` if empty.
+    min_len: u8,
+    /// 256-bit bitmap for 1-byte codespace ranges (`byte_len == 1`).
+    len1_mask: [u64; 4],
+    /// True if at least one 1-byte codespace range exists.
+    has_len1: bool,
+    /// Buckets for 2-, 3-, and 4-byte codespace ranges (`index = byte_len - 2`).
+    multi: [CodespaceBucket; 3],
+}
+
+impl CodespaceIndex {
+    fn from_ranges(ranges: &[CodeSpaceRange]) -> Self {
+        let mut idx = Self {
+            source_len: ranges.len(),
+            ..Self::default()
+        };
+        if ranges.is_empty() {
+            return idx;
+        }
+        let mut min_len = u8::MAX;
+        for r in ranges {
+            if r.byte_len == 0 || r.byte_len > 4 {
+                continue;
+            }
+            min_len = min_len.min(r.byte_len);
+            if r.byte_len == 1 {
+                idx.has_len1 = true;
+                set_byte_range(&mut idx.len1_mask, r.low_bytes[0], r.high_bytes[0]);
+            } else {
+                let len = usize::from(r.byte_len);
+                let bucket = &mut idx.multi[len - 2];
+                set_byte_range(&mut bucket.first_byte_mask, r.low_bytes[0], r.high_bytes[0]);
+                if is_contiguous_1d_codespace(r) {
+                    let lo = bytes_to_u32(&r.low_bytes[..len]);
+                    let hi = bytes_to_u32(&r.high_bytes[..len]);
+                    if lo <= hi {
+                        bucket.exact_1d.push((lo, hi));
+                    }
+                } else {
+                    bucket.hyper.push(*r);
+                }
+            }
+        }
+        idx.min_len = if min_len == u8::MAX { 1 } else { min_len };
+
+        for bucket in &mut idx.multi {
+            if bucket.exact_1d.len() > 1 {
+                bucket.exact_1d.sort_unstable();
+                let mut merged: Vec<(u32, u32)> = Vec::with_capacity(bucket.exact_1d.len());
+                for &(lo, hi) in &bucket.exact_1d {
+                    if let Some(last) = merged.last_mut()
+                        && u64::from(lo) <= u64::from(last.1) + 1
+                    {
+                        last.1 = last.1.max(hi);
+                    } else {
+                        merged.push((lo, hi));
+                    }
+                }
+                bucket.exact_1d = merged;
+            }
+
+            if !bucket.hyper.is_empty() {
+                bucket.hyper.sort_unstable_by(|a, b| {
+                    (a.low_bytes[0], a.high_bytes[0], a.low_bytes, a.high_bytes).cmp(&(
+                        b.low_bytes[0],
+                        b.high_bytes[0],
+                        b.low_bytes,
+                        b.high_bytes,
+                    ))
+                });
+                bucket.hyper.dedup();
+                bucket.hyper_prefix_max_b0.clear();
+                bucket.hyper_prefix_max_b0.reserve(bucket.hyper.len());
+                let mut max_hi = 0u8;
+                for r in &bucket.hyper {
+                    max_hi = max_hi.max(r.high_bytes[0]);
+                    bucket.hyper_prefix_max_b0.push(max_hi);
+                }
+            }
+        }
+
+        idx
+    }
+
+    fn match_code(&self, bytes: &[u8]) -> (u32, u8) {
+        let b0 = bytes[0];
+        if self.has_len1 && byte_bit_is_set(&self.len1_mask, b0) {
+            return (u32::from(b0), 1);
+        }
+        for len in 2..=4usize {
+            if bytes.len() < len {
+                break;
+            }
+            let bucket = &self.multi[len - 2];
+            if !byte_bit_is_set(&bucket.first_byte_mask, b0) {
+                continue;
+            }
+            let val = bytes_to_u32(&bytes[..len]);
+            if !bucket.exact_1d.is_empty() {
+                let pos = bucket.exact_1d.partition_point(|&(lo, _)| lo <= val);
+                if pos > 0 && val <= bucket.exact_1d[pos - 1].1 {
+                    return (val, len as u8);
+                }
+            }
+            if !bucket.hyper.is_empty() {
+                let mut pos = bucket.hyper.partition_point(|r| r.low_bytes[0] <= b0);
+                while pos > 0 {
+                    pos -= 1;
+                    if bucket.hyper_prefix_max_b0[pos] < b0 {
+                        break;
+                    }
+                    if bucket.hyper[pos].matches_bytes(&bytes[..len]) {
+                        return (val, len as u8);
+                    }
+                }
+            }
+        }
+
+        let min_len = usize::from(self.min_len.max(1)).clamp(1, bytes.len());
+        (bytes_to_u32(&bytes[..min_len]), min_len as u8)
+    }
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -86,21 +225,23 @@ pub struct CMap {
     pub wmode: u8,
     pub base_cmap_name: Option<String>,
     pub codespace_ranges: Vec<CodeSpaceRange>,
+    codespace_index: CodespaceIndex,
     /// Built-in mapping mode for predefined CMaps (`Identity-H/V`, `Uni*-UTF16/UCS2/UTF8/UTF32-H/V`).
     builtin: BuiltinMapping,
     bf_chars: HashMap<(u8, u32), String>,
-    bf_ranges: Vec<BfRange>,
-    bf_prefix_max_end: Vec<u32>,
+    /// Disjoint, sorted `bfrange` intervals bucketed by `byte_len - 1` (`0..4`).
+    bf_ranges: [Vec<BfRange>; 4],
+    bf_targets: Vec<BfRangeTarget>,
     cid_chars: HashMap<(u8, u32), u32>,
-    cid_ranges: Vec<CidRange>,
-    cid_prefix_max_end: Vec<u32>,
+    /// Disjoint, sorted `cidrange` intervals bucketed by `byte_len - 1` (`0..4`).
+    cid_ranges: [Vec<CidRange>; 4],
     base_cmap: Option<Box<CMap>>,
 }
 
 impl CMap {
     /// Built-in `Identity-H` CMap (2-byte big-endian CIDs, horizontal `wmode = 0`).
     pub fn identity_h() -> Self {
-        Self {
+        let mut cmap = Self {
             name: Some("Identity-H".to_string()),
             wmode: 0,
             builtin: BuiltinMapping::Identity,
@@ -110,12 +251,14 @@ impl CMap {
                 byte_len: 2,
             }],
             ..Self::default()
-        }
+        };
+        cmap.finalize();
+        cmap
     }
 
     /// Built-in `Identity-V` CMap (2-byte big-endian CIDs, vertical `wmode = 1`).
     pub fn identity_v() -> Self {
-        Self {
+        let mut cmap = Self {
             name: Some("Identity-V".to_string()),
             wmode: 1,
             builtin: BuiltinMapping::Identity,
@@ -125,11 +268,13 @@ impl CMap {
                 byte_len: 2,
             }],
             ..Self::default()
-        }
+        };
+        cmap.finalize();
+        cmap
     }
 
     fn unicode_ucs2(name: &str, wmode: u8) -> Self {
-        Self {
+        let mut cmap = Self {
             name: Some(name.to_string()),
             wmode,
             builtin: BuiltinMapping::Ucs2,
@@ -139,11 +284,13 @@ impl CMap {
                 byte_len: 2,
             }],
             ..Self::default()
-        }
+        };
+        cmap.finalize();
+        cmap
     }
 
     fn unicode_utf16(name: &str, wmode: u8) -> Self {
-        Self {
+        let mut cmap = Self {
             name: Some(name.to_string()),
             wmode,
             builtin: BuiltinMapping::Utf16,
@@ -167,11 +314,13 @@ impl CMap {
                 },
             ],
             ..Self::default()
-        }
+        };
+        cmap.finalize();
+        cmap
     }
 
     fn unicode_utf8(name: &str, wmode: u8) -> Self {
-        Self {
+        let mut cmap = Self {
             name: Some(name.to_string()),
             wmode,
             builtin: BuiltinMapping::Utf8,
@@ -227,11 +376,13 @@ impl CMap {
                 },
             ],
             ..Self::default()
-        }
+        };
+        cmap.finalize();
+        cmap
     }
 
     fn unicode_utf32(name: &str, wmode: u8) -> Self {
-        Self {
+        let mut cmap = Self {
             name: Some(name.to_string()),
             wmode,
             builtin: BuiltinMapping::Utf32,
@@ -241,7 +392,9 @@ impl CMap {
                 byte_len: 4,
             }],
             ..Self::default()
-        }
+        };
+        cmap.finalize();
+        cmap
     }
 
     /// Resolves a predefined PDF CMap name (`Identity-H/V`, `UniJIS/UniGB/UniCNS/UniKS-UTF16/UCS2/UTF8/UTF32-H/V`).
@@ -383,37 +536,13 @@ impl CMap {
     }
 
     fn finalize(&mut self) {
-        self.bf_ranges
-            .sort_by(|a, b| (a.byte_len, a.start, a.end).cmp(&(b.byte_len, b.start, b.end)));
-        self.bf_prefix_max_end.clear();
-        self.bf_prefix_max_end.reserve(self.bf_ranges.len());
-        let mut cur_len = 0u8;
-        let mut cur_max = 0u32;
-        for r in &self.bf_ranges {
-            if r.byte_len != cur_len {
-                cur_len = r.byte_len;
-                cur_max = r.end;
-            } else {
-                cur_max = cur_max.max(r.end);
-            }
-            self.bf_prefix_max_end.push(cur_max);
+        for b_idx in 0..4 {
+            let raw_bf = std::mem::take(&mut self.bf_ranges[b_idx]);
+            self.bf_ranges[b_idx] = flatten_bf_bucket(raw_bf);
+            let raw_cid = std::mem::take(&mut self.cid_ranges[b_idx]);
+            self.cid_ranges[b_idx] = flatten_cid_bucket(raw_cid);
         }
-
-        self.cid_ranges
-            .sort_by(|a, b| (a.byte_len, a.start, a.end).cmp(&(b.byte_len, b.start, b.end)));
-        self.cid_prefix_max_end.clear();
-        self.cid_prefix_max_end.reserve(self.cid_ranges.len());
-        cur_len = 0;
-        cur_max = 0;
-        for r in &self.cid_ranges {
-            if r.byte_len != cur_len {
-                cur_len = r.byte_len;
-                cur_max = r.end;
-            } else {
-                cur_max = cur_max.max(r.end);
-            }
-            self.cid_prefix_max_end.push(cur_max);
-        }
+        self.codespace_index = CodespaceIndex::from_ranges(&self.codespace_ranges);
     }
 
     /// Looks up a CID for a `(code, byte_len)` character code.
@@ -430,7 +559,9 @@ impl CMap {
             }
             BuiltinMapping::None => {}
         }
-        if let Some(&cid) = self.cid_chars.get(&(byte_len, code)) {
+        if !self.cid_chars.is_empty()
+            && let Some(&cid) = self.cid_chars.get(&(byte_len, code))
+        {
             return Some(cid);
         }
         if let Some(cid) = self.lookup_cid_range(code, byte_len) {
@@ -443,27 +574,38 @@ impl CMap {
     }
 
     fn lookup_cid_range(&self, code: u32, byte_len: u8) -> Option<u32> {
-        let pos = self
-            .cid_ranges
-            .partition_point(|r| (r.byte_len, r.start) <= (byte_len, code));
-        let mut idx = pos;
-        while idx > 0 {
-            idx -= 1;
-            let r = &self.cid_ranges[idx];
-            if r.byte_len != byte_len || self.cid_prefix_max_end[idx] < code {
-                break;
-            }
-            if code >= r.start && code <= r.end {
-                let delta = code - r.start;
-                return r.start_cid.checked_add(delta);
+        if !(1..=4).contains(&byte_len) {
+            return None;
+        }
+        // Each bucket is strictly sorted and disjoint by `start..=end`, so a single binary
+        // search over `u32` is O(log n) with zero linear scan.
+        let ranges = &self.cid_ranges[usize::from(byte_len - 1)];
+        let mut lo = 0usize;
+        let mut hi = ranges.len();
+        while lo < hi {
+            let mid = lo + ((hi - lo) >> 1);
+            if ranges[mid].start <= code {
+                lo = mid + 1;
+            } else {
+                hi = mid;
             }
         }
-        None
+        if lo == 0 {
+            return None;
+        }
+        let r = &ranges[lo - 1];
+        if code > r.end {
+            return None;
+        }
+        let delta = code - r.start;
+        r.start_cid.checked_add(delta)
     }
 
     /// Looks up a Unicode string for a `(code, byte_len)` character code.
     pub fn lookup_unicode(&self, code: u32, byte_len: u8) -> Option<String> {
-        if let Some(s) = self.bf_chars.get(&(byte_len, code)) {
+        if !self.bf_chars.is_empty()
+            && let Some(s) = self.bf_chars.get(&(byte_len, code))
+        {
             return Some(s.clone());
         }
         if let Some(s) = self.lookup_bf_range(code, byte_len) {
@@ -471,17 +613,17 @@ impl CMap {
         }
         match self.builtin {
             BuiltinMapping::Ucs2 | BuiltinMapping::Utf32 => {
-                return char::from_u32(code).map(|c| c.to_string());
+                return char::from_u32(code).map(String::from);
             }
             BuiltinMapping::Utf16 => {
                 return decode_utf16_code(code, byte_len)
                     .and_then(char::from_u32)
-                    .map(|c| c.to_string());
+                    .map(String::from);
             }
             BuiltinMapping::Utf8 => {
                 return decode_utf8_code(code, byte_len)
                     .and_then(char::from_u32)
-                    .map(|c| c.to_string());
+                    .map(String::from);
             }
             BuiltinMapping::None | BuiltinMapping::Identity => {}
         }
@@ -492,27 +634,34 @@ impl CMap {
     }
 
     fn lookup_bf_range(&self, code: u32, byte_len: u8) -> Option<String> {
-        let pos = self
-            .bf_ranges
-            .partition_point(|r| (r.byte_len, r.start) <= (byte_len, code));
-        let mut idx = pos;
-        while idx > 0 {
-            idx -= 1;
-            let r = &self.bf_ranges[idx];
-            if r.byte_len != byte_len || self.bf_prefix_max_end[idx] < code {
-                break;
-            }
-            if code >= r.start && code <= r.end {
-                let offset = code - r.start;
-                return match &r.target {
-                    BfRangeTarget::Incrementing(base_bytes) => {
-                        increment_utf16be(base_bytes, offset)
-                    }
-                    BfRangeTarget::Array(arr) => arr.get(offset as usize).cloned(),
-                };
+        if !(1..=4).contains(&byte_len) {
+            return None;
+        }
+        // Each bucket is strictly sorted and disjoint by `start..=end`, so a single binary
+        // search over `u32` is O(log n) with zero linear scan.
+        let ranges = &self.bf_ranges[usize::from(byte_len - 1)];
+        let mut lo = 0usize;
+        let mut hi = ranges.len();
+        while lo < hi {
+            let mid = lo + ((hi - lo) >> 1);
+            if ranges[mid].start <= code {
+                lo = mid + 1;
+            } else {
+                hi = mid;
             }
         }
-        None
+        if lo == 0 {
+            return None;
+        }
+        let r = &ranges[lo - 1];
+        if code > r.end {
+            return None;
+        }
+        let offset = code - r.origin_start;
+        match &self.bf_targets[r.target_id] {
+            BfRangeTarget::Incrementing(base_bytes) => increment_utf16be(base_bytes, offset),
+            BfRangeTarget::Array(arr) => arr.get(offset as usize).cloned(),
+        }
     }
 
     /// Reads the next character code `(code, byte_len)` from `bytes` using the CMap's
@@ -521,15 +670,18 @@ impl CMap {
         if bytes.is_empty() {
             return None;
         }
-        let ranges = self.effective_codespace_ranges();
-        if !ranges.is_empty() {
+        if let Some(owner) = self.effective_codespace_owner() {
+            if owner.codespace_index.source_len == owner.codespace_ranges.len() {
+                return Some(owner.codespace_index.match_code(bytes));
+            }
+            // Fallback if caller manually mutated `pub codespace_ranges` after construction.
+            let ranges = &owner.codespace_ranges;
             for r in ranges {
                 let len = r.byte_len as usize;
                 if bytes.len() >= len && r.matches_bytes(&bytes[..len]) {
                     return Some((bytes_to_u32(&bytes[..len]), r.byte_len));
                 }
             }
-            // Fallback: consume shortest codespace byte length available in `bytes`.
             let min_len = ranges
                 .iter()
                 .map(|r| r.byte_len as usize)
@@ -552,13 +704,13 @@ impl CMap {
         Some((u32::from(bytes[0]), 1))
     }
 
-    fn effective_codespace_ranges(&self) -> &[CodeSpaceRange] {
+    fn effective_codespace_owner(&self) -> Option<&CMap> {
         if !self.codespace_ranges.is_empty() {
-            &self.codespace_ranges
+            Some(self)
         } else if let Some(ref base) = self.base_cmap {
-            base.effective_codespace_ranges()
+            base.effective_codespace_owner()
         } else {
-            &[]
+            None
         }
     }
 
@@ -587,12 +739,12 @@ impl CMap {
 
     /// Number of stored `bfrange` intervals (for diagnostics/testing).
     pub fn bf_range_count(&self) -> usize {
-        self.bf_ranges.len()
+        self.bf_ranges.iter().map(Vec::len).sum()
     }
 
     /// Number of stored `cidrange` intervals (for diagnostics/testing).
     pub fn cid_range_count(&self) -> usize {
-        self.cid_ranges.len()
+        self.cid_ranges.iter().map(Vec::len).sum()
     }
 }
 
@@ -751,11 +903,13 @@ fn parse_bfrange(
                     continue;
                 }
                 if let Some(target) = parsed_target {
-                    cmap.bf_ranges.push(BfRange {
-                        byte_len: lo.len() as u8,
+                    let target_id = cmap.bf_targets.len();
+                    cmap.bf_targets.push(target);
+                    cmap.bf_ranges[lo.len() - 1].push(BfRange {
                         start,
                         end,
-                        target,
+                        origin_start: start,
+                        target_id,
                     });
                 }
             }
@@ -830,8 +984,7 @@ fn parse_cidrange(
                     continue;
                 }
                 if let Ok(cid_u32) = u32::try_from(start_cid) {
-                    cmap.cid_ranges.push(CidRange {
-                        byte_len: lo.len() as u8,
+                    cmap.cid_ranges[lo.len() - 1].push(CidRange {
                         start,
                         end,
                         start_cid: cid_u32,
@@ -853,6 +1006,178 @@ fn skip_until_word(lex: &mut CMapLexer<'_>, end_word: &str) -> NovaResult<()> {
         }
     }
     Ok(())
+}
+
+/// Flattens overlapping `CidRange` intervals for a single `byte_len` into strictly sorted,
+/// disjoint intervals preserving PDF CMap last-wins precedence in O(n log n) time.
+fn flatten_cid_bucket(bucket: Vec<CidRange>) -> Vec<CidRange> {
+    if bucket.len() <= 1 || bucket.windows(2).all(|w| w[0].end < w[1].start) {
+        return bucket;
+    }
+
+    let mut out: Vec<CidRange> = Vec::with_capacity(bucket.len());
+    let mut last_prio: Option<usize> = None;
+    sweep_last_wins(
+        &bucket,
+        |r| (r.start, r.end),
+        |prio, seg_start, seg_end| {
+            let r = bucket[prio];
+            let offset = seg_start - r.start;
+            let Some(start_cid) = r.start_cid.checked_add(offset) else {
+                last_prio = None;
+                return;
+            };
+            if last_prio == Some(prio)
+                && let Some(prev) = out.last_mut()
+                && prev.end.checked_add(1) == Some(seg_start)
+            {
+                prev.end = seg_end;
+                return;
+            }
+            out.push(CidRange {
+                start: seg_start,
+                end: seg_end,
+                start_cid,
+            });
+            last_prio = Some(prio);
+        },
+    );
+    out
+}
+
+/// Flattens overlapping `BfRange` intervals for a single `byte_len` into strictly sorted,
+/// disjoint intervals preserving PDF CMap last-wins precedence in O(n log n) time without cloning
+/// targets.
+fn flatten_bf_bucket(bucket: Vec<BfRange>) -> Vec<BfRange> {
+    if bucket.len() <= 1 || bucket.windows(2).all(|w| w[0].end < w[1].start) {
+        return bucket;
+    }
+
+    let mut out: Vec<BfRange> = Vec::with_capacity(bucket.len());
+    let mut last_prio: Option<usize> = None;
+    sweep_last_wins(
+        &bucket,
+        |r| (r.start, r.end),
+        |prio, seg_start, seg_end| {
+            let r = bucket[prio];
+            if last_prio == Some(prio)
+                && let Some(prev) = out.last_mut()
+                && prev.end.checked_add(1) == Some(seg_start)
+            {
+                prev.end = seg_end;
+                return;
+            }
+            out.push(BfRange {
+                start: seg_start,
+                end: seg_end,
+                origin_start: r.origin_start,
+                target_id: r.target_id,
+            });
+            last_prio = Some(prio);
+        },
+    );
+    out
+}
+
+/// O(k log k) sweep-line that projects `items` (where higher slice index = higher priority)
+/// onto strictly disjoint, sorted inclusive intervals `[seg_start, seg_end]`.
+fn sweep_last_wins<T>(
+    items: &[T],
+    bounds: impl Fn(&T) -> (u32, u32),
+    mut emit: impl FnMut(usize, u32, u32),
+) {
+    let k = items.len();
+    if k == 0 {
+        return;
+    }
+    let mut by_start: Vec<(u64, u64, usize)> = Vec::with_capacity(k);
+    for (prio, item) in items.iter().enumerate() {
+        let (s, e) = bounds(item);
+        if s <= e {
+            by_start.push((u64::from(s), u64::from(e) + 1, prio));
+        }
+    }
+    by_start.sort_unstable_by_key(|&(s, _, prio)| (s, prio));
+
+    // Max-heap by `(prio, end_excl)`: top entry is always the highest-priority active range.
+    let mut active: BinaryHeap<(usize, u64)> = BinaryHeap::new();
+    let mut idx = 0usize;
+    let mut cur = 0u64;
+
+    while idx < by_start.len() || !active.is_empty() {
+        while let Some(&(_, end_excl)) = active.peek() {
+            if end_excl <= cur {
+                active.pop();
+            } else {
+                break;
+            }
+        }
+        if active.is_empty() {
+            if idx >= by_start.len() {
+                break;
+            }
+            cur = by_start[idx].0;
+        }
+        while idx < by_start.len() && by_start[idx].0 <= cur {
+            let (_, end_excl, prio) = by_start[idx];
+            if end_excl > cur {
+                active.push((prio, end_excl));
+            }
+            idx += 1;
+        }
+        while let Some(&(_, end_excl)) = active.peek() {
+            if end_excl <= cur {
+                active.pop();
+            } else {
+                break;
+            }
+        }
+        let Some(&(top_prio, top_end_excl)) = active.peek() else {
+            continue;
+        };
+        let next_start = if idx < by_start.len() {
+            by_start[idx].0
+        } else {
+            u64::MAX
+        };
+        let seg_end_excl = top_end_excl.min(next_start);
+        if seg_end_excl > cur {
+            emit(top_prio, cur as u32, (seg_end_excl - 1) as u32);
+            cur = seg_end_excl;
+        }
+    }
+}
+
+#[inline]
+fn set_byte_range(mask: &mut [u64; 4], lo: u8, hi: u8) {
+    if lo > hi {
+        return;
+    }
+    for b in lo..=hi {
+        mask[usize::from(b >> 6)] |= 1u64 << (b & 63);
+    }
+}
+
+#[inline]
+fn byte_bit_is_set(mask: &[u64; 4], b: u8) -> bool {
+    (mask[usize::from(b >> 6)] & (1u64 << (b & 63))) != 0
+}
+
+/// Returns `true` if `r`'s per-byte rectangle equals the exact contiguous integer interval
+/// `[bytes_to_u32(low), bytes_to_u32(high)]`.
+fn is_contiguous_1d_codespace(r: &CodeSpaceRange) -> bool {
+    let len = usize::from(r.byte_len);
+    let mut found_diff = false;
+    for i in 0..len {
+        if found_diff {
+            if r.low_bytes[i] != 0x00 || r.high_bytes[i] != 0xFF {
+                return false;
+            }
+        } else if r.low_bytes[i] != r.high_bytes[i] {
+            found_diff = true;
+        }
+    }
+    true
 }
 
 #[inline]
@@ -901,11 +1226,11 @@ fn decode_utf16be_bytes(bytes: &[u8]) -> Option<String> {
         return None;
     }
     if bytes.len() == 1 {
-        return char::from_u32(u32::from(bytes[0])).map(|c| c.to_string());
+        return char::from_u32(u32::from(bytes[0])).map(String::from);
     }
     if bytes.len() == 2 {
         let u = u16::from_be_bytes([bytes[0], bytes[1]]);
-        return char::from_u32(u32::from(u)).map(|c| c.to_string());
+        return char::from_u32(u32::from(u)).map(String::from);
     }
     let mut units = Vec::with_capacity(bytes.len().div_ceil(2));
     let mut i = 0;
@@ -929,7 +1254,7 @@ fn increment_utf16be(base: &[u8], offset: u32) -> Option<String> {
     }
     if base.len() == 1 {
         let code = u32::from(base[0]).checked_add(offset)?;
-        return char::from_u32(code).map(|c| c.to_string());
+        return char::from_u32(code).map(String::from);
     }
     if base.len() == 2 {
         let start = u32::from(u16::from_be_bytes([base[0], base[1]]));
@@ -937,7 +1262,7 @@ fn increment_utf16be(base: &[u8], offset: u32) -> Option<String> {
         if (0xD800..=0xDFFF).contains(&target) {
             return None;
         }
-        return char::from_u32(target).map(|c| c.to_string());
+        return char::from_u32(target).map(String::from);
     }
     // Multi-unit UTF-16BE string: increment the final 16-bit code unit without overflow.
     let mut units = Vec::with_capacity(base.len() / 2);
@@ -1343,5 +1668,130 @@ endcmap
                 vec!['A' as u32, 'é' as u32, '中' as u32, '😀' as u32]
             );
         }
+    }
+
+    #[test]
+    fn overlapping_ranges_preserve_last_wins_precedence() {
+        let cmap_src = br#"
+begincmap
+1 begincodespacerange
+<0000> <FFFF>
+endcodespacerange
+3 begincidrange
+<0000> <0064> 1000
+<0010> <0020> 2000
+<0018> <0030> 3000
+endcidrange
+3 beginbfrange
+<0000> <0064> <0041>
+<0010> <0012> [<0058> <0059> <005A>]
+<0011> <0013> <0061>
+endbfrange
+endcmap
+"#;
+        let cmap = CMap::parse(cmap_src, &Budget::default()).unwrap();
+        // CID ranges: [0..15]->1000+, [16..23]->2000+, [24..48]->3000+, [49..100]->1049+
+        assert_eq!(cmap.lookup_cid(0x0000, 2), Some(1000));
+        assert_eq!(cmap.lookup_cid(0x000F, 2), Some(1015));
+        assert_eq!(cmap.lookup_cid(0x0010, 2), Some(2000));
+        assert_eq!(cmap.lookup_cid(0x0017, 2), Some(2007));
+        assert_eq!(cmap.lookup_cid(0x0018, 2), Some(3000));
+        assert_eq!(cmap.lookup_cid(0x0030, 2), Some(3024));
+        assert_eq!(cmap.lookup_cid(0x0031, 2), Some(1049));
+        assert_eq!(cmap.lookup_cid(0x0064, 2), Some(1100));
+
+        // BF ranges: 0x0010 -> 'X', 0x0011 -> 'a', 0x0012 -> 'b', 0x0013 -> 'c', 0x0014 -> 'A'+0x14 = 'U'
+        assert_eq!(cmap.lookup_unicode(0x0000, 2).as_deref(), Some("A"));
+        assert_eq!(cmap.lookup_unicode(0x0010, 2).as_deref(), Some("X"));
+        assert_eq!(cmap.lookup_unicode(0x0011, 2).as_deref(), Some("a"));
+        assert_eq!(cmap.lookup_unicode(0x0012, 2).as_deref(), Some("b"));
+        assert_eq!(cmap.lookup_unicode(0x0013, 2).as_deref(), Some("c"));
+        assert_eq!(cmap.lookup_unicode(0x0014, 2).as_deref(), Some("U"));
+    }
+
+    #[test]
+    fn hostile_overlapping_wide_and_narrow_ranges_lookup_is_logarithmic() {
+        use std::fmt::Write as _;
+        use std::time::Instant;
+
+        let mut src = String::with_capacity(512 * 1024);
+        src.push_str("begincmap\n1 begincodespacerange\n<0000> <FFFF>\nendcodespacerange\n");
+        // 1 wide range covering 0x0000..=0xFFFF followed by 10,000 narrow ranges
+        src.push_str("10001 begincidrange\n<0000> <FFFF> 100\n");
+        for i in 0u32..10_000 {
+            let c = i * 4 + 2;
+            let _ = writeln!(src, "<{c:04X}> <{c:04X}> {}", 50_000 + i);
+        }
+        src.push_str("endcidrange\n10001 beginbfrange\n<0000> <FFFF> <0020>\n");
+        for i in 0u32..10_000 {
+            let c = i * 4 + 2;
+            let u = 0x4E00 + (i % 0x1000);
+            let _ = writeln!(src, "<{c:04X}> <{c:04X}> <{u:04X}>");
+        }
+        src.push_str("endbfrange\nendcmap\n");
+
+        let cmap = CMap::parse(src.as_bytes(), &Budget::default()).unwrap();
+
+        // Verify correctness on both narrow overrides and wide-range fallthroughs (including high codes).
+        assert_eq!(cmap.lookup_cid(0x0002, 2), Some(50_000));
+        assert_eq!(cmap.lookup_cid(0x0003, 2), Some(103));
+        assert_eq!(cmap.lookup_cid(0xFFFE, 2), Some(100 + 0xFFFE));
+        assert_eq!(cmap.lookup_unicode(0x0002, 2).as_deref(), Some("\u{4E00}"));
+        assert_eq!(cmap.lookup_unicode(0x0003, 2).as_deref(), Some("#"));
+
+        // 100,000 lookups at the high end (worst case for linear scan) must be strictly O(log n):
+        // < 20 ms in release (and < 100 ms even in unoptimized debug mode; previously 47.2 s!).
+        let budget_ms: u128 = if cfg!(debug_assertions) { 100 } else { 20 };
+        let t0 = Instant::now();
+        let mut acc = 0u64;
+        for i in 0u32..50_000 {
+            let code = 0xA000 + (i & 0x3FFF);
+            if let Some(cid) = cmap.lookup_cid(code, 2) {
+                acc += u64::from(cid);
+            }
+            if let Some(s) = cmap.lookup_unicode(code, 2) {
+                acc += s.len() as u64;
+            }
+        }
+        let elapsed = t0.elapsed();
+        assert!(acc > 0);
+        assert!(
+            elapsed.as_millis() < budget_ms,
+            "100,000 CMap lookups took {:?} (expected < {budget_ms} ms)",
+            elapsed
+        );
+    }
+
+    #[test]
+    fn hostile_many_codespace_ranges_next_code_is_fast() {
+        use std::fmt::Write as _;
+        use std::time::Instant;
+
+        let mut src = String::with_capacity(256 * 1024);
+        src.push_str("begincmap\n10000 begincodespacerange\n");
+        for i in 0u32..10_000 {
+            let c = i * 2;
+            let _ = writeln!(src, "<{c:04X}> <{c:04X}>");
+        }
+        src.push_str("endcodespacerange\nendcmap\n");
+
+        let cmap = CMap::parse(src.as_bytes(), &Budget::default()).unwrap();
+        let probe = [0x4E, 0x1E]; // 0x4E1E = 19998 (last range)
+        let miss = [0xFF, 0xFF];
+        let t0 = Instant::now();
+        let mut hits = 0usize;
+        for _ in 0..50_000 {
+            if cmap.next_code(&probe) == Some((0x4E1E, 2)) {
+                hits += 1;
+            }
+            let _ = cmap.next_code(&miss);
+        }
+        let elapsed = t0.elapsed();
+        assert_eq!(hits, 50_000);
+        assert!(
+            elapsed.as_millis() < 250,
+            "100,000 next_code calls took {:?} (expected < 250 ms)",
+            elapsed
+        );
     }
 }

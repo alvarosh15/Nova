@@ -2,7 +2,9 @@
 
 use crate::raster::IRect;
 use crate::scan::{BAND_ROWS, band_of};
+use nova_core::{NovaError, NovaResult};
 use std::sync::{Condvar, Mutex, PoisonError};
+use std::thread::Builder;
 
 /// Parts of `rect` in each band of rows, from top to bottom.
 pub(crate) fn bands(rect: IRect) -> impl Iterator<Item = IRect> {
@@ -58,6 +60,33 @@ pub(crate) fn par_jobs<J: Send, S>(
         }
         work();
     });
+}
+
+/// Like [`par_jobs`], with jobs that may fail. The error is that of the first job in the list that
+/// fails, whatever the order in which they end.
+pub(crate) fn try_par_jobs<J: Send, S>(
+    jobs: Vec<J>,
+    threads: usize,
+    state: impl Fn() -> S + Sync,
+    f: impl Fn(&mut S, J) -> NovaResult<()> + Sync,
+) -> NovaResult<()> {
+    let failure: Mutex<Option<(usize, NovaError)>> = Mutex::new(None);
+    let lock = || failure.lock().unwrap_or_else(PoisonError::into_inner);
+    let has_failed_before = |i: usize| lock().as_ref().is_some_and(|(first, _)| *first < i);
+    let jobs = jobs.into_iter().enumerate().collect();
+    par_jobs(jobs, threads, state, |state, (i, job)| {
+        if has_failed_before(i) {
+            return;
+        }
+        if let Err(e) = f(state, job) {
+            let mut failure = lock();
+            if failure.as_ref().is_none_or(|(first, _)| i < *first) {
+                *failure = Some((i, e));
+            }
+        }
+    });
+    let failure = failure.into_inner().unwrap_or_else(PoisonError::into_inner);
+    failure.map_or(Ok(()), |(_, e)| Err(e))
 }
 
 /// Where the threads of [`par_phases`] take their jobs from.
@@ -137,14 +166,18 @@ pub(crate) fn par_phases<A: Send, B: Send, S>(
         drop(guard.unwrap_or_else(PoisonError::into_inner));
     };
     std::thread::scope(|scope| {
+        // Before starting any thread: whatever fails from here on, those that wait can end.
+        let opening = Opening(&phases, &turn);
         for _ in 1..threads {
-            scope.spawn(|| {
+            let thread = Builder::new().spawn_scoped(scope, || {
                 run_first();
                 wait(&|p| p.second.is_some());
                 run_second();
             });
+            if thread.is_err() {
+                break; // the ones that there are do everything
+            }
         }
-        let opening = Opening(&phases, &turn);
         run_first();
         wait(&|p| p.running == 0);
         let second = between();
@@ -178,6 +211,28 @@ mod tests {
         }
         par_jobs(jobs, 7, || (), |(), (i, part)| part.fill(i));
         assert_eq!(data, expected);
+    }
+
+    #[test]
+    fn the_first_job_that_fails_gives_the_error() {
+        for threads in [1, 2, 7] {
+            for _ in 0..20 {
+                let run = |failing: &[usize]| {
+                    try_par_jobs(
+                        (0..100).collect(),
+                        threads,
+                        || (),
+                        |(), i: usize| match failing.contains(&i) {
+                            true => Err(NovaError::Render(format!("job {i}"))),
+                            false => Ok(()),
+                        },
+                    )
+                };
+                assert!(run(&[]).is_ok());
+                let error = run(&[17, 18, 60]).unwrap_err().to_string();
+                assert!(error.contains("job 17"), "{error}");
+            }
+        }
     }
 
     #[test]

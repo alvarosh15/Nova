@@ -1,5 +1,6 @@
 //! Zero-`unsafe` scoped parallel execution helper for banded rendering and parallel workloads.
-//! Guarantees every worker thread joins before returning (strict PDF Arena compliance).
+//! Every worker thread joins before returning, so none outlives the data that it borrows nor keeps
+//! using the processor afterwards.
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 

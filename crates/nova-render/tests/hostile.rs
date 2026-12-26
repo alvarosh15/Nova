@@ -3,6 +3,8 @@
 
 mod support;
 
+use nova_core::{Budget, NovaError};
+use std::time::{Duration, Instant};
 use support::*;
 
 const FORM: &str = "/Type /XObject /Subtype /Form /BBox [0 0 100 100]";
@@ -155,6 +157,152 @@ fn absurd_images() {
             "1 1 1 1 0 0",
         ] {
             let _ = render(image(entries).bytes(format!("{matrix} cm /I Do")));
+        }
+    }
+}
+
+/// Checks that a document is refused soon because of its limits.
+#[track_caller]
+fn assert_limited(file: Vec<u8>, budget: Budget) {
+    let start = Instant::now();
+    let result = render_within(file, budget).map(|(_, warnings)| warnings);
+    assert!(
+        matches!(result, Err(NovaError::LimitExceeded(_))),
+        "{result:?}"
+    );
+    assert!(start.elapsed() < Duration::from_secs(20));
+}
+
+#[test]
+fn rows_of_images_have_to_fit_in_memory() {
+    let image = |width: u32, entries: &str, data: &[u8]| {
+        let entries = format!("/Subtype /Image /Width {width} /Height 1 {entries}");
+        let doc = Doc::new().resources("/XObject << /I 10 0 R /J 11 0 R >>");
+        doc.stream(10, &entries, data).stream(
+            11,
+            "/Subtype /Image /Width 1 /Height 1 /ColorSpace /DeviceGray /BitsPerComponent 8 \
+             /SMask 10 0 R",
+            "a",
+        )
+    };
+    let small = |max_memory_bytes| Budget {
+        max_memory_bytes,
+        ..Budget::default()
+    };
+    let zlib = [0x78, 0x01, 0x01, 3, 0, 0xFC, 0xFF, 1, 2, 3];
+    let rgb = "/ColorSpace /DeviceRGB /BitsPerComponent 16";
+    let gray = "/ColorSpace /DeviceGray /BitsPerComponent 8";
+    let filter = "/Filter /FlateDecode";
+    let predictor = "/DecodeParms << /Predictor 15 /Colors 3 /BitsPerComponent 16 \
+                     /Columns 1000000000 >>";
+    // Six gigabytes in a single row, that the file does not have.
+    let huge = 1_000_000_000;
+    for (entries, data) in [
+        (format!("{rgb} {filter}"), &zlib[..]),
+        (format!("{rgb} {filter} {predictor}"), &zlib[..]),
+        (rgb.into(), b"abc"),
+    ] {
+        let doc = image(huge, &entries, data);
+        assert_limited(doc.bytes("80 0 0 80 0 0 cm /I Do"), Budget::default());
+    }
+    // Rows that fit, but not with everything that is needed to paint them.
+    for entries in [format!("{gray} {filter}"), gray.into()] {
+        let doc = image(20_000_000, &entries, &zlib);
+        for name in ["I", "J"] {
+            let content = format!("80 0 0 80 0 0 cm /{name} Do");
+            assert_limited(doc.bytes(content), small(40_000_000));
+        }
+    }
+    // Ordinary ones need little.
+    let doc = image(1000, &format!("{gray} {filter}"), &zlib);
+    render_within(doc.bytes("80 0 0 80 0 0 cm /I Do"), small(64 << 20)).unwrap();
+}
+
+#[test]
+fn stencils_have_one_bit_per_sample() {
+    let size = "/Subtype /Image /Width 64 /Height 64";
+    for entries in [
+        "/Filter /DCTDecode",
+        "/BitsPerComponent 1 /Filter /DCTDecode",
+        "/BitsPerComponent 1 /Decode [1 0] /Filter [/DCTDecode]",
+    ] {
+        let doc = Doc::new()
+            .resources("/XObject << /I 10 0 R /J 11 0 R >>")
+            .stream(
+                10,
+                &format!("{size} /ImageMask true {entries}"),
+                striped_jpeg(8),
+            )
+            .stream(
+                11,
+                "/Subtype /Image /Width 1 /Height 1 /ColorSpace /DeviceGray /BitsPerComponent 8 \
+                 /Mask 10 0 R",
+                "a",
+            );
+        // Smaller and larger than its samples.
+        for side in [10, 80, 5000] {
+            for name in ["I", "J"] {
+                damaged(&doc, &format!("q {side} 0 0 {side} 0 0 cm /{name} Do Q"));
+            }
+        }
+    }
+}
+
+#[test]
+fn colours_beyond_the_limits_are_not_black() {
+    // A function that takes more operations than there may be, but not for the first colour.
+    let tint = format!("{{ dup 0.5 gt {{ {} }} if }}", "1 add 1 sub ".repeat(100));
+    let function = "/FunctionType 4 /Domain [0 1] /Range [0 1]";
+    let space = "[/Separation /A /DeviceGray 11 0 R]";
+    let budget = Budget {
+        max_ps_ops: 50,
+        ..Budget::default()
+    };
+    let indexed = format!("[/Indexed {space} 1 <00FF>]");
+    // With a table for all the values of a sample, or one by one.
+    for (space, bits) in [(space, 8), (space, 16), (&*indexed, 8)] {
+        let entries = format!(
+            "/Subtype /Image /Width 1 /Height 1 /ColorSpace {space} /BitsPerComponent {bits}"
+        );
+        let doc = Doc::new()
+            .resources("/XObject << /I 10 0 R >>")
+            .stream(10, &entries, [0xFF, 0xFF])
+            .stream(11, function, &tint);
+        let file = doc.bytes("80 0 0 80 0 0 cm /I Do");
+        render(file.clone()).unwrap();
+        assert_limited(file, budget);
+    }
+}
+
+#[test]
+fn contents_that_cannot_be_read() {
+    let doc = Doc::new()
+        .stream(5, "", "1 0 0 rg 0 0 50 50 re f")
+        .object(6, "<< /NotAStream true >>");
+    // What can be read is painted, and the rest is reported.
+    for contents in ["[5 0 R 6 0 R]", "[6 0 R 5 0 R]"] {
+        let (page, warnings) = render(doc.with_content(contents.into())).unwrap();
+        Picture(page).check((20, 20), RED, 0);
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+    }
+    // A page without anything to read is not an empty page.
+    for contents in ["[6 0 R]", "[6 0 R 6 0 R]"] {
+        let result = render(doc.with_content(contents.into())).map(|(_, warnings)| warnings);
+        assert!(matches!(result, Err(NovaError::Render(_))), "{result:?}");
+    }
+    // But one without contents is.
+    let (page, warnings) = render(doc.with_content("[]".into())).unwrap();
+    assert!(warnings.is_empty() && Picture(page).ink() == 0.0);
+}
+
+#[test]
+fn pages_have_a_finite_size() {
+    // Numbers have no exponents.
+    for unit in [format!("1{}", "0".repeat(308)), "9".repeat(308)] {
+        // It is refused, or the unit ignored.
+        match render(Doc::new().page(&format!("/UserUnit {unit}")).bytes("")) {
+            Ok((page, _)) => assert!(page.width_pt.is_finite() && page.height_pt.is_finite()),
+            Err(e) => assert!(matches!(e, NovaError::Render(_)), "{e}"),
         }
     }
 }

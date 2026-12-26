@@ -68,7 +68,7 @@ pub struct Budget {
 impl Default for Budget {
     fn default() -> Self {
         Self {
-            max_memory_bytes: 4 * 1024 * 1024 * 1024, // 4 GiB default working budget (arena ceiling is 24 GiB)
+            max_memory_bytes: 4 * 1024 * 1024 * 1024, // fits in the memory of most machines
             max_recursion_depth: 64,
             max_stream_output_bytes: 512 * 1024 * 1024,
             max_image_pixels: 4_000_000_000, // supports streaming gigapixel (~2.15e9 px) safely
@@ -199,7 +199,7 @@ impl Matrix {
     }
 }
 
-/// Computes target pixel dimensions fitting the longest side to `max_side` (matching `comun.h::encajar`).
+/// Computes target pixel dimensions fitting the longest side to `max_side`.
 pub fn fit_dimensions(w_pt: f64, h_pt: f64, max_side: u32) -> NovaResult<(u32, u32)> {
     if !w_pt.is_finite() || !h_pt.is_finite() || w_pt <= 0.0 || h_pt <= 0.0 || max_side == 0 {
         return Err(NovaError::Render(format!(
@@ -289,7 +289,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn fit_dimensions_matches_arena_protocol() {
+    fn fit_dimensions_keeps_the_proportions() {
         assert_eq!(fit_dimensions(612.0, 792.0, 1000).unwrap(), (773, 1000));
         assert_eq!(fit_dimensions(1000.0, 1000.0, 992).unwrap(), (992, 992));
         assert_eq!(fit_dimensions(2000.0, 1.0, 1000).unwrap(), (1000, 1));

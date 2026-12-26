@@ -17,6 +17,9 @@ use crate::validate_pairs;
 /// Maximum nested `{ ... }` block depth accepted by the Type 4 parser by default.
 pub const DEFAULT_MAX_PARSE_DEPTH: usize = 64;
 
+/// Total AST nodes across all procedures, independent of which branches execute.
+pub(crate) const MAX_INSTRUCTIONS: usize = 2_000_000;
+
 /// A single runtime value on the PostScript operand stack.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum PsValue {
@@ -507,7 +510,8 @@ pub fn parse_program(source: &[u8], max_depth: usize) -> NovaResult<PsProgram> {
         }
     }
 
-    let body = parse_block(&mut lexer, 0, max_depth)?;
+    let mut remaining = MAX_INSTRUCTIONS;
+    let body = parse_block(&mut lexer, 0, max_depth, &mut remaining)?;
 
     if lexer.next_token().is_some() {
         return Err(NovaError::Function(
@@ -518,7 +522,12 @@ pub fn parse_program(source: &[u8], max_depth: usize) -> NovaResult<PsProgram> {
     Ok(PsProgram { body })
 }
 
-fn parse_block(lexer: &mut Lexer<'_>, depth: usize, max_depth: usize) -> NovaResult<Vec<PsInstr>> {
+fn parse_block(
+    lexer: &mut Lexer<'_>,
+    depth: usize,
+    max_depth: usize,
+    remaining: &mut usize,
+) -> NovaResult<Vec<PsInstr>> {
     let mut instrs = Vec::new();
     let mut pending_blocks: Vec<Vec<PsInstr>> = Vec::new();
 
@@ -529,6 +538,12 @@ fn parse_block(lexer: &mut Lexer<'_>, depth: usize, max_depth: usize) -> NovaRes
             ));
         };
 
+        // Each word (including if/ifelse) contributes exactly one node.
+        if matches!(tok, Token::Word(_)) {
+            *remaining = remaining.checked_sub(1).ok_or_else(|| {
+                NovaError::LimitExceeded("Type 4 PS: instruction limit exceeded".into())
+            })?;
+        }
         match tok {
             Token::RBrace => {
                 if !pending_blocks.is_empty() {
@@ -549,7 +564,7 @@ fn parse_block(lexer: &mut Lexer<'_>, depth: usize, max_depth: usize) -> NovaRes
                         "Type 4 PS: procedure nesting depth exceeded {max_depth}"
                     )));
                 }
-                let sub = parse_block(lexer, depth + 1, max_depth)?;
+                let sub = parse_block(lexer, depth + 1, max_depth, remaining)?;
                 pending_blocks.push(sub);
             }
             Token::Word(b"if") => {

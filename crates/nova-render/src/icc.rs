@@ -14,6 +14,9 @@ const TOLERANCE: f64 = 2.0 / 255.0;
 /// Points for each component of the functions that stand for profiles.
 const RGB_GRID: usize = 17;
 const GRAY_GRID: usize = 1024;
+/// Intervals in which curves are compared, and entries of the longest table that is.
+const STEPS: usize = 1024;
+const MAX_ENTRIES: usize = 1 << 16;
 /// Values that such a function can hold. The colours outside sRGB are cut after interpolating.
 const EXTENT: (f64, f64) = (-1.0, 2.0);
 
@@ -52,6 +55,27 @@ impl Curve {
         } else {
             0.0
         }
+    }
+
+    /// Whether it goes through all of the `accepts` conditions: at the ends of `STEPS` intervals, and
+    /// wherever the curve bends. It is monotonic from each of those values to the next one, so what
+    /// happens between them differs from what is checked by one step at most.
+    fn is_everywhere(&self, accepts: impl Fn(f64) -> bool) -> bool {
+        let at = |i: usize, n: usize| i as f64 / n as f64;
+        let bends = match self {
+            Self::Gamma(_) => true,
+            Self::Parametric([_, a, b, _, d, _, _]) => {
+                // There may be a jump at the start of the power, and where its base is zero.
+                let near = |v: f64| [v.next_down(), v, v.next_up()];
+                let values = near(*d).into_iter().chain(near(-b / a));
+                values.filter(|v| (0.0..=1.0).contains(v)).all(&accepts)
+            }
+            Self::Table(values) => {
+                let last = values.len() - 1;
+                last < MAX_ENTRIES && (0..=last).all(|i| accepts(at(i, last)))
+            }
+        };
+        bends && (0..=STEPS).all(|i| accepts(at(i, STEPS)))
     }
 
     fn gamma(&self) -> Option<f64> {
@@ -205,11 +229,22 @@ fn rgb(data: &[u8]) -> Option<Profile> {
         let at = move |i: usize| i as f64 / (n - 1) as f64;
         (0..n * n * n).map(move |i| [at(i % n), at(i / n % n), at(i / n / n)])
     };
-    let is_srgb = grid(6).all(|components| {
+    let is_same = |components: [f64; 3]| {
         let color = additive.to_srgb(components);
         let mut pairs = color.iter().zip(components);
         pairs.all(|(a, b)| (a.clamp(0.0, 1.0) - b).abs() <= TOLERANCE)
-    });
+    };
+    // The primaries are those of sRGB if a few mixtures are the same, and so are the curves if they
+    // are at every value, each one on its own and all together.
+    let is_srgb = grid(6).all(is_same)
+        && (0..3)
+            .filter(|c| !curves[..*c].contains(&curves[*c]))
+            .all(|c| {
+                curves[c].is_everywhere(|v| {
+                    let alone = |i: usize| std::array::from_fn(|k| if k == i { v } else { 0.0 });
+                    is_same([v; 3]) && (0..3).all(|i| is_same(alone(i)))
+                })
+            });
     if is_srgb {
         return Some(Profile::device(ColorSpace::DeviceRGB));
     }
@@ -239,7 +274,7 @@ fn rgb(data: &[u8]) -> Option<Profile> {
 fn gray(data: &[u8]) -> Option<Profile> {
     let curve = curve(tag(data, b"kTRC")?)?;
     let level = |i: usize, n: usize| encode(curve.at(i as f64 / n as f64));
-    if (0..=64).all(|i| (level(i, 64) - i as f64 / 64.0).abs() <= TOLERANCE) {
+    if curve.is_everywhere(|v| (encode(curve.at(v)) - v).abs() <= TOLERANCE) {
         return Some(Profile::device(ColorSpace::DeviceGray));
     }
     let space = match curve.gamma() {
@@ -447,6 +482,41 @@ mod tests {
         let gray = profile(b"GRAY", &[(b"kTRC", table(&levels))]);
         let found = Profile::parse(&gray, 1).unwrap();
         assert_eq!(found.space, ColorSpace::DeviceGray);
+    }
+
+    #[test]
+    fn a_single_different_value_makes_another_space() {
+        let is_device = |curve: &[u8]| {
+            let color = Profile::parse(&rgb_profile(SRGB, curve), 3).unwrap();
+            let gray = Profile::parse(&profile(b"GRAY", &[(b"kTRC", curve.to_vec())]), 1).unwrap();
+            let found = color.space == ColorSpace::DeviceRGB;
+            assert_eq!(found, gray.space == ColorSpace::DeviceGray);
+            assert_eq!(found, color.additive.is_none());
+            found
+        };
+        let levels = |n: u32| -> Vec<u16> {
+            let level = |i| nova_color::srgb_to_linear(f64::from(i) / f64::from(n - 1));
+            (0..n)
+                .map(|i| (level(i) * 65535.0).round() as u16)
+                .collect()
+        };
+        for n in [256, 1000, 1024, 4096] {
+            assert!(is_device(&table(&levels(n))), "{n} entries");
+            for at in [1, 2, 77, 100, 201, n as usize - 2] {
+                let mut other = levels(n);
+                other[at] = if other[at] > 30_000 { 0 } else { 65_535 };
+                assert!(!is_device(&table(&other)), "entry {at} of {n}");
+            }
+        }
+        // Right at the ends only.
+        assert!(!is_device(&table(&[0, 65_535])));
+        assert!(!is_device(&table(&vec![0; MAX_ENTRIES + 1])));
+
+        assert!(is_device(&parametric(3, &SRGB_CURVE)));
+        // Nothing from 0 to 0.15, and a jump where both parts meet.
+        let [g, a, b, c, d] = SRGB_CURVE;
+        assert!(!is_device(&parametric(3, &[g, a, b, 0.0, 0.15])));
+        assert!(!is_device(&parametric(4, &[g, a, b, c, d, 0.0, 0.05])));
     }
 
     #[test]

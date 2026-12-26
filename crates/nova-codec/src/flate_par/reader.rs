@@ -6,6 +6,7 @@ use super::{Deflate, PARALLEL_THRESHOLD, SEARCH_BYTES, WINDOW, discover};
 use crate::FlateDecoder;
 use std::collections::VecDeque;
 use std::io::{self, Read};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread::{self, JoinHandle};
 
@@ -36,7 +37,16 @@ struct Chunk {
     len: usize,
 }
 
-fn expand(mut buffers: Buffers, known: Option<usize>, cap: usize, seed: &[u16]) -> Option<Chunk> {
+fn expand(
+    mut buffers: Buffers,
+    known: Option<usize>,
+    cap: usize,
+    seed: &[u16],
+    cancel: &AtomicBool,
+) -> Option<Chunk> {
+    if cancel.load(Ordering::Relaxed) {
+        return None;
+    }
     let input = &buffers.compressed;
     let start = match known {
         Some(bit) => bit,
@@ -47,6 +57,9 @@ fn expand(mut buffers: Buffers, known: Option<usize>, cap: usize, seed: &[u16]) 
     buffers.symbols.resize(size, 0);
     let mut n = 0;
     loop {
+        if cancel.load(Ordering::Relaxed) {
+            return None;
+        }
         machine.pump(&mut buffers.symbols, seed, 0, &mut n).ok()?;
         if machine.done() || size >= cap {
             break;
@@ -73,6 +86,7 @@ fn expand(mut buffers: Buffers, known: Option<usize>, cap: usize, seed: &[u16]) 
 
 struct Pool {
     send: Option<mpsc::SyncSender<Job>>,
+    cancel: Arc<AtomicBool>,
     handles: Vec<JoinHandle<()>>,
 }
 
@@ -80,18 +94,27 @@ impl Pool {
     fn new(workers: usize) -> io::Result<Self> {
         let (send, recv) = mpsc::sync_channel::<Job>(AHEAD);
         let recv = Arc::new(Mutex::new(recv));
+        let cancel = Arc::new(AtomicBool::new(false));
         let mut pool = Self {
             send: Some(send),
+            cancel: Arc::clone(&cancel),
             handles: Vec::new(),
         };
         for _ in 0..workers {
             let recv = Arc::clone(&recv);
+            let cancel = Arc::clone(&cancel);
             pool.handles.push(thread::Builder::new().spawn(move || {
                 let seed: Vec<u16> = (256..256 + WINDOW as u16).collect();
                 loop {
+                    if cancel.load(Ordering::Relaxed) {
+                        break;
+                    }
                     let job = recv.lock().unwrap_or_else(|e| e.into_inner()).recv();
                     let Ok(job) = job else { break };
-                    let chunk = expand(job.buffers, job.start, job.cap, &seed);
+                    if cancel.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    let chunk = expand(job.buffers, job.start, job.cap, &seed, &cancel);
                     let _ = job.send.send(chunk);
                 }
             })?);
@@ -102,6 +125,7 @@ impl Pool {
 
 impl Drop for Pool {
     fn drop(&mut self) {
+        self.cancel.store(true, Ordering::Relaxed);
         self.send.take();
         for handle in self.handles.drain(..) {
             let _ = handle.join();
@@ -220,6 +244,7 @@ impl<R: Read> Pipeline<R> {
                     Some(self.next_bit),
                     OUTPUT.min(self.max - self.produced),
                     &seed,
+                    &self.pool.cancel,
                 )?
             }
         };

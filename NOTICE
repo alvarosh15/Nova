@@ -1,8 +1,53 @@
 # Third-Party Data & Attribution Notice
 
-NovaPDF is written from scratch in pure Rust (MIT License) with zero external code crates.
+NovaPDF is written from scratch in pure Rust (MIT License) with zero external code crates and `#![forbid(unsafe_code)]` across all workspace crates.
 
-Any official static data tables or open-licensed substitution fonts bundled in the future (such as the Adobe Glyph List, standard Adobe CMaps, or open-licensed Standard 14 fallback fonts) MUST be sourced from their official upstream distributions and documented here with their full license text and upstream commit/version before merging.
+Per-crate notices:
+- `crates/nova-codec/NOTICE` — specification tables for DEFLATE, CCITT T.4/T.6, JPEG T.81, JBIG2 T.88, JPEG 2000 T.800, and FIPS 197 / RFC 1321 / FIPS 180-4.
+- `crates/nova-font/NOTICE` — Adobe Glyph List, Adobe-Japan1 CID-to-Unicode tables, CFF Standard Strings, and TrueType Macintosh glyph names.
 
-Currently bundled third-party data:
-- None yet.
+## Bundled Standard Tables & Public Data
+
+### 1. Adobe Glyph List (AGL / AGLFN)
+- **Used in:** `crates/nova-font/src/encoding.rs`
+- **Source:** Adobe Type Tools `agl-aglfn` (Adobe Glyph List Specification)
+- **License:** BSD-3-Clause
+
+```text
+Copyright 2002-2019 Adobe (http://www.adobe.com/). All rights reserved.
+
+Redistribution and use in source and binary forms, with or without modification,
+are permitted provided that the following conditions are met:
+
+1. Redistributions of source code must retain the above copyright notice, this
+   list of conditions and the following disclaimer.
+2. Redistributions in binary form must reproduce the above copyright notice,
+   this list of conditions and the following disclaimer in the documentation
+   and/or other materials provided with the distribution.
+3. Neither the name of Adobe nor the names of its contributors may be used to
+   endorse or promote products derived from this software without specific prior
+   written permission.
+
+THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS" AND
+ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE IMPLIED
+WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE
+DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDER OR CONTRIBUTORS BE LIABLE FOR
+ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES
+(INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES;
+LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON
+ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
+(INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF THIS
+SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+```
+
+### 2. Adobe-Japan1 CID-to-Unicode Mapping
+- **Used in:** `crates/nova-font/src/cid.rs`
+- **Source:** Adobe Type Tools `cmap-resources` (Adobe-Japan1-6 / Adobe Tech Note #5078)
+- **License:** BSD-3-Clause (same copyright and license terms as Adobe Type Tools above).
+
+### 3. Open Specification Tables
+- **ISO 32000-1 (PDF 1.7)** Annex D encodings (`WinAnsiEncoding`, `MacRomanEncoding`, `MacExpertEncoding`, `PDFDocEncoding`, `StandardEncoding`, `Symbol`, `ZapfDingbats`), §7.6 encryption padding, §11.3 blend modes.
+- **Adobe Technical Note #5176** Appendix A CFF Standard Strings (`crates/nova-font/src/cff.rs`).
+- **Apple TrueType Reference Manual / OpenType `post` Format 2.0** 258 standard Macintosh glyph names (`crates/nova-font/src/truetype.rs`).
+- **ITU-T T.4, T.6, T.81, T.88, T.800 & RFC 1951** coding tables (`crates/nova-codec/NOTICE`).
+- **US Web Coated (SWOP) v2** 16-corner Neugebauer linear-light colorimetric primaries (`crates/nova-color/src/space.rs`) for unprofiled `DeviceCMYK` conversion.
