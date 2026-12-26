@@ -3,9 +3,11 @@
 //! Errors in one object of the page skip that object and leave a warning. Exceeding a limit of the
 //! [`Budget`] or failing to read the file abort the page: its result would not be reliable.
 
+use crate::ahead::{Done, Look, Scene, Segment, Tint, simple_painting};
 use crate::batch::{Chunk, Paint};
 use crate::content::{Operand, Scanned, name, numbers, scan, string};
-use crate::dots::{Dots, bounds_on, dot_rect, is_small, share_dot};
+use crate::dots::{Line, Spacing, bounds_on, dot_rect, is_small, share_dot};
+use crate::gallery::{Content, Gallery, ImageKey, Search, Watched};
 use crate::gradient::Gradient;
 use crate::image::{Image, ImageData};
 use crate::ink::Ink;
@@ -15,13 +17,14 @@ use crate::picture::{Picture, Place};
 use crate::raster::{Canvas, CoverageMask, IRect, Winding, rasterize_mask};
 use crate::resources::{ExtGState, ResourceLoader, Resources, WeightedCache, device_space};
 use crate::reuse::{GroupKey, GroupTexture, GroupUse};
+use crate::rope::{Rope, Strand};
 use crate::shading::{Shading, render_shading};
 use crate::shape::Shape;
-use crate::state::{Clip, Color, GraphicsState, PatternPaint, SoftMask, StateStack};
+use crate::state::{Clip, Color, GraphicsState, PatternPaint, SoftMask, StateStack, TextState};
 use crate::stream::{CONTENT_AHEAD, ContentOutcome, ContentPart, ContentReader, read_ahead};
 use crate::stroke::{Scratch, stroke};
 use crate::tape::{Step, Tape, Tapes, read_tapes};
-use crate::text::{Font, Glyph, Outline, OutlineFont, Type3Font};
+use crate::text::{Font, FontGlyphs, Glyph, Outline, OutlineFont, SharedFont, Type3Font};
 use crate::texture::Texture;
 use crate::transparency::{AlphaMeaning, Compositing, GroupKind, Layer, SoftMaskValues, Source};
 use crate::work::{OPERATOR_COST, WorkMeter};
@@ -36,8 +39,10 @@ use nova_parse::{
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::io::Read;
+use std::ops::Range;
 use std::rc::Rc;
 use std::sync::{Arc, Mutex, PoisonError};
+use std::thread::Scope;
 
 /// Work units charged for each content stream that starts to run.
 const STREAM_COST: u64 = 2048;
@@ -49,7 +54,7 @@ const LONG_CONTENT: u64 = 256 << 10;
 const LONG_WINDOW: usize = 1 << 20;
 const SHORT_WINDOW: usize = 1 << 13;
 /// Threads that read long content, and pieces of it that can wait to run.
-const TAPE_READERS: usize = 4;
+const TAPE_READERS: usize = 6;
 const TAPES_AHEAD: usize = 12;
 /// Operands kept for an operator. None takes more than 33.
 const MAX_OPERANDS: usize = 1024;
@@ -115,6 +120,8 @@ pub(crate) struct Ctx {
     is_glyph: bool,
     /// Current path, in the user space of the current matrix.
     path: Path,
+    /// What goes before it if it is very long. The path is never empty then.
+    rope: Rope,
     /// `W` or `W*` seen since the last path-painting operator.
     pending_clip: Option<FillRule>,
     /// Open marked-content sequences, and whether each one hides its content.
@@ -136,6 +143,7 @@ impl Ctx {
             color_locked: false,
             is_glyph: false,
             path: Path::new(),
+            rope: Rope::default(),
             pending_clip: None,
             marked: Vec::new(),
             hidden: 0,
@@ -152,12 +160,53 @@ impl Ctx {
         ctx
     }
 
+    /// Leaves the whole path in the same place.
+    fn gather_path(&mut self) {
+        if !self.rope.is_empty() {
+            let mut verbs = Vec::new();
+            std::mem::take(&mut self.rope).unpack(&mut verbs);
+            verbs.append(&mut self.path.verbs);
+            self.path.verbs = verbs;
+        }
+    }
+
+    /// Appends many segments to the path, `strand` and `last`, and sets the start of its last
+    /// subpath and its current point.
+    fn add_strand(&mut self, strand: &Arc<Strand>, last: PathVerb, start: Point, current: Point) {
+        let verbs = &mut self.path.verbs;
+        if !verbs.is_empty() {
+            self.rope.push(Arc::new(Strand::new(verbs)));
+            verbs.clear();
+        }
+        self.rope.push(Arc::clone(strand));
+        verbs.push(last);
+        set_points(&mut self.path, start, current);
+    }
+
+    /// Limits the length of the path, and gets it ready to grow.
+    fn check_path(&mut self) -> NovaResult<()> {
+        let verbs = &mut self.path.verbs;
+        if self.rope.len() + verbs.len() > MAX_PATH_VERBS {
+            return Err(NovaError::LimitExceeded(
+                "path has too many segments".into(),
+            ));
+        }
+        if verbs.len() >= BIG_PATH && verbs.capacity() <= MAX_PATH_VERBS {
+            // Memory that is not used costs nothing, but moving hundreds of megabytes every time
+            // that they grow does. If there is no room for so much, it grows as usual.
+            let missing = MAX_PATH_VERBS + MAX_PATH_MARGIN - verbs.len();
+            let _ = verbs.try_reserve_exact(missing);
+        }
+        Ok(())
+    }
+
     /// Keeps the points of the path where they are after the matrix changes from `old`.
     fn keep_path_in_place(&mut self, old: Matrix) {
         if !self.path.is_empty()
             && old != self.gs.ctm
             && let Some(inverse) = self.gs.ctm.invert()
         {
+            self.gather_path();
             self.path = self.path.transform(old.concat(inverse));
         }
     }
@@ -244,6 +293,14 @@ struct KnownImage {
     resources: Option<Rc<Resources>>,
 }
 
+/// Font of the page that segments may use.
+struct KnownFont {
+    name: Vec<u8>,
+    /// `None` if it could not be loaded.
+    font: Option<Rc<Font>>,
+    shared: Option<Arc<SharedFont>>,
+}
+
 /// Everything shared by the content streams of a page, and what is useful for the next ones.
 pub(crate) struct Renderer<'a> {
     pub(crate) loader: ResourceLoader<'a>,
@@ -269,7 +326,9 @@ pub(crate) struct Renderer<'a> {
     active: Vec<ObjRef>,
     depth: usize,
     forms: WeightedCache<ObjRef, Rc<Form>>,
-    images: WeightedCache<ObjRef, KnownImage>,
+    images: WeightedCache<ImageKey, KnownImage>,
+    /// Images that are being decoded in other threads.
+    gallery: Option<Arc<Gallery>>,
     masks: Vec<CachedMask>,
     replays: WeightedCache<ReplayKey, Rc<Replay>>,
     /// Cells of patterns and groups of this page drawn apart.
@@ -284,6 +343,8 @@ pub(crate) struct Renderer<'a> {
     page_resources: Option<Rc<Resources>>,
     /// Buffer for the glyphs of a string.
     glyphs: Vec<Glyph>,
+    /// Whether the batch is not going to be painted until the end of the segment that is running.
+    is_in_segment: bool,
 }
 
 fn translated(m: Matrix, by: Point) -> Matrix {
@@ -318,6 +379,7 @@ impl<'a> Renderer<'a> {
             depth: 0,
             forms: WeightedCache::new(FORM_CACHE_BYTES),
             images: WeightedCache::new(IMAGE_CACHE_BYTES),
+            gallery: None,
             masks: Vec::new(),
             replays: WeightedCache::new(REPLAY_CACHE_BYTES),
             cells: WeightedCache::new(TEXTURE_CACHE_BYTES),
@@ -327,6 +389,7 @@ impl<'a> Renderer<'a> {
             work_waiting: 0,
             page_resources: None,
             glyphs: Vec::new(),
+            is_in_segment: false,
             budget,
         })
     }
@@ -457,22 +520,39 @@ impl<'a> Renderer<'a> {
     }
 
     fn run_page(&mut self, ctx: &mut Ctx, content: PageContent) -> NovaResult<()> {
+        let doc = self.loader.doc;
+        let resources = ctx.resources.dict().clone();
+        let search = Search {
+            doc,
+            resources: &resources,
+            ctm: ctx.gs.ctm,
+            budget: self.budget,
+        };
         let (parts, window) = match content {
-            PageContent::Whole(content) => return self.run_nested(None, ctx, &content),
+            PageContent::Whole(content) => {
+                let copy = Content::Whole(&content);
+                return std::thread::scope(|scope| {
+                    self.with_gallery(scope, search, copy, |r| r.run_nested(None, ctx, &content))
+                });
+            }
             PageContent::Parts(parts, window) => (parts, window),
         };
-        let doc = self.loader.doc;
         let outcome = Mutex::new(ContentOutcome::default());
         std::thread::scope(|scope| {
             let reader = ContentReader::new(doc, parts, &outcome);
+            let (reader, copy) = Watched::new(reader, &search);
             let readers = default_threads().saturating_sub(1).min(TAPE_READERS);
             if window < LONG_WINDOW || readers < 2 {
                 let mut content = read_ahead(scope, reader, window, CONTENT_AHEAD);
-                return self.nested(None, |r| r.run_long(ctx, &mut content, window));
+                return self.with_gallery(scope, search, copy, |r| {
+                    r.nested(None, |r| r.run_long(ctx, &mut content, window))
+                });
             }
             let budget = self.budget;
             let mut tapes = read_tapes(scope, reader, window, TAPES_AHEAD, readers, budget);
-            self.nested(None, |r| r.run_tapes(ctx, &mut tapes))
+            self.with_gallery(scope, search, copy, |r| {
+                r.nested(None, |r| r.run_tapes(ctx, &mut tapes))
+            })
         })?;
         let outcome = outcome.into_inner().unwrap_or_else(PoisonError::into_inner);
         for (i, e) in outcome.errors.into_iter().enumerate() {
@@ -552,6 +632,29 @@ impl<'a> Renderer<'a> {
     // ---- Streams and groups -------------------------------------------------------------------
 
     /// Runs a content stream. `key` identifies it to detect that it invokes itself.
+    /// Runs `f` while the images that `content` draws are loaded in other threads.
+    fn with_gallery<'scope, 'env: 'scope>(
+        &mut self,
+        scope: &'scope Scope<'scope, 'env>,
+        search: Search<'env>,
+        content: Content<'env>,
+        f: impl FnOnce(&mut Self) -> NovaResult<()>,
+    ) -> NovaResult<()> {
+        /// Closes a gallery whatever happens, because its threads are waited for.
+        struct Opened(Arc<Gallery>);
+        impl Drop for Opened {
+            fn drop(&mut self) {
+                self.0.close();
+            }
+        }
+        let known = self.images.keys().copied();
+        let opened = Gallery::open(scope, search, content, known).map(Opened);
+        self.gallery = opened.as_ref().map(|opened| Arc::clone(&opened.0));
+        let result = f(self);
+        self.gallery = None;
+        result
+    }
+
     pub(crate) fn run_nested(
         &mut self,
         key: Option<ObjRef>,
@@ -581,7 +684,9 @@ impl<'a> Renderer<'a> {
         self.work.charge(STREAM_COST)?;
         self.depth += 1;
         self.active.extend(key);
+        let is_in_segment = std::mem::take(&mut self.is_in_segment);
         let result = f(self);
+        self.is_in_segment = is_in_segment;
         if key.is_some() {
             self.active.pop();
         }
@@ -622,12 +727,19 @@ impl<'a> Renderer<'a> {
         // Text to run as such, and how long it has to be for that to be of any use.
         let mut rest = Vec::new();
         let mut needed = 0;
-        while let Some(tape) = tapes.next()? {
+        let mut fonts = Vec::new();
+        tapes.publish(self.scene(ctx, &fonts));
+        while let Some(mut tape) = tapes.next()? {
             self.work.charge(tape.text.len() as u64)?;
             // Tapes start where a token does only if nothing is left from the previous one.
             let done = match rest.is_empty() {
                 true => {
-                    self.run_tape(ctx, &tape, &mut operands)?;
+                    let segments = std::mem::take(&mut tape.segments);
+                    if self.run_tape(ctx, &tape, segments, &fonts, &mut operands)? {
+                        // The next ones will probably be like the last one.
+                        self.share_fonts(ctx, &tape.wanted, &mut fonts);
+                        tapes.publish(self.scene(ctx, &fonts));
+                    }
                     tape.end
                 }
                 false => 0,
@@ -648,40 +760,214 @@ impl<'a> Renderer<'a> {
         Ok(())
     }
 
-    /// Runs the steps of a tape. `operands` holds the ones read for the next operator.
+    /// What the next segments will be painted with, if they can run ahead.
+    fn scene(&mut self, ctx: &Ctx, fonts: &[KnownFont]) -> Option<Scene> {
+        let gs = &*ctx.gs;
+        let text = &gs.text;
+        self.runs_segments(ctx).then(|| Scene {
+            look: Look {
+                ctm: gs.ctm,
+                fill: Tint::of(&gs.fill),
+                stroke: Tint::of(&gs.stroke),
+                style: gs.stroke_style.clone(),
+                spacing: spacing(text),
+                leading: text.leading,
+                font: None,
+                text: None,
+            },
+            clip: gs.clip.clone(),
+            surface: self.layer.rect(),
+            fonts: fonts
+                .iter()
+                .map(|f| (f.name.clone(), f.shared.clone()))
+                .collect(),
+        })
+    }
+
+    /// Whether segments that ran ahead may be right.
+    fn runs_segments(&mut self, ctx: &Ctx) -> bool {
+        let gs = &*ctx.gs;
+        ctx.hidden == 0
+            && !ctx.color_locked
+            && gs.is_opaque(true)
+            && gs.text.render_mode == 0
+            && self.detail == 1.0
+            && ctx.tiles.is_single()
+            && self.layer.batch().is_some()
+    }
+
+    /// Adds fonts to those that segments can use.
+    fn share_fonts(&self, ctx: &Ctx, names: &[Vec<u8>], fonts: &mut Vec<KnownFont>) {
+        /// Shared fonts are looked for one by one.
+        const MAX_FONTS: usize = 64;
+        for name in names {
+            if fonts.len() >= MAX_FONTS || fonts.iter().any(|f| f.name == *name) {
+                continue;
+            }
+            let font = self.loader.named_font(&ctx.resources, name).ok();
+            fonts.push(KnownFont {
+                name: name.clone(),
+                shared: font.as_ref().and_then(|f| f.share(&self.budget)),
+                font,
+            });
+        }
+    }
+
+    /// Whether the state in which a segment ran ahead is the current one.
+    fn is_right(&mut self, ctx: &Ctx, done: &Done) -> bool {
+        let gs = &*ctx.gs;
+        let (scene, used) = (&done.scene, done.used);
+        let look = &scene.look;
+        let fill = Tint::of(&gs.fill);
+        let has_same_space = |known: &Option<Tint>| match (known, &fill) {
+            (Some(known), Some(fill)) => known.is_like(fill),
+            _ => false,
+        };
+        self.runs_segments(ctx)
+            && ctx.path.is_empty()
+            && ctx.pending_clip.is_none()
+            && ctx.text_clip.is_none()
+            && scene.surface == self.layer.rect()
+            && look.ctm == gs.ctm
+            && scene.clip.is(&gs.clip)
+            && (!used.fill || has_same_space(&look.fill))
+            && (!done.inherits_fill || fill.is_some_and(|fill| fill.visible().is_some()))
+            && (!used.stroke || look.stroke.is_some() && look.stroke == Tint::of(&gs.stroke))
+            && (!used.style || look.style == gs.stroke_style)
+            && (!used.spacing
+                || look.spacing == spacing(&gs.text) && look.leading == gs.text.leading)
+    }
+
+    /// Does what a segment did ahead.
+    fn accept(&mut self, ctx: &mut Ctx, done: Done, fonts: &[KnownFont]) -> NovaResult<()> {
+        self.work.charge(done.work)?;
+        let gs = ctx.gs.edit();
+        let inherited = Tint::of(&gs.fill).and_then(|fill| fill.visible());
+        let (look, set) = (done.look, done.set);
+        gs.ctm = look.ctm;
+        if let (true, Some(tint)) = (set.fill, look.fill) {
+            tint.copy_to(&mut gs.fill, &self.budget)?;
+        }
+        if let (true, Some(tint)) = (set.stroke, look.stroke) {
+            tint.copy_to(&mut gs.stroke, &self.budget)?;
+        }
+        if set.style {
+            gs.stroke_style = look.style;
+        }
+        let text = &mut gs.text;
+        if set.spacing {
+            text.char_space = look.spacing.char_space;
+            text.word_space = look.spacing.word_space;
+            text.h_scale = look.spacing.h_scale;
+            text.rise = look.spacing.rise;
+            text.leading = look.leading;
+        }
+        if let Some((at, size)) = look.font {
+            text.font = fonts.get(at).and_then(|f| f.font.clone());
+            text.font_size = size;
+        }
+        if let Some((tm, tlm)) = look.text {
+            (text.tm, text.tlm) = (tm, tlm);
+        }
+        if let Some(batch) = self.layer.batch() {
+            batch.append(done.batch, inherited.unwrap_or_default());
+        }
+        Ok(())
+    }
+
+    /// Runs the steps of a tape, except for the segments that already ran. `operands` holds the
+    /// ones read for the next operator. Returns whether some segment had to run again.
     fn run_tape(
         &mut self,
         ctx: &mut Ctx,
         tape: &Tape,
+        segments: Vec<Segment>,
+        fonts: &[KnownFont],
         operands: &mut Vec<Operand<'static>>,
-    ) -> NovaResult<()> {
+    ) -> NovaResult<bool> {
         let mut args: Vec<Operand<'_>> = std::mem::take(operands);
         let mut work = 0;
-        let mut steps = tape.steps.iter().peekable();
+        let mut at = 0;
+        let mut missed = false;
+        for Segment { steps, done } in segments {
+            self.run_steps(ctx, tape, at..steps.start, &mut args, &mut work)?;
+            at = steps.end;
+            // Nothing in the result may depend on whether it ran ahead.
+            if let Some(batch) = self.layer.batch() {
+                batch.close();
+            }
+            match done.filter(|done| self.is_right(ctx, done)) {
+                Some(done) => self.accept(ctx, done, fonts)?,
+                None => {
+                    missed = true;
+                    self.is_in_segment = true;
+                    let result = self.run_steps(ctx, tape, steps, &mut args, &mut work);
+                    self.is_in_segment = false;
+                    result?;
+                }
+            }
+            if let Some(batch) = self.layer.batch() {
+                batch.close();
+            }
+            self.paint_if_full()?;
+        }
+        self.run_steps(ctx, tape, at..tape.steps.len(), &mut args, &mut work)?;
+        self.work.charge(work)?;
+        for operand in tape.operands(&tape.left) {
+            push_operand(&mut args, operand);
+        }
+        operands.extend(args.into_iter().map(Operand::into_owned));
+        Ok(missed)
+    }
+
+    /// Runs some steps of a tape. `args` holds the operands read for the next operator, and `work`
+    /// is that of the last ones.
+    fn run_steps<'t>(
+        &mut self,
+        ctx: &mut Ctx,
+        tape: &'t Tape,
+        steps: Range<usize>,
+        args: &mut Vec<Operand<'t>>,
+        work: &mut u64,
+    ) -> NovaResult<()> {
+        let mut steps = tape.steps[steps].iter().peekable();
         while let Some(step) = steps.next() {
             let (at, length, range) = match step {
                 Step::Operator {
                     at,
                     length,
                     operands,
-                } => (*at as usize, usize::from(*length), operands),
+                } => (*at, *length, operands),
+                Step::Strand {
+                    position,
+                    last,
+                    start,
+                    current,
+                    operators,
+                } => {
+                    *work += u64::from(*operators) * OPERATOR_COST;
+                    let strand = &tape.strands[*position as usize];
+                    ctx.add_strand(strand, *last, *start, *current);
+                    ctx.check_path()?;
+                    continue;
+                }
                 Step::Path {
                     verbs,
                     start,
                     current,
                     operators,
                 } => {
-                    work += u64::from(*operators) * OPERATOR_COST;
+                    *work += u64::from(*operators) * OPERATOR_COST;
                     let verbs = &tape.verbs[verbs.start as usize..verbs.end as usize];
                     // Most paths are painted at once, without having to be kept.
                     if let Some(Step::Operator { at, length, .. }) = steps.peek()
-                        && let operator = &tape.text[*at as usize..][..usize::from(*length)]
+                        && let operator = tape.name(*at, *length)
                         && let Some((fill, stroke)) = simple_painting(operator)
                         && ctx.path.is_empty()
                         && ctx.pending_clip.is_none()
                     {
                         steps.next();
-                        self.charge_operator(operator, &mut work)?;
+                        self.charge_operator(operator, work)?;
                         if ctx.hidden == 0 {
                             let result = self.paint_shape(ctx, verbs, fill, stroke);
                             self.report(operator, result)?;
@@ -691,24 +977,19 @@ impl<'a> Renderer<'a> {
                     }
                     ctx.path.verbs.extend_from_slice(verbs);
                     set_points(&mut ctx.path, *start, *current);
-                    check_path(&mut ctx.path)?;
+                    ctx.check_path()?;
                     continue;
                 }
             };
             for operand in tape.operands(range) {
-                push_operand(&mut args, operand);
+                push_operand(args, operand);
             }
-            let operator = &tape.text[at..at + length];
-            self.charge_operator(operator, &mut work)?;
-            let result = self.operator(ctx, operator, &args);
+            let operator = tape.name(at, length);
+            self.charge_operator(operator, work)?;
+            let result = self.operator(ctx, operator, args);
             self.report(operator, result)?;
             args.clear();
         }
-        self.work.charge(work)?;
-        for operand in tape.operands(&tape.left) {
-            push_operand(&mut args, operand);
-        }
-        operands.extend(args.into_iter().map(Operand::into_owned));
         Ok(())
     }
 
@@ -1305,7 +1586,7 @@ impl<'a> Renderer<'a> {
             _ if ctx.compatibility > 0 => {}
             _ => return Err(bad("unknown operator")),
         }
-        check_path(&mut ctx.path)
+        ctx.check_path()
     }
 
     fn hides_content(&self, ctx: &Ctx, args: &[Operand<'_>]) -> bool {
@@ -1491,6 +1772,16 @@ impl<'a> Renderer<'a> {
         fill: Option<FillRule>,
         stroke: bool,
     ) -> NovaResult<()> {
+        if !ctx.rope.is_empty() {
+            let is_only_stroke = fill.is_none() && stroke && ctx.pending_clip.is_none();
+            if is_only_stroke && ctx.hidden == 0 && self.can_wait(ctx, &ctx.gs.stroke) {
+                let (mut rope, last) =
+                    (std::mem::take(&mut ctx.rope), std::mem::take(&mut ctx.path));
+                rope.push(Arc::new(Strand::new(&last.verbs)));
+                return self.stroke_rope(ctx, rope);
+            }
+            ctx.gather_path();
+        }
         let mut path = std::mem::take(&mut ctx.path);
         let clip = ctx.pending_clip.take();
         let mut result = Ok(());
@@ -1736,7 +2027,26 @@ impl<'a> Renderer<'a> {
         self.paint_if_full()
     }
 
+    /// Adds to the batch the stroke of a very long path.
+    fn stroke_rope(&mut self, ctx: &Ctx, rope: Rope) -> NovaResult<()> {
+        let paint = Self::plain_paint(ctx, true);
+        let clip = &self.clip_of(&ctx.gs)?;
+        let window = clip.bounds.intersect(self.layer.rect());
+        if window.is_empty() || paint.alpha <= 0.0 {
+            return Ok(());
+        }
+        self.work.charge(rope.len() as u64 * 16)?;
+        let style = self.line_style(&ctx.gs);
+        if let Some(batch) = self.layer.batch() {
+            batch.stroke_rope(rope, ctx.gs.ctm, &style, clip, window, paint);
+        }
+        self.paint_if_full()
+    }
+
     fn paint_if_full(&mut self) -> NovaResult<()> {
+        if self.is_in_segment {
+            return Ok(());
+        }
         match self.layer.batch() {
             Some(batch) if batch.is_full() => {
                 self.reach_backdrop()?;
@@ -2020,16 +2330,27 @@ impl<'a> Renderer<'a> {
         }
         match doc.dict_get(&stream.dict, "Subtype")?.as_name() {
             Some(b"Image") => {
+                let halvings = Image::halvings(&self.loader, &stream.dict, ctx.gs.ctm);
+                let key = key.map(|key| (key, halvings));
                 let known = key.and_then(|k| self.images.get(&k));
                 let known = known.filter(|k| {
                     let resources = k.resources.as_ref();
                     resources.is_none_or(|r| Rc::ptr_eq(r, &ctx.resources))
                 });
-                let mut image = match known {
-                    Some(known) => self.settled(known.image)?,
-                    None => {
+                let loaded = match (&known, key, &self.gallery) {
+                    (None, Some(key), Some(gallery)) => gallery.take(key),
+                    _ => None,
+                };
+                let mut image = match (known, loaded) {
+                    (Some(known), _) => self.settled(known.image)?,
+                    (None, Some(loaded)) => {
+                        self.loader.add_decoded(loaded.decoded);
+                        loaded.image
+                    }
+                    (None, None) => {
                         let data = ImageData::Stream(stream);
-                        Arc::new(Image::load(&self.loader, data, Some(&ctx.resources))?)
+                        let resources = Some(&*ctx.resources);
+                        Arc::new(Image::load(&self.loader, data, resources, halvings)?)
                     }
                 };
                 let result = self.draw_image(ctx, &mut image);
@@ -2308,7 +2629,7 @@ impl<'a> Renderer<'a> {
         lexer.set_pos(start + skip + end);
         if ctx.hidden == 0 {
             let data = ImageData::Inline(&dict, &rest[..length]);
-            let image = Image::load(&self.loader, data, Some(&ctx.resources))?;
+            let image = Image::load(&self.loader, data, Some(&ctx.resources), 0)?;
             self.draw_image(ctx, &mut Arc::new(image))?;
         }
         Ok(true)
@@ -2497,9 +2818,6 @@ impl<'a> Renderer<'a> {
     }
 
     /// Paints plain text, and moves the text position after it.
-    ///
-    /// The result is the same as painting its glyphs one by one: how several layers of an opaque
-    /// colour cover a pixel does not depend on their order.
     fn show_plain(
         &mut self,
         ctx: &mut Ctx,
@@ -2507,85 +2825,35 @@ impl<'a> Renderer<'a> {
         glyphs: &[Glyph],
     ) -> NovaResult<()> {
         let gs = &*ctx.gs;
-        let text = &gs.text;
-        let line = text.tm.concat(gs.ctm);
-        let size = Matrix::new(
-            text.font_size * text.h_scale,
-            0.0,
-            0.0,
-            text.font_size,
-            0.0,
-            text.rise,
+        let line = Line::new(
+            gs.text.tm.concat(gs.ctm),
+            gs.text.font_size,
+            spacing(&gs.text),
         );
-        // Glyph space to device space, except for the position of each glyph.
-        let m = size.concat(line);
-        let clip = gs.clip.bounds.intersect(self.layer.rect());
-        let seen = clip.to_rect();
-        let vertical = font.is_vertical();
-        // Distance from the start of the string, in text space.
-        let (mut x, mut y) = (0.0, 0.0);
-        let mut dots = Dots::default();
-        let mut outlines = font.placed_outlines(m);
+        let surface = self.layer.rect();
         let paint = Self::plain_paint(ctx, false);
-        // The remaining glyphs are shown and the first error is reported.
-        let mut result = Ok(());
-        for glyph in glyphs {
-            let mut placed = outlines.get(*glyph, &self.budget)?;
-            if placed.is_none() {
-                drop(outlines);
-                match font.outline(*glyph, &self.budget) {
-                    Err(e) if is_fatal(&e) => return Err(e),
-                    Err(e) if result.is_ok() => result = Err(e),
-                    _ => {}
-                }
-                outlines = font.placed_outlines(m);
-                placed = outlines.get(*glyph, &self.budget)?;
-            }
-            if let Some(Some(placed)) = placed
-                && let Some(batch) = self.layer.batch()
-            {
-                let at = Point::new(
-                    m.e + x * line.a + y * line.c - glyph.origin.x * m.a - glyph.origin.y * m.c,
-                    m.f + x * line.b + y * line.d - glyph.origin.x * m.b - glyph.origin.y * m.d,
-                );
-                let b = Rect {
-                    x0: at.x + placed.bounds.x0,
-                    y0: at.y + placed.bounds.y0,
-                    x1: at.x + placed.bounds.x1,
-                    y1: at.y + placed.bounds.y1,
-                };
-                let outside =
-                    b.x1 <= seen.x0 || b.x0 >= seen.x1 || b.y1 <= seen.y0 || b.y0 >= seen.y1;
-                if !outside && !placed.area.is_some_and(|area| dots.add_one(b, area)) {
-                    let dot = placed.area.and_then(|a| Some((a, dot_rect(b, a, clip)?)));
-                    if let Some((area, rect)) = dot {
-                        if !dots.add(rect, b, area) {
-                            dots.paint(batch, &gs.clip, paint);
-                            dots.add(rect, b, area);
-                        }
-                    } else {
-                        self.work
-                            .charge(placed.outline.path.verbs.len() as u64 * 16)?;
-                        batch.glyph(placed, m, at, &gs.clip, clip, paint);
-                    }
-                }
-            }
-            let space = if glyph.is_space { text.word_space } else { 0.0 };
-            let distance = glyph.advance * text.font_size + text.char_space + space;
-            if vertical {
-                y += distance;
-            } else {
-                x += distance * text.h_scale;
-            }
-        }
-        drop(outlines);
-        if let Some(batch) = self.layer.batch() {
-            dots.paint(batch, &gs.clip, paint);
-        }
+        let mut source = FontGlyphs::new(font, line.glyph, &self.budget);
+        let Some(batch) = self.layer.batch() else {
+            return Ok(()); // it was there
+        };
+        let mut work = 0;
+        let (x, y) = line.paint(
+            glyphs.iter().copied(),
+            &mut source,
+            font.is_vertical(),
+            &gs.clip,
+            surface,
+            paint,
+            batch,
+            &mut work,
+        )?;
+        let failure = source.failure.take();
+        drop(source);
+        self.work.charge(work)?;
         let text = &mut ctx.gs.edit().text;
         text.tm = Matrix::new(1.0, 0.0, 0.0, 1.0, x, y).concat(text.tm);
         self.paint_if_full()?;
-        result
+        failure.map_or(Ok(()), Err)
     }
 
     /// Paints a glyph that is out of sight, or so small that only its area matters. Returns whether
@@ -2683,32 +2951,13 @@ fn set_points(path: &mut Path, start: Point, current: Point) {
     path.verbs.truncate(path.verbs.len() - 2);
 }
 
-/// Limits the length of a path, and gets it ready to grow.
-fn check_path(path: &mut Path) -> NovaResult<()> {
-    let verbs = &mut path.verbs;
-    if verbs.len() > MAX_PATH_VERBS {
-        return Err(NovaError::LimitExceeded(
-            "path has too many segments".into(),
-        ));
-    }
-    if verbs.len() >= BIG_PATH && verbs.capacity() <= MAX_PATH_VERBS {
-        // Memory that is not used costs nothing, but moving hundreds of megabytes every time that
-        // they grow does. If there is no room for so much, it grows as usual.
-        let missing = MAX_PATH_VERBS + MAX_PATH_MARGIN - verbs.len();
-        let _ = verbs.try_reserve_exact(missing);
-    }
-    Ok(())
-}
-
-/// Rule to fill and whether to stroke, for the painting operators that do not change the path.
-fn simple_painting(operator: &[u8]) -> Option<(Option<FillRule>, bool)> {
-    match operator {
-        b"f" | b"F" => Some((Some(FillRule::NonZero), false)),
-        b"f*" => Some((Some(FillRule::EvenOdd), false)),
-        b"S" => Some((None, true)),
-        b"B" => Some((Some(FillRule::NonZero), true)),
-        b"B*" => Some((Some(FillRule::EvenOdd), true)),
-        _ => None,
+/// Parameters of the text state that change where glyphs are.
+fn spacing(text: &TextState) -> Spacing {
+    Spacing {
+        char_space: text.char_space,
+        word_space: text.word_space,
+        h_scale: text.h_scale,
+        rise: text.rise,
     }
 }
 
@@ -2767,6 +3016,7 @@ fn full_key(key: &[u8]) -> &[u8] {
 mod tests {
     use super::*;
     use crate::codec_bridge::CodecStreamDecoder;
+    use crate::paper::Paper;
     use crate::raster::IRect;
 
     /// Document whose page `content` draws object 5. The other objects are numbered from 5.
@@ -2878,7 +3128,10 @@ mod tests {
         let work = renderer.work.used();
         let empty = Layer::isolated(IRect::EMPTY, &renderer.budget).unwrap();
         let layer = std::mem::replace(&mut renderer.layer, empty);
-        let pixmap = layer.print(&renderer.budget, &renderer.work).unwrap();
+        let paper = Paper::made(renderer.device.width(), renderer.device.height(), 0);
+        let pixmap = layer
+            .print(paper, &renderer.budget, &renderer.work)
+            .unwrap();
         (pixmap.rgb, renderer.warnings, work)
     }
 
@@ -2982,7 +3235,7 @@ mod tests {
             renderer.start_page(device).unwrap();
             renderer.page(&page, Matrix::IDENTITY).unwrap();
             assert_eq!(renderer.warnings, Vec::<String>::new());
-            let image = renderer.images.get(&ObjRef::new(5, 0)).unwrap().image;
+            let image = renderer.images.get(&(ObjRef::new(5, 0), 0)).unwrap().image;
             let font = PdfObj::Ref(ObjRef::new(6, 0));
             (image, renderer.loader.font(&font).unwrap())
         };

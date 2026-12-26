@@ -8,16 +8,17 @@
 //!
 //! The sums are of integers, so they do not depend on how the edges are shared out among threads.
 
+use crate::curve::flatten;
 use crate::pattern::extent;
 use crate::pool::par_jobs;
 use crate::raster::{CoverageMask, FLATNESS, IRect};
+use crate::rope::{Cut, Segments};
 use crate::scan::Edge;
 use crate::shape::{EdgeOut, EdgeSink};
 use crate::stroke::{Scratch, stroke};
-use nova_core::path::{PathVerb, StrokeStyle, flatten_cubic};
+use nova_core::path::{PathVerb, StrokeStyle};
 use nova_core::pool::default_threads;
 use nova_core::{Budget, Matrix, Point, Rect};
-use std::ops::Range;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, PoisonError};
 
@@ -36,6 +37,7 @@ const PART_VERBS: usize = 1 << 14;
 /// Strips that boxes may form.
 const MAX_STRIPS: usize = 1 << 14;
 
+#[inline(always)]
 fn to_fixed(v: f64) -> i64 {
     (v * ONE as f64).round_ties_even() as i64
 }
@@ -44,27 +46,47 @@ fn to_fixed(v: f64) -> i64 {
 #[derive(Default)]
 pub(crate) struct Tally {
     rect: IRect,
-    /// For each pixel, how much larger its coverage is than that of the previous one. Rows without
-    /// edges are empty.
-    rows: Vec<Vec<i64>>,
+    /// For each pixel, how much larger its coverage is than that of the previous one.
+    changes: Vec<i64>,
+    /// Which rows have edges.
+    used: Vec<bool>,
 }
 
 impl Tally {
     pub(crate) fn new(rect: IRect) -> Self {
         Self {
             rect,
-            rows: vec![Vec::new(); rect.height()],
+            // Rows that are never used take no memory.
+            changes: vec![0; rect.area()],
+            used: vec![false; rect.height()],
         }
     }
 
     /// Starts again with a small surface, reusing memory.
     fn reset(&mut self, rect: IRect) {
         self.rect = rect;
-        self.rows.resize_with(rect.height(), Vec::new);
-        self.rows.iter_mut().for_each(Vec::clear);
+        self.changes.clear();
+        self.changes.resize(rect.area(), 0);
+        self.used.clear();
+        self.used.resize(rect.height(), false);
     }
 
-    /// Coverage of a row, unless it has no edges.
+    /// Position of a point relative to the surface.
+    #[inline(always)]
+    fn place(&self, p: Point) -> (f64, i64) {
+        let end = self.used.len() as i64 * ONE;
+        let y = to_fixed(p.y - f64::from(self.rect.y0)).clamp(0, end);
+        (p.x - f64::from(self.rect.x0), y)
+    }
+
+    /// Rows with edges, and their positions.
+    fn rows(&self) -> impl DoubleEndedIterator<Item = (usize, &[i64])> {
+        let rows = self.changes.chunks_exact(self.rect.width().max(1));
+        let rows = rows.zip(&self.used).enumerate();
+        rows.filter_map(|(i, (row, used))| used.then_some((i, row)))
+    }
+
+    /// Coverage of a row.
     fn coverage(row: &[i64]) -> impl Iterator<Item = f32> {
         let mut sum = 0i64;
         row.iter().map(move |change| {
@@ -76,12 +98,71 @@ impl Tally {
     }
 
     /// Adds an edge that goes down `height` units inside the pixel `column`, where its average
-    /// abscissa is `x`.
+    /// abscissa is `x`. It is negative if it goes up.
+    #[inline(always)]
     fn add(row: &mut [i64], column: usize, x: f64, height: i64) {
         let own = (height as f64 * (1.0 - x)).round_ties_even() as i64;
         row[column] = row[column].wrapping_add(own);
         if let Some(next) = row.get_mut(column + 1) {
             *next = next.wrapping_add(height - own);
+        }
+    }
+
+    /// Adds an edge between two points relative to the surface, both of them inside.
+    #[inline(always)]
+    fn line(&mut self, a: (f64, i64), b: (f64, i64)) {
+        let (top, bottom) = (a.1.min(b.1), a.1.max(b.1));
+        if top == bottom {
+            return;
+        }
+        let row = (top >> BITS) as usize;
+        let (left, right) = if a.0 <= b.0 { (a.0, b.0) } else { (b.0, a.0) };
+        let column = left as usize;
+        let width = self.rect.width();
+        let is_small = (bottom - 1) >> BITS == top >> BITS
+            && left >= 0.0
+            && column < width
+            && right <= (column + 1) as f64;
+        if is_small {
+            // Nearly all the edges of small shapes are inside of a pixel.
+            let x = 0.5 * (left + right) - column as f64;
+            self.used[row] = true;
+            let row = &mut self.changes[row * width..][..width];
+            return Self::add(row, column, x, b.1 - a.1);
+        }
+        self.long_line(a, b);
+    }
+
+    /// The same for any edge.
+    fn long_line(&mut self, a: (f64, i64), b: (f64, i64)) {
+        let ((x0, y0), (x1, y1), dir) = if a.1 < b.1 { (a, b, 1) } else { (b, a, -1) };
+        let width = self.rect.width();
+        let (first, last) = ((y0 >> BITS) as usize, ((y1 - 1) >> BITS) as usize);
+        let column = x0 as usize;
+        if x0 == x1 && x0 >= 0.0 && column < width {
+            for i in first..=last {
+                let row_top = (i as i64) << BITS;
+                let height = (row_top + ONE).min(y1) - row_top.max(y0);
+                self.used[i] = true;
+                let row = &mut self.changes[i * width..][..width];
+                Self::add(row, column, x0 - column as f64, dir * height);
+            }
+            return;
+        }
+        let slope = (x1 - x0) / (y1 - y0) as f64;
+        let (min, max) = (x0.min(x1), x0.max(x1));
+        let mut from = (x0, y0);
+        for i in first..=last {
+            let bottom = ((i as i64 + 1) << BITS).min(y1);
+            let x = if bottom == y1 {
+                x1
+            } else {
+                (x0 + (bottom - y0) as f64 * slope).clamp(min, max)
+            };
+            self.used[i] = true;
+            let row = &mut self.changes[i * width..][..width];
+            Self::piece(row, from, (x, bottom), dir);
+            from = (x, bottom);
         }
     }
 
@@ -125,38 +206,32 @@ impl Tally {
     }
 
     /// Adds the sums of another tally of the same surface.
-    fn merge(&mut self, other: Self) {
-        for (row, other) in self.rows.iter_mut().zip(other.rows) {
-            if row.is_empty() {
-                *row = other;
-            } else {
-                for (a, b) in row.iter_mut().zip(other) {
-                    *a = a.wrapping_add(b);
-                }
+    fn merge(&mut self, other: &Self) {
+        let width = self.rect.width();
+        for (i, row) in other.rows() {
+            self.used[i] = true;
+            for (a, b) in self.changes[i * width..].iter_mut().zip(row) {
+                *a = a.wrapping_add(*b);
             }
         }
     }
 
     /// Coverage of the rows with edges.
     fn into_mask(self) -> CoverageMask {
-        let used = |r: &Vec<i64>| !r.is_empty();
-        let (Some(first), Some(last)) = (
-            self.rows.iter().position(used),
-            self.rows.iter().rposition(used),
-        ) else {
+        let mut used = self.rows().map(|(i, _)| i);
+        let Some(first) = used.next() else {
             return CoverageMask::empty();
         };
+        let last = used.next_back().unwrap_or(first);
         let rect = IRect {
             y0: self.rect.y0 + first as i32,
             y1: self.rect.y0 + last as i32 + 1,
             ..self.rect
         };
+        let width = rect.width();
         let mut alpha = Vec::with_capacity(rect.area());
-        for row in &self.rows[first..=last] {
+        for row in self.changes[first * width..][..rect.area()].chunks_exact(width) {
             alpha.extend(Self::coverage(row));
-            if row.is_empty() {
-                alpha.resize(alpha.len() + rect.width(), 0.0);
-            }
         }
         CoverageMask { rect, alpha }
     }
@@ -164,37 +239,25 @@ impl Tally {
 
 impl EdgeOut for Tally {
     fn edge(&mut self, e: Edge) {
-        let (left, top) = (f64::from(self.rect.x0), f64::from(self.rect.y0));
-        let end = self.rows.len() as i64 * ONE;
-        let y0 = to_fixed(e.y0 - top).clamp(0, end);
-        let y1 = to_fixed(e.y1 - top).clamp(0, end);
-        if y0 >= y1 {
+        let points = [Point::new(e.x0, e.y0), Point::new(e.x1, e.y1)].map(|p| self.place(p));
+        match e.dir {
+            1 => self.line(points[0], points[1]),
+            _ => self.line(points[1], points[0]),
+        }
+    }
+
+    fn polygon(&mut self, points: &[Point], dir: i32) {
+        let Some(last) = points.last() else {
             return;
-        }
-        let (x0, x1) = (e.x0 - left, e.x1 - left);
-        let width = self.rect.width();
-        let dir = i64::from(e.dir);
-        let (first, last) = ((y0 >> BITS) as usize, ((y1 - 1) >> BITS) as usize);
-        for row in &mut self.rows[first..=last] {
-            if row.is_empty() {
-                row.resize(width, 0);
+        };
+        let mut a = self.place(*last);
+        for p in points {
+            let b = self.place(*p);
+            match dir {
+                1 => self.line(a, b),
+                _ => self.line(b, a),
             }
-        }
-        if first == last {
-            return Self::piece(&mut self.rows[first], (x0, y0), (x1, y1), dir);
-        }
-        let slope = (x1 - x0) / (y1 - y0) as f64;
-        let (min, max) = (x0.min(x1), x0.max(x1));
-        let mut from = (x0, y0);
-        for i in first..=last {
-            let bottom = ((i as i64 + 1) << BITS).min(y1);
-            let x = if bottom == y1 {
-                x1
-            } else {
-                (x0 + (bottom - y0) as f64 * slope).clamp(min, max)
-            };
-            Self::piece(&mut self.rows[i], from, (x, bottom), dir);
-            from = (x, bottom);
+            a = b;
         }
     }
 
@@ -246,7 +309,7 @@ impl Specks {
                 PathVerb::LineTo(p) => points.push(near(p)?),
                 PathVerb::CubicTo(b, c, d) => {
                     let a = points[points.len() - 1];
-                    flatten_cubic(a, near(b)?, near(c)?, near(d)?, FLATNESS, points);
+                    flatten([a, near(b)?, near(c)?, near(d)?], FLATNESS, points);
                 }
                 PathVerb::MoveTo(_) | PathVerb::Close => return None,
             }
@@ -263,21 +326,9 @@ impl Specks {
             return Some((rect, alpha));
         }
         self.tally.reset(rect);
-        let mut a = points[points.len() - 1];
-        for &b in &*points {
-            if a.y != b.y {
-                let (top, bottom, dir) = if a.y < b.y { (a, b, 1) } else { (b, a, -1) };
-                self.tally.edge(Edge {
-                    x0: top.x,
-                    y0: top.y,
-                    x1: bottom.x,
-                    y1: bottom.y,
-                    dir,
-                });
-            }
-            a = b;
-        }
-        for (row, out) in self.tally.rows.iter().zip(alpha.chunks_mut(rect.width())) {
+        self.tally.polygon(points, 1);
+        let rows = self.tally.changes.chunks_exact(rect.width());
+        for (out, row) in alpha.chunks_mut(rect.width()).zip(rows) {
             for (out, cover) in out.iter_mut().zip(Tally::coverage(row)) {
                 *out = cover;
             }
@@ -416,7 +467,7 @@ impl Strips {
 
 /// Some subpaths of a path.
 struct Part {
-    verbs: Range<usize>,
+    verbs: Cut,
     strips: Strips,
     painted: f64,
 }
@@ -424,20 +475,20 @@ struct Part {
 /// Coverage of the stroke of a crowded path inside `window`, and fraction of it that is painted.
 /// `None` if it does not pay, or if the outlines of its subpaths could overlap.
 pub(crate) fn stroke_apart(
-    verbs: &[PathVerb],
+    path: Segments<'_>,
     style: &StrokeStyle,
     matrix: Matrix,
     window: IRect,
     budget: &Budget,
 ) -> Option<(CoverageMask, f64)> {
-    if verbs.len() < MIN_VERBS
-        || verbs.len().saturating_mul(PIXELS_PER_VERB) < window.area()
+    if path.len() < MIN_VERBS
+        || path.len().saturating_mul(PIXELS_PER_VERB) < window.area()
         || window.is_empty()
         || !style.dash_array.is_empty()
     {
         return None;
     }
-    let parts = split(verbs, PART_VERBS);
+    let parts = path.cut(PART_VERBS);
     let threads = default_threads().min(parts.len());
     if window
         .area()
@@ -455,8 +506,10 @@ pub(crate) fn stroke_apart(
         })
         .collect();
     let hopeless = AtomicBool::new(false);
-    let run = |part: &mut Part, sink: &mut EdgeSink<'_, Tally>, scratch: &mut Scratch| {
-        let (verbs, strips) = (&verbs[part.verbs.clone()], Some(&mut part.strips));
+    let run = |part: &mut Part, sink: &mut EdgeSink<'_, Tally>, room: &mut (Scratch, Vec<_>)| {
+        let (scratch, verbs) = room;
+        let verbs = path.part(&part.verbs, verbs);
+        let strips = Some(&mut part.strips);
         let seen = window.to_rect();
         match stroke(verbs, style, matrix, seen, budget, scratch, sink, strips) {
             Ok(painted) => part.painted = painted,
@@ -468,18 +521,27 @@ pub(crate) fn stroke_apart(
         }
     };
     let mut tallies: Vec<Tally> = (0..threads).map(|_| Tally::new(window)).collect();
-    let queue = Mutex::new(parts.iter_mut());
+    // What is close in the path is usually close in the drawing. Each thread takes the parts of its
+    // own share, so that it only touches some of the rows, and then the last ones of the others.
+    let share = parts.len().div_ceil(threads.max(1)).max(1);
+    let shares: Vec<_> = parts.chunks_mut(share).map(|s| s.iter_mut()).collect();
+    let shares: Vec<_> = shares.into_iter().map(Mutex::new).collect();
+    let next = |own: usize| {
+        let share = |i: usize| shares[i].lock().unwrap_or_else(PoisonError::into_inner);
+        let first = share(own % shares.len()).next();
+        let others = (1..shares.len()).map(|i| (own + i) % shares.len());
+        first.or_else(|| others.into_iter().find_map(|i| share(i).next_back()))
+    };
     par_jobs(
-        tallies.iter_mut().collect(),
+        tallies.iter_mut().enumerate().collect(),
         threads,
         || (),
-        |(), tally| {
+        |(), (own, tally)| {
             let mut sink = EdgeSink::new(tally, Vec::new(), window, budget);
-            let mut scratch = Scratch::default();
+            let mut room = (Scratch::default(), Vec::new());
             while !hopeless.load(Ordering::Relaxed) {
-                let part = queue.lock().unwrap_or_else(PoisonError::into_inner).next();
-                match part {
-                    Some(part) => run(part, &mut sink, &mut scratch),
+                match next(own) {
+                    Some(part) => run(part, &mut sink, &mut room),
                     None => return,
                 }
             }
@@ -498,22 +560,8 @@ pub(crate) fn stroke_apart(
     }
     let mut tallies = tallies.into_iter();
     let mut total = tallies.next()?;
-    tallies.for_each(|t| total.merge(t));
+    tallies.for_each(|t| total.merge(&t));
     Some((total.into_mask(), painted))
-}
-
-/// Cuts a path before some of its subpaths, in parts of `size` segments or a few more.
-fn split(verbs: &[PathVerb], size: usize) -> Vec<Range<usize>> {
-    let mut parts = Vec::with_capacity(verbs.len() / size + 1);
-    let mut from = 0;
-    while from < verbs.len() {
-        let rest = verbs.get(from + size..).unwrap_or_default();
-        let next = rest.iter().position(|v| matches!(v, PathVerb::MoveTo(_)));
-        let to = next.map_or(verbs.len(), |n| from + size + n);
-        parts.push(from..to);
-        from = to;
-    }
-    parts
 }
 
 #[cfg(test)]
@@ -711,7 +759,8 @@ mod tests {
             ..StrokeStyle::default()
         };
         let m = Matrix::IDENTITY;
-        let (mask, painted) = stroke_apart(&path.verbs, &style, m, WINDOW, &budget).unwrap();
+        let (mask, painted) =
+            stroke_apart(Segments::Verbs(&path.verbs), &style, m, WINDOW, &budget).unwrap();
         assert_eq!(painted, 1.0);
         assert_same(&mask, &exact_stroke(&path, &style, &budget), WINDOW, 1e-4);
 
@@ -719,37 +768,24 @@ mod tests {
         let with = |change: &dyn Fn(&mut StrokeStyle)| {
             let mut style = style.clone();
             change(&mut style);
-            stroke_apart(&path.verbs, &style, m, WINDOW, &budget)
+            stroke_apart(Segments::Verbs(&path.verbs), &style, m, WINDOW, &budget)
         };
         assert!(with(&|_| ()).is_some());
         assert!(with(&|s| s.line_width = 0.5).is_none(), "they overlap");
         assert!(with(&|s| s.dash_array = vec![0.1, 0.1]).is_none());
         assert!(with(&|s| s.line_join = LineJoin::Round).is_some());
         let few = &path.verbs[..5000];
-        assert!(stroke_apart(few, &style, m, WINDOW, &budget).is_none());
+        assert!(stroke_apart(Segments::Verbs(few), &style, m, WINDOW, &budget).is_none());
         let huge = IRect::new(0, 0, 5000, 5000);
-        assert!(stroke_apart(&path.verbs, &style, m, huge, &budget).is_none());
+        assert!(stroke_apart(Segments::Verbs(&path.verbs), &style, m, huge, &budget).is_none());
         let little = Budget {
             max_memory_bytes: 1000,
             ..budget
         };
-        assert!(stroke_apart(&path.verbs, &style, m, WINDOW, &little).is_none());
+        assert!(stroke_apart(Segments::Verbs(&path.verbs), &style, m, WINDOW, &little).is_none());
         // A single one drawn twice.
         let mut twice = path.clone();
         twice.verbs.extend_from_slice(&path.verbs[8000..8005]);
-        assert!(stroke_apart(&twice.verbs, &style, m, WINDOW, &budget).is_none());
-    }
-
-    #[test]
-    fn paths_are_split_between_subpaths() {
-        let path = tiles(100, 1.0);
-        let parts = split(&path.verbs, 30);
-        assert_eq!(parts.first().map(|p| p.start), Some(0));
-        assert_eq!(parts.last().map(|p| p.end), Some(path.verbs.len()));
-        assert!(parts.windows(2).all(|p| p[0].end == p[1].start));
-        for part in parts {
-            assert!(matches!(path.verbs[part.start], PathVerb::MoveTo(_)));
-        }
-        assert!(split(&[], 10).is_empty());
+        assert!(stroke_apart(Segments::Verbs(&twice.verbs), &style, m, WINDOW, &budget).is_none());
     }
 }

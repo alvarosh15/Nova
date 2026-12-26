@@ -4,8 +4,8 @@ use crate::batch::{Batch, Paint};
 use crate::raster::IRect;
 use crate::stamp::Stamp;
 use crate::state::Clip;
-use crate::text::Outline;
-use nova_core::{Matrix, Rect};
+use crate::text::{Glyph, Outline};
+use nova_core::{Budget, Matrix, NovaResult, Point, Rect};
 use std::sync::Arc;
 
 /// Where a glyph with less area is cut by the edge of a pixel changes its colour by less than one
@@ -139,6 +139,131 @@ pub(crate) struct Placed {
     pub(crate) area: Option<f64>,
     /// How to paint it when it is not. `None` if it is huge.
     pub(crate) stamp: Option<Arc<Stamp>>,
+}
+
+impl Placed {
+    /// `m` places the glyph anywhere.
+    pub(crate) fn new(outline: &Arc<Outline>, m: Matrix, budget: &Budget) -> NovaResult<Self> {
+        let m = Matrix {
+            e: 0.0,
+            f: 0.0,
+            ..m
+        };
+        let bounds = bounds_on(m, outline.bounds);
+        let area = match is_small(bounds) {
+            true => Some(outline.area(budget)? * (m.a * m.d - m.b * m.c).abs()),
+            false => None,
+        };
+        Ok(Self {
+            outline: Arc::clone(outline),
+            bounds,
+            area,
+            stamp: Stamp::new(outline, m, bounds).map(Arc::new),
+        })
+    }
+}
+
+/// Where the glyphs of a line come from.
+pub(crate) trait GlyphSource {
+    /// `None` if there is nothing to paint.
+    fn place(&mut self, glyph: Glyph) -> NovaResult<Option<&Placed>>;
+}
+
+/// Parameters of the text state that change where glyphs are.
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) struct Spacing {
+    pub(crate) char_space: f64,
+    pub(crate) word_space: f64,
+    /// Horizontal scaling as a factor.
+    pub(crate) h_scale: f64,
+    pub(crate) rise: f64,
+}
+
+/// Where a string is shown.
+pub(crate) struct Line {
+    /// Text space to device space.
+    text: Matrix,
+    /// Glyph space to device space at the start of the string.
+    pub(crate) glyph: Matrix,
+    size: f64,
+    spacing: Spacing,
+}
+
+impl Line {
+    pub(crate) fn new(text: Matrix, size: f64, spacing: Spacing) -> Self {
+        let scale = Matrix::new(size * spacing.h_scale, 0.0, 0.0, size, 0.0, spacing.rise);
+        Self {
+            text,
+            glyph: scale.concat(text),
+            size,
+            spacing,
+        }
+    }
+
+    /// Paints glyphs with an opaque colour, and returns how far they reach in text space. Its work
+    /// is added to `work`.
+    ///
+    /// The result is the same as painting them one by one: how several layers of an opaque colour
+    /// cover a pixel does not depend on their order.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn paint(
+        &self,
+        glyphs: impl Iterator<Item = Glyph>,
+        source: &mut impl GlyphSource,
+        vertical: bool,
+        clip: &Clip,
+        surface: IRect,
+        paint: Paint,
+        batch: &mut Batch,
+        work: &mut u64,
+    ) -> NovaResult<(f64, f64)> {
+        let (m, line, spacing) = (self.glyph, self.text, self.spacing);
+        let window = clip.bounds.intersect(surface);
+        let seen = window.to_rect();
+        let (mut x, mut y) = (0.0, 0.0);
+        let mut dots = Dots::default();
+        for glyph in glyphs {
+            if let Some(placed) = source.place(glyph)? {
+                let at = Point::new(
+                    m.e + x * line.a + y * line.c - glyph.origin.x * m.a - glyph.origin.y * m.c,
+                    m.f + x * line.b + y * line.d - glyph.origin.x * m.b - glyph.origin.y * m.d,
+                );
+                let b = Rect {
+                    x0: at.x + placed.bounds.x0,
+                    y0: at.y + placed.bounds.y0,
+                    x1: at.x + placed.bounds.x1,
+                    y1: at.y + placed.bounds.y1,
+                };
+                let outside =
+                    b.x1 <= seen.x0 || b.x0 >= seen.x1 || b.y1 <= seen.y0 || b.y0 >= seen.y1;
+                if !outside && !placed.area.is_some_and(|area| dots.add_one(b, area)) {
+                    let dot = placed.area.and_then(|a| Some((a, dot_rect(b, a, window)?)));
+                    if let Some((area, rect)) = dot {
+                        if !dots.add(rect, b, area) {
+                            dots.paint(batch, clip, paint);
+                            dots.add(rect, b, area);
+                        }
+                    } else {
+                        *work += placed.outline.path.verbs.len() as u64 * 16;
+                        batch.glyph(placed, m, at, clip, window, paint);
+                    }
+                }
+            }
+            let space = if glyph.is_space {
+                spacing.word_space
+            } else {
+                0.0
+            };
+            let distance = glyph.advance * self.size + spacing.char_space + space;
+            if vertical {
+                y += distance;
+            } else {
+                x += distance * spacing.h_scale;
+            }
+        }
+        dots.paint(batch, clip, paint);
+        Ok((x, y))
+    }
 }
 
 /// The last glyphs of a font that were shown with the same size and orientation.

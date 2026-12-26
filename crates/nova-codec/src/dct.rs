@@ -28,7 +28,21 @@ pub fn decode_dct_image(
     params: &DctParams,
     max_output: usize,
 ) -> NovaResult<DecodedJpeg> {
-    decode(input, params, max_output, u64::MAX)
+    decode_dct_image_scaled(input, params, max_output, 0)
+}
+
+/// Decode at 1/1, 1/2, 1/4 or 1/8 resolution, rounding dimensions up.
+/// Shifts above three select 1/8. Sequential scans use a low-frequency
+/// approximation. Progressive or unusual sampling falls back to a box
+/// average of full-resolution pixels. The same full-size storage budget
+/// as [`decode_dct_image`] is enforced even when less memory is used.
+pub fn decode_dct_image_scaled(
+    input: &[u8],
+    params: &DctParams,
+    max_output: usize,
+    scale_shift: u8,
+) -> NovaResult<DecodedJpeg> {
+    decode_scaled(input, params, max_output, u64::MAX, scale_shift.min(3))
 }
 
 struct Reader<'a>(&'a [u8]);
@@ -125,6 +139,8 @@ struct Plane {
     stride: usize,
     block_count: usize,
     blocks: Vec<Block>,
+    // Reduced sequential scans keep only the upper-left frequency square.
+    reduced: Vec<i16>,
     // Last transmitted low bit for each spectral coefficient.
     low: [Option<u8>; 64],
 }
@@ -139,6 +155,7 @@ struct Frame {
     mcus_x: usize,
     mcus_y: usize,
     output_len: usize,
+    shift: u8,
     planes: Vec<Plane>,
 }
 
@@ -188,6 +205,7 @@ impl Frame {
                 stride: 0,
                 block_count: 0,
                 blocks: Vec::new(),
+                reduced: Vec::new(),
                 low: [None; 64],
             });
         }
@@ -217,6 +235,7 @@ impl Frame {
             mcus_x,
             mcus_y,
             output_len,
+            shift: 0,
             planes,
         })
     }
@@ -227,6 +246,16 @@ pub(super) fn decode(
     params: &DctParams,
     max: usize,
     pixel_limit: u64,
+) -> NovaResult<DecodedJpeg> {
+    decode_scaled(input, params, max, pixel_limit, 0)
+}
+
+fn decode_scaled(
+    input: &[u8],
+    params: &DctParams,
+    max: usize,
+    pixel_limit: u64,
+    shift: u8,
 ) -> NovaResult<DecodedJpeg> {
     let mut r = Reader(input);
     if r.marker()? != 0xd8 {
@@ -240,7 +269,11 @@ pub(super) fn decode(
         let marker = r.marker()?;
         match marker {
             0xc0..=0xc2 if frame.is_none() => {
-                frame = Some(Frame::read(marker, r.segment()?, max, pixel_limit)?)
+                let mut f = Frame::read(marker, r.segment()?, max, pixel_limit)?;
+                if !f.progressive && f.max_h <= 2 && f.max_v <= 2 {
+                    f.shift = shift;
+                }
+                frame = Some(f);
             }
             0xc4 | 0xdb => tables.define(marker, r.segment()?)?,
             0xdd => {
@@ -281,9 +314,13 @@ pub(super) fn decode(
             _ => return Err(invalid("unexpected or unsupported JPEG marker")),
         }
     }
-    frame
-        .ok_or_else(|| invalid("missing JPEG frame"))?
-        .render(params, adobe)
+    let frame = frame.ok_or_else(|| invalid("missing JPEG frame"))?;
+    let fallback = shift != 0 && frame.shift == 0;
+    let mut image = frame.render(params, adobe)?;
+    if fallback {
+        image.box_reduce(1 << shift);
+    }
+    Ok(image)
 }
 
 #[cfg(test)]

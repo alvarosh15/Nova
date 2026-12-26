@@ -113,11 +113,70 @@ impl<R: Read> Bits<R> {
 // A primary entry either consumes a complete code or selects one small
 // secondary table. Both tables are indexed in wire (low bit first) order.
 const ROOT_BITS: u8 = 10;
-#[derive(Clone, Copy, Default)]
-struct Entry {
-    value: u16,
-    bits: u8,
-    extra: u8,
+
+// Low byte: total width (zero for a missing leaf). Next byte: extra
+// bits. High half: literal, EOB, 256 + length, or distance. Subtables
+// use the reserved high bit of the width byte and store their offset.
+#[derive(Clone, Copy)]
+struct Entry(u32);
+
+impl Default for Entry {
+    fn default() -> Self {
+        Self(u32::from(Self::RESERVED) << 16)
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Alphabet {
+    Counts,
+    Literal,
+    Distance,
+}
+
+impl Entry {
+    const SUB: u32 = 128;
+    const RESERVED: u16 = u16::MAX;
+
+    fn leaf(kind: Alphabet, symbol: u16, len: u8) -> Self {
+        // RFC 1951 §3.2.5. Precompute bases once per tree.
+        let (base, extra) = match (kind, symbol) {
+            (Alphabet::Counts, _) | (Alphabet::Literal, 0..=256) => (symbol, 0),
+            (Alphabet::Literal, 257..=264) => (symbol + 2, 0),
+            (Alphabet::Literal, 265..=284) => {
+                let i = symbol - 257;
+                let n = i / 4 - 1;
+                (259 + ((4 + i % 4) << n), n)
+            }
+            (Alphabet::Literal, 285) => (514, 0),
+            (Alphabet::Distance, 0..=3) => (symbol + 1, 0),
+            (Alphabet::Distance, 4..=29) => {
+                let n = symbol / 2 - 1;
+                (1 + ((2 + symbol % 2) << n), n)
+            }
+            _ => (Self::RESERVED, 0),
+        };
+        Self(u32::from(base) << 16 | u32::from(extra) << 8 | (u32::from(len) + u32::from(extra)))
+    }
+
+    fn width(self) -> u8 {
+        self.0 as u8
+    }
+    fn extra(self) -> u8 {
+        (self.0 >> 8) as u8
+    }
+    fn base(self) -> u16 {
+        (self.0 >> 16) as u16
+    }
+
+    #[inline]
+    fn read(self, bits: &mut u64, count: &mut u8) -> usize {
+        let n = self.width();
+        let k = self.extra();
+        let extra = (*bits >> (n - k)) as usize & ((1 << k) - 1);
+        *bits >>= n;
+        *count -= n;
+        usize::from(self.base()) + extra
+    }
 }
 
 #[derive(Default)]
@@ -127,7 +186,7 @@ struct Tree {
 }
 
 impl Tree {
-    fn build(lengths: &[u8], allow_single: bool) -> NovaResult<Self> {
+    fn build(lengths: &[u8], kind: Alphabet) -> NovaResult<Self> {
         let mut count = [0u16; 16];
         let mut depth = 0;
         for &len in lengths {
@@ -148,7 +207,7 @@ impl Tree {
                 return Err(invalid("oversubscribed Huffman tree"));
             }
         }
-        if end != 1 << depth && !(allow_single && depth == 1) {
+        if end != 1 << depth && (matches!(kind, Alphabet::Counts) || depth != 1) {
             return Err(invalid("incomplete Huffman tree"));
         }
 
@@ -162,28 +221,28 @@ impl Tree {
             let code = &mut next[len as usize];
             let wire = usize::from(code.reverse_bits() >> (16 - len));
             *code += 1;
-            let leaf = Entry {
-                value: symbol as u16,
-                bits: len,
-                extra: 0,
-            };
+            let leaf = Entry::leaf(kind, symbol as u16, len);
             if len <= root {
-                for slot in table[wire..size].iter_mut().step_by(1 << len) {
-                    *slot = leaf;
+                let extra = leaf.extra();
+                let fold = extra != 0 && len + extra <= root;
+                for (suffix, slot) in table[wire..size].iter_mut().step_by(1 << len).enumerate() {
+                    *slot = if fold {
+                        let value = u32::from(leaf.base()) + (suffix as u32 & ((1 << extra) - 1));
+                        Entry(value << 16 | u32::from(len + extra))
+                    } else {
+                        leaf
+                    };
                 }
             } else {
                 let index = wire & (size - 1);
                 // At most 288 symbols, at most 32 entries per subtable.
                 let width = depth - root;
-                if table[index].extra == 0 {
-                    table[index] = Entry {
-                        value: table.len() as u16,
-                        bits: root,
-                        extra: width,
-                    };
+                if table[index].width() == 0 {
+                    table[index] =
+                        Entry((table.len() as u32) << 16 | u32::from(width) << 8 | Entry::SUB);
                     table.resize(table.len() + (1 << width), Entry::default());
                 }
-                let base = usize::from(table[index].value);
+                let base = usize::from(table[index].base());
                 let sub = &mut table[base..base + (1 << width)];
                 for slot in sub[wire >> root..].iter_mut().step_by(1 << (len - root)) {
                     *slot = leaf;
@@ -194,29 +253,39 @@ impl Tree {
     }
 
     #[inline]
+    fn resolve(&self, e: Entry, bits: u64) -> Entry {
+        if e.0 & Entry::SUB == 0 {
+            return e;
+        }
+        let sub = (bits >> self.root) as usize & ((1 << e.extra()) - 1);
+        self.table[usize::from(e.base()) + sub]
+    }
+
+    #[inline]
     fn symbol(&self, bits: &mut Bits<impl Read>) -> NovaResult<u16> {
         if bits.count < self.root && bits.source.buffer().len() >= 2 {
             bits.refill(self.root)?;
         }
         loop {
             let index = bits.pending as usize & ((1 << self.root) - 1);
-            let mut entry = *self
+            let entry = *self
                 .table
                 .get(index)
                 .ok_or_else(|| invalid("missing Huffman code"))?;
-            if entry.extra != 0 {
-                let sub = (bits.pending >> self.root) as usize & ((1 << entry.extra) - 1);
-                entry = self.table[usize::from(entry.value) + sub];
-            }
-            if entry.bits == 0 {
+            let entry = self.resolve(entry, bits.pending);
+            if entry.width() == 0 {
                 return Err(invalid("invalid Huffman code"));
             }
             // Short codes occupy every suffix of their prefix. A partial
             // lookup is therefore conclusive once the leaf length fits.
             // Avoid a read past a complete raw EOB on a live input stream.
-            if entry.bits <= bits.count {
-                bits.skip(entry.bits)?;
-                return Ok(entry.value);
+            let code_bits = entry.width() - entry.extra();
+            if code_bits <= bits.count {
+                bits.skip(code_bits)?;
+                if entry.base() == Entry::RESERVED {
+                    return Err(invalid("reserved DEFLATE code"));
+                }
+                return Ok(entry.base() + bits.take(entry.extra())? as u16);
             }
             let need = bits.count + 1;
             bits.refill(need)?;
@@ -233,6 +302,105 @@ struct Trees {
 }
 
 impl Trees {
+    // Decode complete tokens using only buffered input. One word supplies
+    // >=57 bits: enough for a maximum match (15+5+15+13) or four literals.
+    // Leave EOB, invalid codes, unverified history and short tails untouched
+    // for the checked streaming path. No speculative I/O or output overrun.
+    fn batch<T: Copy + From<u8>>(
+        &self,
+        source: &mut Bits<impl Read>,
+        buf: &mut [T],
+        history: &[T],
+        prior: (usize, usize),
+        written: &mut usize,
+    ) -> usize {
+        let (produced, seeded) = prior;
+        let mut required = 0;
+        let mut input = source.source.buffer();
+        let mut bits = source.pending;
+        let mut count = source.count;
+        let mut pos = *written;
+        let lmask = (1usize << self.literal.root) - 1;
+        let dmask = (1usize << self.distance.root) - 1;
+        while buf.len() - pos >= 258 {
+            if count < 48 {
+                let Some(word) = input.first_chunk::<8>() else {
+                    break;
+                };
+                bits |= u64::from_le_bytes(*word) << count;
+                let take = (64 - count) / 8;
+                count += 8 * take;
+                input = &input[usize::from(take)..];
+            }
+            // Subtables only exist at full root width, so their offsets
+            // are >= 1024. Only a literal has a high half below 256.
+            let entry = self.literal.table[bits as usize & lmask];
+            if entry.0 < (256 << 16) {
+                buf[pos] = T::from(entry.base() as u8);
+                bits >>= entry.width();
+                count -= entry.width();
+                pos += 1;
+                for _ in 0..3 {
+                    let e = self.literal.table[bits as usize & lmask];
+                    if e.0 >= (256 << 16) {
+                        break;
+                    }
+                    buf[pos] = T::from(e.base() as u8);
+                    bits >>= e.width();
+                    count -= e.width();
+                    pos += 1;
+                }
+                continue;
+            }
+            let e = self.literal.resolve(entry, bits);
+            if e.base() < 256 {
+                buf[pos] = T::from(e.base() as u8);
+                bits >>= e.width();
+                count -= e.width();
+                pos += 1;
+                continue;
+            }
+            if e.base() == 256 || e.base() == Entry::RESERVED {
+                break;
+            }
+            let mut next = bits;
+            let mut left = count;
+            let len = e.read(&mut next, &mut left) - 256;
+            let Some(&d) = self.distance.table.get(next as usize & dmask) else {
+                break;
+            };
+            let d = self.distance.resolve(d, next);
+            if d.base() == Entry::RESERVED {
+                break;
+            }
+            let dist = d.read(&mut next, &mut left);
+            if len <= 16 && dist >= 16 && dist <= pos {
+                // A fixed-width copy avoids a call for short matches. Only
+                // the first len bytes become part of the decoded prefix.
+                buf.copy_within(pos - dist..pos - dist + 16, pos);
+            } else if dist > pos {
+                let need = (dist - pos).saturating_sub(produced);
+                if need > seeded {
+                    break;
+                }
+                required = required.max(need);
+                copy_match(buf, pos, len, dist, history, produced);
+            } else {
+                copy_local(buf, pos, len, dist);
+            }
+            bits = next;
+            count = left;
+            pos += len;
+        }
+        let used = source.source.buffer().len() - input.len();
+        source.source.consume(used);
+        source.consumed = source.consumed.wrapping_add(used);
+        source.pending = bits;
+        source.count = count;
+        *written = pos;
+        required
+    }
+
     fn dynamic(bits: &mut Bits<impl Read>) -> NovaResult<Self> {
         let lit = 257 + bits.take(5)? as usize;
         let dist = 1 + bits.take(5)? as usize;
@@ -248,7 +416,7 @@ impl Trees {
         for &i in &order[..codes] {
             alphabet[i] = bits.take(3)? as u8;
         }
-        let lengths_tree = Tree::build(&alphabet, false)?;
+        let lengths_tree = Tree::build(&alphabet, Alphabet::Counts)?;
         let mut lengths = Vec::with_capacity(lit + dist);
         while lengths.len() < lit + dist {
             let (len, repeat) = match lengths_tree.symbol(bits)? {
@@ -275,10 +443,10 @@ impl Trees {
         let distance = if lengths[lit..] == [0] {
             Tree::default() // Literal-only block. Any match will fail.
         } else {
-            Tree::build(&lengths[lit..], true)?
+            Tree::build(&lengths[lit..], Alphabet::Distance)?
         };
         Ok(Self {
-            literal: Tree::build(&lengths[..lit], true)?,
+            literal: Tree::build(&lengths[..lit], Alphabet::Literal)?,
             distance,
         })
     }
@@ -292,36 +460,11 @@ fn fixed() -> &'static Trees {
         lengths[144..256].fill(9);
         lengths[256..280].fill(7);
         Trees {
-            literal: Tree::build(&lengths, false).expect("complete fixed literal tree"),
-            distance: Tree::build(&[5; 32], false).expect("complete fixed distance tree"),
+            literal: Tree::build(&lengths, Alphabet::Literal).expect("complete fixed literal tree"),
+            distance: Tree::build(&[5; 32], Alphabet::Distance)
+                .expect("complete fixed distance tree"),
         }
     })
-}
-
-// After the initial direct values, lengths come in groups of four and
-// distances in pairs, doubling the size of each range at each new group.
-fn match_length(code: u16, bits: &mut Bits<impl Read>) -> NovaResult<usize> {
-    match code {
-        257..=264 => Ok(usize::from(code - 254)),
-        265..=284 => {
-            let i = usize::from(code - 257);
-            let extra = i / 4 - 1;
-            Ok(3 + ((4 + i % 4) << extra) + bits.take(extra as u8)? as usize)
-        }
-        285 => Ok(258),
-        _ => Err(invalid("reserved length code")),
-    }
-}
-
-fn match_distance(code: u16, bits: &mut Bits<impl Read>) -> NovaResult<usize> {
-    match code {
-        0..=3 => Ok(usize::from(code + 1)),
-        4..=29 => {
-            let extra = code / 2 - 1;
-            Ok(1 + ((2 + usize::from(code % 2)) << extra) + bits.take(extra as u8)? as usize)
-        }
-        _ => Err(invalid("reserved distance code")),
-    }
 }
 
 enum Block {
@@ -497,6 +640,20 @@ impl<R: Read> Deflate<R> {
                 Block::Fixed => fixed(),
                 Block::Dynamic(trees) => trees,
             };
+            if buf.len() - *written >= 258 && self.bits.source.buffer().len() >= 8 {
+                let before = *written;
+                let required = trees.batch(
+                    &mut self.bits,
+                    buf,
+                    history,
+                    (produced, self.seeded),
+                    written,
+                );
+                self.required_history = self.required_history.max(required);
+                if *written != before {
+                    continue;
+                }
+            }
             match trees.literal.symbol(&mut self.bits)? {
                 code @ 0..=255 => {
                     buf[*written] = T::from(code as u8);
@@ -504,9 +661,9 @@ impl<R: Read> Deflate<R> {
                 }
                 256 => self.block = Block::Header,
                 code => {
-                    self.remaining = match_length(code, &mut self.bits)?;
+                    self.remaining = usize::from(code - 256);
                     let symbol = trees.distance.symbol(&mut self.bits)?;
-                    self.distance = match_distance(symbol, &mut self.bits)?;
+                    self.distance = usize::from(symbol);
                     let prior = self.distance.saturating_sub(produced + *written);
                     self.required_history = self.required_history.max(prior);
                     if self.distance > history.len() || prior > self.seeded {
@@ -531,15 +688,6 @@ fn copy_match<T: Copy>(
     produced: usize,
 ) {
     let end = pos + len;
-    if dist == 1 {
-        let value = if pos > 0 {
-            buf[pos - 1]
-        } else {
-            history[produced.wrapping_sub(1) & (history.len() - 1)]
-        };
-        buf[pos..end].fill(value);
-        return;
-    }
     if dist > pos {
         let n = (dist - pos).min(len);
         let at = produced.wrapping_sub(dist - pos) & (history.len() - 1);
@@ -551,7 +699,23 @@ fn copy_match<T: Copy>(
             return;
         }
     }
+    copy_local(buf, pos, end - pos, dist);
+}
+
+#[inline]
+fn copy_local<T: Copy>(buf: &mut [T], mut pos: usize, len: usize, dist: usize) {
+    let end = pos + len;
     let from = pos - dist;
+    if dist >= len {
+        let (prior, out) = buf.split_at_mut(pos);
+        out[..len].copy_from_slice(&prior[from..from + len]);
+        return;
+    }
+    if dist == 1 {
+        let value = buf[from];
+        buf[pos..end].fill(value);
+        return;
+    }
     while pos < end {
         let n = (pos - from).min(end - pos);
         buf.copy_within(from..from + n, pos);

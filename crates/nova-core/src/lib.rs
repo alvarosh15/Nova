@@ -1,6 +1,8 @@
 //! Core types, error handling, resource budgets, 2D geometry (`f64`), pixmap/PPM I/O,
 //! and bounded worker-pool primitives shared across all NovaPDF crates.
 
+#![forbid(unsafe_code)]
+
 pub mod path;
 pub mod pool;
 

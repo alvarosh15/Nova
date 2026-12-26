@@ -308,6 +308,71 @@ fn content_split_in_several_streams() {
     Picture(page).check((50, 50), RED, 0);
 }
 
+/// Images are decoded in other threads as soon as their names are seen, unless they have escapes.
+#[test]
+fn images_are_the_same_whoever_decodes_them() {
+    const COUNT: u32 = 40;
+    let image = |i: u32| {
+        let samples = (0..32 * 32 * 3).map(|s| (s * (i + 3) % 251) as u8);
+        samples.collect::<Vec<u8>>()
+    };
+    let entries = "/Subtype /Image /Width 32 /Height 32 /BitsPerComponent 8";
+    let mut names = String::new();
+    let mut doc = Doc::new();
+    for i in 0..COUNT {
+        let number = 100 + i;
+        names.push_str(&format!("/I{i} {number} 0 R "));
+        let more = match i % 5 {
+            // Its space only has a name in the resources of whoever draws it.
+            0 => "/ColorSpace /Named",
+            1 => "/ColorSpace /DeviceRGB /SMask 90 0 R",
+            // Hidden, but it may be found.
+            2 => "/ColorSpace /DeviceRGB /OC 91 0 R",
+            // Damaged.
+            3 if i == 13 => "/ColorSpace /DeviceRGB /Filter /DCTDecode",
+            _ => "/ColorSpace /DeviceRGB",
+        };
+        doc = doc.stream(number, &format!("{entries} {more}"), image(i));
+    }
+    let objects = format!("/XObject << {names} /F 80 0 R /G 81 0 R >>");
+    let spaces = "/ColorSpace << /Named [/CalRGB << /WhitePoint [0.95 1 1.09] >>] >>";
+    let form = "/Subtype /Form /BBox [0 0 100 100]";
+    let draw = |from: u32, to: u32, mark: &str| -> String {
+        let one = |i: u32| {
+            let (x, y) = (i % 8 * 12, i / 8 * 12);
+            format!("q 11.5 0 0 11 {x}.5 {y} cm /{mark}{i} Do Q\n")
+        };
+        (from..to).map(one).collect()
+    };
+    let doc = doc
+        .catalog("/OCProperties << /OCGs [91 0 R] /D << /OFF [91 0 R] >> >>")
+        .object(91, "<< /Type /OCG /Name (Hidden) >>")
+        .stream(
+            90,
+            "/Subtype /Image /Width 1 /Height 1 /BitsPerComponent 8 /ColorSpace /DeviceGray",
+            [128],
+        )
+        .resources(&format!("{objects} {spaces}"));
+    let render = |mark: &str, form_mark: &str, rest: &str| {
+        // The second form has its own resources, and draws the first one, which draws itself.
+        let own = format!("{form} /Resources << {objects} {spaces} >>");
+        let inner = format!("{} /{form_mark} Do", draw(10, 20, mark));
+        let outer = format!("{} /{form_mark} Do", draw(20, 30, mark));
+        let doc = doc.clone().stream(80, form, inner).stream(81, &own, outer);
+        let (first, last) = (draw(0, 10, mark), draw(25, COUNT, mark));
+        let second = form_mark.replace('F', "G").replace("46", "47");
+        let content = format!("{rest}{first} /{second} Do /{form_mark} Do {last} /{mark}3 Do");
+        let (page, warnings) = doc.render_damaged(content);
+        (page.0.pixmap.rgb, warnings)
+    };
+    // Contents that are decoded before running them, while they run, and in several threads.
+    for rest in [String::new(), squares(1000), long_content()] {
+        let expected = render("#49", "#46", &rest);
+        assert!(expected.0.iter().any(|v| *v != 255));
+        assert!(expected == render("I", "F", &rest), "{} bytes", rest.len());
+    }
+}
+
 /// Content of `count` squares.
 fn squares(count: u32) -> String {
     let square = |i: u32| {
@@ -353,6 +418,111 @@ fn long_content_runs_while_it_is_decoded() {
     let (page, warnings) = render(doc.with_content(b"[5 0 R 6 0 R 7 0 R]".to_vec())).unwrap();
     assert_eq!(warnings, Vec::<String>::new());
     assert!(page.pixmap.rgb == expected.rgb);
+}
+
+/// Content of some length with operators of all kinds, some of them without what they need.
+fn varied_content(seed: u64, length: usize) -> String {
+    let mut state = seed;
+    let mut below = move |n: u64| {
+        state = state
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        (state >> 33) % n
+    };
+    let mut out = String::new();
+    // One matrix and style for a while, as real contents do, or something different each time.
+    while out.len() < length {
+        let is_steady = below(3) > 0;
+        out.push_str(
+            [
+                "q ",
+                "Q q ",
+                "q 0.7 0.7 -0.7 0.7 40 -10 cm ",
+                "q 0.5 0 0 0.5 9 9 cm ",
+            ][below(4) as usize],
+        );
+        for _ in 0..20 + below(150) {
+            if !is_steady || below(40) == 0 {
+                let v = below(100) as f64 / 100.0;
+                out.push_str(&match below(16) {
+                    0 => format!("{v} 0.2 0.9 rg "),
+                    1 => format!("{v} g "),
+                    2 => format!("0.1 {v} 0 0.3 k "),
+                    3 => format!("{v} 0 0.5 RG "),
+                    4 => format!("{} w ", v * 3.0),
+                    5 => format!("{} J {} j ", below(3), below(3)),
+                    6 => format!("[{} 1] 0 d ", 1.0 + v),
+                    7 => "[] 0 d ".into(),
+                    8 => format!("/G{} gs ", below(2)),
+                    9 => format!("1 0 0 1 {v} {v} cm "),
+                    10 => format!("Q q {} {} 70 60 re W n ", below(30), below(30)),
+                    11 => format!("{v} Tc {v} Tw {} Tz {v} Ts ", 60 + below(80)),
+                    12 => format!("{} TL {} Tr ", below(9), below(3)),
+                    13 => "Q q ".into(),
+                    14 => "q Q Q Q ".into(),
+                    // Wrong, or unusual.
+                    _ => [
+                        "1 w w ",
+                        "cm ",
+                        "/Nothing gs ",
+                        "BX nothing EX ",
+                        "(x) rg ",
+                        "%c\n",
+                    ][below(6) as usize]
+                        .into(),
+                });
+            }
+            let (x, y, count, kind) = (below(9), below(5), below(60), below(14));
+            let mut at = || format!("{}.{} {}.5 ", below(95), below(100), below(95));
+            let (a, b, c, d) = (at(), at(), at(), at());
+            out.push_str(&match kind {
+                0 => format!("{a}m {b}l S "),
+                1 => format!("{a}m {b}l {c}l h f "),
+                2 => format!("{a}m {b}{c}{d}c {b}l f* "),
+                3 => format!("{a}m {b}{c}v {d}{a}y S "),
+                4 => format!("{a}{x} {y} re f "),
+                5 => format!("{a}{x} {y} re {b}{y} {x} re B "),
+                6 => format!("{a}{x} {y} re s "),
+                7 => format!("{a}m {b}l {c}l b* "),
+                8 => format!("BT /F 6 Tf {a}Td (Some text) Tj T* [(a) -300 (b)] TJ ET "),
+                9 => format!("BT /F {x} Tf 1 0.2 0 1 {a}Tm (More) ' 1 2 (x) \" ET "),
+                10 => format!("{a}m {b}l n "),
+                // Lines without end, and a path that goes on.
+                11 => format!("{a}m {a}l S {b}m "),
+                12 => (0..count).map(|_| at() + "l ").collect(),
+                _ => format!(
+                    "{a}m {} f ",
+                    (0..40).map(|_| at() + "l ").collect::<String>()
+                ),
+            });
+        }
+        out.push_str("Q\n");
+    }
+    out
+}
+
+/// Contents that are run in several threads, compared with forms, which never are.
+#[test]
+fn long_content_of_any_kind_is_the_same_as_a_form() {
+    let resources = "/Font << /F << /Type /Font /Subtype /Type1 /BaseFont /Helvetica >> >> \
+                     /ExtGState << /G0 << /ca 0.5 /CA 0.7 >> /G1 << /ca 1 /CA 1 >> >>";
+    // One path that takes several of the pieces in which the content is read.
+    let point = |i: u32| format!("{}.{} {}.7 l\n", i % 97, i % 1000, i / 97 % 89);
+    let endless: String = (0..100_000).map(point).collect();
+    let contents = [
+        varied_content(1, 270_000),
+        varied_content(2, 1_060_000),
+        format!("q 0.3 w 0 0 m {endless} S Q 0 0 1 rg 5 5 m {endless} f* 1 1 9 9 re f"),
+    ];
+    for (i, content) in contents.iter().enumerate() {
+        let form = Doc::new()
+            .resources(&format!("/XObject << /X 10 0 R >> {resources}"))
+            .stream(10, "/Subtype /Form /BBox [0 0 100 100]", content);
+        let (expected, warnings) = render(form.bytes("/X Do")).unwrap();
+        let (found, others) = render(Doc::new().resources(resources).bytes(content)).unwrap();
+        assert!(found.pixmap.rgb == expected.pixmap.rgb, "content {i}");
+        assert_eq!(warnings, others, "content {i}");
+    }
 }
 
 #[test]

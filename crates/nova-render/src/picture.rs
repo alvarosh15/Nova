@@ -35,12 +35,11 @@ impl Linear {
         self.origin + v * self.step
     }
 
-    /// The same position measured in samples.
-    fn in_samples(self, size: usize) -> Self {
-        let k = size as f64;
+    /// The same position measured in samples, of which there are `extent` from side to side.
+    fn in_samples(self, extent: f64) -> Self {
         Self {
-            origin: self.origin * k,
-            step: self.step * k,
+            origin: self.origin * extent,
+            step: self.step * extent,
         }
     }
 }
@@ -231,14 +230,14 @@ impl Span {
     }
 }
 
-/// Samples needed along one axis, given the range of positions (0 to 1) that is visible and how
-/// far the position advances per pixel. The reduction keeps at least two samples per pixel.
+/// Samples needed along one axis with `size` of them, given the range of positions that is visible
+/// and how far they advance per pixel. The reduction keeps at least two samples per pixel.
 fn crop_axis(range: (f64, f64), per_pixel: f64, size: usize) -> ((usize, usize), usize) {
     let n = size as f64;
-    let (lo, hi) = (range.0.min(range.1) * n, range.0.max(range.1) * n);
+    let (lo, hi) = (range.0.min(range.1), range.0.max(range.1));
     let start = (lo - 2.0).clamp(0.0, n - 1.0) as usize;
     let end = (hi + 3.0).clamp(start as f64 + 1.0, n) as usize;
-    let reduce = (per_pixel.abs() * n / 2.0).clamp(1.0, n) as usize;
+    let reduce = (per_pixel.abs() / 2.0).clamp(1.0, n) as usize;
     ((start, end), reduce)
 }
 
@@ -859,7 +858,7 @@ impl Picture {
         let (colors, opacity) = match &image.mask {
             _ if image.stencil => (job.plane(image, Part::Stencil)?, None),
             None => (job.plane(image, Part::Colors)?, None),
-            Some(mask) if mask.image.size() == image.size() => {
+            Some(mask) if mask.image.extent() == image.extent() => {
                 (job.plane(image, Part::Masked)?, None)
             }
             Some(_) => {
@@ -1035,8 +1034,8 @@ struct Crop {
 }
 
 impl Crop {
-    /// Each axis has the range of positions (0 to 1) that is visible, how far they advance per
-    /// pixel, and its number of samples.
+    /// Each axis has the range of positions that is visible, how far they advance per pixel, and its
+    /// number of samples.
     fn new(x: ((f64, f64), f64, usize), y: ((f64, f64), f64, usize)) -> Self {
         let (x, rx) = crop_axis(x.0, x.1, x.2);
         let (y, ry) = crop_axis(y.0, y.1, y.2);
@@ -1053,6 +1052,7 @@ impl Resampling<'_> {
         let samples = Samples::new(image, part);
         let source = samples.source();
         let ((w, h), work) = (source.size(), self.at.work);
+        let extent = source.main().extent();
         work.charge(self.rect.area() as u64 * 4)?;
         for image in source.parts().into_iter().flatten() {
             if let Data::Stream(rows) = &image.data {
@@ -1065,7 +1065,7 @@ impl Resampling<'_> {
         let (y0, y1) = (f64::from(self.rect.y0), f64::from(self.rect.y1));
         match *self.placement {
             Placement::Aligned { swap, u, v, .. } => {
-                let (u, v) = (u.in_samples(w), v.in_samples(h));
+                let (u, v) = (u.in_samples(extent.0), v.in_samples(extent.1));
                 let spans = |map: Linear, from: i32, to: i32, size: usize| -> Vec<Span> {
                     let span = |at| Span::new(map, f64::from(at), size, whole, smooth);
                     (from..to).map(span).collect()
@@ -1090,22 +1090,22 @@ impl Resampling<'_> {
             Placement::Free(inverse, _) => {
                 let corners = [(x0, y0), (x1, y0), (x0, y1), (x1, y1)]
                     .map(|(x, y)| inverse.transform_point(Point::new(x, y)));
-                let range = |f: &dyn Fn(&Point) -> f64| {
+                let range = |extent: f64, f: &dyn Fn(&Point) -> f64| {
                     let values = corners.iter().map(f);
                     (
-                        values.clone().fold(f64::INFINITY, f64::min),
-                        values.fold(f64::NEG_INFINITY, f64::max),
+                        values.clone().fold(f64::INFINITY, f64::min) * extent,
+                        values.fold(f64::NEG_INFINITY, f64::max) * extent,
                     )
                 };
                 let across = (inverse.a.hypot(inverse.c), inverse.b.hypot(inverse.d));
                 let crop = Crop::new(
-                    (range(&|p| p.x), across.0, w),
-                    (range(&|p| 1.0 - p.y), across.1, h),
+                    (range(extent.0, &|p| p.x), across.0 * extent.0, w),
+                    (range(extent.1, &|p| 1.0 - p.y), across.1 * extent.1, h),
                 );
                 let window = self.window(&samples, crop)?;
                 // Unit square to samples of the window, with row 0 at the top.
                 let (rx, ry) = (crop.reduce.0 as f64, crop.reduce.1 as f64);
-                let (kx, ky) = (w as f64 / rx, h as f64 / ry);
+                let (kx, ky) = (extent.0 / rx, extent.1 / ry);
                 let origin = (crop.x.0 as f64 / rx, crop.y.0 as f64 / ry);
                 let to_samples = Matrix::new(kx, 0.0, 0.0, -ky, -origin.0, ky - origin.1);
                 let from_first = Matrix::new(1.0, 0.0, 0.0, 1.0, x0, y0);
@@ -1414,6 +1414,35 @@ mod tests {
     }
 
     #[test]
+    fn halving_the_resolution_moves_nothing() {
+        // The last samples of an odd side are half outside.
+        for (w, h) in [(61, 45), (60, 45), (61, 44), (64, 40)] {
+            let level = |i: usize| ((i % w + i / w) * 2) as u8;
+            let dict = format!(
+                "/Subtype /Image /Width {w} /Height {h} /ColorSpace /DeviceGray /BitsPerComponent 8"
+            );
+            let doc = document(&[(dict, (0..w * h).map(level).collect())]);
+            // The edges of a turned one, where there are few points of each pixel, vary more.
+            for (ctm, most) in [
+                (Matrix::new(12.3, 0.0, 0.0, -9.4, 3.2, 21.0), 1.0),
+                (Matrix::new(0.0, 11.0, 13.0, 0.0, 2.5, 3.1), 1.0),
+                (Matrix::new(30.0, 11.0, -9.0, 25.0, 14.0, 6.0), 8.0),
+            ] {
+                let [a, b] = [load(&doc), load(&doc).halved()]
+                    .map(|image| draw(image, ctm, BOUNDS, &doc).unwrap().colors.data);
+                assert_eq!(a.len(), b.len());
+                let pixels = a.chunks_exact(4).zip(b.chunks_exact(4));
+                let pixels = pixels.filter(|(a, b)| a[3].min(b[3]) > 0.0);
+                let errors: Vec<f32> = pixels.map(|(a, b)| (a[0] - b[0]) * 255.0).collect();
+                let mean = errors.iter().sum::<f32>() / errors.len() as f32;
+                let worst = errors.iter().fold(0.0, |m: f32, e| m.max(e.abs()));
+                assert!(errors.len() > 100 && mean.abs() < 0.25, "{w} {h}: {mean}");
+                assert!(worst < most, "{w} {h} {ctm:?}: {worst}");
+            }
+        }
+    }
+
+    #[test]
     fn a_turn_of_an_image_is_like_its_aligned_ones() {
         // Turned so little that it is almost aligned, but not enough to be taken as such.
         let (c, s) = (0.004f64.cos(), 0.004f64.sin());
@@ -1490,7 +1519,7 @@ mod tests {
         // Images take the nearest sample.
         let span = Span::new(map(20.0, 2.0), 0.0, 10, true, false);
         assert_eq!((span.first, span.coverage), (9, 1.0));
-        assert_eq!(crop_axis((0.25, 0.75), 0.01, 1000), ((248, 753), 5));
-        assert_eq!(crop_axis((-3.0, 4.0), 0.0001, 1000), ((0, 1000), 1));
+        assert_eq!(crop_axis((250.0, 750.0), 10.0, 1000), ((248, 753), 5));
+        assert_eq!(crop_axis((-3000.0, 4000.0), 0.1, 1000), ((0, 1000), 1));
     }
 }

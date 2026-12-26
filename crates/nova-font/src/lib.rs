@@ -2,15 +2,20 @@
 //! (PFB/PFA/FontFile), CMap parsing (`Identity-H`/`Identity-V`/`/ToUnicode`), ISO 32000-1
 //! Annex D encodings, and procedural ASCII vector fallback.
 
+#![forbid(unsafe_code)]
+
 pub mod cff;
+pub mod cid;
 pub mod cmap;
 pub mod encoding;
 pub mod fallback;
 pub mod system;
 pub mod truetype;
+mod tt_vm;
 pub mod type1;
 
 pub use cff::CffFont;
+pub use cid::{adobe_cid_to_unicode, adobe_japan1_cid_to_unicode};
 pub use cmap::{CMap, CodeSpaceRange};
 pub use encoding::{
     Encoding, StandardEncodingKind, glyph_name_to_char, glyph_name_to_unicode, parse_gid_glyph_name,
@@ -198,10 +203,10 @@ impl EmbeddedFont {
         }
     }
 
-    /// Resolves a glyph ID from a CID (for CID-keyed CFF or Identity CID-to-GID TrueType).
+    /// Resolves a glyph ID from a CID (for CID-keyed CFF, OpenType CID-keyed CFF, or Identity TrueType).
     pub fn glyph_id_for_cid(&self, cid: u16) -> Option<u16> {
         match self {
-            Self::TrueType(f) => (cid < f.num_glyphs).then_some(cid),
+            Self::TrueType(f) => f.glyph_id_for_cid(cid),
             Self::Cff(f) => {
                 if f.is_cid {
                     f.glyph_id_for_cid(cid)
@@ -210,6 +215,16 @@ impl EmbeddedFont {
                 }
             }
             Self::Type1(f) => (usize::from(cid) < f.num_glyphs()).then_some(cid),
+        }
+    }
+
+    /// Returns the CID character collection Ordering (e.g. `"Japan1"`, `"GB1"`) if this font is
+    /// natively CID-keyed (standalone CFF or OpenType CFF).
+    pub fn cid_ordering(&self) -> Option<&str> {
+        match self {
+            Self::TrueType(f) => f.cid_ordering(),
+            Self::Cff(f) => f.cid_ordering(),
+            Self::Type1(_) => None,
         }
     }
 

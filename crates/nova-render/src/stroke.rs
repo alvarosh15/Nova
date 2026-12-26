@@ -4,15 +4,17 @@
 //! of one rectangle and one join per segment. Curves become a few long polygons that way, instead
 //! of hundreds of small ones that overlap at every joint.
 
-use crate::dash::{Dashes, Vertex};
+use crate::curve::flatten;
+use crate::dash::{Dashes, Kind, Vertex};
 use crate::pattern::{corners, extent};
+use crate::raster::FLATNESS;
 use crate::shape::Polygons;
 use crate::tally::Strips;
-use nova_core::path::{LineCap, LineJoin, PathVerb, StrokeStyle, flatten_cubic};
+use nova_core::path::{LineCap, LineJoin, PathVerb, StrokeStyle};
 use nova_core::{Budget, Matrix, NovaError, NovaResult, Point, Rect};
 use std::f64::consts::{FRAC_PI_4, PI, TAU};
 
-/// Largest distance in pixels between a curve and the segments that replace it.
+/// Largest distance in pixels between an arc and the segments that replace it.
 const TOLERANCE: f64 = 1.0 / 30.0;
 /// Dashes of one stroke.
 const MAX_DASHES: usize = 4_000_000;
@@ -21,6 +23,16 @@ const MAX_DASHES: usize = 4_000_000;
 const BLURRED_PERIOD: f64 = 1.0 / 512.0;
 /// Segments of a ribbon. Short ribbons are easier to discard when they are out of sight.
 const MAX_RIBBON: usize = 64;
+/// Pixels that nobody can tell apart.
+const NOTICEABLE: f64 = 1.0 / 256.0;
+/// Sharpest turn that is solved without a polygon of its own.
+const MAX_TURN: f64 = TAU / 3.0;
+
+/// How a curve arrives at a vertex of a line and how another one leaves it, as unit vectors. The
+/// segments that replace them only follow those directions there. `STRAIGHT` stands for the
+/// direction of the segment.
+type Tangents = [Point; 2];
+const STRAIGHT: Point = Point::new(0.0, 0.0);
 
 /// Working memory, reused from one stroke to the next.
 #[derive(Default)]
@@ -28,8 +40,11 @@ pub(crate) struct Scratch {
     line: Vec<Vertex>,
     curve: Vec<Point>,
     points: Vec<Vertex>,
+    tangents: Vec<Tangents>,
     ribbon: Ribbon,
     device: Vec<Point>,
+    joints: Joints,
+    ring: Ring,
 }
 
 /// Adds to `out` the device-space polygons of a stroke, all with the same orientation. Returns the
@@ -98,10 +113,15 @@ pub(crate) fn stroke(
         line,
         curve,
         points,
+        tangents,
         ribbon,
         device,
+        joints,
+        ring,
     } = scratch;
     line.clear();
+    joints.clear();
+    ring.clear();
     let mut stroker = Stroker {
         out,
         half: width * 0.5,
@@ -120,8 +140,11 @@ pub(crate) fn stroke(
             to_device
         },
         points,
+        tangents,
         ribbon,
         device,
+        joints,
+        ring,
         apart,
     };
     let max_points = budget.max_memory_bytes / 256;
@@ -160,11 +183,16 @@ pub(crate) fn stroke(
                 if let Some(a) = line.last() {
                     let points = [a.at, place(b), place(c), place(d)];
                     curve.clear();
-                    flatten_curve(points, width * 0.5, curve);
+                    let (leaves, arrives) = flatten_curve(points, width * 0.5, curve);
                     let last = curve.len().saturating_sub(1);
                     line.extend(curve.iter().enumerate().map(|(i, p)| Vertex {
                         at: *p,
-                        smooth: i < last,
+                        kind: match i {
+                            _ if i == last => Kind::Corner,
+                            0 if leaves => Kind::Leaving,
+                            _ if arrives && i + 1 == last => Kind::Arriving,
+                            _ => Kind::Smooth,
+                        },
                     }));
                 }
             }
@@ -188,8 +216,9 @@ pub(crate) fn stroke(
 }
 
 /// Replaces a curve by segments, without its first point, for a line that is `half` wide at each
-/// side. The first and last segments follow the tangents, which caps and joins depend on.
-fn flatten_curve(curve: [Point; 4], half: f64, out: &mut Vec<Point>) {
+/// side. Returns whether its first and last segments only follow the tangents, which caps and joins
+/// depend on.
+fn flatten_curve(curve: [Point; 4], half: f64, out: &mut Vec<Point>) -> (bool, bool) {
     /// Length of the pieces that follow the tangents where the chords are not good enough.
     const STUB: f64 = 1e-3;
     let [a, b, c, d] = curve;
@@ -201,20 +230,22 @@ fn flatten_curve(curve: [Point; 4], half: f64, out: &mut Vec<Point>) {
         };
         let tangent = controls.into_iter().find_map(direction)?;
         let chord = direction(next)?;
-        let off = cross(tangent, chord).abs() * half > TOLERANCE * 0.5;
+        let off = cross(tangent, chord).abs() * half > FLATNESS * 0.25;
         off.then(|| along(from, tangent, STUB))
     };
-    flatten_cubic(a, b, c, d, TOLERANCE, out);
+    flatten(curve, FLATNESS, out);
     let Some(&first) = out.first() else {
-        return;
+        return (false, false);
     };
     let before = out.len().checked_sub(2).map_or(a, |i| out[i]);
-    if let Some(p) = stub(d, [c, b, a], before) {
+    let (start, end) = (stub(a, [b, c, d], first), stub(d, [c, b, a], before));
+    if let Some(p) = end {
         out.insert(out.len() - 1, p);
     }
-    if let Some(p) = stub(a, [b, c, d], first) {
+    if let Some(p) = start {
         out.insert(0, p);
     }
+    (start.is_some(), end.is_some())
 }
 
 fn dot(a: Point, b: Point) -> f64 {
@@ -232,6 +263,40 @@ fn along(p: Point, v: Point, k: f64) -> Point {
 
 fn negated(v: Point) -> Point {
     Point::new(-v.x, -v.y)
+}
+
+/// Angle between two directions, positive when it goes to the left.
+fn angle(a: Point, b: Point) -> f64 {
+    cross(a, b).atan2(dot(a, b))
+}
+
+/// Length of a vector.
+#[inline]
+fn length(x: f64, y: f64) -> f64 {
+    // Drawings are full of horizontal and vertical lines.
+    match (x == 0.0, y == 0.0) {
+        (true, _) => y.abs(),
+        (_, true) => x.abs(),
+        _ => x.hypot(y),
+    }
+}
+
+/// Unit vector from a point to another one.
+fn direction(a: Point, b: Point) -> Point {
+    let (x, y) = (b.x - a.x, b.y - a.y);
+    let length = length(x, y);
+    match length > 0.0 && length.is_finite() {
+        true => Point::new(x / length, y / length),
+        false => STRAIGHT,
+    }
+}
+
+/// Whether two points are further away than what could be a rounding error.
+#[inline]
+fn are_apart(a: Point, b: Point) -> bool {
+    const NOTHING: f64 = 1e-12;
+    let (x, y) = (a.x - b.x, a.y - b.y);
+    x.abs() > NOTHING || y.abs() > NOTHING || x.hypot(y) > NOTHING
 }
 
 /// Unit vector 90 degrees to the left.
@@ -266,6 +331,351 @@ struct Setback {
     right: f64,
 }
 
+impl Setback {
+    /// Whether both joints of a segment fit in it.
+    fn fits(self, other: Self, length: f64) -> bool {
+        self.left + other.left <= length && self.right + other.right <= length
+    }
+}
+
+/// Change of direction of a line at a vertex.
+#[derive(Clone, Copy, PartialEq)]
+struct Turn {
+    before: Point,
+    after: Point,
+    join: LineJoin,
+    /// Directions between which there is a join. The rest of the turn belongs to curves.
+    corner: Option<[Point; 2]>,
+}
+
+impl Turn {
+    fn new(before: Point, after: Point, join: LineJoin, tangents: Option<&Tangents>) -> Self {
+        let corner = tangents
+            .filter(|t| **t != [STRAIGHT; 2])
+            .map(|&[arrives, leaves]| {
+                [
+                    if arrives == STRAIGHT { before } else { arrives },
+                    if leaves == STRAIGHT { after } else { leaves },
+                ]
+            });
+        Self {
+            before,
+            after,
+            join,
+            corner,
+        }
+    }
+}
+
+/// What a line does at a vertex, whatever its position.
+struct Joint {
+    turn: Turn,
+    /// Shortest that the segments before and after may be. `None` if they cannot share a polygon.
+    reach: Option<[f64; 2]>,
+    /// Lengths taken from each of them.
+    setbacks: [Setback; 2],
+    is_left: bool,
+    /// Vertices at the inner and outer sides, relative to that of the line.
+    inner: Point,
+    outer: Vec<Point>,
+}
+
+impl Joint {
+    fn new(turn: Turn, half: f64, miter_limit: f64, mut outer: Vec<Point>) -> Self {
+        outer.clear();
+        let (d0, d1) = (turn.before, turn.after);
+        let (sine, cosine) = (cross(d0, d1), dot(d0, d1).clamp(-1.0, 1.0));
+        let is_left = sine > 0.0;
+        // The outer side is the right one in a turn to the left.
+        let side = if is_left { -half } else { half };
+        // The inner sides meet at this distance from the vertex. Each rectangle goes on beyond that
+        // point, and that corner must fall inside the other rectangle.
+        let setback = half * sine.abs() / (1.0 + cosine);
+        let mut joint = Self {
+            turn,
+            reach: None,
+            setbacks: [Setback::default(); 2],
+            is_left,
+            inner: meeting(d0, d1, -side),
+            outer,
+        };
+        let mut taken = [0.0; 2];
+        joint.reach = match turn.corner {
+            None if cosine < MAX_TURN.cos() => None,
+            None => {
+                let out = |v| joint.outer.push(v);
+                join(d0, d1, turn.join, side, miter_limit, out);
+                Some([setback.max(half * sine.abs()); 2])
+            }
+            Some(corner) => {
+                let limits = (side, miter_limit);
+                let reach = curved(turn, corner, limits, &mut joint.outer, &mut taken);
+                reach.map(|reach| reach.map(|r| setback.max(r)))
+            }
+        };
+        joint.setbacks = taken.map(|taken| match is_left {
+            true => Setback {
+                left: setback,
+                right: taken,
+            },
+            false => Setback {
+                left: taken,
+                right: setback,
+            },
+        });
+        joint
+    }
+}
+
+/// Where the lines at a distance `side` to the left of two segments meet, relative to their common
+/// end.
+fn meeting(d0: Point, d1: Point, side: f64) -> Point {
+    let (n0, n1) = (normal(d0), normal(d1));
+    let k = side / (1.0 + dot(d0, d1).clamp(-1.0, 1.0));
+    Point::new((n0.x + n1.x) * k, (n0.y + n1.y) * k)
+}
+
+/// Calls `out` with the outer side of a turn, which is at a distance `side` to the left of the line.
+fn join(
+    d0: Point,
+    d1: Point,
+    kind: LineJoin,
+    side: f64,
+    miter_limit: f64,
+    mut out: impl FnMut(Point),
+) {
+    let (sine, cosine) = (cross(d0, d1), dot(d0, d1).clamp(-1.0, 1.0));
+    let miter = 1.0 / ((1.0 + cosine) * 0.5).sqrt();
+    let is_sharp = match kind {
+        LineJoin::Miter => miter <= miter_limit && miter < 1e9,
+        LineJoin::Round => side.abs() * (miter - 1.0) <= NOTICEABLE,
+        LineJoin::Bevel => false,
+    };
+    if is_sharp || (sine.abs() < 1e-10 && cosine > 0.0) {
+        return out(meeting(d0, d1, side));
+    }
+    let (n0, n1) = (normal(d0), normal(d1));
+    let times = |v: Point, k: f64| Point::new(v.x * k, v.y * k);
+    out(times(n0, side));
+    if kind == LineJoin::Round {
+        let angle = match sine.atan2(cosine) {
+            angle if angle.abs() < PI => angle,
+            _ => PI * -side.signum(),
+        };
+        arc(times(n0, side.signum()), angle, side.abs(), &mut out);
+    }
+    out(times(n1, side));
+}
+
+/// The same as `join` for a turn that is part of a curve before and after a corner, all of it at
+/// the same point. Returns the shortest that the segments can be, and leaves in `taken` what the
+/// outer side takes from them. `None` if that side is not so simple.
+fn curved(
+    turn: Turn,
+    [a, b]: [Point; 2],
+    (side, miter_limit): (f64, f64),
+    outer: &mut Vec<Point>,
+    taken: &mut [f64; 2],
+) -> Option<[f64; 2]> {
+    let (d0, d1) = (turn.before, turn.after);
+    let half = side.abs();
+    // Positive when they go the same way as the whole turn.
+    let sign = if side < 0.0 { 1.0 } else { -1.0 };
+    let turns = [angle(d0, a), angle(a, b), angle(b, d1)].map(|t| t * sign);
+    let total = turns[0] + turns[1] + turns[2];
+    if !(-1e-9..=MAX_TURN).contains(&total) || turns.iter().any(|t| t.abs() > MAX_TURN) {
+        return None;
+    }
+    let mut add = |d0: Point, d1: Point, kind: LineJoin| {
+        // Lines that meet do it wherever that is.
+        let limit = if kind == turn.join {
+            miter_limit
+        } else {
+            f64::INFINITY
+        };
+        join(d0, d1, kind, side, limit, |v| outer.push(v));
+    };
+    if turn.join == LineJoin::Round || turns[1].abs() < 1e-9 {
+        add(d0, d1, LineJoin::Round);
+    } else {
+        let miter = 1.0 / (turns[1] * 0.5).cos();
+        let is_miter = turn.join == LineJoin::Miter && miter <= miter_limit;
+        let back = -turns[0].min(turns[2]);
+        if turns[1] < 0.0 || back > 0.0 && (!is_miter || back > turns[1]) {
+            return None;
+        }
+        // A curve that comes back leaves the corner inside of the other rectangle, and only the
+        // lines beside both segments count, as in a miter join.
+        let around = |angle: f64| match angle < 0.0 {
+            true => (LineJoin::Miter, half * (-angle * 0.5).tan()),
+            false => (LineJoin::Round, 0.0),
+        };
+        let (kinds, setbacks) = (around(turns[0]), around(turns[2]));
+        *taken = [kinds.1, setbacks.1];
+        add(d0, a, kinds.0);
+        add(a, b, turn.join);
+        add(b, d1, setbacks.0);
+    }
+    // The normals that are not between those of both segments must fall inside of one of them.
+    let middle = turns[0] + turns[1];
+    let first = turns[0].min(middle).min(0.0);
+    let last = turns[0].max(middle).max(total);
+    let depth = |angle: f64| half * angle.clamp(0.0, PI * 0.5).sin();
+    Some([
+        depth(last).max(depth(-first)),
+        depth(total - first).max(depth(last - total)),
+    ])
+}
+
+/// The last joints of a stroke. The shapes of a drawing usually have the same few directions.
+struct Joints([Joint; 8]);
+
+impl Default for Joints {
+    fn default() -> Self {
+        // No direction is equal to this one.
+        let none = Point::new(f64::NAN, f64::NAN);
+        Self(std::array::from_fn(|_| Joint {
+            turn: Turn::new(none, none, LineJoin::Miter, None),
+            reach: None,
+            setbacks: [Setback::default(); 2],
+            is_left: false,
+            inner: none,
+            outer: Vec::new(),
+        }))
+    }
+}
+
+impl Joints {
+    fn clear(&mut self) {
+        self.0.iter_mut().for_each(|j| j.turn.before.x = f64::NAN);
+    }
+
+    #[inline]
+    fn get(&mut self, turn: Turn, half: f64, miter_limit: f64) -> &Joint {
+        let (d0, d1) = (turn.before, turn.after);
+        let bits = [d0.x, d0.y, d1.x, d1.y].map(f64::to_bits);
+        let mixed = bits.into_iter().fold(0u64, |h, b| h.rotate_left(17) ^ b);
+        let joint = &mut self.0[(mixed.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 61) as usize];
+        if joint.turn != turn {
+            let outer = std::mem::take(&mut joint.outer);
+            *joint = Joint::new(turn, half, miter_limit, outer);
+        }
+        joint
+    }
+}
+
+/// Outline of a closed line, a single polygon: its outer side and, joined to it by a cut without
+/// area, its inner side. It is the same for all the lines with the same directions, however long
+/// their segments are, which is what the copies of a symbol have in common.
+#[derive(Default)]
+struct Ring {
+    /// Direction of each segment, and whether the vertex at its start is smooth.
+    turns: Vec<(Point, bool)>,
+    tangents: Vec<Tangents>,
+    /// Shortest that each segment can be.
+    reach: Vec<f64>,
+    /// Vertex of the line that each one of the polygon belongs to, and position relative to it.
+    outline: Vec<(u32, Point)>,
+    /// Whether no point is twice inside of the polygon.
+    is_simple: bool,
+    /// Directions and lengths of the line that is being painted.
+    line: Vec<(Point, bool)>,
+    lengths: Vec<f64>,
+}
+
+impl Ring {
+    fn clear(&mut self) {
+        self.turns.clear();
+    }
+
+    /// Finds out the directions of a closed line, and returns whether they are the last ones.
+    fn measure(&mut self, points: &[Vertex], tangents: &[Tangents]) -> bool {
+        self.line.clear();
+        self.lengths.clear();
+        let mut is_known = self.turns.len() == points.len() && self.tangents == tangents;
+        for (i, Vertex { at: a, kind }) in points.iter().enumerate() {
+            let b = points[if i + 1 < points.len() { i + 1 } else { 0 }].at;
+            let (dx, dy) = (b.x - a.x, b.y - a.y);
+            let length = length(dx, dy);
+            let turn = (Point::new(dx / length, dy / length), *kind != Kind::Corner);
+            is_known = is_known && self.turns[i] == turn;
+            self.line.push(turn);
+            self.lengths.push(length);
+        }
+        is_known
+    }
+
+    /// Computes the outline of the line that has been measured. Returns false if some vertex needs a
+    /// polygon of its own.
+    fn build(
+        &mut self,
+        tangents: &[Tangents],
+        joints: &mut Joints,
+        join: LineJoin,
+        half: f64,
+        miter_limit: f64,
+    ) -> bool {
+        std::mem::swap(&mut self.turns, &mut self.line);
+        self.tangents.clear();
+        self.tangents.extend_from_slice(tangents);
+        let turns = &self.turns;
+        self.outline.clear();
+        self.reach.clear();
+        self.reach.resize(turns.len(), 0.0);
+        // The line is convex if it always turns to the same side and goes around once, that is, if
+        // its direction starts to go up only once.
+        let (mut left, mut right, mut rises) = (false, false, 0);
+        let mut inside: Vec<(u32, Point)> = Vec::with_capacity(turns.len() * 2);
+        let mut setbacks: Vec<[Setback; 2]> = Vec::with_capacity(turns.len());
+        let mut before = turns.len() - 1;
+        for (i, &(d1, smooth)) in turns.iter().enumerate() {
+            let d0 = turns[before].0;
+            // The offset of a curve turns like a round join.
+            let kind = if smooth { LineJoin::Round } else { join };
+            let turn = Turn::new(d0, d1, kind, tangents.get(i));
+            let joint = joints.get(turn, half, miter_limit);
+            let Some(reach) = joint.reach else {
+                self.turns.clear();
+                return false;
+            };
+            setbacks.push(joint.setbacks);
+            let at = i as u32;
+            let outer = joint.outer.iter().map(|v| (at, *v));
+            if joint.is_left {
+                self.outline.extend(outer);
+                inside.push((at, joint.inner));
+            } else {
+                self.outline.push((at, joint.inner));
+                inside.extend(outer);
+            }
+            for (i, reach) in [before, i].into_iter().zip(reach) {
+                self.reach[i] = self.reach[i].max(reach);
+            }
+            let turn = cross(d0, d1);
+            left |= turn > 0.0;
+            right |= turn < 0.0;
+            rises += usize::from(d0.y < 0.0 && d1.y >= 0.0);
+            before = i;
+        }
+        // The joints at both ends of each segment have to fit in it.
+        for (i, reach) in self.reach.iter_mut().enumerate() {
+            let (first, last) = (setbacks[i][1], setbacks[(i + 1) % setbacks.len()][0]);
+            *reach = reach
+                .max(first.left + last.left)
+                .max(first.right + last.right);
+        }
+        self.outline.extend([self.outline[0], inside[0]]);
+        self.outline.extend(inside.into_iter().rev());
+        self.is_simple = left != right && rises == 1;
+        true
+    }
+
+    fn fits(&self) -> bool {
+        let mut lengths = self.lengths.iter().zip(&self.reach);
+        lengths.all(|(length, reach)| length >= reach)
+    }
+}
+
 struct Stroker<'a, P: Polygons> {
     out: &'a mut P,
     half: f64,
@@ -276,8 +686,11 @@ struct Stroker<'a, P: Polygons> {
     before: Matrix,
     after: Matrix,
     points: &'a mut Vec<Vertex>,
+    tangents: &'a mut Vec<Tangents>,
     ribbon: &'a mut Ribbon,
     device: &'a mut Vec<Point>,
+    joints: &'a mut Joints,
+    ring: &'a mut Ring,
     apart: Option<&'a mut Strips>,
 }
 
@@ -301,18 +714,43 @@ impl<P: Polygons> Stroker<'_, P> {
     /// Strokes one polyline.
     fn line(&mut self, line: &[Vertex], closed: bool) -> NovaResult<()> {
         let mut points = std::mem::take(self.points);
+        let mut tangents = std::mem::take(self.tangents);
         points.clear();
-        for v in line {
+        tangents.clear();
+        let mut arrives = STRAIGHT;
+        for (i, v) in line.iter().enumerate() {
             let p = self.before.transform_point(v.at);
-            let far = |q: &Vertex| (p.x - q.at.x).hypot(p.y - q.at.y) > 1e-12;
-            if points.last().is_none_or(far) {
+            match (v.kind, points.last(), line.get(i + 1)) {
+                (Kind::Leaving, Some(from), _) => {
+                    tangents.resize(points.len(), [STRAIGHT; 2]);
+                    tangents[points.len() - 1][1] = direction(from.at, p);
+                    continue;
+                }
+                (Kind::Arriving, _, Some(to)) => {
+                    arrives = direction(p, self.before.transform_point(to.at));
+                    continue;
+                }
+                _ => {}
+            }
+            if points.last().is_none_or(|q| are_apart(p, q.at)) {
                 points.push(Vertex { at: p, ..*v });
             }
+            if arrives != STRAIGHT {
+                tangents.resize(points.len(), [STRAIGHT; 2]);
+                tangents[points.len() - 1][0] = arrives;
+                arrives = STRAIGHT;
+            }
+        }
+        if !tangents.is_empty() {
+            tangents.resize(points.len(), [STRAIGHT; 2]);
         }
         if closed && points.len() > 1 {
             let (first, last) = (points[0].at, points[points.len() - 1].at);
-            if (first.x - last.x).hypot(first.y - last.y) <= 1e-12 {
+            if !are_apart(first, last) {
                 points.pop();
+                if let Some([arrives, _]) = tangents.pop() {
+                    tangents[0][0] = arrives;
+                }
             }
         }
         let result = match points[..] {
@@ -320,9 +758,10 @@ impl<P: Polygons> Stroker<'_, P> {
             // Only round caps make a point visible (§8.4.3.3).
             [center] if self.cap == LineCap::Round => self.disc(center.at),
             [_] => Ok(()),
-            _ => self.segments(&points, closed),
+            _ => self.segments(&points, &tangents, closed),
         };
         *self.points = points;
+        *self.tangents = tangents;
         result
     }
 
@@ -342,60 +781,37 @@ impl<P: Polygons> Stroker<'_, P> {
         result
     }
 
-    /// Strokes a closed line with a single polygon: its outer side and, joined to it by a cut
-    /// without area, its inner side. Returns false, without having painted anything, if some
-    /// vertex needs a polygon of its own.
-    fn ring(&mut self, points: &[Vertex]) -> NovaResult<bool> {
-        let n = points.len();
-        if !(3..=MAX_RIBBON).contains(&n) {
+    /// Strokes a closed line with a single polygon. Returns false, without having painted anything,
+    /// if some vertex needs a polygon of its own.
+    fn ring(&mut self, points: &[Vertex], tangents: &[Tangents]) -> NovaResult<bool> {
+        if !(3..MAX_RIBBON).contains(&points.len()) {
             return Ok(false);
         }
-        let segment = |i: usize| {
-            let (a, b) = (points[i % n].at, points[(i + 1) % n].at);
-            let (dx, dy) = (b.x - a.x, b.y - a.y);
-            let length = dx.hypot(dy);
-            (Point::new(dx / length, dy / length), length)
-        };
-        self.ribbon.clear();
-        let last = segment(n - 1);
-        let mut before = last;
-        let mut first = Setback::default();
-        // The line is convex if it always turns to the same side and goes around once, that is, if
-        // its direction starts to go up only once.
-        let (mut left, mut right, mut rises) = (false, false, 0);
-        for (i, &Vertex { at, smooth }) in points.iter().enumerate() {
-            let next = segment(i);
-            let kind = if smooth { LineJoin::Round } else { self.join };
-            if !self.bend(at, before, next, kind) {
-                return Ok(false);
-            }
-            if i == 0 {
-                first = self.ribbon.used;
-            }
-            let turn = cross(before.0, next.0);
-            left |= turn > 0.0;
-            right |= turn < 0.0;
-            rises += usize::from(before.0.y < 0.0 && next.0.y >= 0.0);
-            before = next;
-        }
-        // The joints at both ends of the last segment, the first and last ones, have to fit too.
-        let used = self.ribbon.used;
-        let fits = |a: f64, b: f64| a == 0.0 || a + b <= last.1;
-        if !fits(first.left, used.left) || !fits(first.right, used.right) {
+        let (ring, joints) = (&mut *self.ring, &mut *self.joints);
+        let is_known = ring.measure(points, tangents)
+            || ring.build(tangents, joints, self.join, self.half, self.miter_limit);
+        if !is_known || !ring.fits() {
             return Ok(false);
         }
-        let mut ribbon = std::mem::take(self.ribbon);
-        let start = ribbon.right[0];
-        ribbon.right.push(start);
-        ribbon.right.push(ribbon.left[0]);
-        ribbon.right.extend(ribbon.left.drain(..).rev());
-        let result = self.emit(&ribbon.right, left != right && rises == 1);
-        *self.ribbon = ribbon;
+        let mut polygon = std::mem::take(&mut self.ribbon.right);
+        polygon.clear();
+        polygon.extend(ring.outline.iter().map(|&(i, v)| {
+            let p = points[i as usize].at;
+            Point::new(p.x + v.x, p.y + v.y)
+        }));
+        let is_simple = ring.is_simple;
+        let result = self.emit(&polygon, is_simple);
+        self.ribbon.right = polygon;
         result.map(|()| true)
     }
 
-    fn segments(&mut self, points: &[Vertex], closed: bool) -> NovaResult<()> {
-        if closed && self.ring(points)? {
+    fn segments(
+        &mut self,
+        points: &[Vertex],
+        tangents: &[Tangents],
+        closed: bool,
+    ) -> NovaResult<()> {
+        if closed && self.ring(points, tangents)? {
             return Ok(());
         }
         let n = points.len();
@@ -403,33 +819,52 @@ impl<P: Polygons> Stroker<'_, P> {
         let segment = |i: usize| {
             let (a, b) = (points[i % n].at, points[(i + 1) % n].at);
             let (dx, dy) = (b.x - a.x, b.y - a.y);
-            let length = dx.hypot(dy);
+            let length = length(dx, dy);
             (Point::new(dx / length, dy / length), length)
         };
         let first = segment(0);
         let (mut d, mut length) = first;
-        if n > 2 || closed {
+        if n > 2 || closed || !tangents.is_empty() {
             // Several polygons, or one that may cross itself.
             self.apart.iter_mut().for_each(|a| a.give_up());
         }
-        self.start(points[0].at, d, !closed);
+        match tangents.first() {
+            Some([_, leaves]) if !closed && *leaves != STRAIGHT => {
+                self.start_towards(points[0].at, *leaves, first)?;
+            }
+            _ => self.start(points[0].at, d, !closed),
+        }
         for i in 0..count {
-            let Vertex { at: end, smooth } = points[(i + 1) % n];
+            let at = (i + 1) % n;
+            let Vertex { at: end, kind } = points[at];
             // The offset of a curve turns like a round join.
-            let kind = if smooth { LineJoin::Round } else { self.join };
+            let kind = match kind {
+                Kind::Corner => self.join,
+                _ => LineJoin::Round,
+            };
+            let tangents = tangents.get(at);
             if i + 1 == count {
-                self.finish(end, d, !closed)?;
-                if closed {
+                match tangents {
                     // Closed lines are cut at their first point, where only the join is missing.
-                    self.join(end, d, first.0, kind)?;
+                    _ if closed => {
+                        self.pass(end, Turn::new(d, first.0, kind, tangents));
+                        self.finish(end, first.0, false)?;
+                    }
+                    Some([arrives, _]) if *arrives != STRAIGHT => {
+                        self.finish_towards(end, (d, length), *arrives)?;
+                    }
+                    _ => self.finish(end, d, true)?,
                 }
                 break;
             }
             let (next, next_length) = segment(i + 1);
-            if !self.bend(end, (d, length), (next, next_length), kind) {
-                self.finish(end, d, false)?;
-                self.join(end, d, next, kind)?;
+            let turn = Turn::new(d, next, kind, tangents);
+            if self.ribbon.segments >= MAX_RIBBON {
+                self.pass(end, turn);
+                self.finish(end, next, false)?;
                 self.start(end, next, false);
+            } else if !self.bend(end, turn, length, next_length) {
+                self.pass(end, turn);
             }
             (d, length) = (next, next_length);
         }
@@ -450,136 +885,173 @@ impl<P: Polygons> Stroker<'_, P> {
         ribbon.left.push(along(p, n, half));
         if with_cap && self.cap == LineCap::Round {
             // From the left side to the right one, around the back.
-            arc(p, n, PI, half, &mut ribbon.right);
+            arc(n, PI, half, |v| ribbon.right.push(along(p, v, 1.0)));
         }
         ribbon.right.push(along(p, n, -half));
+    }
+
+    /// Starts an open line at `p` with a curve that leaves it in one direction, although its first
+    /// segment has another one.
+    fn start_towards(
+        &mut self,
+        p: Point,
+        leaves: Point,
+        (d, length): (Point, f64),
+    ) -> NovaResult<()> {
+        let half = self.half;
+        let is_near = dot(leaves, d) > 0.0;
+        match self.cap {
+            // The half of the circle that is missing falls inside of the segment.
+            LineCap::Round if is_near && length >= half => self.start(p, d, true),
+            LineCap::Butt if is_near => {
+                self.start(p, d, false);
+                let (n, angle) = (normal(leaves), angle(leaves, d));
+                let (side, n) = match angle > 0.0 {
+                    true => (&mut self.ribbon.right, negated(n)),
+                    false => (&mut self.ribbon.left, n),
+                };
+                let corner = side.pop();
+                side.extend([p, along(p, n, half)]);
+                arc(n, angle, half, |v| side.push(along(p, v, 1.0)));
+                side.extend(corner);
+            }
+            _ => {
+                self.start(p, leaves, true);
+                self.finish(p, leaves, false)?;
+                self.fan(p, leaves, d)?;
+                self.start(p, d, false);
+            }
+        }
+        Ok(())
     }
 
     /// Ends the ribbon at `p`, reached in the direction `d`.
     fn finish(&mut self, p: Point, d: Point, with_cap: bool) -> NovaResult<()> {
         let half = self.half;
         let n = normal(d);
-        let mut ribbon = std::mem::take(self.ribbon);
+        let right = &mut self.ribbon.right;
         let mut ahead = 0.0;
         if with_cap && self.cap == LineCap::Square {
             ahead = half;
         }
         let p = along(p, d, ahead);
-        ribbon.right.push(along(p, n, -half));
+        right.push(along(p, n, -half));
         if with_cap && self.cap == LineCap::Round {
-            arc(p, negated(n), PI, half, &mut ribbon.right);
+            arc(negated(n), PI, half, |v| right.push(along(p, v, 1.0)));
         }
-        ribbon.right.push(along(p, n, half));
+        right.push(along(p, n, half));
+        self.close()
+    }
+
+    /// The same for an open line whose last curve arrives at its end in another direction.
+    fn finish_towards(
+        &mut self,
+        p: Point,
+        (d, length): (Point, f64),
+        arrives: Point,
+    ) -> NovaResult<()> {
+        let half = self.half;
+        let is_near = dot(d, arrives) > 0.0;
+        match self.cap {
+            LineCap::Round if is_near && length >= half => self.finish(p, d, true),
+            LineCap::Butt if is_near => {
+                let (n0, n1) = (normal(d), normal(arrives));
+                let angle = angle(d, arrives);
+                let right = &mut self.ribbon.right;
+                right.push(along(p, n0, -half));
+                if angle > 0.0 {
+                    let out = |v| right.push(along(p, v, 1.0));
+                    arc(negated(n0), angle, half, out);
+                    right.extend([along(p, n1, -half), p]);
+                } else {
+                    right.extend([p, along(p, n1, half)]);
+                    arc(n1, -angle, half, |v| right.push(along(p, v, 1.0)));
+                }
+                right.push(along(p, n0, half));
+                self.close()
+            }
+            _ => {
+                self.finish(p, d, false)?;
+                self.fan(p, d, arrives)?;
+                self.start(p, arrives, false);
+                self.finish(p, arrives, true)
+            }
+        }
+    }
+
+    /// Emits the ribbon, whose right side goes around its end.
+    fn close(&mut self) -> NovaResult<()> {
+        let mut ribbon = std::mem::take(self.ribbon);
         ribbon.right.extend(ribbon.left.drain(..).rev());
         let result = self.emit(&ribbon.right, true);
         *self.ribbon = ribbon;
         result
     }
 
-    /// Continues the ribbon through the vertex `p`, from a segment with some direction and length to
-    /// the next one. Returns false, without changes, when that would not give the union of
-    /// both segments and their join.
-    fn bend(
-        &mut self,
-        p: Point,
-        (d0, l0): (Point, f64),
-        (d1, l1): (Point, f64),
-        join: LineJoin,
-    ) -> bool {
-        let half = self.half;
-        let (turn, straight) = (cross(d0, d1), dot(d0, d1).clamp(-1.0, 1.0));
-        // Turns of more than 120 degrees are left out.
-        if straight < -0.5 || self.ribbon.segments >= MAX_RIBBON {
-            return false;
-        }
-        // The inner sides meet at this distance from the vertex. Each rectangle goes on beyond that
-        // point, and that corner must fall inside the other rectangle.
-        let setback = half * turn.abs() / (1.0 + straight);
-        let reach = setback.max(half * turn.abs());
-        if reach > l0 || reach > l1 {
-            return false;
-        }
-        let used = self.ribbon.used;
-        let inner = if turn > 0.0 { used.left } else { used.right };
-        if inner + setback > l0 {
-            return false;
-        }
-        let (n0, n1) = (normal(d0), normal(d1));
-        // Where the lines at each side of both segments meet.
-        let middle = Point::new(n0.x + n1.x, n0.y + n1.y);
-        let k = half / (1.0 + straight);
+    /// Continues the ribbon through the vertex `p`, from a segment with some length to the next
+    /// one, without any part of its outline being inside of it. Returns false, without changes,
+    /// when that would not give the union of both segments and their join.
+    fn bend(&mut self, p: Point, turn: Turn, l0: f64, l1: f64) -> bool {
+        let joint = self.joints.get(turn, self.half, self.miter_limit);
         let ribbon = &mut *self.ribbon;
-        let (outer, inner, side) = if turn > 0.0 {
-            (&mut ribbon.right, &mut ribbon.left, -1.0)
-        } else {
-            (&mut ribbon.left, &mut ribbon.right, 1.0)
-        };
-        inner.push(along(p, middle, -side * k));
-        let miter = 1.0 / ((1.0 + straight) * 0.5).sqrt();
-        if turn.abs() < 1e-10 || (join == LineJoin::Miter && miter <= self.miter_limit) {
-            outer.push(along(p, middle, side * k));
-        } else {
-            outer.push(along(p, n0, side * half));
-            if join == LineJoin::Round {
-                let angle = turn.atan2(straight);
-                arc(p, Point::new(n0.x * side, n0.y * side), angle, half, outer);
-            }
-            outer.push(along(p, n1, side * half));
+        let [before, after] = joint.setbacks;
+        if joint.reach.is_none_or(|r| r[0] > l0 || r[1] > l1) || !ribbon.used.fits(before, l0) {
+            return false;
         }
-        ribbon.segments += 1;
-        ribbon.used = if turn > 0.0 {
-            Setback {
-                left: setback,
-                right: 0.0,
-            }
-        } else {
-            Setback {
-                left: 0.0,
-                right: setback,
-            }
+        let (outer, inner) = match joint.is_left {
+            true => (&mut ribbon.right, &mut ribbon.left),
+            false => (&mut ribbon.left, &mut ribbon.right),
         };
+        let place = |v: &Point| Point::new(p.x + v.x, p.y + v.y);
+        inner.push(place(&joint.inner));
+        outer.extend(joint.outer.iter().map(place));
+        ribbon.segments += 1;
+        ribbon.used = after;
         true
     }
 
-    /// Join between two segments that do not share a ribbon, as a polygon of its own.
-    fn join(&mut self, p: Point, d0: Point, d1: Point, join: LineJoin) -> NovaResult<()> {
-        let half = self.half;
-        let (turn, straight) = (cross(d0, d1), dot(d0, d1).clamp(-1.0, 1.0));
-        if turn.abs() < 1e-10 && straight > 0.0 {
-            return Ok(());
+    /// The same in any case. The inner side goes through the vertex, so the polygon is the sum of
+    /// both rectangles and the join, and no point has less than one turn around it.
+    fn pass(&mut self, p: Point, turn: Turn) {
+        self.ribbon.segments += 1;
+        self.ribbon.used = Setback::default();
+        let Some([arrives, leaves]) = turn.corner else {
+            return self.pass_corner(p, turn.before, turn.after, turn.join);
+        };
+        self.pass_corner(p, turn.before, arrives, LineJoin::Round);
+        self.pass_corner(p, arrives, leaves, turn.join);
+        self.pass_corner(p, leaves, turn.after, LineJoin::Round);
+    }
+
+    fn pass_corner(&mut self, p: Point, d0: Point, d1: Point, kind: LineJoin) {
+        let (sine, cosine) = (cross(d0, d1), dot(d0, d1));
+        if sine.abs() < 1e-10 && cosine > 0.0 {
+            return;
         }
+        let ribbon = &mut *self.ribbon;
         // The outer side is the right one in a turn to the left.
-        let side = if turn > 0.0 { -1.0 } else { 1.0 };
-        let (n0, n1) = (normal(d0), normal(d1));
-        let (n0, n1) = (
-            Point::new(n0.x * side, n0.y * side),
-            Point::new(n1.x * side, n1.y * side),
-        );
+        let (outer, inner, side) = match sine > 0.0 {
+            true => (&mut ribbon.right, &mut ribbon.left, -self.half),
+            false => (&mut ribbon.left, &mut ribbon.right, self.half),
+        };
+        inner.extend([along(p, normal(d0), -side), p, along(p, normal(d1), -side)]);
+        join(d0, d1, kind, side, self.miter_limit, |v| {
+            outer.push(along(p, v, 1.0));
+        });
+    }
+
+    /// Round join as a polygon of its own.
+    fn fan(&mut self, p: Point, d0: Point, d1: Point) -> NovaResult<()> {
+        let is_left = cross(d0, d1) > 0.0;
+        let side = if is_left { -self.half } else { self.half };
         let mut points = std::mem::take(&mut self.ribbon.right);
         points.clear();
-        points.extend([p, along(p, n0, half)]);
-        let sharpness = ((1.0 + straight) * 0.5).sqrt();
-        match join {
-            LineJoin::Round => {
-                let angle = match turn.atan2(straight) {
-                    a if a.abs() < PI => a,
-                    _ => PI * -side,
-                };
-                arc(p, n0, angle, half, &mut points);
-            }
-            LineJoin::Miter
-                if sharpness > 1e-9
-                    && 1.0 / sharpness <= self.miter_limit
-                    && turn.abs() > 1e-12 =>
-            {
-                let middle = Point::new(n0.x + n1.x, n0.y + n1.y);
-                let tip = along(p, middle, half / (1.0 + straight));
-                points.extend((tip.x.is_finite() && tip.y.is_finite()).then_some(tip));
-            }
-            _ => {}
-        }
-        points.push(along(p, n1, half));
-        if side > 0.0 {
+        points.extend([p, along(p, normal(d0), side)]);
+        join(d0, d1, LineJoin::Round, side, self.miter_limit, |v| {
+            points.push(along(p, v, 1.0));
+        });
+        points.push(along(p, normal(d1), side));
+        if !is_left {
             points.reverse();
         }
         let result = self.emit(&points, true);
@@ -588,9 +1060,9 @@ impl<P: Polygons> Stroker<'_, P> {
     }
 }
 
-/// Points between both ends of the arc around `center` that starts in the direction `from` and
-/// turns by `angle`, so that the polygon they form with the center has the area of the sector.
-fn arc(center: Point, from: Point, angle: f64, radius: f64, out: &mut Vec<Point>) {
+/// Points between both ends of the arc that starts in the direction `from` and turns by `angle`,
+/// relative to its center, so that the polygon they form with it has the area of the sector.
+fn arc(from: Point, angle: f64, radius: f64, mut out: impl FnMut(Point)) {
     let steps = arc_steps(radius, angle.abs());
     if steps < 2 {
         return;
@@ -600,11 +1072,13 @@ fn arc(center: Point, from: Point, angle: f64, radius: f64, out: &mut Vec<Point>
     // `(n - 2) k² + 2 k = |angle| / sin |step|`.
     let area = angle.abs() / step.abs().sin();
     let inner = (steps - 2) as f64;
-    let k = area / (1.0 + (1.0 + inner * area).sqrt());
+    let k = radius * (area / (1.0 + (1.0 + inner * area).sqrt()));
     for i in 1..steps {
         let (sin, cos) = (step * i as f64).sin_cos();
-        let v = Point::new(from.x * cos - from.y * sin, from.x * sin + from.y * cos);
-        out.push(along(center, v, radius * k));
+        out(Point::new(
+            (from.x * cos - from.y * sin) * k,
+            (from.x * sin + from.y * cos) * k,
+        ));
     }
 }
 
@@ -724,6 +1198,85 @@ mod tests {
                 max < 0.08 && mean < 6e-4,
                 "case {case}: {max} {mean}\n{path:?}\n{style:?}"
             );
+        }
+    }
+
+    #[test]
+    fn corners_between_curves_join_their_tangents() {
+        let mut seed = 23;
+        let mut noise = || noise(&mut seed);
+        for case in 0..160 {
+            let count = 2 + case % 3;
+            let spread = [40.0, 9.0][case / 2 % 2];
+            let mut near = |spread: f64| {
+                let mut at = || 32.0 + (noise() - 0.5) * spread;
+                Point::new(at(), at())
+            };
+            let ends: Vec<Point> = (0..=count).map(|_| near(spread)).collect();
+            let curves: Vec<[Point; 4]> = (0..count)
+                .map(|i| [ends[i], near(spread), near(spread), ends[i + 1]])
+                .collect();
+            let join = LineJoin::from_pdf((case % 3) as i64);
+            let style = StrokeStyle {
+                line_width: [0.4, 1.5, 5.0, 12.0][case % 4],
+                line_join: join,
+                miter_limit: 6.0,
+                ..StrokeStyle::default()
+            };
+            let closed = case % 5 == 0;
+            let add = |path: &mut Path, [a, b, c, d]: [Point; 4], goes_on: bool| {
+                if !goes_on {
+                    path.move_to(a.x, a.y);
+                }
+                path.cubic_to(b.x, b.y, c.x, c.y, d.x, d.y);
+            };
+            let mut whole = Path::new();
+            for (i, curve) in curves.iter().enumerate() {
+                let mut curve = *curve;
+                if closed && i + 1 == count {
+                    curve[3] = ends[0];
+                }
+                add(&mut whole, curve, i > 0);
+            }
+            if closed {
+                whole.close();
+            }
+            // Each curve and each corner on its own.
+            let mut pieces = Path::new();
+            let mut last: Vec<[Point; 4]> = curves.clone();
+            if closed {
+                last[count - 1][3] = ends[0];
+            }
+            for (i, curve) in last.iter().enumerate() {
+                let mut path = Path::new();
+                add(&mut path, *curve, false);
+                pieces
+                    .verbs
+                    .extend(outline(&path, &style, Matrix::IDENTITY).0.verbs);
+                if i + 1 == count && !closed {
+                    break;
+                }
+                let next = last[(i + 1) % count];
+                let p = curve[3];
+                let (d0, d1) = (direction(curve[2], p), direction(next[0], next[1]));
+                let (from, to) = (along(p, d0, -1e-3), along(p, d1, 1e-3));
+                let mut path = Path::new();
+                path.move_to(from.x, from.y);
+                path.line_to(p.x, p.y);
+                path.line_to(to.x, to.y);
+                pieces
+                    .verbs
+                    .extend(outline(&path, &style, Matrix::IDENTITY).0.verbs);
+            }
+            let whole = outline(&whole, &style, Matrix::IDENTITY).0;
+            let (whole, pieces) = (mask(&whole), mask(&pieces));
+            for (x, y) in (0..SIZE * SIZE).map(|i| (i % SIZE, i / SIZE)) {
+                let (a, b) = (whole.get(x, y), pieces.get(x, y));
+                assert!(
+                    (a - b).abs() < 0.02,
+                    "case {case} ({x},{y}): {a} {b} {style:?}\n{last:?}"
+                );
+            }
         }
     }
 

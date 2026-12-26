@@ -62,6 +62,14 @@ pub(crate) struct Run {
     pub(crate) cover: f32,
 }
 
+/// Points of a pixel, sixteen in each of four lines, that some area takes.
+pub(crate) type Points = u64;
+const PER_LINE: i64 = 16;
+
+/// Position of the first point of each line, in fractions of the distance to the next one. No two
+/// of the 64 share an abscissa, so upright sides are told apart as well as any.
+const SHIFTS: [f64; 4] = [0.125, 0.625, 0.375, 0.875];
+
 /// Edges that touch each band of rows.
 #[derive(Debug)]
 pub(crate) struct BandIndex {
@@ -311,6 +319,11 @@ pub(crate) struct Scanner {
     pending: Vec<(f64, f64)>,
     crossings: Vec<u64>,
     runs: Vec<Run>,
+    /// Points of the pixels of each run, if they are wanted.
+    points: Vec<Points>,
+    wants_points: bool,
+    /// Points where each line of them enters or leaves the shape, counted from the origin.
+    ends: [Vec<(i64, i32)>; SHIFTS.len()],
     /// Work done, in edges and pieces of each row.
     pub(crate) work: u64,
 }
@@ -326,6 +339,32 @@ impl Scanner {
         area: IRect,
         mut emit: impl FnMut(i32, &[Run]),
     ) {
+        self.wants_points = false;
+        self.scan_rows(edges, index, rule, area, &mut |y, runs, _| emit(y, runs));
+    }
+
+    /// The same as `scan`, together with the points of the pixels of each run. Those of runs that
+    /// are complete are all inside, and all the pixels of a run have the same ones.
+    pub(crate) fn scan_points(
+        &mut self,
+        edges: &[Edge],
+        index: Option<&BandIndex>,
+        rule: FillRule,
+        area: IRect,
+        mut emit: impl FnMut(i32, &[Run], &[Points]),
+    ) {
+        self.wants_points = true;
+        self.scan_rows(edges, index, rule, area, &mut emit);
+    }
+
+    fn scan_rows(
+        &mut self,
+        edges: &[Edge],
+        index: Option<&BandIndex>,
+        rule: FillRule,
+        area: IRect,
+        emit: &mut impl FnMut(i32, &[Run], &[Points]),
+    ) {
         if area.is_empty() {
             return;
         }
@@ -333,11 +372,11 @@ impl Scanner {
         // Sorting the sides of a tangle in each row would be of no use.
         if self.sides.len() > MAX_ORDERED.max(area.width()) {
             let mut crowd = std::mem::take(&mut self.crowd);
-            self.sweep(rule, area, &mut crowd, &mut emit);
+            self.sweep(rule, area, &mut crowd, emit);
             self.crowd = crowd;
         } else {
             let mut active = std::mem::take(&mut self.active);
-            self.sweep(rule, area, &mut active, &mut emit);
+            self.sweep(rule, area, &mut active, emit);
             self.active = active;
         }
     }
@@ -348,7 +387,7 @@ impl Scanner {
         rule: FillRule,
         area: IRect,
         active: &mut Vec<A>,
-        emit: &mut impl FnMut(i32, &[Run]),
+        emit: &mut impl FnMut(i32, &[Run], &[Points]),
     ) {
         active.clear();
         let mut next = 0;
@@ -408,12 +447,75 @@ impl Scanner {
             // All of them count, wherever the area is cut.
             self.work += work * (same - y - 1) as u64;
             if !self.runs.is_empty() {
+                if self.wants_points {
+                    self.crossing.clear();
+                    for side in active.iter().map(A::side) {
+                        let count = side.in_row(&self.lines, bottom).len() as u32;
+                        self.crossing.extend(side.at..side.at + count);
+                    }
+                    self.find_points(top, rule);
+                }
                 for row in y..same {
-                    emit(row, &self.runs);
+                    emit(row, &self.runs, &self.points);
                 }
             }
             y = same;
         }
+    }
+
+    /// Fills `points` for the row that starts at `top`, whose lines and runs are known.
+    fn find_points(&mut self, top: f64, rule: FillRule) {
+        const LINES: usize = SHIFTS.len();
+        self.points.clear();
+        let known = |r: &Run| if r.cover >= 1.0 { Points::MAX } else { 0 };
+        self.points.extend(self.runs.iter().map(known));
+        self.ends.iter_mut().for_each(Vec::clear);
+        for i in &self.crossing {
+            let e = &self.lines[*i as usize];
+            let mut at = [0.0; LINES];
+            for (line, (at, shift)) in at.iter_mut().zip(SHIFTS).enumerate() {
+                let y = top + (line as f64 + 0.5) / LINES as f64;
+                *at = (e.x_at(y) * PER_LINE as f64 - shift).ceil();
+            }
+            // The first line at or below some height.
+            let line = |y: f64| ((y - top) * LINES as f64 - 0.5).ceil().max(0.0) as usize;
+            let lines = line(e.y0).min(LINES)..line(e.y1).min(LINES);
+            for (ends, at) in self.ends[lines.clone()].iter_mut().zip(&at[lines]) {
+                ends.push((*at as i64, e.dir));
+            }
+        }
+        for (line, ends) in self.ends.iter_mut().enumerate() {
+            if !ends.is_sorted_by_key(|e| e.0) {
+                ends.sort_unstable_by_key(|e| e.0);
+            }
+            let mut from = 0;
+            let mut winding = 0;
+            for (i, &(start, dir)) in ends.iter().enumerate() {
+                winding += dir;
+                if !inside(rule, winding) {
+                    continue;
+                }
+                // What closes a shape at the right of the area is not here.
+                let end = ends.get(i + 1).map_or(i64::MAX, |e| e.0);
+                let first = |x: i32| i64::from(x) * PER_LINE;
+                while self.runs.get(from).is_some_and(|r| first(r.x1) <= start) {
+                    from += 1;
+                }
+                let runs = self.runs[from..].iter().zip(&mut self.points[from..]);
+                for (run, points) in runs {
+                    let x = first(run.x0);
+                    if x >= end {
+                        break;
+                    }
+                    if run.cover < 1.0 {
+                        let (a, b) = ((start - x).max(0), (end - x).min(PER_LINE));
+                        let taken = (1u64 << b.max(a)) - (1u64 << a);
+                        *points |= taken << (line * PER_LINE as usize);
+                    }
+                }
+            }
+        }
+        self.work += self.crossing.len() as u64;
     }
 
     /// Fills `lines` and `sides` with the edges of a band, and `order` with the latter by the row
@@ -1060,6 +1162,53 @@ mod tests {
     }
 
     #[test]
+    fn points_are_inside_of_the_area() {
+        let mut seed = 11;
+        let mut partial = 0;
+        for case in 0..60 {
+            let count = 3 + case % 9;
+            let mut points: Vec<(f64, f64)> = (0..count)
+                .map(|_| (noise(&mut seed) * 24.0 - 4.0, noise(&mut seed) * 24.0 - 4.0))
+                .collect();
+            if case % 3 == 0 {
+                // With upright sides, whose rows are repeated.
+                points.extend([(3.3, -1.0), (3.3, 14.0), (12.6, 14.0), (12.6, -1.0)]);
+            }
+            let edges = contour(&points);
+            for rule in [FillRule::NonZero, FillRule::EvenOdd] {
+                let is_inside = |x: f64, y: f64| {
+                    let left = edges.iter().filter(|e| {
+                        let at = e.x0 + (y - e.y0) * (e.x1 - e.x0) / (e.y1 - e.y0);
+                        e.y0 <= y && y < e.y1 && at <= x
+                    });
+                    inside(rule, left.map(|e| e.dir).sum())
+                };
+                let area = IRect::new(0, 0, 16, 16);
+                let mut scanner = Scanner::default();
+                scanner.scan_points(&edges, None, rule, area, |y, runs, points| {
+                    assert_eq!(runs.len(), points.len());
+                    for (run, points) in runs.iter().zip(points) {
+                        if run.cover >= 1.0 {
+                            assert_eq!(*points, Points::MAX);
+                            continue;
+                        }
+                        for (line, shift) in SHIFTS.iter().enumerate() {
+                            for i in 0..PER_LINE {
+                                let x = f64::from(run.x0) + (i as f64 + shift) / PER_LINE as f64;
+                                let y = f64::from(y) + (line as f64 + 0.5) / SHIFTS.len() as f64;
+                                let bit = line as i64 * PER_LINE + i;
+                                assert_eq!(points >> bit & 1 == 1, is_inside(x, y), "case {case}");
+                            }
+                        }
+                        partial += 1;
+                    }
+                });
+            }
+        }
+        assert!(partial > 1000, "{partial}");
+    }
+
+    #[test]
     fn crowded_pixels_match_point_sampling() {
         // Hundreds of slivers over a few pixels, which need the sampled path.
         let mut seed = 3;
@@ -1228,14 +1377,24 @@ mod tests {
                     }
                 };
                 let mut active: Vec<Measured> = Vec::new();
-                scanner.sweep(rule, area, &mut active, &mut |y, runs: &[Run]| {
-                    fill(ordered, y, runs);
-                });
+                scanner.sweep(
+                    rule,
+                    area,
+                    &mut active,
+                    &mut |y, runs: &[Run], _: &[Points]| {
+                        fill(ordered, y, runs);
+                    },
+                );
                 let with_order = std::mem::take(&mut scanner.work);
                 let mut crowd: Vec<Side> = Vec::new();
-                scanner.sweep(rule, area, &mut crowd, &mut |y, runs: &[Run]| {
-                    fill(general, y, runs);
-                });
+                scanner.sweep(
+                    rule,
+                    area,
+                    &mut crowd,
+                    &mut |y, runs: &[Run], _: &[Points]| {
+                        fill(general, y, runs);
+                    },
+                );
                 simple += usize::from(with_order != scanner.work);
                 for (i, (a, b)) in ordered.iter().zip(general).enumerate() {
                     assert!(

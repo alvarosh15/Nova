@@ -1,16 +1,17 @@
 //! Device-space surfaces: pixels, colours and coverage.
 
+use crate::curve::flatten_path;
 use crate::pool::{bands, par_jobs, take};
 use crate::scan::Scanner;
 use crate::shape::{Shape, signed_area};
-use nova_core::path::{Path, flatten_path};
+use nova_core::path::Path;
 use nova_core::pool::{default_threads, par_chunks_mut};
-use nova_core::{Budget, NovaError, NovaResult, Pixmap, Point, Rect};
+use nova_core::{Budget, NovaError, NovaResult, Point, Rect};
 
 pub use crate::shape::Winding;
 
 /// Largest distance in pixels between a curve and its flattened form.
-pub(crate) const FLATNESS: f64 = 0.03;
+pub(crate) const FLATNESS: f64 = 1.0 / 64.0;
 const BAND_ROWS: usize = 16;
 /// Pixels (or edge equivalents) below which spawning threads costs more than it saves.
 pub(crate) const PARALLEL_THRESHOLD: usize = 150_000;
@@ -198,12 +199,11 @@ impl Canvas {
     }
 
     /// Composites the canvas over opaque white paper (ISO 32000-1 §11.4.7) and quantizes it.
-    pub fn to_pixmap(&self, max_bytes: usize) -> NovaResult<Pixmap> {
+    pub(crate) fn print(&self, rgb: &mut [u8]) {
         let (w, h) = (self.rect.width(), self.rect.height());
-        let mut pm = Pixmap::new_white(w as u32, h as u32, max_bytes)?;
         let src = &self.data;
         par_chunks_mut(
-            &mut pm.rgb,
+            rgb,
             w.max(1) * 3 * BAND_ROWS,
             threads_for(w * h),
             |band, out| {
@@ -217,7 +217,6 @@ impl Canvas {
                 }
             },
         );
-        Ok(pm)
     }
 }
 

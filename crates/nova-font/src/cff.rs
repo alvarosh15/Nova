@@ -109,6 +109,7 @@ pub struct CffFont {
     has_explicit_top_matrix: bool,
     pub font_bbox: [f64; 4],
     pub is_cid: bool,
+    ros: Option<(String, String, i32)>,
     global_subrs: CffIndex,
     charstrings: CffIndex,
     strings: CffIndex,
@@ -261,6 +262,16 @@ impl CffFont {
             Box::new([0u16; 256])
         };
 
+        let ros = top.ros_sids.map(|(reg_sid, ord_sid, sup)| {
+            let reg = sid_to_cow_static(slice, &strings, reg_sid)
+                .map(|c| c.into_owned())
+                .unwrap_or_default();
+            let ord = sid_to_cow_static(slice, &strings, ord_sid)
+                .map(|c| c.into_owned())
+                .unwrap_or_default();
+            (reg, ord, sup)
+        });
+
         Ok(Self {
             data,
             font_name,
@@ -270,6 +281,7 @@ impl CffFont {
             has_explicit_top_matrix: top.font_matrix.is_some(),
             font_bbox: top.font_bbox,
             is_cid: top.is_cid,
+            ros,
             global_subrs,
             charstrings,
             strings,
@@ -281,6 +293,18 @@ impl CffFont {
             cid_to_gid,
             encoding,
         })
+    }
+
+    /// Returns the CID font's `(Registry, Ordering, Supplement)` if CID-keyed.
+    pub fn ros(&self) -> Option<(&str, &str, i32)> {
+        self.ros
+            .as_ref()
+            .map(|(r, o, s)| (r.as_str(), o.as_str(), *s))
+    }
+
+    /// Returns the CID character collection Ordering (e.g. `"Japan1"`, `"GB1"`) if CID-keyed.
+    pub fn cid_ordering(&self) -> Option<&str> {
+        self.ros.as_ref().map(|(_, o, _)| o.as_str())
     }
 
     /// Number of glyphs in the CharStrings INDEX.
@@ -504,6 +528,7 @@ struct TopDictParsed {
     font_matrix: Option<Matrix>,
     font_bbox: [f64; 4],
     is_cid: bool,
+    ros_sids: Option<(u16, u16, i32)>,
     fd_array_offset: Option<usize>,
     fd_select_offset: Option<usize>,
 }
@@ -556,6 +581,12 @@ fn parse_top_dict(dict: &[u8]) -> NovaResult<TopDictParsed> {
                 0x0C1E => {
                     // ROS (Registry-Ordering-Supplement) marks CID-keyed CFF.
                     out.is_cid = true;
+                    if stack.len() >= 3 {
+                        let reg = stack[0].clamp(0.0, f64::from(u16::MAX)) as u16;
+                        let ord = stack[1].clamp(0.0, f64::from(u16::MAX)) as u16;
+                        let sup = stack[2].clamp(f64::from(i32::MIN), f64::from(i32::MAX)) as i32;
+                        out.ros_sids = Some((reg, ord, sup));
+                    }
                 }
                 0x0C24 if !stack.is_empty() => {
                     out.fd_array_offset = Some(stack[0].max(0.0) as usize);

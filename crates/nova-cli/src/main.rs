@@ -8,6 +8,8 @@
 //! P6) for each page. Pages count from 1. Objects that could not be painted are reported on
 //! standard error.
 
+#![forbid(unsafe_code)]
+
 use nova_core::{Budget, NovaResult};
 use nova_parse::PdfDoc;
 use nova_render::{CodecStreamDecoder, RenderSession, RenderedPage};

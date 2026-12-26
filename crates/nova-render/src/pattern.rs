@@ -8,6 +8,7 @@
 //! then on a [`Texture`], where the patterns inside may use the same method, and the page takes the
 //! average of what falls in each pixel.
 
+use crate::curve::flatten_path;
 use crate::interpreter::{Ctx, Renderer};
 use crate::raster::{Canvas, CoverageMask, FLATNESS, IRect, Winding, rasterize_mask};
 use crate::resources::{ExtGState, ResourceLoader, Resources};
@@ -15,7 +16,7 @@ use crate::shading::Shading;
 use crate::state::{Clip, Color, GraphicsState, PatternPaint};
 use crate::texture::{Placement, Resolution, Texture, draw, is_flat, size_on_device, to_unit};
 use crate::transparency::{GroupKind, Layer};
-use nova_core::path::{FillRule, Path, flatten_path};
+use nova_core::path::{FillRule, Path};
 use nova_core::{Budget, Matrix, NovaError, NovaResult, Point, Rect};
 use nova_parse::{ObjRef, PdfObj, PdfStream};
 use std::borrow::Cow;

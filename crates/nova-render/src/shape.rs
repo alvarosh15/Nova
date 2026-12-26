@@ -1,8 +1,9 @@
 //! Paths turned into the edges that the scan converter follows.
 
+use crate::curve::{flatten, flatten_path};
 use crate::raster::{FLATNESS, IRect};
-use crate::scan::{BandIndex, Edge, Run, Scanner, inside};
-use nova_core::path::{FillRule, Path, PathVerb, flatten_cubic, flatten_path};
+use crate::scan::{BandIndex, Edge, Points, Run, Scanner, inside};
+use nova_core::path::{FillRule, Path, PathVerb};
 use nova_core::{Budget, Matrix, NovaError, NovaResult, Point, Rect};
 
 /// Destination of closed polygons.
@@ -29,6 +30,26 @@ impl Polygons for Path {
 /// Destination of edges.
 pub(crate) trait EdgeOut {
     fn edge(&mut self, edge: Edge);
+
+    /// Adds the edges of a closed polygon, turned around if `dir` is -1.
+    fn polygon(&mut self, points: &[Point], dir: i32) {
+        let Some(&(mut a)) = points.last() else {
+            return;
+        };
+        for &p in points {
+            if a.y != p.y {
+                let (top, bottom, dir) = if a.y < p.y { (a, p, dir) } else { (p, a, -dir) };
+                self.edge(Edge {
+                    x0: top.x,
+                    y0: top.y,
+                    x1: bottom.x,
+                    y1: bottom.y,
+                    dir,
+                });
+            }
+            a = p;
+        }
+    }
 
     /// Edges that take memory.
     fn count(&self) -> usize;
@@ -113,7 +134,7 @@ impl<'a, E: EdgeOut> EdgeSink<'a, E> {
                     if beyond {
                         points.extend(finite(d));
                     } else {
-                        flatten_cubic(a, b, c, d, FLATNESS, &mut points);
+                        flatten([a, b, c, d], FLATNESS, &mut points);
                     }
                 }
                 PathVerb::Close => {
@@ -171,22 +192,10 @@ impl<'a, E: EdgeOut> EdgeSink<'a, E> {
             y1: s.y1.max(seen.y1),
         }));
         let dir = if reverse { -1 } else { 1 };
-        let mut a = points[points.len() - 1];
         if seen == b {
-            for &p in points {
-                if a.y != p.y {
-                    let (top, bottom, dir) = if a.y < p.y { (a, p, dir) } else { (p, a, -dir) };
-                    self.edges.edge(Edge {
-                        x0: top.x,
-                        y0: top.y,
-                        x1: bottom.x,
-                        y1: bottom.y,
-                        dir,
-                    });
-                }
-                a = p;
-            }
+            self.edges.polygon(points, dir);
         } else {
+            let mut a = points[points.len() - 1];
             for &p in points {
                 self.clipped(a, p, dir);
                 a = p;
@@ -311,6 +320,16 @@ impl Shape {
     /// Scan converts the rows of `area`, which lies inside one band.
     pub(crate) fn scan(&self, scanner: &mut Scanner, area: IRect, emit: impl FnMut(i32, &[Run])) {
         scanner.scan(&self.edges, self.index.as_ref(), self.rule, area, emit);
+    }
+
+    /// The same with the points of the pixels that each run takes.
+    pub(crate) fn scan_points(
+        &self,
+        scanner: &mut Scanner,
+        area: IRect,
+        emit: impl FnMut(i32, &[Run], &[Points]),
+    ) {
+        scanner.scan_points(&self.edges, self.index.as_ref(), self.rule, area, emit);
     }
 
     pub(crate) fn byte_size(&self) -> usize {

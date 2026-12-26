@@ -8,7 +8,9 @@
 //! one can tell. If it is not so, or there is something out of the ordinary, the text of the piece
 //! is still there to be run as usual, and the result is always the same.
 
+use crate::ahead::{Runner, Scene, Segment, segments};
 use crate::content::{Operand, Scanned, scan};
+use crate::rope::Strand;
 use nova_core::path::PathVerb;
 use nova_core::{Budget, Point};
 use nova_parse::lexer::{is_regular, is_whitespace};
@@ -16,9 +18,11 @@ use nova_parse::{Lexer, PdfObj, RefMode, Token, parse_object_from};
 use std::io::{self, Read};
 use std::ops::Range;
 use std::sync::mpsc::{Receiver, Sender, channel, sync_channel};
-use std::sync::{Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::Scope;
 
+/// Segments of the shortest run that gets a strand.
+const MIN_STRAND: usize = 1 << 13;
 /// How far back a good place to cut the content is looked for, at most.
 const MAX_CUT: usize = 1 << 12;
 
@@ -29,6 +33,14 @@ pub(crate) enum Step {
     Path {
         verbs: Range<u32>,
         /// Start of the last subpath and current point at the end.
+        start: Point,
+        current: Point,
+        operators: u32,
+    },
+    /// The same with so many segments that they are in a strand of their own, except the last one.
+    Strand {
+        position: u32,
+        last: PathVerb,
         start: Point,
         current: Point,
         operators: u32,
@@ -51,28 +63,63 @@ enum Stored {
 }
 
 /// A piece of content and what it does.
-#[derive(Debug, Default)]
+#[derive(Default)]
 pub(crate) struct Tape {
     pub(crate) text: Vec<u8>,
     pub(crate) steps: Vec<Step>,
     operands: Vec<Stored>,
     objects: Vec<PdfObj>,
     pub(crate) verbs: Vec<PathVerb>,
+    pub(crate) strands: Vec<Arc<Strand>>,
     /// Operands after the last operator.
     pub(crate) left: Range<u32>,
+    /// Parts of the steps that may have run already.
+    pub(crate) segments: Vec<Segment>,
+    /// Fonts that would be needed to run more of them.
+    pub(crate) wanted: Vec<Vec<u8>>,
     /// Position from which the text has to be run as such. All of it is in the steps if this is its
     /// length.
     pub(crate) end: usize,
+}
+
+/// Numbers read since the last operator, or since something that is not a number.
+#[derive(Default)]
+struct Numbers {
+    values: [f64; 8],
+    count: usize,
+}
+
+impl Numbers {
+    #[inline(always)]
+    fn last<const N: usize>(&self) -> Option<[f64; N]> {
+        self.values[..self.count].last_chunk().copied()
+    }
+
+    /// Moves them to the operands.
+    #[inline]
+    fn flush(&mut self, operands: &mut Vec<Stored>) {
+        operands.extend(self.values[..self.count].iter().map(|v| Stored::Number(*v)));
+        self.count = 0;
+    }
+
+    #[inline(always)]
+    fn push(&mut self, value: f64, operands: &mut Vec<Stored>) {
+        if self.count == self.values.len() {
+            self.flush(operands);
+        }
+        self.values[self.count] = value;
+        self.count += 1;
+    }
 }
 
 /// The path that the last operators append segments to. It does the same as [`Path`], so that the
 /// result is the same as running them one by one.
 ///
 /// [`Path`]: nova_core::path::Path
-#[derive(Default)]
 struct Run {
-    /// Start of the last subpath and current point. `None` if they are not known.
-    points: Option<(Point, Point)>,
+    /// Start of the last subpath and current point, unless there are no operators.
+    start: Point,
+    current: Point,
     /// First of its segments.
     from: usize,
     operators: u32,
@@ -82,27 +129,21 @@ impl Run {
     /// Appends the segments of a path construction operator. Returns false, without changes, if
     /// they depend on something that is not known here, or if they are an error.
     #[inline]
-    fn add(&mut self, operator: &[u8], operands: &[Stored], verbs: &mut Vec<PathVerb>) -> bool {
-        #[inline]
-        fn last<const N: usize>(operands: &[Stored]) -> Option<[f64; N]> {
-            let first = operands.len().checked_sub(N)?;
-            let mut out = [0.0; N];
-            for (o, v) in out.iter_mut().zip(&operands[first..]) {
-                let Stored::Number(v) = v else {
-                    return None;
-                };
-                *o = *v;
-            }
-            Some(out)
-        }
+    fn add(&mut self, operator: &[u8], numbers: &Numbers, verbs: &mut Vec<PathVerb>) -> bool {
         let from = verbs.len();
-        let points = match operator {
-            b"m" => last(operands).map(|[x, y]| {
+        match operator {
+            b"m" => {
+                let Some([x, y]) = numbers.last() else {
+                    return false;
+                };
                 let p = Point::new(x, y);
                 verbs.push(PathVerb::MoveTo(p));
-                (p, p)
-            }),
-            b"re" => last(operands).map(|[x, y, w, h]| {
+                (self.start, self.current) = (p, p);
+            }
+            b"re" => {
+                let Some([x, y, w, h]) = numbers.last() else {
+                    return false;
+                };
                 let p = Point::new(x, y);
                 verbs.extend([
                     PathVerb::MoveTo(p),
@@ -111,49 +152,26 @@ impl Run {
                     PathVerb::LineTo(Point::new(x, y + h)),
                     PathVerb::Close,
                 ]);
-                (p, p)
-            }),
-            _ => self.points.and_then(|(start, current)| {
-                let segment = match operator {
-                    b"l" => {
-                        let [x, y] = last(operands)?;
-                        PathVerb::LineTo(Point::new(x, y))
-                    }
-                    b"c" => {
-                        let [x1, y1, x2, y2, x3, y3] = last(operands)?;
-                        let (a, b) = (Point::new(x1, y1), Point::new(x2, y2));
-                        PathVerb::CubicTo(a, b, Point::new(x3, y3))
-                    }
-                    b"v" => {
-                        let [x2, y2, x3, y3] = last(operands)?;
-                        PathVerb::CubicTo(current, Point::new(x2, y2), Point::new(x3, y3))
-                    }
-                    b"y" => {
-                        let [x1, y1, x3, y3] = last(operands)?;
-                        let end = Point::new(x3, y3);
-                        PathVerb::CubicTo(Point::new(x1, y1), end, end)
-                    }
-                    b"h" => {
-                        verbs.push(PathVerb::Close);
-                        return Some((start, start));
-                    }
-                    _ => return None,
+                (self.start, self.current) = (p, p);
+            }
+            _ if self.operators == 0 => return false,
+            b"h" => {
+                verbs.push(PathVerb::Close);
+                self.current = self.start;
+            }
+            [operator] => {
+                let Some((segment, end)) = self.segment(*operator, numbers) else {
+                    return false;
                 };
                 // A segment after a closed subpath starts another one in the same place.
                 if let Some(PathVerb::Close) = verbs.last() {
-                    verbs.push(PathVerb::MoveTo(current));
+                    verbs.push(PathVerb::MoveTo(self.current));
                 }
                 verbs.push(segment);
-                match segment {
-                    PathVerb::LineTo(p) | PathVerb::CubicTo(_, _, p) => Some((start, p)),
-                    _ => None,
-                }
-            }),
-        };
-        if points.is_none() {
-            return false;
+                self.current = end;
+            }
+            _ => return false,
         }
-        self.points = points;
         if self.operators == 0 {
             self.from = from;
         }
@@ -161,17 +179,64 @@ impl Run {
         true
     }
 
+    /// Segment that starts at the current point, and its end.
+    #[inline(always)]
+    fn segment(&self, operator: u8, numbers: &Numbers) -> Option<(PathVerb, Point)> {
+        let cubic = |b, c, d| Some((PathVerb::CubicTo(b, c, d), d));
+        match operator {
+            b'l' => {
+                let [x, y] = numbers.last()?;
+                let end = Point::new(x, y);
+                Some((PathVerb::LineTo(end), end))
+            }
+            b'c' => {
+                let [x1, y1, x2, y2, x3, y3] = numbers.last()?;
+                cubic(Point::new(x1, y1), Point::new(x2, y2), Point::new(x3, y3))
+            }
+            b'v' => {
+                let [x2, y2, x3, y3] = numbers.last()?;
+                cubic(self.current, Point::new(x2, y2), Point::new(x3, y3))
+            }
+            b'y' => {
+                let [x1, y1, x3, y3] = numbers.last()?;
+                let end = Point::new(x3, y3);
+                cubic(Point::new(x1, y1), end, end)
+            }
+            _ => None,
+        }
+    }
+
     /// Finishes the run, since the path may change in other ways from here on.
-    fn finish(&mut self, verbs: &[PathVerb], steps: &mut Vec<Step>) {
-        if let (Some((start, current)), 1..) = (self.points, self.operators) {
+    fn finish(
+        &mut self,
+        verbs: &mut Vec<PathVerb>,
+        strands: &mut Vec<Arc<Strand>>,
+        steps: &mut Vec<Step>,
+    ) {
+        if self.operators == 0 {
+            return;
+        }
+        if let [run @ .., last] = &verbs[self.from..]
+            && run.len() >= MIN_STRAND
+        {
+            strands.push(Arc::new(Strand::new(run)));
+            steps.push(Step::Strand {
+                position: strands.len() as u32 - 1,
+                last: *last,
+                start: self.start,
+                current: self.current,
+                operators: self.operators,
+            });
+            verbs.truncate(self.from);
+        } else {
             steps.push(Step::Path {
                 verbs: self.from as u32..verbs.len() as u32,
-                start,
-                current,
+                start: self.start,
+                current: self.current,
                 operators: self.operators,
             });
         }
-        *self = Self::default();
+        self.operators = 0;
     }
 }
 
@@ -184,27 +249,45 @@ impl Tape {
             operands,
             objects,
             verbs,
+            strands,
             ..
         } = self;
+        strands.clear();
         steps.clear();
         operands.clear();
         objects.clear();
         verbs.clear();
         let text = &text[..];
-        let mut run = Run::default();
-        // Operands of the next operator.
+        let origin = Point::new(0.0, 0.0);
+        let mut run = Run {
+            start: origin,
+            current: origin,
+            from: 0,
+            operators: 0,
+        };
+        // Operands of the next operator: these ones and then the numbers.
         let mut from = 0;
-        let mut add = |operator: &[u8], at: usize, operands: &[Stored], from: &mut usize| {
+        let mut numbers = Numbers::default();
+        let mut add = |operator: &[u8],
+                       at: usize,
+                       numbers: &mut Numbers,
+                       operands: &mut Vec<Stored>,
+                       from: &mut usize| {
             // The operands of the first one may be in the previous piece.
-            let is_first = steps.is_empty() && run.operators == 0;
-            if is_first || !run.add(operator, &operands[*from..], verbs) {
-                run.finish(verbs, steps);
-                steps.push(Step::Operator {
-                    at: at as u32,
-                    length: operator.len() as u8,
-                    operands: *from as u32..operands.len() as u32,
-                });
+            let is_first = run.operators == 0 && steps.is_empty();
+            if !is_first && run.add(operator, numbers, verbs) {
+                // Nobody will ask for its operands.
+                numbers.count = 0;
+                operands.truncate(*from);
+                return;
             }
+            run.finish(verbs, strands, steps);
+            numbers.flush(operands);
+            steps.push(Step::Operator {
+                at: at as u32,
+                length: operator.len() as u8,
+                operands: *from as u32..operands.len() as u32,
+            });
             *from = operands.len();
         };
 
@@ -213,12 +296,14 @@ impl Tape {
             let mut at = lexer.pos();
             while let Some((scanned, next)) = scan(text, at) {
                 match scanned {
-                    Scanned::Operand(Operand::Number(v)) => operands.push(Stored::Number(v)),
+                    Scanned::Operand(Operand::Number(v)) => numbers.push(v, operands),
                     // They end at `next`, a string with its parenthesis.
                     Scanned::Operand(Operand::Name(n)) => {
+                        numbers.flush(operands);
                         operands.push(Stored::Name((next - n.len()) as u32, next as u32));
                     }
                     Scanned::Operand(Operand::String(s)) => {
+                        numbers.flush(operands);
                         let end = next - 1;
                         operands.push(Stored::String((end - s.len()) as u32, end as u32));
                     }
@@ -227,7 +312,8 @@ impl Tape {
                         break 'read at;
                     }
                     Scanned::Operator(operator) => {
-                        add(operator, next - operator.len(), operands, &mut from);
+                        let start = next - operator.len();
+                        add(operator, start, &mut numbers, operands, &mut from);
                     }
                 }
                 at = next;
@@ -251,7 +337,7 @@ impl Tape {
                     if operator == b"BI" || !is_there || operator.len() > usize::from(u8::MAX) {
                         break at;
                     }
-                    add(operator, position, operands, &mut from);
+                    add(operator, position, &mut numbers, operands, &mut from);
                     continue;
                 }
                 Ok(Token::ArrayEnd | Token::DictEnd) => continue,
@@ -263,15 +349,41 @@ impl Tape {
                     }
                 }
             };
+            numbers.flush(operands);
             operands.push(Stored::Object(objects.len() as u32));
             objects.push(object);
         };
-        run.finish(verbs, steps);
+        run.finish(verbs, strands, steps);
+        numbers.flush(operands);
         self.left = from as u32..operands.len() as u32;
     }
 
+    /// Runs the segments as if the state at the start of each one were that of `scene`.
+    fn run_ahead(&mut self, scene: Option<Arc<Scene>>, runner: &mut Runner, budget: &Budget) {
+        let mut found = std::mem::take(&mut self.segments);
+        let mut wanted = std::mem::take(&mut self.wanted);
+        wanted.clear();
+        segments(self, &mut found);
+        if let Some(scene) = scene {
+            for segment in &mut found {
+                let steps = segment.steps.clone();
+                segment.done = runner.run(&scene, self, steps, budget, &mut wanted);
+            }
+        }
+        (self.segments, self.wanted) = (found, wanted);
+    }
+
+    /// Name of an operator.
+    #[inline]
+    pub(crate) fn name(&self, at: u32, length: u8) -> &[u8] {
+        &self.text[at as usize..][..usize::from(length)]
+    }
+
     /// Operands in a range of the tape.
-    pub(crate) fn operands(&self, range: &Range<u32>) -> impl Iterator<Item = Operand<'_>> {
+    pub(crate) fn operands(
+        &self,
+        range: &Range<u32>,
+    ) -> impl DoubleEndedIterator<Item = Operand<'_>> {
         let stored = &self.operands[range.start as usize..range.end as usize];
         let slice = |from: u32, to: u32| &self.text[from as usize..to as usize];
         stored.iter().map(move |o| match *o {
@@ -287,6 +399,8 @@ impl Tape {
 pub(crate) struct Tapes {
     ready: Receiver<io::Result<Receiver<Tape>>>,
     give_back: Sender<Tape>,
+    /// What the readers are told that content is painted with.
+    scene: Arc<Mutex<Option<Arc<Scene>>>>,
 }
 
 impl Tapes {
@@ -299,6 +413,11 @@ impl Tapes {
                 Err(_) => Err(io::Error::other("a thread that reads content failed")),
             },
         }
+    }
+
+    /// Changes the state that segments are supposed to start with from now on.
+    pub(crate) fn publish(&self, scene: Option<Scene>) {
+        *self.scene.lock().unwrap_or_else(PoisonError::into_inner) = scene.map(Arc::new);
     }
 
     /// Lets the memory of a tape be used again.
@@ -326,16 +445,20 @@ pub(crate) fn read_tapes<'s>(
     }
     let (order, ready) = channel();
     let (jobs, queue) = sync_channel::<(Tape, Sender<Tape>)>(ahead.max(1));
-    let queue = std::sync::Arc::new(Mutex::new(queue));
+    let queue = Arc::new(Mutex::new(queue));
+    let scene = Arc::new(Mutex::new(None));
     for _ in 0..readers.max(1) {
-        let queue = std::sync::Arc::clone(&queue);
+        let (queue, scene) = (Arc::clone(&queue), Arc::clone(&scene));
         scope.spawn(move || {
+            let mut runner = Runner::default();
             loop {
                 let job = queue.lock().unwrap_or_else(PoisonError::into_inner).recv();
                 let Ok((mut tape, done)) = job else {
                     return;
                 };
                 tape.read(&budget);
+                let scene = scene.lock().unwrap_or_else(PoisonError::into_inner).clone();
+                tape.run_ahead(scene, &mut runner, &budget);
                 // Nobody may be interested any more.
                 let _ = done.send(tape);
             }
@@ -380,7 +503,11 @@ pub(crate) fn read_tapes<'s>(
             }
         }
     });
-    Tapes { ready, give_back }
+    Tapes {
+        ready,
+        give_back,
+        scene,
+    }
 }
 
 /// Position in the last `max` bytes of `text` that is probably the start of an operand: after an operator and
@@ -418,7 +545,7 @@ mod tests {
     /// Names of the operators that are not part of a run of segments, and lengths of the runs.
     fn outline(tape: &Tape) -> Vec<String> {
         let step = |s: &Step| match s {
-            Step::Path { operators, .. } => operators.to_string(),
+            Step::Path { operators, .. } | Step::Strand { operators, .. } => operators.to_string(),
             Step::Operator { at, length, .. } => {
                 let name = &tape.text[*at as usize..][..usize::from(*length)];
                 String::from_utf8_lossy(name).into_owned()

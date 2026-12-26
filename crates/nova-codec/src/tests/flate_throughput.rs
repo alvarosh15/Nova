@@ -212,15 +212,21 @@ fn fifteen_bit_codes_and_short_raw_tail() {
             4,
         );
     }
-    for len in 1..=15 {
-        w.huffman((1 << len) - 2, len as u8);
+    // Exercise both the batch and the single-byte paths on the same
+    // secondary-table lookups, including a partial final input word.
+    let expected = (0..15).collect::<Vec<_>>().repeat(32);
+    for _ in 0..32 {
+        for len in 1..=15 {
+            w.huffman((1 << len) - 2, len as u8);
+        }
     }
     w.huffman(32767, 15);
-    let mut decoder = super::FlateDecoder::new(super::OneByte(&w.bytes), 15);
+    let mut decoder = super::FlateDecoder::new(super::OneByte(&w.bytes), expected.len());
     let mut actual = Vec::new();
     decoder.read_to_end(&mut actual).unwrap();
-    assert_eq!(actual, (0..15).collect::<Vec<_>>());
-    assert!(decode_flate(&w.bytes[..w.bytes.len() - 1], 15).is_err());
+    assert_eq!(actual, expected);
+    assert_eq!(decode_flate(&w.bytes, expected.len()).unwrap(), expected);
+    assert!(decode_flate(&w.bytes[..w.bytes.len() - 1], expected.len()).is_err());
 }
 
 #[test]
@@ -433,4 +439,87 @@ fn streaming_parallel_small_stored_and_sync_flush() {
     decoded.clear();
     reader.read_to_end(&mut decoded).unwrap();
     assert_eq!(decoded, b"hello");
+}
+
+#[test]
+fn fixed_batch_lengths_distances_and_split_matches() {
+    use std::io::Read;
+    let mut w = Writer::default();
+    w.field(3, 3);
+    let mut plain = Vec::new();
+    for b in (0..=255u8).cycle().take(32768) {
+        if b < 144 {
+            w.huffman(48 + u16::from(b), 8);
+        } else {
+            w.huffman(400 + u16::from(b - 144), 9);
+        }
+        plain.push(b);
+    }
+    // Include folded extra bits, non-overlap, doubling, fill and a
+    // maximum-distance reference into the wrapped circular window.
+    for (d, bits, dist) in [
+        (0, 0, 1),
+        (1, 0, 2),
+        (2, 0, 3),
+        (3, 0, 4),
+        (5, 1, 8),
+        (7, 2, 16),
+        (29, 13, 32768),
+    ] {
+        for (code, k, len) in [
+            (257, 0, 3),
+            (262, 0, 8),
+            (265, 1, 12),
+            (277, 4, 82),
+            (284, 5, 258),
+            (285, 0, 258),
+        ] {
+            if code < 280 {
+                w.huffman(code - 256, 7);
+            } else {
+                w.huffman(192 + code - 280, 8);
+            }
+            w.field((1 << k) - 1, k);
+            w.huffman(d, 5);
+            w.field((1 << bits) - 1, bits);
+            for _ in 0..len {
+                plain.push(plain[plain.len() - dist]);
+            }
+        }
+    }
+    w.huffman(0, 7);
+    for chunk in [7, 257, 258, 32768, 65536] {
+        let mut reader = super::FlateDecoder::new(&w.bytes[..], plain.len());
+        let mut got = vec![0; plain.len()];
+        for out in got.chunks_mut(chunk) {
+            reader.read_exact(out).unwrap();
+        }
+        assert_eq!(reader.read(&mut [0]).unwrap(), 0);
+        assert!(got == plain);
+    }
+}
+
+#[test]
+fn batch_rejects_reserved_codes_after_a_valid_prefix() {
+    use std::io::Read;
+    for distance in [false, true] {
+        let mut w = Writer::default();
+        w.field(3, 3);
+        for _ in 0..64 {
+            w.huffman(48, 8);
+        }
+        if distance {
+            w.huffman(1, 7);
+            w.huffman(30, 5);
+        } else {
+            w.huffman(198, 8);
+        }
+        w.bytes.extend([0; 32]);
+        let mut reader = super::FlateDecoder::new(&w.bytes[..], 1024);
+        let mut got = [1; 1024];
+        assert_eq!(reader.read(&mut got).unwrap(), 64);
+        assert_eq!(&got[..64], &[0; 64]);
+        assert!(reader.read(&mut got).is_err());
+        assert_eq!(reader.read(&mut got).unwrap(), 0);
+    }
 }

@@ -201,7 +201,12 @@ impl Frame {
             );
             let rows = (self.height * p.v).div_ceil(8 * self.max_v);
             let cols = (self.width * p.h).div_ceil(8 * self.max_h);
-            if p.blocks.len() < (rows - 1) * p.stride + cols {
+            let blocks = if self.shift == 0 {
+                p.blocks.len()
+            } else {
+                p.reduced.len() / (64 >> (2 * self.shift))
+            };
+            if blocks < (rows - 1) * p.stride + cols {
                 return Err(invalid("missing JPEG block"));
             }
         }
@@ -218,6 +223,12 @@ impl Frame {
             }
             _ => params.color_transform == Some(1),
         };
+        match self.shift {
+            1 => return self.reduced_image::<4>(&quant, convert_color, threads, &basis),
+            2 => return self.reduced_image::<2>(&quant, convert_color, threads, &basis),
+            3 => return self.reduced_image::<1>(&quant, convert_color, threads, &basis),
+            _ => {}
+        }
         let mut data = Vec::new();
         data.try_reserve_exact(self.output_len)
             .map_err(|_| limit())?;
@@ -316,5 +327,160 @@ fn integer_idct_matches_direct_cosine_synthesis() {
         let mut extreme = [i16::MIN; 64];
         transform(&mut extreme, &[u16::MAX; 64], &basis, precision);
         assert!(extreme.iter().all(|v| (0..=255).contains(v)));
+    }
+}
+
+// Inverse zig-zag restricted to the top-left N x N square.
+pub(super) fn indices(shift: u8) -> &'static [usize] {
+    match shift {
+        1 => &[0, 1, 5, 6, 2, 4, 7, 13, 3, 8, 12, 17, 9, 11, 18, 24],
+        2 => &[0, 1, 2, 4],
+        _ => &[0],
+    }
+}
+
+// Average the T.81 cosine basis over each output footprint, discarding
+// frequencies above the reduced Nyquist limit. Q12 keeps the two passes
+// within i64 even for 16-bit quantizers: 16 * 2^31 * (sqrt(2)*4096)^2.
+fn reduced_idct<const N: usize>(
+    block: &mut [i16],
+    q: &[i64; 16],
+    basis: &[[i64; N]; N],
+    precision: u8,
+) {
+    let shift = precision - 5;
+    let dc = i64::from(block[0]) * q[0];
+    if N == 1 || block[1..].iter().all(|&v| v == 0) {
+        block.fill((128 + ((dc + (1 << (shift - 1))) >> shift)).clamp(0, 255) as i16);
+        return;
+    }
+    let mut tmp = [[0i64; N]; N];
+    for (v, row) in block.chunks_exact(N).enumerate() {
+        let freq: [i64; N] = std::array::from_fn(|u| i64::from(row[u]) * q[v * N + u]);
+        for (x, b) in basis.iter().enumerate() {
+            tmp[x][v] = freq.iter().zip(b).map(|(a, b)| a * b).sum();
+        }
+    }
+    let bits = shift + 24;
+    for (y, b) in basis.iter().enumerate() {
+        for (x, col) in tmp.iter().enumerate() {
+            let value: i64 = col.iter().zip(b).map(|(a, b)| a * b).sum();
+            block[y * N + x] = (128 + ((value + (1 << (bits - 1))) >> bits)).clamp(0, 255) as i16;
+        }
+    }
+}
+
+impl Frame {
+    fn reduced_image<const N: usize>(
+        self,
+        quant: &[Quant],
+        convert: bool,
+        threads: usize,
+        full: &Matrix,
+    ) -> NovaResult<DecodedJpeg> {
+        let factor = 8 / N;
+        let width = self.width.div_ceil(factor);
+        let height = self.height.div_ceil(factor);
+        let count = self.planes.len();
+        // Keep small reduced planes local. Thread startup dominates DC-only
+        // reconstruction for even moderately sized input frames.
+        let threads = threads.min(1 + width * height / 100_000);
+        let basis = std::array::from_fn(|x| {
+            std::array::from_fn(|u| {
+                let sum: f64 = full[x * factor..][..factor].iter().map(|b| b[u]).sum();
+                (sum * 4096. / factor as f64).round() as i64
+            })
+        });
+        let mut tables = [[0i64; 16]; 4];
+        for (q, table) in tables.iter_mut().zip(quant) {
+            for (dst, &k) in q.iter_mut().zip(indices(self.shift)) {
+                *dst = i64::from(table[k]);
+            }
+        }
+        let mut data = Vec::new();
+        // Full interleaved size was checked against the budget in Frame::read.
+        let len = width * height * count;
+        data.try_reserve_exact(len).map_err(|_| limit())?;
+        data.resize(len, 0);
+        // A band spans one MCU row. Reconstruct only visible blocks,
+        // writing samples directly into the interleaved destination.
+        let stride = width * count;
+        pool::par_chunks_mut(&mut data, stride * N * self.max_v, threads, |my, band| {
+            for (channel, p) in self.planes.iter().enumerate() {
+                // In the reduced path each sampling ratio is 1 or 2.
+                let hx = usize::from(p.h != self.max_h);
+                let vy = usize::from(p.v != self.max_v);
+                let span = N << hx;
+                for (dy, rows) in band.chunks_mut(stride * (N << vy)).enumerate() {
+                    let first = (my * p.v + dy) * p.stride;
+                    for (bx, x) in (0..width).step_by(span).enumerate() {
+                        let mut block = [0i16; 16];
+                        let at = (first + bx) * N * N;
+                        let block = &mut block[..N * N];
+                        block.copy_from_slice(&p.reduced[at..at + N * N]);
+                        reduced_idct::<N>(block, &tables[channel], &basis, self.precision);
+                        let end = (x + span).min(width) * count;
+                        for (y, row) in rows.chunks_exact_mut(stride).enumerate() {
+                            let src = &block[(y >> vy) * N..];
+                            for (i, pixel) in
+                                row[x * count..end].chunks_exact_mut(count).enumerate()
+                            {
+                                pixel[channel] = src[i >> hx] as u8;
+                            }
+                        }
+                    }
+                }
+            }
+            if convert {
+                for pixel in band.chunks_exact_mut(count) {
+                    let color = rgb(pixel[0].into(), pixel[1].into(), pixel[2].into());
+                    pixel[..3].copy_from_slice(&if count == 4 {
+                        color.map(|v| 255 - v)
+                    } else {
+                        color
+                    });
+                }
+            }
+        });
+        Ok(DecodedJpeg {
+            width: width as u32,
+            height: height as u32,
+            components: count as u8,
+            data,
+        })
+    }
+}
+
+impl DecodedJpeg {
+    // The destination always precedes the next unread rectangle.
+    pub(super) fn box_reduce(&mut self, factor: usize) {
+        let (w, h, c) = (
+            self.width as usize,
+            self.height as usize,
+            self.components as usize,
+        );
+        let mut dst = 0;
+        for y in (0..h).step_by(factor) {
+            for x in (0..w).step_by(factor) {
+                let dx = factor.min(w - x);
+                let dy = factor.min(h - y);
+                let n = dx * dy;
+                let mut sums = [0usize; 4];
+                for j in y..y + dy {
+                    for pixel in self.data[(j * w + x) * c..][..dx * c].chunks_exact(c) {
+                        for (sum, &v) in sums.iter_mut().zip(pixel) {
+                            *sum += usize::from(v);
+                        }
+                    }
+                }
+                for &sum in &sums[..c] {
+                    self.data[dst] = ((sum + n / 2) / n) as u8;
+                    dst += 1;
+                }
+            }
+        }
+        self.data.truncate(dst);
+        self.width = w.div_ceil(factor) as u32;
+        self.height = h.div_ceil(factor) as u32;
     }
 }

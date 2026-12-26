@@ -237,7 +237,18 @@ impl<R: Read> Pipeline<R> {
         let symbols = &chunk.buffers.symbols[..chunk.len];
         out.resize(symbols.len(), 0);
         let lookup = self.history.first_chunk::<65536>()?;
-        for (byte, &symbol) in out.iter_mut().zip(symbols) {
+        // Long stretches are independent of the preceding window. Narrow
+        // these with contiguous loads instead of per-byte table gathers.
+        let (groups, tail) = symbols.as_chunks::<32>();
+        let (dst, rest) = out.as_chunks_mut::<32>();
+        for (bytes, group) in dst.iter_mut().zip(groups) {
+            if group.iter().fold(0, |mask, &v| mask | v) < 256 {
+                *bytes = group.map(|v| v as u8);
+            } else {
+                *bytes = group.map(|v| lookup[usize::from(v)]);
+            }
+        }
+        for (byte, &symbol) in rest.iter_mut().zip(tail) {
             *byte = lookup[usize::from(symbol)];
         }
         let history = &mut self.history[256..256 + WINDOW];
@@ -280,7 +291,7 @@ impl<R: Read> Pipeline<R> {
 /// prefetch within `compressed_len`, never past it.
 ///
 /// Streams below 2 MiB use [`FlateDecoder`] directly. Larger streams use
-/// up to eight background workers and fourteen 1 MiB chunks (two bytes per
+/// up to eight background workers and ten initially 1 MiB chunks (two bytes per
 /// symbolic sample). If speculation fails, sequential decoding resumes
 /// at the last verified boundary. Dropping the reader joins all workers.
 /// Read to EOF to detect malformed data or output in excess of `max_output`.
@@ -353,7 +364,6 @@ impl<R: Read> Read for ParallelFlateReader<R> {
             if let Some(tail) = &mut self.tail {
                 return tail.read(dst);
             }
-            self.output.clear();
             if self
                 .pipeline
                 .as_mut()
@@ -361,6 +371,7 @@ impl<R: Read> Read for ParallelFlateReader<R> {
                 .next(&mut self.output)
                 .is_none()
             {
+                self.output.clear();
                 self.tail = Some(self.pipeline.take().unwrap().fallback());
             }
             self.pos = 0;

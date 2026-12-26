@@ -1,5 +1,7 @@
 //! PDF color spaces (ISO 32000-1 §8.6) and transparency blend modes / compositing (§11.3–§11.4).
 
+#![forbid(unsafe_code)]
+
 pub mod blend;
 pub mod space;
 

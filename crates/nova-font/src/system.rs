@@ -766,7 +766,93 @@ fn resolve_cjk_family(norm_full: &str, style: RequestedStyle) -> Option<Arc<Embe
         return load_first_available(files, &[], style);
     }
 
-    // Serif / Song / Mincho (Chinese / Japanese)
+    // Japanese Serif / Mincho (Ryumin, MS-Mincho, KozMin, HeiseiMin, HiraMin, YuMincho)
+    // Prefer native Adobe-Japan1 OpenType CFF Hiragino Mincho ProN on macOS.
+    let is_jp_serif = contains_any(
+        norm_full,
+        &[
+            "mincho",
+            "msmincho",
+            "mspmincho",
+            "ryumin",
+            "kozmin",
+            "heiseimin",
+            "hiramin",
+            "yumincho",
+            "notoserifjp",
+            "sourcehanserifjp",
+        ],
+    );
+    if is_jp_serif {
+        let ps_targets: &[&str] = if style.bold {
+            &["HiraMinProN-W6", "HiraMinPro-W6"]
+        } else {
+            &["HiraMinProN-W3", "HiraMinPro-W3"]
+        };
+        return load_first_available(
+            &[
+                "ヒラキ\u{3099}ノ明朝 ProN.ttc",
+                "ヒラギノ明朝 ProN.ttc",
+                "Songti.ttc",
+                "Hiragino Sans GB.ttc",
+                "NotoSerifCJK-Regular.ttc",
+                "NotoSansCJK-Regular.ttc",
+                "Arial Unicode.ttf",
+            ],
+            ps_targets,
+            style,
+        );
+    }
+
+    // Japanese Sans / Gothic (GothicBBB, MS-Gothic, KozGo, HeiseiKakuGo, Hiragino Sans/Kaku, YuGothic, Meiryo)
+    // Prefer native Adobe-Japan1 OpenType CFF Hiragino Sans on macOS (keep `Hiragino Sans GB` in Chinese path).
+    let is_jp_sans = !norm_full.contains("gb")
+        && contains_any(
+            norm_full,
+            &[
+                "msgothic",
+                "mspgothic",
+                "gothicbbb",
+                "kozgo",
+                "heiseikakugo",
+                "yugothic",
+                "meiryo",
+                "hirakaku",
+                "hiramaru",
+                "hiragino",
+                "notosansjp",
+                "sourcehansansjp",
+            ],
+        );
+    if is_jp_sans {
+        let files: &[&str] = if style.bold {
+            &[
+                "ヒラキ\u{3099}ノ角コ\u{3099}シック W6.ttc",
+                "ヒラギノ角ゴシック W6.ttc",
+                "ヒラキ\u{3099}ノ角コ\u{3099}シック W3.ttc",
+                "ヒラギノ角ゴシック W3.ttc",
+                "Hiragino Sans GB.ttc",
+                "NotoSansCJK-Regular.ttc",
+                "Arial Unicode.ttf",
+            ]
+        } else {
+            &[
+                "ヒラキ\u{3099}ノ角コ\u{3099}シック W3.ttc",
+                "ヒラギノ角ゴシック W3.ttc",
+                "Hiragino Sans GB.ttc",
+                "NotoSansCJK-Regular.ttc",
+                "Arial Unicode.ttf",
+            ]
+        };
+        let ps_targets: &[&str] = if style.bold {
+            &["HiraginoSans-W6", "HiraKakuProN-W6"]
+        } else {
+            &["HiraginoSans-W3", "HiraKakuProN-W3"]
+        };
+        return load_first_available(files, ps_targets, style);
+    }
+
+    // Chinese Serif / Song / Ming / Kai
     let is_cjk_serif = contains_any(
         norm_full,
         &[
@@ -783,14 +869,6 @@ fn resolve_cjk_family(norm_full: &str, style: RequestedStyle) -> Option<Arc<Embe
             "dfkai",
             "msung",
             "lisong",
-            "mincho",
-            "msmincho",
-            "mspmincho",
-            "ryumin",
-            "kozmin",
-            "heiseimin",
-            "hiramin",
-            "yumincho",
         ],
     );
     if is_cjk_serif {
@@ -809,13 +887,11 @@ fn resolve_cjk_family(norm_full: &str, style: RequestedStyle) -> Option<Arc<Embe
         );
     }
 
-    // Sans / Heiti / Gothic / Hiragino / PingFang (Chinese / Japanese)
+    // Chinese Sans / Heiti / PingFang / Hiragino Sans GB / generic CJK sans
     let is_cjk_sans = contains_any(
         norm_full,
         &[
-            "hiragino",
-            "hirakaku",
-            "hiramaru",
+            "hiraginosansgb",
             "pingfang",
             "stheiti",
             "heiti",
@@ -825,15 +901,7 @@ fn resolve_cjk_family(norm_full: &str, style: RequestedStyle) -> Option<Arc<Embe
             "yahei",
             "mhei",
             "lihei",
-            "msgothic",
-            "mspgothic",
-            "gothicbbb",
-            "kozgo",
-            "heiseikakugo",
-            "yugothic",
-            "meiryo",
             "notosanscjk",
-            "notosansjp",
             "notosanssc",
             "notosanstc",
             "sourcehansans",
@@ -1365,6 +1433,39 @@ mod tests {
                 .path
                 .is_empty()
         );
+
+        // Non-embedded Japanese CID fonts resolve to native Adobe-Japan1 Hiragino on macOS.
+        let ryumin = resolve_system_font("Ryumin-Light", true, FLAG_SYMBOLIC)
+            .expect("expected system font for Ryumin-Light");
+        let gothic = resolve_system_font("GothicBBB-Medium", true, FLAG_SYMBOLIC)
+            .expect("expected system font for GothicBBB-Medium");
+        if Path::new("/System/Library/Fonts/ヒラキ\u{3099}ノ明朝 ProN.ttc").exists() {
+            assert_eq!(ryumin.cid_ordering(), Some("Japan1"));
+            let gid_a = ryumin
+                .glyph_id_for_cid(843)
+                .expect("expected CID 843 ('あ') in Hiragino Mincho ProN");
+            assert!(
+                !ryumin
+                    .glyph_outline(gid_a, &budget)
+                    .unwrap()
+                    .path
+                    .is_empty()
+            );
+        }
+        if Path::new("/System/Library/Fonts/ヒラキ\u{3099}ノ角コ\u{3099}シック W3.ttc").exists()
+        {
+            assert_eq!(gothic.cid_ordering(), Some("Japan1"));
+            let gid_a = gothic
+                .glyph_id_for_cid(843)
+                .expect("expected CID 843 ('あ') in Hiragino Sans W3");
+            assert!(
+                !gothic
+                    .glyph_outline(gid_a, &budget)
+                    .unwrap()
+                    .path
+                    .is_empty()
+            );
+        }
 
         // Unknown symbolic font returns None cleanly.
         assert!(resolve_system_font("CompletelyUnknownSymbolXYZ", true, FLAG_SYMBOLIC).is_none());

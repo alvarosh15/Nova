@@ -4,6 +4,8 @@
 //! - Type 3: Stitching functions (§7.10.4)
 //! - Type 4: PostScript calculator functions (§7.10.5, Table 42)
 
+#![forbid(unsafe_code)]
+
 pub mod compiler;
 pub(crate) mod fast_int;
 pub(crate) mod flat_repeat;

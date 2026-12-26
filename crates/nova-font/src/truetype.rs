@@ -13,8 +13,9 @@
 
 use crate::GlyphOutline;
 use crate::cff::CffFont;
+use crate::tt_vm::{MaxpVmLimits, PreparedVm};
 use nova_core::path::Path;
-use nova_core::{Budget, Matrix, NovaError, NovaResult, Point};
+use nova_core::{Budget, NovaError, NovaResult, Point};
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::fs::File;
@@ -232,6 +233,11 @@ pub struct TrueTypeFont {
     parsed_cmap: OnceLock<ParsedCmaps>,
     raw_post: Option<Vec<u8>>,
     parsed_post: OnceLock<ParsedPost>,
+    raw_fpgm: Vec<u8>,
+    raw_prep: Vec<u8>,
+    raw_cvt: Vec<i16>,
+    maxp_vm: MaxpVmLimits,
+    prepared_vm: OnceLock<Box<PreparedVm>>,
 }
 
 impl TrueTypeFont {
@@ -392,11 +398,17 @@ impl TrueTypeFont {
         let glyf_slice = slice_of(b"glyf");
         let loca_slice = slice_of(b"loca");
 
-        // Copy `loca`+`glyf` ONLY when outlines come from `glyf` (not pure OpenType CFF).
-        let (loca, glyf) = if let Some(g) = glyf_slice {
-            (loca_slice.map(|l| l.to_vec()), Some(g.to_vec()))
+        // Copy `loca`+`glyf`+hinting tables ONLY when outlines come from `glyf` (not pure OpenType CFF).
+        let (loca, glyf, fpgm, prep, cvt) = if let Some(g) = glyf_slice {
+            (
+                loca_slice.map(|l| l.to_vec()),
+                Some(g.to_vec()),
+                slice_of(b"fpgm").map(|s| s.to_vec()),
+                slice_of(b"prep").map(|s| s.to_vec()),
+                slice_of(b"cvt "),
+            )
         } else {
-            (None, None)
+            (None, None, None, None, None)
         };
         let cff = match cff_bytes {
             Some(cb) => Some(Box::new(CffFont::parse(cb)?)),
@@ -404,7 +416,7 @@ impl TrueTypeFont {
         };
 
         Self::from_parsed_tables(
-            head, maxp, hhea, hmtx, os2, name, cmap, post, loca, glyf, cff,
+            head, maxp, hhea, hmtx, os2, name, cmap, post, loca, glyf, fpgm, prep, cvt, cff,
         )
     }
 
@@ -578,10 +590,16 @@ impl TrueTypeFont {
         let post = read_table(b"post")?;
 
         let has_glyf_entry = tables.contains_key(b"glyf");
-        let (loca, glyf) = if has_glyf_entry {
-            (read_table(b"loca")?, read_table(b"glyf")?)
+        let (loca, glyf, fpgm, prep, cvt) = if has_glyf_entry {
+            (
+                read_table(b"loca")?,
+                read_table(b"glyf")?,
+                read_table(b"fpgm")?,
+                read_table(b"prep")?,
+                read_table(b"cvt ")?,
+            )
         } else {
-            (None, None)
+            (None, None, None, None, None)
         };
         let cff = match read_table(b"CFF ")? {
             Some(cb) => Some(Box::new(CffFont::parse_owned(cb)?)),
@@ -599,6 +617,9 @@ impl TrueTypeFont {
             post,
             loca,
             glyf,
+            fpgm,
+            prep,
+            cvt.as_deref(),
             cff,
         )
     }
@@ -615,6 +636,9 @@ impl TrueTypeFont {
         post: Option<Vec<u8>>,
         loca: Option<Vec<u8>>,
         glyf: Option<Vec<u8>>,
+        fpgm: Option<Vec<u8>>,
+        prep: Option<Vec<u8>>,
+        cvt_bytes: Option<&[u8]>,
         cff: Option<Box<CffFont>>,
     ) -> NovaResult<Self> {
         // 1. `head` (required, >= 54 bytes)
@@ -792,6 +816,15 @@ impl TrueTypeFont {
             Vec::new()
         };
 
+        let maxp_vm = MaxpVmLimits::from_maxp(maxp);
+        let raw_cvt: Vec<i16> = cvt_bytes
+            .map(|b| {
+                b.chunks_exact(2)
+                    .map(|c| i16::from_be_bytes([c[0], c[1]]))
+                    .collect()
+            })
+            .unwrap_or_default();
+
         Ok(Self {
             units_per_em,
             num_glyphs,
@@ -814,6 +847,11 @@ impl TrueTypeFont {
             parsed_cmap: OnceLock::new(),
             raw_post: post,
             parsed_post: OnceLock::new(),
+            raw_fpgm: fpgm.unwrap_or_default(),
+            raw_prep: prep.unwrap_or_default(),
+            raw_cvt,
+            maxp_vm,
+            prepared_vm: OnceLock::new(),
         })
     }
 
@@ -825,6 +863,36 @@ impl TrueTypeFont {
                 ParsedCmaps::default()
             }
         })
+    }
+
+    fn vm(&self) -> &PreparedVm {
+        self.prepared_vm.get_or_init(|| {
+            Box::new(PreparedVm::init(
+                self.units_per_em,
+                &self.raw_fpgm,
+                &self.raw_prep,
+                &self.raw_cvt,
+                self.maxp_vm,
+            ))
+        })
+    }
+
+    #[inline]
+    fn left_side_bearing(&self, gid: u16) -> i16 {
+        if !self.has_hmtx || self.valid_hmetrics == 0 {
+            return 0;
+        }
+        let g = usize::from(gid);
+        let p = if g < self.valid_hmetrics {
+            g * 4 + 2
+        } else {
+            self.valid_hmetrics * 4 + (g - self.valid_hmetrics) * 2
+        };
+        if p + 2 <= self.hmtx_data.len() {
+            i16::from_be_bytes([self.hmtx_data[p], self.hmtx_data[p + 1]])
+        } else {
+            0
+        }
     }
 
     fn post(&self) -> &ParsedPost {
@@ -865,6 +933,23 @@ impl TrueTypeFont {
     /// Returns `true` if outlines are stored in an embedded OpenType `CFF ` table.
     pub fn has_cff_outlines(&self) -> bool {
         self.cff.is_some() && !self.has_glyf
+    }
+
+    /// Returns the CID character collection Ordering (e.g. `"Japan1"`, `"GB1"`) when this
+    /// OpenType font contains a CID-keyed `CFF ` table.
+    pub fn cid_ordering(&self) -> Option<&str> {
+        self.cff.as_deref().and_then(CffFont::cid_ordering)
+    }
+
+    /// Resolves a glyph ID from a CID (using the embedded CID-keyed `CFF ` charset when present,
+    /// or identity CID == GID otherwise).
+    pub fn glyph_id_for_cid(&self, cid: u16) -> Option<u16> {
+        if let Some(ref cff) = self.cff
+            && cff.is_cid
+        {
+            return cff.glyph_id_for_cid(cid);
+        }
+        (cid < self.num_glyphs).then_some(cid)
     }
 
     /// Returns advance width for `gid` in font units (`units_per_em`).
@@ -984,7 +1069,8 @@ impl TrueTypeFont {
             points: 0,
             visiting: Vec::new(),
         };
-        self.extract_glyf_recursive(gid, Matrix::IDENTITY, 0, &mut tracker, &mut path)?;
+        let gp = self.extract_glyf_points(gid, 0, &mut tracker)?;
+        emit_glyph_points(&gp, &mut path)?;
 
         Ok(GlyphOutline {
             path,
@@ -1072,14 +1158,12 @@ impl TrueTypeFont {
         Ok(&glyf[start..end])
     }
 
-    fn extract_glyf_recursive(
+    fn extract_glyf_points(
         &self,
         gid: u16,
-        transform: Matrix,
         depth: usize,
         tracker: &mut CompositeTracker,
-        out: &mut Path,
-    ) -> NovaResult<()> {
+    ) -> NovaResult<GlyphPoints> {
         if depth > tracker.max_depth {
             return Err(NovaError::LimitExceeded(
                 "TrueType composite glyph recursion depth exceeded".into(),
@@ -1093,7 +1177,7 @@ impl TrueTypeFont {
 
         let glyph_data = self.glyf_slice(gid)?;
         if glyph_data.is_empty() {
-            return Ok(());
+            return Ok(GlyphPoints::default());
         }
         if glyph_data.len() < 10 {
             return Err(NovaError::Font(format!(
@@ -1102,26 +1186,27 @@ impl TrueTypeFont {
         }
 
         let num_contours = read_i16(glyph_data, 0)?;
+        let x_min = read_i16(glyph_data, 2)?;
         if num_contours >= 0 {
-            self.extract_simple_glyph(glyph_data, num_contours as usize, transform, tracker, out)
+            self.extract_simple_points(gid, glyph_data, num_contours as usize, x_min, tracker)
         } else {
             tracker.visiting.push(gid);
-            let res = self.extract_composite_glyph(glyph_data, transform, depth, tracker, out);
+            let res = self.extract_composite_points(gid, glyph_data, x_min, depth, tracker);
             tracker.visiting.pop();
             res
         }
     }
 
-    fn extract_simple_glyph(
+    fn extract_simple_points(
         &self,
+        gid: u16,
         glyph: &[u8],
         num_contours: usize,
-        transform: Matrix,
+        x_min: i16,
         tracker: &mut CompositeTracker,
-        out: &mut Path,
-    ) -> NovaResult<()> {
+    ) -> NovaResult<GlyphPoints> {
         if num_contours == 0 {
-            return Ok(());
+            return Ok(GlyphPoints::default());
         }
         tracker.contours = tracker.contours.saturating_add(num_contours);
         if tracker.contours > MAX_GLYPH_CONTOURS {
@@ -1163,6 +1248,7 @@ impl TrueTypeFont {
 
         let instruction_len = usize::from(read_u16(glyph, pos)?);
         pos += 2;
+        let inst_start = pos;
         pos = pos
             .checked_add(instruction_len)
             .ok_or_else(|| NovaError::Font("TrueType instructionLength overflow".into()))?;
@@ -1171,6 +1257,7 @@ impl TrueTypeFont {
                 "truncated TrueType glyph instructions".into(),
             ));
         }
+        let instructions = &glyph[inst_start..pos];
 
         // Parse point flags with repeat expansion (0x08).
         let mut flags = Vec::with_capacity(num_points);
@@ -1224,7 +1311,7 @@ impl TrueTypeFont {
                 d
             };
             cur_x = cur_x.wrapping_add(dx);
-            xs.push(cur_x);
+            xs.push(f64::from(cur_x));
         }
 
         // Parse Y deltas.
@@ -1251,57 +1338,51 @@ impl TrueTypeFont {
                 d
             };
             cur_y = cur_y.wrapping_add(dy);
-            ys.push(cur_y);
+            ys.push(f64::from(cur_y));
         }
 
-        // Emit each contour with exact quadratic -> cubic degree elevation.
-        let is_identity = transform == Matrix::IDENTITY;
-        out.verbs.reserve(num_points + num_contours * 2);
-        let mut pts: Vec<(Point, bool)> = Vec::with_capacity(num_points.min(128));
-        let mut contour_start = 0usize;
-        for ep in end_pts {
-            if ep >= num_points || ep < contour_start {
-                return Err(NovaError::Font("invalid TrueType contour bounds".into()));
-            }
-            pts.clear();
-            if is_identity {
-                for i in contour_start..=ep {
-                    pts.push((
-                        Point::new(f64::from(xs[i]), f64::from(ys[i])),
-                        (flags[i] & 0x01) != 0,
-                    ));
-                }
-            } else {
-                for i in contour_start..=ep {
-                    let p =
-                        transform.transform_point(Point::new(f64::from(xs[i]), f64::from(ys[i])));
-                    pts.push((p, (flags[i] & 0x01) != 0));
-                }
-            }
-            emit_tt_contour(&pts, out);
-            contour_start = ep + 1;
+        let mut on_curve: Vec<bool> = flags.iter().map(|&f| (f & 0x01) != 0).collect();
+        if !instructions.is_empty() {
+            self.vm().execute_glyph(
+                instructions,
+                &mut xs,
+                &mut ys,
+                &mut on_curve,
+                &end_pts,
+                x_min,
+                self.left_side_bearing(gid),
+                self.advance_width(gid),
+            );
         }
 
-        Ok(())
+        Ok(GlyphPoints {
+            xs,
+            ys,
+            on_curve,
+            end_pts,
+        })
     }
 
-    fn extract_composite_glyph(
+    fn extract_composite_points(
         &self,
+        gid: u16,
         glyph: &[u8],
-        parent_transform: Matrix,
+        x_min: i16,
         depth: usize,
         tracker: &mut CompositeTracker,
-        out: &mut Path,
-    ) -> NovaResult<()> {
+    ) -> NovaResult<GlyphPoints> {
         const ARG_1_AND_2_ARE_WORDS: u16 = 0x0001;
         const ARGS_ARE_XY_VALUES: u16 = 0x0002;
         const WE_HAVE_A_SCALE: u16 = 0x0008;
         const MORE_COMPONENTS: u16 = 0x0020;
         const WE_HAVE_AN_X_AND_Y_SCALE: u16 = 0x0040;
         const WE_HAVE_A_TWO_BY_TWO: u16 = 0x0080;
+        const WE_HAVE_INSTRUCTIONS: u16 = 0x0100;
         const SCALED_COMPONENT_OFFSET: u16 = 0x0800;
         const UNSCALED_COMPONENT_OFFSET: u16 = 0x1000;
 
+        let mut combined = GlyphPoints::default();
+        let mut has_instructions = false;
         let mut pos = 10usize;
         loop {
             tracker.components += 1;
@@ -1319,7 +1400,11 @@ impl TrueTypeFont {
             let comp_gid = read_u16(glyph, pos + 2)?;
             pos += 4;
 
-            let (arg1, arg2) = if (flags & ARG_1_AND_2_ARE_WORDS) != 0 {
+            if (flags & WE_HAVE_INSTRUCTIONS) != 0 {
+                has_instructions = true;
+            }
+
+            let (arg1_raw, arg2_raw) = if (flags & ARG_1_AND_2_ARE_WORDS) != 0 {
                 if pos + 4 > glyph.len() {
                     return Err(NovaError::Font(
                         "truncated TrueType composite 16-bit args".into(),
@@ -1328,23 +1413,25 @@ impl TrueTypeFont {
                 let a1 = read_i16(glyph, pos)?;
                 let a2 = read_i16(glyph, pos + 2)?;
                 pos += 4;
-                (f64::from(a1), f64::from(a2))
+                (i32::from(a1), i32::from(a2))
             } else {
                 if pos + 2 > glyph.len() {
                     return Err(NovaError::Font(
                         "truncated TrueType composite 8-bit args".into(),
                     ));
                 }
-                let a1 = glyph[pos] as i8;
-                let a2 = glyph[pos + 1] as i8;
+                let a1 = if (flags & ARGS_ARE_XY_VALUES) != 0 {
+                    i32::from(glyph[pos] as i8)
+                } else {
+                    i32::from(glyph[pos])
+                };
+                let a2 = if (flags & ARGS_ARE_XY_VALUES) != 0 {
+                    i32::from(glyph[pos + 1] as i8)
+                } else {
+                    i32::from(glyph[pos + 1])
+                };
                 pos += 2;
-                (f64::from(a1), f64::from(a2))
-            };
-
-            let (dx, dy) = if (flags & ARGS_ARE_XY_VALUES) != 0 {
-                (arg1, arg2)
-            } else {
-                (0.0, 0.0)
+                (a1, a2)
             };
 
             let (a, b, c, d) = if (flags & WE_HAVE_A_SCALE) != 0 {
@@ -1380,27 +1467,109 @@ impl TrueTypeFont {
                 (1.0, 0.0, 0.0, 1.0)
             };
 
-            let (tx, ty) = if (flags & SCALED_COMPONENT_OFFSET) != 0
-                && (flags & UNSCALED_COMPONENT_OFFSET) == 0
-            {
-                (a * dx + c * dy, b * dx + d * dy)
-            } else {
-                (dx, dy)
-            };
-
-            let local = Matrix::new(a, b, c, d, tx, ty);
-            let combined = local.concat(parent_transform);
-
             if comp_gid < self.num_glyphs {
-                self.extract_glyf_recursive(comp_gid, combined, depth + 1, tracker, out)?;
+                let comp = self.extract_glyf_points(comp_gid, depth + 1, tracker)?;
+                let (tx, ty) = if (flags & ARGS_ARE_XY_VALUES) != 0 {
+                    let (dx, dy) = (f64::from(arg1_raw), f64::from(arg2_raw));
+                    if (flags & SCALED_COMPONENT_OFFSET) != 0
+                        && (flags & UNSCALED_COMPONENT_OFFSET) == 0
+                    {
+                        (a * dx + c * dy, b * dx + d * dy)
+                    } else {
+                        (dx, dy)
+                    }
+                } else {
+                    let parent_idx = usize::try_from(arg1_raw).ok();
+                    let comp_idx = usize::try_from(arg2_raw).ok();
+                    match (parent_idx, comp_idx) {
+                        (Some(pi), Some(ci)) if pi < combined.xs.len() && ci < comp.xs.len() => {
+                            let cx = a * comp.xs[ci] + c * comp.ys[ci];
+                            let cy = b * comp.xs[ci] + d * comp.ys[ci];
+                            (combined.xs[pi] - cx, combined.ys[pi] - cy)
+                        }
+                        _ => (0.0, 0.0),
+                    }
+                };
+
+                let base_pt = combined.xs.len();
+                let is_id = a == 1.0 && b == 0.0 && c == 0.0 && d == 1.0;
+                combined.xs.reserve(comp.xs.len());
+                combined.ys.reserve(comp.ys.len());
+                combined.on_curve.reserve(comp.on_curve.len());
+                if is_id {
+                    for i in 0..comp.xs.len() {
+                        combined.xs.push(comp.xs[i] + tx);
+                        combined.ys.push(comp.ys[i] + ty);
+                    }
+                } else {
+                    for i in 0..comp.xs.len() {
+                        let x = comp.xs[i];
+                        let y = comp.ys[i];
+                        combined.xs.push(a * x + c * y + tx);
+                        combined.ys.push(b * x + d * y + ty);
+                    }
+                }
+                combined.on_curve.extend_from_slice(&comp.on_curve);
+                for ep in comp.end_pts {
+                    combined.end_pts.push(base_pt + ep);
+                }
             }
 
             if (flags & MORE_COMPONENTS) == 0 {
                 break;
             }
         }
-        Ok(())
+
+        if has_instructions && pos + 2 <= glyph.len() {
+            let instruction_len = usize::from(read_u16(glyph, pos)?);
+            pos += 2;
+            if instruction_len > 0 && pos + instruction_len <= glyph.len() {
+                let instructions = &glyph[pos..pos + instruction_len];
+                self.vm().execute_glyph(
+                    instructions,
+                    &mut combined.xs,
+                    &mut combined.ys,
+                    &mut combined.on_curve,
+                    &combined.end_pts,
+                    x_min,
+                    self.left_side_bearing(gid),
+                    self.advance_width(gid),
+                );
+            }
+        }
+
+        Ok(combined)
     }
+}
+
+#[derive(Default)]
+struct GlyphPoints {
+    xs: Vec<f64>,
+    ys: Vec<f64>,
+    on_curve: Vec<bool>,
+    end_pts: Vec<usize>,
+}
+
+fn emit_glyph_points(gp: &GlyphPoints, out: &mut Path) -> NovaResult<()> {
+    let num_points = gp.xs.len();
+    if num_points == 0 || gp.end_pts.is_empty() {
+        return Ok(());
+    }
+    out.verbs.reserve(num_points + gp.end_pts.len() * 2);
+    let mut pts: Vec<(Point, bool)> = Vec::with_capacity(num_points.min(128));
+    let mut contour_start = 0usize;
+    for &ep in &gp.end_pts {
+        if ep >= num_points || ep < contour_start {
+            return Err(NovaError::Font("invalid TrueType contour bounds".into()));
+        }
+        pts.clear();
+        for i in contour_start..=ep {
+            pts.push((Point::new(gp.xs[i], gp.ys[i]), gp.on_curve[i]));
+        }
+        emit_tt_contour(&pts, out);
+        contour_start = ep + 1;
+    }
+    Ok(())
 }
 
 struct CompositeTracker {

@@ -70,6 +70,10 @@ impl Resources {
         }
     }
 
+    pub(crate) fn dict(&self) -> &PdfDict {
+        &self.dict
+    }
+
     /// Whether these are the resources that `dict` describes.
     pub(crate) fn is_for(&self, dict: &PdfDict) -> bool {
         self.dict == *dict
@@ -155,9 +159,18 @@ impl<'a> ResourceLoader<'a> {
     /// Contents of a stream that something is going to be built from.
     pub(crate) fn decode(&self, stream: &PdfStream) -> NovaResult<Vec<u8>> {
         let data = self.doc.stream_decoded_bytes(stream)?;
-        self.decoded
-            .set(self.decoded.get().saturating_add(data.len()));
+        self.add_decoded(data.len());
         Ok(data)
+    }
+
+    /// Bytes of the streams decoded so far.
+    pub(crate) fn decoded(&self) -> usize {
+        self.decoded.get()
+    }
+
+    /// Counts bytes that something was built from with another loader.
+    pub(crate) fn add_decoded(&self, bytes: usize) {
+        self.decoded.set(self.decoded.get().saturating_add(bytes));
     }
 
     /// Rough estimation, from above, of the bytes that the resources built so far come from.
@@ -1103,6 +1116,10 @@ impl<K: Eq + Hash + Clone, V: Clone> WeightedCache<K, V> {
         let now = self.clock.get() + 1;
         self.clock.set(now);
         now
+    }
+
+    pub(crate) fn keys(&self) -> impl Iterator<Item = &K> {
+        self.entries.keys()
     }
 
     pub(crate) fn get(&self, key: &K) -> Option<V> {

@@ -3,11 +3,11 @@
 //! Every font other than Type 3 ends up as an [`OutlineFont`], which draws with the embedded font
 //! program or, without a usable one, with the substitution glyphs of `nova-font`.
 
-use crate::dots::{Placed, PlacedGlyphs, bounds_on, is_small};
+use crate::dots::{GlyphSource, Placed, PlacedGlyphs};
 use crate::interpreter::is_fatal;
 use crate::raster::{IRect, Winding, orient_polygons, rasterize_mask};
 use crate::resources::{ResourceLoader, Resources, WeightedCache};
-use crate::stamp::{self, Stamp};
+use crate::stamp;
 use nova_core::path::{FillRule, Path};
 use nova_core::{Budget, Matrix, NovaError, NovaResult, Point, Rect};
 use nova_font::{
@@ -47,6 +47,20 @@ pub(crate) struct Glyph {
     pub(crate) is_space: bool,
 }
 
+impl Glyph {
+    /// The one for a code of a simple font.
+    #[inline]
+    fn simple(code: u8, advance: f64) -> Self {
+        Self {
+            id: u32::from(code),
+            code: (u32::from(code), 1),
+            advance,
+            origin: Point::new(0.0, 0.0),
+            is_space: code == b' ',
+        }
+    }
+}
+
 pub(crate) enum Font {
     Type3(Type3Font),
     Outline(Box<OutlineFont>),
@@ -78,15 +92,17 @@ impl Font {
         }
     }
 
+    /// The same font for other threads, if it is possible.
+    pub(crate) fn share(&self, budget: &Budget) -> Option<Arc<SharedFont>> {
+        match self {
+            Self::Outline(font) => font.share(budget).map(Arc::new),
+            Self::Type3(_) => None,
+        }
+    }
+
     /// Glyphs shown by a string.
     pub(crate) fn decode(&self, bytes: &[u8], out: &mut Vec<Glyph>) {
-        let glyph = |b: u8, advance: f64| Glyph {
-            id: u32::from(b),
-            code: (u32::from(b), 1),
-            advance,
-            origin: Point::new(0.0, 0.0),
-            is_space: b == b' ',
-        };
+        let glyph = Glyph::simple;
         match self {
             Self::Type3(f) => {
                 out.extend(bytes.iter().map(|b| glyph(*b, f.widths[usize::from(*b)])));
@@ -341,39 +357,91 @@ pub(crate) struct PlacedOutlines<'a> {
     matrix: Matrix,
 }
 
+/// Glyphs of a font shown with some size and orientation, whose outlines are built when they are
+/// needed.
+pub(crate) struct FontGlyphs<'a> {
+    font: &'a OutlineFont,
+    matrix: Matrix,
+    budget: &'a Budget,
+    outlines: Option<PlacedOutlines<'a>>,
+    /// The first error in a glyph. The others are shown.
+    pub(crate) failure: Option<NovaError>,
+}
+
+impl<'a> FontGlyphs<'a> {
+    pub(crate) fn new(font: &'a OutlineFont, matrix: Matrix, budget: &'a Budget) -> Self {
+        Self {
+            font,
+            matrix,
+            budget,
+            outlines: Some(font.placed_outlines(matrix)),
+            failure: None,
+        }
+    }
+}
+
+impl GlyphSource for FontGlyphs<'_> {
+    #[inline]
+    fn place(&mut self, glyph: Glyph) -> NovaResult<Option<&Placed>> {
+        let is_ready = match &mut self.outlines {
+            Some(outlines) => outlines.prepare(glyph, self.budget)?,
+            None => false,
+        };
+        if !is_ready {
+            self.outlines = None;
+            match self.font.outline(glyph, self.budget) {
+                Err(e) if is_fatal(&e) => return Err(e),
+                Err(e) if self.failure.is_none() => self.failure = Some(e),
+                _ => {}
+            }
+            let mut outlines = self.font.placed_outlines(self.matrix);
+            outlines.prepare(glyph, self.budget)?;
+            self.outlines = Some(outlines);
+        }
+        Ok(self.outlines.as_ref().and_then(|o| o.get(glyph)))
+    }
+}
+
 /// Sizes and orientations of the glyphs of a font that are remembered.
 const PLACED_SETS: usize = 4;
 
 impl PlacedOutlines<'_> {
-    /// `None` if the outline is not known yet, and `Some(None)` if the glyph has no area.
+    /// Gets ready to return a glyph. `false` if its outline is not known yet.
     #[inline]
-    pub(crate) fn get(
-        &mut self,
-        glyph: Glyph,
-        budget: &Budget,
-    ) -> NovaResult<Option<Option<&Placed>>> {
+    pub(crate) fn prepare(&mut self, glyph: Glyph, budget: &Budget) -> NovaResult<bool> {
         if self.placed.get(glyph.id).is_none() {
             let Some(outline) = self.outlines.get(glyph) else {
-                return Ok(None);
+                return Ok(false);
             };
-            let place = |outline: &Arc<Outline>| {
-                let m = self.matrix;
-                let bounds = bounds_on(m, outline.bounds);
-                let area = match is_small(bounds) {
-                    true => Some(outline.area(budget)? * (m.a * m.d - m.b * m.c).abs()),
-                    false => None,
-                };
-                Ok::<_, NovaError>(Placed {
-                    outline: Arc::clone(outline),
-                    bounds,
-                    area,
-                    stamp: Stamp::new(outline, m, bounds).map(Arc::new),
-                })
-            };
+            let place = |outline| Placed::new(outline, self.matrix, budget);
             let placed = outline.as_ref().map(place).transpose()?;
             self.placed.insert(glyph.id, placed);
         }
-        Ok(self.placed.get(glyph.id))
+        Ok(true)
+    }
+
+    /// A glyph that is ready, if it has some area.
+    #[inline]
+    pub(crate) fn get(&self, glyph: Glyph) -> Option<&Placed> {
+        self.placed.get(glyph.id).flatten()
+    }
+}
+
+/// Font of single-byte codes whose glyphs can be shown by several threads.
+pub(crate) struct SharedFont {
+    /// Advance and outline by code. The ones that are not known, because something is wrong with
+    /// them, are `None`.
+    glyphs: Vec<(f64, Option<Option<Arc<Outline>>>)>,
+}
+
+impl SharedFont {
+    #[inline]
+    pub(crate) fn glyph(&self, code: u8) -> Glyph {
+        Glyph::simple(code, self.glyphs[usize::from(code)].0)
+    }
+
+    pub(crate) fn outline(&self, id: u32) -> Option<Option<&Arc<Outline>>> {
+        Some(self.glyphs.get(id as usize)?.1.as_ref()?.as_ref())
     }
 }
 
@@ -398,6 +466,8 @@ struct CompositeCodes {
     latin: Option<u32>,
     /// The CIDs are those of one of the Adobe collections of Chinese, Japanese or Korean.
     is_cjk: bool,
+    /// `/CIDSystemInfo /Ordering` name (e.g. `"Japan1"`, `"GB1"`).
+    ordering: Option<String>,
     to_unicode: Option<CMap>,
     widths: CidTable<1>,
     default_width: f64,
@@ -585,8 +655,14 @@ impl OutlineFont {
         let system = loader.doc.dict_get(descendant, "CIDSystemInfo")?;
         let ordering = system.as_dict().and_then(|d| d.get("Ordering"));
         let ordering = ordering.map(|o| loader.doc.resolve(o)).transpose()?;
-        let is_cjk = matches!(&ordering, Some(PdfObj::String(name))
-            if matches!(&name[..], b"GB1" | b"CNS1" | b"Japan1" | b"Korea1"));
+        let ordering_str = match &ordering {
+            Some(PdfObj::String(name)) => Some(String::from_utf8_lossy(name).into_owned()),
+            _ => None,
+        };
+        let is_cjk = matches!(
+            ordering_str.as_deref(),
+            Some("GB1" | "CNS1" | "Japan1" | "Korea1")
+        );
         let to_unicode = dict.get("ToUnicode");
         let to_unicode = to_unicode.and_then(|t| read_cmap(loader, t, 0).ok());
         let cid_to_gid = match loader.doc.dict_get(descendant, "CIDToGIDMap")? {
@@ -602,6 +678,7 @@ impl OutlineFont {
                 cmap,
                 latin,
                 is_cjk,
+                ordering: ordering_str,
                 to_unicode,
                 widths: CidTable::read(loader, descendant, "W")?,
                 default_width: loader.number(descendant, "DW").unwrap_or(1000.0),
@@ -642,6 +719,29 @@ impl OutlineFont {
         }
     }
 
+    fn share(&self, budget: &Budget) -> Option<SharedFont> {
+        let Codes::Simple(chars) = &self.codes else {
+            return None;
+        };
+        // What is wrong with the font or with a glyph is reported by who shows it.
+        if self.note.is_some() {
+            return None;
+        }
+        let glyphs = (0..=255u8).zip(chars).map(|(code, char)| {
+            let glyph = Glyph::simple(code, char.width);
+            let known = self.outlines.borrow().get(glyph).cloned();
+            let outline = known.or_else(|| {
+                let built = self.build_outline(glyph, budget).ok()?;
+                self.outlines.borrow_mut().insert(glyph, built.clone());
+                Some(built)
+            });
+            (char.width, outline)
+        });
+        Some(SharedFont {
+            glyphs: glyphs.collect(),
+        })
+    }
+
     /// `None` for glyphs without marks.
     pub(crate) fn outline(
         &self,
@@ -671,10 +771,22 @@ impl OutlineFont {
                 let u = c.unicode(glyph);
                 let g = self.program.as_deref().and_then(|p| {
                     if self.substituted {
+                        // If the substituted font has a matching CID ROS (e.g. Adobe-Japan1),
+                        // use direct CID->GID lookup before Unicode fallback.
+                        if c.latin.is_none()
+                            && c.ordering.is_some()
+                            && p.cid_ordering() == c.ordering.as_deref()
+                            && let Some(gid) = c.glyph_id(p, glyph.id)
+                        {
+                            return Some(gid);
+                        }
                         // Substituted composite CJK/Unicode fonts map via Unicode first.
                         u.and_then(|ch| p.glyph_id_for_unicode(ch))
                             .or_else(|| {
-                                char::from_u32(glyph.id).and_then(|ch| p.glyph_id_for_unicode(ch))
+                                (!c.is_cjk)
+                                    .then(|| char::from_u32(glyph.id))
+                                    .flatten()
+                                    .and_then(|ch| p.glyph_id_for_unicode(ch))
                             })
                             .or_else(|| c.glyph_id(p, glyph.id))
                     } else {
@@ -886,9 +998,12 @@ impl CompositeCodes {
         let given = text.and_then(|t| t.chars().next());
         given.or_else(|| match self.latin {
             Some(_) => char::from_u32(glyph.id),
-            // ASCII, in the same order in the four collections.
+            // ASCII, in the same order in the four collections, then Adobe CID tables.
             None if self.is_cjk && (1..=95).contains(&glyph.id) => char::from_u32(glyph.id + 0x1F),
-            None => None,
+            None => self
+                .ordering
+                .as_deref()
+                .and_then(|ord| nova_font::adobe_cid_to_unicode(ord, glyph.id)),
         })
     }
 }

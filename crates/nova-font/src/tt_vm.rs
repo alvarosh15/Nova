@@ -1,0 +1,2140 @@
+//! Pure-Rust TrueType bytecode virtual machine (`fpgm`, `prep`, `cvt `, `glyf` instructions).
+//!
+//! Implements the TrueType Instruction Set (Apple TrueType Reference Manual / OpenType TT
+//! Instruction Set) so TrueType fonts that position or assemble strokes via bytecode — including
+//! CJK stroke-constructed fonts such as DFKaiShu, MingLiU, and PMingLiU — produce accurate
+//! vector outlines.
+//!
+//! Hostile-font safety guarantees:
+//! - Strict instruction execution budgets (`MAX_OPS_INIT`, `MAX_OPS_GLYPH`) prevent infinite
+//!   loops (`JMPR`/`JROT`/`JROF` backward jumps or recursive `CALL`/`LOOPCALL`).
+//! - Hard ceilings on call depth, stack depth, storage, CVT, FDEFs, IDEFs, and twilight points.
+//! - Checked/wrapping arithmetic with `i64` intermediates; zero panics and zero `unsafe` code.
+
+const MAX_STORAGE: usize = 8_192;
+const MAX_STACK: usize = 8_192;
+const MAX_FDEFS: usize = 4_096;
+const MAX_IDEFS: usize = 256;
+const MAX_TWILIGHT: usize = 4_096;
+const MAX_CVT: usize = 16_384;
+const MAX_CALL_DEPTH: usize = 64;
+const MAX_OPS_INIT: usize = 200_000;
+const MAX_OPS_GLYPH: usize = 100_000;
+
+const UNIT_ONE: i32 = 0x4000; // 1.0 in 2.14 fixed-point
+const TOUCH_X: u8 = 1;
+const TOUCH_Y: u8 = 2;
+
+/// Subset of `maxp` v1.0 limits needed to size VM buffers safely.
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct MaxpVmLimits {
+    pub max_twilight_points: usize,
+    pub max_storage: usize,
+    pub max_function_defs: usize,
+    pub max_instruction_defs: usize,
+    pub max_stack_elements: usize,
+}
+
+impl MaxpVmLimits {
+    pub(crate) fn from_maxp(maxp: &[u8]) -> Self {
+        if maxp.len() < 32 {
+            return Self::default();
+        }
+        let ver = u32::from_be_bytes([maxp[0], maxp[1], maxp[2], maxp[3]]);
+        if ver < 0x0001_0000 {
+            return Self::default();
+        }
+        let r = |off: usize| usize::from(u16::from_be_bytes([maxp[off], maxp[off + 1]]));
+        Self {
+            max_twilight_points: r(16).min(MAX_TWILIGHT),
+            max_storage: r(18).min(MAX_STORAGE),
+            max_function_defs: r(20).min(MAX_FDEFS),
+            max_instruction_defs: r(22).min(MAX_IDEFS),
+            max_stack_elements: r(24).min(MAX_STACK),
+        }
+    }
+}
+
+/// Rounding mode in the TrueType Graphics State.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RoundState {
+    Off,
+    Grid,
+    HalfGrid,
+    DoubleGrid,
+    DownToGrid,
+    UpToGrid,
+    Super {
+        period: i32,
+        phase: i32,
+        threshold: i32,
+    },
+}
+
+/// TrueType VM Graphics State.
+#[derive(Debug, Clone, Copy)]
+struct GraphicsState {
+    auto_flip: bool,
+    control_value_cut_in: i32,
+    delta_base: i32,
+    delta_shift: i32,
+    fv: (i32, i32),
+    pv: (i32, i32),
+    dpv: (i32, i32),
+    instruct_control: u8,
+    loop_count: i32,
+    min_distance: i32,
+    round_state: RoundState,
+    rp0: usize,
+    rp1: usize,
+    rp2: usize,
+    scan_control: i32,
+    scan_type: i32,
+    single_width_cut_in: i32,
+    single_width_value: i32,
+    zp0: u8,
+    zp1: u8,
+    zp2: u8,
+}
+
+impl Default for GraphicsState {
+    fn default() -> Self {
+        Self {
+            auto_flip: true,
+            control_value_cut_in: 68, // 17/16 px in 26.6
+            delta_base: 9,
+            delta_shift: 3,
+            fv: (UNIT_ONE, 0),
+            pv: (UNIT_ONE, 0),
+            dpv: (UNIT_ONE, 0),
+            instruct_control: 0,
+            loop_count: 1,
+            min_distance: 64, // 1.0 px in 26.6
+            round_state: RoundState::Grid,
+            rp0: 0,
+            rp1: 0,
+            rp2: 0,
+            scan_control: 0,
+            scan_type: 0,
+            single_width_cut_in: 0,
+            single_width_value: 0,
+            zp0: 1,
+            zp1: 1,
+            zp2: 1,
+        }
+    }
+}
+
+/// Point zone (Zone 0 = twilight, Zone 1 = glyph outline + 4 phantom points).
+#[derive(Debug, Clone, Default)]
+struct Zone {
+    org: Vec<(i32, i32)>,
+    cur: Vec<(i32, i32)>,
+    on_curve: Vec<bool>,
+    touch: Vec<u8>,
+}
+
+impl Zone {
+    fn new_twilight(n: usize) -> Self {
+        Self {
+            org: vec![(0, 0); n],
+            cur: vec![(0, 0); n],
+            on_curve: vec![false; n],
+            touch: vec![0; n],
+        }
+    }
+
+    #[inline]
+    fn len(&self) -> usize {
+        self.cur.len()
+    }
+}
+
+/// Cached post-`fpgm` + post-`prep` state for a `TrueTypeFont` at a chosen reference `ppem`.
+#[derive(Debug, Clone)]
+pub(crate) struct PreparedVm {
+    fpgm: Vec<u8>,
+    /// Direct-indexed FDEF byte ranges inside `fpgm` for `fn_id in 0..fdefs.len()`.
+    fdefs: Vec<Option<(usize, usize)>>,
+    /// Direct-indexed IDEF byte ranges inside `fpgm` for `opcode in 0..256`.
+    idefs: Box<[Option<(usize, usize)>; 256]>,
+    cvt: Vec<i32>,
+    storage: Vec<i32>,
+    twilight: Zone,
+    default_gs: GraphicsState,
+    units_per_em: u16,
+    ppem: i32,
+    stack_cap: usize,
+}
+
+/// Choose reference ppem for outline evaluation.
+///
+/// Using `ppem = 256` keeps the entire em-square within the ~512px cut-in used by stroke-based
+/// CJK fonts (e.g. DFKaiShu sets `SCVTCI = 511.984 px`), gives exact integer scaling factors for
+/// 1024/2048 upem (`16` and `8` in 26.6 per FUnit), and limits grid-fitting quantization to
+/// `<= 0.2%` of em.
+fn reference_ppem(units_per_em: u16) -> i32 {
+    if units_per_em == 0 {
+        256
+    } else if units_per_em <= 256 {
+        i32::from(units_per_em)
+    } else {
+        256
+    }
+}
+
+impl PreparedVm {
+    /// Executes `fpgm` and `prep` once and caches the resulting font-level VM state.
+    pub(crate) fn init(
+        units_per_em: u16,
+        fpgm: &[u8],
+        prep: &[u8],
+        raw_cvt: &[i16],
+        limits: MaxpVmLimits,
+    ) -> Self {
+        let upem = if units_per_em == 0 {
+            1000
+        } else {
+            units_per_em
+        };
+        let ppem = reference_ppem(upem);
+
+        let cvt_len = raw_cvt.len().min(MAX_CVT);
+        let mut cvt = Vec::with_capacity(cvt_len);
+        let scale_num = i64::from(ppem) * 64;
+        let scale_den = i64::from(upem);
+        for &v in &raw_cvt[..cvt_len] {
+            cvt.push(mul_div_round(i64::from(v), scale_num, scale_den) as i32);
+        }
+
+        let storage_len = limits.max_storage.clamp(64, MAX_STORAGE);
+        let stack_cap = limits.max_stack_elements.clamp(256, MAX_STACK);
+        let twilight_len = limits.max_twilight_points.min(MAX_TWILIGHT);
+        let fdef_cap = limits.max_function_defs.clamp(64, MAX_FDEFS);
+        let max_idefs = limits.max_instruction_defs.clamp(16, MAX_IDEFS);
+
+        let mut fdefs: Vec<Option<(usize, usize)>> = Vec::with_capacity(fdef_cap.min(512));
+        let mut idefs: Box<[Option<(usize, usize)>; 256]> = Box::new([None; 256]);
+        let mut storage = vec![0i32; storage_len];
+        let mut twilight = Zone::new_twilight(twilight_len);
+        let mut gs = GraphicsState::default();
+
+        // 1. Execute `fpgm` (defines FDEFs / IDEFs).
+        if !fpgm.is_empty() {
+            let mut idef_count = 0usize;
+            let mut ctx = ExecCtx {
+                fpgm,
+                fdefs_ro: &[],
+                idefs_ro: &[None; 256],
+                fdefs_mut: Some(&mut fdefs),
+                idefs_mut: Some(IdefWriter {
+                    table: &mut idefs,
+                    count: &mut idef_count,
+                    limit: max_idefs,
+                }),
+                cvt: &mut cvt,
+                storage: &mut storage,
+                twilight: &mut twilight,
+                glyph: Zone::default(),
+                end_pts: &[],
+                gs: GraphicsState::default(),
+                stack: Vec::with_capacity(stack_cap.min(512)),
+                stack_cap,
+                units_per_em: upem,
+                ppem,
+                ops_left: MAX_OPS_INIT,
+                in_prep: false,
+            };
+            let _ = ctx.run_program(fpgm, 0);
+        }
+
+        // 2. Execute `prep` (CVT program: sets initial CVT, storage, and default Graphics State).
+        if !prep.is_empty() {
+            let mut ctx = ExecCtx {
+                fpgm,
+                fdefs_ro: &fdefs,
+                idefs_ro: &idefs,
+                fdefs_mut: None,
+                idefs_mut: None,
+                cvt: &mut cvt,
+                storage: &mut storage,
+                twilight: &mut twilight,
+                glyph: Zone::default(),
+                end_pts: &[],
+                gs: GraphicsState::default(),
+                stack: Vec::with_capacity(stack_cap.min(512)),
+                stack_cap,
+                units_per_em: upem,
+                ppem,
+                ops_left: MAX_OPS_INIT,
+                in_prep: true,
+            };
+            if ctx.run_program(prep, 0).is_ok() {
+                gs = ctx.gs;
+            }
+        }
+
+        // Per TrueType spec, `instruct_control` bit 1 means ignore `prep` GS changes for glyphs.
+        if (gs.instruct_control & 2) != 0 {
+            let ic = gs.instruct_control;
+            gs = GraphicsState {
+                instruct_control: ic,
+                ..GraphicsState::default()
+            };
+        }
+
+        Self {
+            fpgm: fpgm.to_vec(),
+            fdefs,
+            idefs,
+            cvt,
+            storage,
+            twilight,
+            default_gs: gs,
+            units_per_em: upem,
+            ppem,
+            stack_cap,
+        }
+    }
+
+    /// Runs `instructions` on a glyph's points `(xs, ys, on_curve, end_pts)` in-place.
+    ///
+    /// Returns `true` if instructions executed cleanly and updated `xs`/`ys`/`on_curve`;
+    /// on any bytecode error or budget exhaustion returns `false` leaving inputs untouched.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn execute_glyph(
+        &self,
+        instructions: &[u8],
+        xs: &mut [f64],
+        ys: &mut [f64],
+        on_curve: &mut [bool],
+        end_pts: &[usize],
+        x_min: i16,
+        lsb: i16,
+        advance_width: f64,
+    ) -> bool {
+        if instructions.is_empty() || xs.is_empty() || xs.len() != ys.len() {
+            return false;
+        }
+        // INSTCTRL bit 0 disables glyph instructions.
+        if (self.default_gs.instruct_control & 1) != 0 {
+            return false;
+        }
+
+        let n = xs.len();
+        let scale_f = f64::from(self.ppem) * 64.0 / f64::from(self.units_per_em);
+        if !scale_f.is_finite() || scale_f <= 0.0 {
+            return false;
+        }
+        let inv_scale = 1.0 / scale_f;
+
+        let mut org = Vec::with_capacity(n + 4);
+        for i in 0..n {
+            let sx = (xs[i] * scale_f).round() as i32;
+            let sy = (ys[i] * scale_f).round() as i32;
+            org.push((sx, sy));
+        }
+
+        // 4 TrueType phantom points: pp0 (left origin), pp1 (advance), pp2 (top), pp3 (bottom).
+        let pp0_x = (f64::from(i32::from(x_min) - i32::from(lsb)) * scale_f).round() as i32;
+        let pp1_x = pp0_x.wrapping_add((advance_width * scale_f).round() as i32);
+        let pp3_y = -(f64::from(self.units_per_em) * scale_f).round() as i32;
+        org.push((pp0_x, 0));
+        org.push((pp1_x, 0));
+        org.push((0, 0));
+        org.push((0, pp3_y));
+
+        let cur = org.clone();
+        let mut oc = Vec::with_capacity(n + 4);
+        oc.extend_from_slice(on_curve);
+        oc.extend_from_slice(&[false; 4]);
+
+        let glyph = Zone {
+            org,
+            cur,
+            on_curve: oc,
+            touch: vec![0; n + 4],
+        };
+
+        let mut gs = self.default_gs;
+        // Per TrueType spec, per-glyph execution resets vectors, zone/reference pointers, and loop.
+        gs.fv = (UNIT_ONE, 0);
+        gs.pv = (UNIT_ONE, 0);
+        gs.dpv = (UNIT_ONE, 0);
+        gs.zp0 = 1;
+        gs.zp1 = 1;
+        gs.zp2 = 1;
+        gs.rp0 = 0;
+        gs.rp1 = 0;
+        gs.rp2 = 0;
+        gs.loop_count = 1;
+
+        let mut cvt = self.cvt.clone();
+        let mut storage = self.storage.clone();
+        let mut twilight = self.twilight.clone();
+
+        let mut ctx = ExecCtx {
+            fpgm: &self.fpgm,
+            fdefs_ro: &self.fdefs,
+            idefs_ro: &self.idefs,
+            fdefs_mut: None,
+            idefs_mut: None,
+            cvt: &mut cvt,
+            storage: &mut storage,
+            twilight: &mut twilight,
+            glyph,
+            end_pts,
+            gs,
+            stack: Vec::with_capacity(self.stack_cap.min(512)),
+            stack_cap: self.stack_cap,
+            units_per_em: self.units_per_em,
+            ppem: self.ppem,
+            ops_left: MAX_OPS_GLYPH,
+            in_prep: false,
+        };
+
+        if ctx.run_program(instructions, 0).is_err() {
+            return false;
+        }
+
+        for i in 0..n {
+            let (cx, cy) = ctx.glyph.cur[i];
+            xs[i] = f64::from(cx) * inv_scale;
+            ys[i] = f64::from(cy) * inv_scale;
+            on_curve[i] = ctx.glyph.on_curve[i];
+        }
+        true
+    }
+}
+
+type ByteRange = (usize, usize);
+
+struct IdefWriter<'a> {
+    table: &'a mut [Option<ByteRange>; 256],
+    count: &'a mut usize,
+    limit: usize,
+}
+
+struct ExecCtx<'a> {
+    fpgm: &'a [u8],
+    fdefs_ro: &'a [Option<ByteRange>],
+    idefs_ro: &'a [Option<ByteRange>; 256],
+    fdefs_mut: Option<&'a mut Vec<Option<ByteRange>>>,
+    idefs_mut: Option<IdefWriter<'a>>,
+    cvt: &'a mut Vec<i32>,
+    storage: &'a mut Vec<i32>,
+    twilight: &'a mut Zone,
+    glyph: Zone,
+    end_pts: &'a [usize],
+    gs: GraphicsState,
+    stack: Vec<i32>,
+    stack_cap: usize,
+    units_per_em: u16,
+    ppem: i32,
+    ops_left: usize,
+    in_prep: bool,
+}
+
+impl<'a> ExecCtx<'a> {
+    #[inline]
+    fn get_fdef(&self, fn_id: i32) -> Option<(usize, usize)> {
+        let idx = usize::try_from(fn_id).ok()?;
+        if let Some(ref fm) = self.fdefs_mut {
+            fm.get(idx).copied().flatten()
+        } else {
+            self.fdefs_ro.get(idx).copied().flatten()
+        }
+    }
+
+    #[inline]
+    fn get_idef(&self, op: u8) -> Option<ByteRange> {
+        let idx = usize::from(op);
+        if let Some(ref writer) = self.idefs_mut {
+            writer.table[idx]
+        } else {
+            self.idefs_ro[idx]
+        }
+    }
+
+    #[inline]
+    fn push(&mut self, v: i32) -> Result<(), ()> {
+        if self.stack.len() >= self.stack_cap {
+            return Err(());
+        }
+        self.stack.push(v);
+        Ok(())
+    }
+
+    #[inline]
+    fn pop(&mut self) -> Result<i32, ()> {
+        self.stack.pop().ok_or(())
+    }
+
+    #[inline]
+    fn pop_usize(&mut self) -> Result<usize, ()> {
+        let v = self.pop()?;
+        usize::try_from(v).map_err(|_| ())
+    }
+
+    #[inline]
+    fn zone(&self, z: u8) -> &Zone {
+        if z == 0 { self.twilight } else { &self.glyph }
+    }
+
+    #[inline]
+    fn zone_mut(&mut self, z: u8) -> &mut Zone {
+        if z == 0 {
+            self.twilight
+        } else {
+            &mut self.glyph
+        }
+    }
+
+    #[inline]
+    fn project(&self, p: (i32, i32), v: (i32, i32)) -> i32 {
+        if v.1 == 0 {
+            if v.0 == UNIT_ONE {
+                return p.0;
+            }
+            if v.0 == -UNIT_ONE {
+                return p.0.wrapping_neg();
+            }
+        } else if v.0 == 0 {
+            if v.1 == UNIT_ONE {
+                return p.1;
+            }
+            if v.1 == -UNIT_ONE {
+                return p.1.wrapping_neg();
+            }
+        }
+        dot14(p.0, p.1, v.0, v.1)
+    }
+
+    fn move_point(&mut self, zone_id: u8, pt: usize, dist: i32) -> Result<(), ()> {
+        let fv = self.gs.fv;
+        let pv = self.gs.pv;
+        let (dx, dy) = if fv == pv {
+            if fv == (UNIT_ONE, 0) {
+                (dist, 0)
+            } else if fv == (0, UNIT_ONE) {
+                (0, dist)
+            } else {
+                (
+                    mul_div_round(i64::from(dist), i64::from(fv.0), i64::from(UNIT_ONE)) as i32,
+                    mul_div_round(i64::from(dist), i64::from(fv.1), i64::from(UNIT_ONE)) as i32,
+                )
+            }
+        } else {
+            let mut dot = dot14(fv.0, fv.1, pv.0, pv.1);
+            if dot.abs() < 0x0400 {
+                dot = if dot < 0 { -UNIT_ONE } else { UNIT_ONE };
+            }
+            (
+                mul_div_round(i64::from(dist), i64::from(fv.0), i64::from(dot)) as i32,
+                mul_div_round(i64::from(dist), i64::from(fv.1), i64::from(dot)) as i32,
+            )
+        };
+
+        let z = self.zone_mut(zone_id);
+        let cur = z.cur.get_mut(pt).ok_or(())?;
+        if fv.0 != 0 {
+            cur.0 = cur.0.wrapping_add(dx);
+            z.touch[pt] |= TOUCH_X;
+        }
+        if fv.1 != 0 {
+            cur.1 = cur.1.wrapping_add(dy);
+            z.touch[pt] |= TOUCH_Y;
+        }
+        Ok(())
+    }
+
+    fn move_point_orig(&mut self, zone_id: u8, pt: usize, dist: i32) -> Result<(), ()> {
+        let fv = self.gs.fv;
+        let pv = self.gs.pv;
+        let (dx, dy) = if fv == pv {
+            (
+                mul_div_round(i64::from(dist), i64::from(fv.0), i64::from(UNIT_ONE)) as i32,
+                mul_div_round(i64::from(dist), i64::from(fv.1), i64::from(UNIT_ONE)) as i32,
+            )
+        } else {
+            let mut dot = dot14(fv.0, fv.1, pv.0, pv.1);
+            if dot.abs() < 0x0400 {
+                dot = if dot < 0 { -UNIT_ONE } else { UNIT_ONE };
+            }
+            (
+                mul_div_round(i64::from(dist), i64::from(fv.0), i64::from(dot)) as i32,
+                mul_div_round(i64::from(dist), i64::from(fv.1), i64::from(dot)) as i32,
+            )
+        };
+        let z = self.zone_mut(zone_id);
+        let org = z.org.get_mut(pt).ok_or(())?;
+        if fv.0 != 0 {
+            org.0 = org.0.wrapping_add(dx);
+        }
+        if fv.1 != 0 {
+            org.1 = org.1.wrapping_add(dy);
+        }
+        Ok(())
+    }
+
+    fn round(&self, val: i32) -> i32 {
+        match self.gs.round_state {
+            RoundState::Off => val,
+            RoundState::Grid => {
+                if val >= 0 {
+                    (val.wrapping_add(32)) & !63
+                } else {
+                    -((-val).wrapping_add(32) & !63)
+                }
+            }
+            RoundState::HalfGrid => {
+                if val >= 0 {
+                    (val & !63).wrapping_add(32)
+                } else {
+                    -((-val & !63).wrapping_add(32))
+                }
+            }
+            RoundState::DoubleGrid => {
+                if val >= 0 {
+                    (val.wrapping_add(16)) & !31
+                } else {
+                    -((-val).wrapping_add(16) & !31)
+                }
+            }
+            RoundState::DownToGrid => {
+                if val >= 0 {
+                    val & !63
+                } else {
+                    -((-val) & !63)
+                }
+            }
+            RoundState::UpToGrid => {
+                if val >= 0 {
+                    (val.wrapping_add(63)) & !63
+                } else {
+                    -((-val).wrapping_add(63) & !63)
+                }
+            }
+            RoundState::Super {
+                period,
+                phase,
+                threshold,
+            } => {
+                if period <= 0 {
+                    return val;
+                }
+                let mask = period - 1;
+                let round_pos = |v: i32| -> i32 {
+                    let mut r = v.wrapping_sub(phase).wrapping_add(threshold);
+                    if (period & mask) == 0 {
+                        r &= !mask;
+                    } else {
+                        r = r.div_euclid(period) * period;
+                    }
+                    r = r.wrapping_add(phase);
+                    if r < 0 { phase } else { r }
+                };
+                if val >= 0 {
+                    round_pos(val)
+                } else {
+                    -round_pos(-val)
+                }
+            }
+        }
+    }
+
+    fn set_super_round(&mut self, selector: i32, is_45: bool) {
+        let base_period = if is_45 { 45 } else { 64 }; // 64/sqrt(2) ≈ 45.25 -> 45 in 26.6
+        let period = match (selector >> 6) & 3 {
+            0 => base_period / 2,
+            1 => base_period,
+            2 => base_period * 2,
+            _ => base_period,
+        };
+        let phase = match (selector >> 4) & 3 {
+            0 => 0,
+            1 => period / 4,
+            2 => period / 2,
+            3 => (period * 3) / 4,
+            _ => 0,
+        };
+        let thr_bits = selector & 0x0F;
+        let threshold = if thr_bits == 0 {
+            period - 1
+        } else {
+            ((thr_bits - 4) * period) / 8
+        };
+        self.gs.round_state = RoundState::Super {
+            period,
+            phase,
+            threshold,
+        };
+    }
+
+    fn run_program(&mut self, code: &[u8], depth: usize) -> Result<(), ()> {
+        if depth > MAX_CALL_DEPTH {
+            return Err(());
+        }
+        let mut ip = 0usize;
+        let len = code.len();
+
+        while ip < len {
+            if self.ops_left == 0 {
+                return Err(());
+            }
+            self.ops_left -= 1;
+
+            let op_ip = ip;
+            let op = code[ip];
+            ip += 1;
+
+            match op {
+                // ---- Vector instructions ----
+                0x00 => {
+                    // SVTCA[y]
+                    self.gs.fv = (0, UNIT_ONE);
+                    self.gs.pv = (0, UNIT_ONE);
+                    self.gs.dpv = (0, UNIT_ONE);
+                }
+                0x01 => {
+                    // SVTCA[x]
+                    self.gs.fv = (UNIT_ONE, 0);
+                    self.gs.pv = (UNIT_ONE, 0);
+                    self.gs.dpv = (UNIT_ONE, 0);
+                }
+                0x02 => {
+                    // SPVTCA[y]
+                    self.gs.pv = (0, UNIT_ONE);
+                    self.gs.dpv = (0, UNIT_ONE);
+                }
+                0x03 => {
+                    // SPVTCA[x]
+                    self.gs.pv = (UNIT_ONE, 0);
+                    self.gs.dpv = (UNIT_ONE, 0);
+                }
+                0x04 => self.gs.fv = (0, UNIT_ONE), // SFVTCA[y]
+                0x05 => self.gs.fv = (UNIT_ONE, 0), // SFVTCA[x]
+                0x06 | 0x07 => {
+                    // SPVTL[a]
+                    let p1 = self.pop_usize()?;
+                    let p2 = self.pop_usize()?;
+                    let a = *self.zone(self.gs.zp2).cur.get(p1).ok_or(())?;
+                    let b = *self.zone(self.gs.zp1).cur.get(p2).ok_or(())?;
+                    let v = unit_vector(a.0 - b.0, a.1 - b.1, (op & 1) != 0);
+                    self.gs.pv = v;
+                    self.gs.dpv = v;
+                }
+                0x08 | 0x09 => {
+                    // SFVTL[a]
+                    let p1 = self.pop_usize()?;
+                    let p2 = self.pop_usize()?;
+                    let a = *self.zone(self.gs.zp2).cur.get(p1).ok_or(())?;
+                    let b = *self.zone(self.gs.zp1).cur.get(p2).ok_or(())?;
+                    self.gs.fv = unit_vector(a.0 - b.0, a.1 - b.1, (op & 1) != 0);
+                }
+                0x86 | 0x87 => {
+                    // SDPVTL[a]
+                    let p1 = self.pop_usize()?;
+                    let p2 = self.pop_usize()?;
+                    let perp = (op & 1) != 0;
+                    let a_cur = *self.zone(self.gs.zp2).cur.get(p1).ok_or(())?;
+                    let b_cur = *self.zone(self.gs.zp1).cur.get(p2).ok_or(())?;
+                    let a_org = *self.zone(self.gs.zp2).org.get(p1).ok_or(())?;
+                    let b_org = *self.zone(self.gs.zp1).org.get(p2).ok_or(())?;
+                    self.gs.pv = unit_vector(a_cur.0 - b_cur.0, a_cur.1 - b_cur.1, perp);
+                    self.gs.dpv = unit_vector(a_org.0 - b_org.0, a_org.1 - b_org.1, perp);
+                }
+                0x0A => {
+                    // SPVFS
+                    let y = self.pop()?;
+                    let x = self.pop()?;
+                    self.gs.pv = (x, y);
+                    self.gs.dpv = (x, y);
+                }
+                0x0B => {
+                    // SFVFS
+                    let y = self.pop()?;
+                    let x = self.pop()?;
+                    self.gs.fv = (x, y);
+                }
+                0x0C => {
+                    // GPV
+                    let (x, y) = self.gs.pv;
+                    self.push(x)?;
+                    self.push(y)?;
+                }
+                0x0D => {
+                    // GFV
+                    let (x, y) = self.gs.fv;
+                    self.push(x)?;
+                    self.push(y)?;
+                }
+                0x0E => {
+                    // SFVTPV
+                    self.gs.fv = self.gs.pv;
+                }
+                0x0F => {
+                    // ISECT: pop b1, b0, a1, a0, p
+                    let b1 = self.pop_usize()?;
+                    let b0 = self.pop_usize()?;
+                    let a1 = self.pop_usize()?;
+                    let a0 = self.pop_usize()?;
+                    let p = self.pop_usize()?;
+                    let pb1 = *self.zone(self.gs.zp0).cur.get(b1).ok_or(())?;
+                    let pb0 = *self.zone(self.gs.zp0).cur.get(b0).ok_or(())?;
+                    let pa1 = *self.zone(self.gs.zp1).cur.get(a1).ok_or(())?;
+                    let pa0 = *self.zone(self.gs.zp1).cur.get(a0).ok_or(())?;
+                    let dax = i64::from(pa1.0) - i64::from(pa0.0);
+                    let day = i64::from(pa1.1) - i64::from(pa0.1);
+                    let dbx = i64::from(pb1.0) - i64::from(pb0.0);
+                    let dby = i64::from(pb1.1) - i64::from(pb0.1);
+                    let disc = dax * dby - day * dbx;
+                    let (nx, ny) = if disc.abs() > 0 {
+                        let c1 = i64::from(pa0.0) * i64::from(pa1.1)
+                            - i64::from(pa0.1) * i64::from(pa1.0);
+                        let c2 = i64::from(pb0.0) * i64::from(pb1.1)
+                            - i64::from(pb0.1) * i64::from(pb1.0);
+                        // Solve via t parameter along A to avoid 96-bit overflow:
+                        let num = (i64::from(pb0.0) - i64::from(pa0.0)) * dby
+                            - (i64::from(pb0.1) - i64::from(pa0.1)) * dbx;
+                        let _ = (c1, c2);
+                        let ix = i64::from(pa0.0) + mul_div_round(num, dax, disc);
+                        let iy = i64::from(pa0.1) + mul_div_round(num, day, disc);
+                        (ix as i32, iy as i32)
+                    } else {
+                        (
+                            ((i64::from(pa0.0)
+                                + i64::from(pa1.0)
+                                + i64::from(pb0.0)
+                                + i64::from(pb1.0))
+                                / 4) as i32,
+                            ((i64::from(pa0.1)
+                                + i64::from(pa1.1)
+                                + i64::from(pb0.1)
+                                + i64::from(pb1.1))
+                                / 4) as i32,
+                        )
+                    };
+                    let z = self.zone_mut(self.gs.zp2);
+                    let cur = z.cur.get_mut(p).ok_or(())?;
+                    *cur = (nx, ny);
+                    z.touch[p] |= TOUCH_X | TOUCH_Y;
+                }
+
+                // ---- Reference points, zones, loop, rounding, cut-ins ----
+                0x10 => self.gs.rp0 = self.pop_usize()?,
+                0x11 => self.gs.rp1 = self.pop_usize()?,
+                0x12 => self.gs.rp2 = self.pop_usize()?,
+                0x13 => self.gs.zp0 = u8::from(self.pop()? != 0),
+                0x14 => self.gs.zp1 = u8::from(self.pop()? != 0),
+                0x15 => self.gs.zp2 = u8::from(self.pop()? != 0),
+                0x16 => {
+                    let z = u8::from(self.pop()? != 0);
+                    self.gs.zp0 = z;
+                    self.gs.zp1 = z;
+                    self.gs.zp2 = z;
+                }
+                0x17 => {
+                    // SLOOP
+                    let c = self.pop()?;
+                    if c < 0 {
+                        return Err(());
+                    }
+                    self.gs.loop_count = c;
+                }
+                0x18 => self.gs.round_state = RoundState::Grid,
+                0x19 => self.gs.round_state = RoundState::HalfGrid,
+                0x1A => self.gs.min_distance = self.pop()?,
+                0x1B => {
+                    // ELSE (reached from taken IF branch: skip to matching EIF)
+                    ip = skip_to_else_or_eif(code, ip, false)?;
+                }
+                0x1C => {
+                    // JMPR
+                    let off = self.pop()?;
+                    let next = (op_ip as isize).checked_add(off as isize).ok_or(())?;
+                    if next < 0 || (next as usize) > len {
+                        return Err(());
+                    }
+                    ip = next as usize;
+                }
+                0x1D => self.gs.control_value_cut_in = self.pop()?,
+                0x1E => self.gs.single_width_cut_in = self.pop()?,
+                0x1F => {
+                    // SSW: FUnits -> 26.6
+                    let v = self.pop()?;
+                    self.gs.single_width_value = mul_div_round(
+                        i64::from(v),
+                        i64::from(self.ppem) * 64,
+                        i64::from(self.units_per_em),
+                    ) as i32;
+                }
+
+                // ---- Stack ops ----
+                0x20 => {
+                    // DUP
+                    let v = *self.stack.last().ok_or(())?;
+                    self.push(v)?;
+                }
+                0x21 => {
+                    // POP
+                    self.pop()?;
+                }
+                0x22 => self.stack.clear(), // CLEAR
+                0x23 => {
+                    // SWAP
+                    let n = self.stack.len();
+                    if n < 2 {
+                        return Err(());
+                    }
+                    self.stack.swap(n - 1, n - 2);
+                }
+                0x24 => {
+                    // DEPTH
+                    let d = self.stack.len() as i32;
+                    self.push(d)?;
+                }
+                0x25 => {
+                    // CINDEX
+                    let k = self.pop_usize()?;
+                    if k == 0 || k > self.stack.len() {
+                        return Err(());
+                    }
+                    let v = self.stack[self.stack.len() - k];
+                    self.push(v)?;
+                }
+                0x26 => {
+                    // MINDEX
+                    let k = self.pop_usize()?;
+                    if k == 0 || k > self.stack.len() {
+                        return Err(());
+                    }
+                    let idx = self.stack.len() - k;
+                    let v = self.stack.remove(idx);
+                    self.push(v)?;
+                }
+                0x8A => {
+                    // ROLL: [..., a, b, c] -> [..., b, c, a]
+                    let n = self.stack.len();
+                    if n < 3 {
+                        return Err(());
+                    }
+                    let a = self.stack[n - 3];
+                    self.stack[n - 3] = self.stack[n - 2];
+                    self.stack[n - 2] = self.stack[n - 1];
+                    self.stack[n - 1] = a;
+                }
+
+                // ---- Point alignment / untouch / functions ----
+                0x27 => {
+                    // ALIGNPTS
+                    let p1 = self.pop_usize()?;
+                    let p2 = self.pop_usize()?;
+                    let c1 =
+                        self.project(*self.zone(self.gs.zp1).cur.get(p1).ok_or(())?, self.gs.pv);
+                    let c2 =
+                        self.project(*self.zone(self.gs.zp0).cur.get(p2).ok_or(())?, self.gs.pv);
+                    let d = (c2.wrapping_sub(c1)) / 2;
+                    self.move_point(self.gs.zp1, p1, d)?;
+                    self.move_point(self.gs.zp0, p2, -d)?;
+                }
+                0x29 => {
+                    // UTP
+                    let p = self.pop_usize()?;
+                    let fv = self.gs.fv;
+                    let z = self.zone_mut(self.gs.zp0);
+                    let t = z.touch.get_mut(p).ok_or(())?;
+                    if fv.0 != 0 {
+                        *t &= !TOUCH_X;
+                    }
+                    if fv.1 != 0 {
+                        *t &= !TOUCH_Y;
+                    }
+                }
+                0x2A => {
+                    // LOOPCALL
+                    let fn_id = self.pop()?;
+                    let count = self.pop()?;
+                    let (start, end) = self.get_fdef(fn_id).ok_or(())?;
+                    let body = self.fpgm.get(start..end).ok_or(())?;
+                    for _ in 0..count.max(0) {
+                        self.run_program(body, depth + 1)?;
+                    }
+                }
+                0x2B => {
+                    // CALL
+                    let fn_id = self.pop()?;
+                    let (start, end) = self.get_fdef(fn_id).ok_or(())?;
+                    let body = self.fpgm.get(start..end).ok_or(())?;
+                    self.run_program(body, depth + 1)?;
+                }
+                0x2C => {
+                    // FDEF
+                    let fn_id = self.pop()?;
+                    let body_start = ip;
+                    let body_end = skip_to_endf(code, ip)?;
+                    let fm = self.fdefs_mut.as_mut().ok_or(())?;
+                    if let Ok(idx) = usize::try_from(fn_id)
+                        && idx < MAX_FDEFS
+                    {
+                        if idx >= fm.len() {
+                            fm.resize(idx + 1, None);
+                        }
+                        fm[idx] = Some((body_start, body_end));
+                    }
+                    ip = body_end + 1;
+                }
+                0x89 => {
+                    // IDEF
+                    let opcode = self.pop()?;
+                    let body_start = ip;
+                    let body_end = skip_to_endf(code, ip)?;
+                    let writer = self.idefs_mut.as_mut().ok_or(())?;
+                    if (0..=255).contains(&opcode) && *writer.count < writer.limit {
+                        if writer.table[opcode as usize].is_none() {
+                            *writer.count += 1;
+                        }
+                        writer.table[opcode as usize] = Some((body_start, body_end));
+                    }
+                    ip = body_end + 1;
+                }
+                0x2D => {
+                    // ENDF
+                    return Ok(());
+                }
+
+                // ---- Point movement & interpolation ----
+                0x2E | 0x2F => {
+                    // MDAP[a]
+                    let p = self.pop_usize()?;
+                    let c = self.project(*self.zone(self.gs.zp0).cur.get(p).ok_or(())?, self.gs.pv);
+                    let d = if (op & 1) != 0 {
+                        self.round(c).wrapping_sub(c)
+                    } else {
+                        0
+                    };
+                    self.move_point(self.gs.zp0, p, d)?;
+                    self.gs.rp0 = p;
+                    self.gs.rp1 = p;
+                }
+                0x30 => self.exec_iup(false), // IUP[y]
+                0x31 => self.exec_iup(true),  // IUP[x]
+                0x32 | 0x33 => {
+                    // SHP[a]
+                    let (rz, rp) = if (op & 1) == 0 {
+                        (self.gs.zp1, self.gs.rp2)
+                    } else {
+                        (self.gs.zp0, self.gs.rp1)
+                    };
+                    let z = self.zone(rz);
+                    let cur = *z.cur.get(rp).ok_or(())?;
+                    let org = *z.org.get(rp).ok_or(())?;
+                    let shift = self.project((cur.0 - org.0, cur.1 - org.1), self.gs.pv);
+                    let count = self.gs.loop_count;
+                    self.gs.loop_count = 1;
+                    for _ in 0..count {
+                        let p = self.pop_usize()?;
+                        self.move_point(self.gs.zp2, p, shift)?;
+                    }
+                }
+                0x34 | 0x35 => {
+                    // SHC[a]
+                    let c_idx = self.pop_usize()?;
+                    let (rz, rp) = if (op & 1) == 0 {
+                        (self.gs.zp1, self.gs.rp2)
+                    } else {
+                        (self.gs.zp0, self.gs.rp1)
+                    };
+                    let z = self.zone(rz);
+                    let cur = *z.cur.get(rp).ok_or(())?;
+                    let org = *z.org.get(rp).ok_or(())?;
+                    let shift = self.project((cur.0 - org.0, cur.1 - org.1), self.gs.pv);
+                    let (start, end) = if self.gs.zp2 == 0 {
+                        (0, self.twilight.len())
+                    } else {
+                        let s = if c_idx == 0 {
+                            0
+                        } else {
+                            self.end_pts.get(c_idx - 1).copied().ok_or(())? + 1
+                        };
+                        let e = self.end_pts.get(c_idx).copied().ok_or(())? + 1;
+                        (s, e.min(self.glyph.len()))
+                    };
+                    for p in start..end {
+                        if rz == self.gs.zp2 && p == rp {
+                            continue;
+                        }
+                        self.move_point(self.gs.zp2, p, shift)?;
+                    }
+                }
+                0x36 | 0x37 => {
+                    // SHZ[a]
+                    let z_arg = u8::from(self.pop()? != 0);
+                    let (rz, rp) = if (op & 1) == 0 {
+                        (self.gs.zp1, self.gs.rp2)
+                    } else {
+                        (self.gs.zp0, self.gs.rp1)
+                    };
+                    let z = self.zone(rz);
+                    let cur = *z.cur.get(rp).ok_or(())?;
+                    let org = *z.org.get(rp).ok_or(())?;
+                    let shift = self.project((cur.0 - org.0, cur.1 - org.1), self.gs.pv);
+                    let count = if z_arg == 0 {
+                        self.twilight.len()
+                    } else {
+                        self.glyph.len().saturating_sub(4)
+                    };
+                    for p in 0..count {
+                        if rz == z_arg && p == rp {
+                            continue;
+                        }
+                        self.move_point(z_arg, p, shift)?;
+                    }
+                }
+                0x38 => {
+                    // SHPIX
+                    let dist = self.pop()?;
+                    let fv = self.gs.fv;
+                    let dx =
+                        mul_div_round(i64::from(dist), i64::from(fv.0), i64::from(UNIT_ONE)) as i32;
+                    let dy =
+                        mul_div_round(i64::from(dist), i64::from(fv.1), i64::from(UNIT_ONE)) as i32;
+                    let count = self.gs.loop_count;
+                    self.gs.loop_count = 1;
+                    for _ in 0..count {
+                        let p = self.pop_usize()?;
+                        let z = self.zone_mut(self.gs.zp2);
+                        let cur = z.cur.get_mut(p).ok_or(())?;
+                        if fv.0 != 0 {
+                            cur.0 = cur.0.wrapping_add(dx);
+                            z.touch[p] |= TOUCH_X;
+                        }
+                        if fv.1 != 0 {
+                            cur.1 = cur.1.wrapping_add(dy);
+                            z.touch[p] |= TOUCH_Y;
+                        }
+                    }
+                }
+                0x39 => {
+                    // IP
+                    let org1 = self.project(
+                        *self.zone(self.gs.zp0).org.get(self.gs.rp1).ok_or(())?,
+                        self.gs.dpv,
+                    );
+                    let org2 = self.project(
+                        *self.zone(self.gs.zp1).org.get(self.gs.rp2).ok_or(())?,
+                        self.gs.dpv,
+                    );
+                    let cur1 = self.project(
+                        *self.zone(self.gs.zp0).cur.get(self.gs.rp1).ok_or(())?,
+                        self.gs.pv,
+                    );
+                    let cur2 = self.project(
+                        *self.zone(self.gs.zp1).cur.get(self.gs.rp2).ok_or(())?,
+                        self.gs.pv,
+                    );
+                    let org_range = i64::from(org2) - i64::from(org1);
+                    let cur_range = i64::from(cur2) - i64::from(cur1);
+
+                    let count = self.gs.loop_count;
+                    self.gs.loop_count = 1;
+                    for _ in 0..count {
+                        let p = self.pop_usize()?;
+                        let org_p = self
+                            .project(*self.zone(self.gs.zp2).org.get(p).ok_or(())?, self.gs.dpv);
+                        let cur_p =
+                            self.project(*self.zone(self.gs.zp2).cur.get(p).ok_or(())?, self.gs.pv);
+                        let new_pos = if org_range != 0 {
+                            cur1.wrapping_add(mul_div_round(
+                                i64::from(org_p) - i64::from(org1),
+                                cur_range,
+                                org_range,
+                            ) as i32)
+                        } else {
+                            cur1.wrapping_add(org_p.wrapping_sub(org1))
+                        };
+                        self.move_point(self.gs.zp2, p, new_pos.wrapping_sub(cur_p))?;
+                    }
+                }
+                0x3A | 0x3B => {
+                    // MSIRP[a]
+                    let dist = self.pop()?;
+                    let p = self.pop_usize()?;
+                    if self.gs.zp1 == 0 {
+                        let ref_org = *self.zone(self.gs.zp0).org.get(self.gs.rp0).ok_or(())?;
+                        let tz = self.zone_mut(0);
+                        *tz.org.get_mut(p).ok_or(())? = ref_org;
+                        *tz.cur.get_mut(p).ok_or(())? = ref_org;
+                    }
+                    let cur_rp0 = self.project(
+                        *self.zone(self.gs.zp0).cur.get(self.gs.rp0).ok_or(())?,
+                        self.gs.pv,
+                    );
+                    let cur_p =
+                        self.project(*self.zone(self.gs.zp1).cur.get(p).ok_or(())?, self.gs.pv);
+                    let delta = cur_rp0.wrapping_add(dist).wrapping_sub(cur_p);
+                    self.move_point(self.gs.zp1, p, delta)?;
+                    self.gs.rp1 = self.gs.rp0;
+                    self.gs.rp2 = p;
+                    if (op & 1) != 0 {
+                        self.gs.rp0 = p;
+                    }
+                }
+                0x3C => {
+                    // ALIGNRP
+                    let cur_rp0 = self.project(
+                        *self.zone(self.gs.zp0).cur.get(self.gs.rp0).ok_or(())?,
+                        self.gs.pv,
+                    );
+                    let count = self.gs.loop_count;
+                    self.gs.loop_count = 1;
+                    for _ in 0..count {
+                        let p = self.pop_usize()?;
+                        let cur_p =
+                            self.project(*self.zone(self.gs.zp1).cur.get(p).ok_or(())?, self.gs.pv);
+                        self.move_point(self.gs.zp1, p, cur_rp0.wrapping_sub(cur_p))?;
+                    }
+                }
+                0x3D => self.gs.round_state = RoundState::DoubleGrid,
+                0x3E | 0x3F => {
+                    // MIAP[a]
+                    let cvt_idx = self.pop_usize()?;
+                    let p = self.pop_usize()?;
+                    let mut dist = self.cvt.get(cvt_idx).copied().unwrap_or(0);
+                    let round_flag = (op & 1) != 0;
+                    if self.gs.zp0 == 0 {
+                        let z = self.zone_mut(0);
+                        *z.org.get_mut(p).ok_or(())? = (0, 0);
+                        *z.cur.get_mut(p).ok_or(())? = (0, 0);
+                        self.move_point_orig(0, p, dist)?;
+                        if round_flag {
+                            dist = self.round(dist);
+                        }
+                        self.move_point(0, p, dist)?;
+                    } else {
+                        let cur_p = self.project(*self.zone(1).cur.get(p).ok_or(())?, self.gs.pv);
+                        if round_flag {
+                            if (dist.wrapping_sub(cur_p)).abs() > self.gs.control_value_cut_in {
+                                dist = cur_p;
+                            }
+                            dist = self.round(dist);
+                        }
+                        self.move_point(1, p, dist.wrapping_sub(cur_p))?;
+                    }
+                    self.gs.rp0 = p;
+                    self.gs.rp1 = p;
+                }
+
+                // ---- Push / Storage / CVT / Measurements ----
+                0x40 => {
+                    // NPUSHB
+                    if ip >= len {
+                        return Err(());
+                    }
+                    let n = usize::from(code[ip]);
+                    ip += 1;
+                    if ip + n > len {
+                        return Err(());
+                    }
+                    for &b in &code[ip..ip + n] {
+                        self.push(i32::from(b))?;
+                    }
+                    ip += n;
+                }
+                0x41 => {
+                    // NPUSHW
+                    if ip >= len {
+                        return Err(());
+                    }
+                    let n = usize::from(code[ip]);
+                    ip += 1;
+                    if ip + n * 2 > len {
+                        return Err(());
+                    }
+                    for k in 0..n {
+                        let w = i16::from_be_bytes([code[ip + k * 2], code[ip + k * 2 + 1]]);
+                        self.push(i32::from(w))?;
+                    }
+                    ip += n * 2;
+                }
+                0xB0..=0xB7 => {
+                    // PUSHB[n]
+                    let n = usize::from(op - 0xB0) + 1;
+                    if ip + n > len {
+                        return Err(());
+                    }
+                    for &b in &code[ip..ip + n] {
+                        self.push(i32::from(b))?;
+                    }
+                    ip += n;
+                }
+                0xB8..=0xBF => {
+                    // PUSHW[n]
+                    let n = usize::from(op - 0xB8) + 1;
+                    if ip + n * 2 > len {
+                        return Err(());
+                    }
+                    for k in 0..n {
+                        let w = i16::from_be_bytes([code[ip + k * 2], code[ip + k * 2 + 1]]);
+                        self.push(i32::from(w))?;
+                    }
+                    ip += n * 2;
+                }
+                0x42 => {
+                    // WS
+                    let val = self.pop()?;
+                    let idx = self.pop_usize()?;
+                    if idx < self.storage.len() {
+                        self.storage[idx] = val;
+                    } else if idx < MAX_STORAGE {
+                        self.storage.resize(idx + 1, 0);
+                        self.storage[idx] = val;
+                    }
+                }
+                0x43 => {
+                    // RS
+                    let idx = self.pop_usize()?;
+                    let val = self.storage.get(idx).copied().unwrap_or(0);
+                    self.push(val)?;
+                }
+                0x44 => {
+                    // WCVTP
+                    let val = self.pop()?;
+                    let idx = self.pop_usize()?;
+                    if idx < self.cvt.len() {
+                        self.cvt[idx] = val;
+                    } else if idx < MAX_CVT {
+                        self.cvt.resize(idx + 1, 0);
+                        self.cvt[idx] = val;
+                    }
+                }
+                0x70 => {
+                    // WCVTF (FUnits -> 26.6)
+                    let val = self.pop()?;
+                    let idx = self.pop_usize()?;
+                    let scaled = mul_div_round(
+                        i64::from(val),
+                        i64::from(self.ppem) * 64,
+                        i64::from(self.units_per_em),
+                    ) as i32;
+                    if idx < self.cvt.len() {
+                        self.cvt[idx] = scaled;
+                    } else if idx < MAX_CVT {
+                        self.cvt.resize(idx + 1, 0);
+                        self.cvt[idx] = scaled;
+                    }
+                }
+                0x45 => {
+                    // RCVT
+                    let idx = self.pop_usize()?;
+                    let val = self.cvt.get(idx).copied().unwrap_or(0);
+                    self.push(val)?;
+                }
+                0x46 => {
+                    // GC[0] (current)
+                    let p = self.pop_usize()?;
+                    let c = self.project(*self.zone(self.gs.zp2).cur.get(p).ok_or(())?, self.gs.pv);
+                    self.push(c)?;
+                }
+                0x47 => {
+                    // GC[1] (original)
+                    let p = self.pop_usize()?;
+                    let c =
+                        self.project(*self.zone(self.gs.zp2).org.get(p).ok_or(())?, self.gs.dpv);
+                    self.push(c)?;
+                }
+                0x48 => {
+                    // SCFS
+                    let val = self.pop()?;
+                    let p = self.pop_usize()?;
+                    let cur_p =
+                        self.project(*self.zone(self.gs.zp2).cur.get(p).ok_or(())?, self.gs.pv);
+                    self.move_point(self.gs.zp2, p, val.wrapping_sub(cur_p))?;
+                    if self.gs.zp2 == 0 {
+                        let c = self.twilight.cur[p];
+                        self.twilight.org[p] = c;
+                    }
+                }
+                0x49 => {
+                    // MD[0] (current / grid-fitted distance: p2 - p1)
+                    let p1 = self.pop_usize()?;
+                    let p2 = self.pop_usize()?;
+                    let c1 = *self.zone(self.gs.zp0).cur.get(p1).ok_or(())?;
+                    let c2 = *self.zone(self.gs.zp1).cur.get(p2).ok_or(())?;
+                    let d = self.project((c2.0 - c1.0, c2.1 - c1.1), self.gs.pv);
+                    self.push(d)?;
+                }
+                0x4A => {
+                    // MD[1] (original distance: p2 - p1)
+                    let p1 = self.pop_usize()?;
+                    let p2 = self.pop_usize()?;
+                    let o1 = *self.zone(self.gs.zp0).org.get(p1).ok_or(())?;
+                    let o2 = *self.zone(self.gs.zp1).org.get(p2).ok_or(())?;
+                    let d = self.project((o2.0 - o1.0, o2.1 - o1.1), self.gs.dpv);
+                    self.push(d)?;
+                }
+                0x4B => self.push(self.ppem)?, // MPPEM
+                0x4C => self.push(self.ppem)?, // MPS
+                0x4D => self.gs.auto_flip = true,
+                0x4E => self.gs.auto_flip = false,
+                0x4F => {
+                    // DEBUG (no-op)
+                    self.pop()?;
+                }
+
+                // ---- Comparisons, branching, logic ----
+                0x50 => {
+                    let b = self.pop()?;
+                    let a = self.pop()?;
+                    self.push(i32::from(a < b))?;
+                }
+                0x51 => {
+                    let b = self.pop()?;
+                    let a = self.pop()?;
+                    self.push(i32::from(a <= b))?;
+                }
+                0x52 => {
+                    let b = self.pop()?;
+                    let a = self.pop()?;
+                    self.push(i32::from(a > b))?;
+                }
+                0x53 => {
+                    let b = self.pop()?;
+                    let a = self.pop()?;
+                    self.push(i32::from(a >= b))?;
+                }
+                0x54 => {
+                    let b = self.pop()?;
+                    let a = self.pop()?;
+                    self.push(i32::from(a == b))?;
+                }
+                0x55 => {
+                    let b = self.pop()?;
+                    let a = self.pop()?;
+                    self.push(i32::from(a != b))?;
+                }
+                0x56 => {
+                    // ODD: round(v) then check bit 6 (odd integer pixel)
+                    let raw = self.pop()?;
+                    let v = self.round(raw);
+                    self.push(i32::from(((v >> 6) & 1) != 0))?;
+                }
+                0x57 => {
+                    // EVEN
+                    let raw = self.pop()?;
+                    let v = self.round(raw);
+                    self.push(i32::from(((v >> 6) & 1) == 0))?;
+                }
+                0x58 => {
+                    // IF
+                    let cond = self.pop()?;
+                    if cond == 0 {
+                        ip = skip_to_else_or_eif(code, ip, true)?;
+                    }
+                }
+                0x59 => {} // EIF
+                0x5A => {
+                    let b = self.pop()?;
+                    let a = self.pop()?;
+                    self.push(i32::from(a != 0 && b != 0))?;
+                }
+                0x5B => {
+                    let b = self.pop()?;
+                    let a = self.pop()?;
+                    self.push(i32::from(a != 0 || b != 0))?;
+                }
+                0x5C => {
+                    let a = self.pop()?;
+                    self.push(i32::from(a == 0))?;
+                }
+                0x78 => {
+                    // JROT
+                    let cond = self.pop()?;
+                    let off = self.pop()?;
+                    if cond != 0 {
+                        let next = (op_ip as isize).checked_add(off as isize).ok_or(())?;
+                        if next < 0 || (next as usize) > len {
+                            return Err(());
+                        }
+                        ip = next as usize;
+                    }
+                }
+                0x79 => {
+                    // JROF
+                    let cond = self.pop()?;
+                    let off = self.pop()?;
+                    if cond == 0 {
+                        let next = (op_ip as isize).checked_add(off as isize).ok_or(())?;
+                        if next < 0 || (next as usize) > len {
+                            return Err(());
+                        }
+                        ip = next as usize;
+                    }
+                }
+
+                // ---- Delta instructions ----
+                0x5D | 0x71 | 0x72 => {
+                    // DELTAP1, DELTAP2, DELTAP3
+                    let band = match op {
+                        0x5D => 0,
+                        0x71 => 16,
+                        _ => 32,
+                    };
+                    let n = self.pop_usize()?;
+                    for _ in 0..n {
+                        let pt = self.pop_usize()?;
+                        let arg = self.pop()?;
+                        let target_ppem = self.gs.delta_base + band + ((arg >> 4) & 0x0F);
+                        if target_ppem == self.ppem {
+                            let step = (arg & 0x0F) - 8;
+                            let mag = if step >= 0 { step + 1 } else { step };
+                            let shift = 6 - self.gs.delta_shift.clamp(0, 6);
+                            let dist = mag << shift;
+                            let fv = self.gs.fv;
+                            let dx = mul_div_round(
+                                i64::from(dist),
+                                i64::from(fv.0),
+                                i64::from(UNIT_ONE),
+                            ) as i32;
+                            let dy = mul_div_round(
+                                i64::from(dist),
+                                i64::from(fv.1),
+                                i64::from(UNIT_ONE),
+                            ) as i32;
+                            if let Some(cur) = self.zone_mut(self.gs.zp0).cur.get_mut(pt) {
+                                cur.0 = cur.0.wrapping_add(dx);
+                                cur.1 = cur.1.wrapping_add(dy);
+                            }
+                        }
+                    }
+                }
+                0x73..=0x75 => {
+                    // DELTAC1, DELTAC2, DELTAC3
+                    let band = match op {
+                        0x73 => 0,
+                        0x74 => 16,
+                        _ => 32,
+                    };
+                    let n = self.pop_usize()?;
+                    for _ in 0..n {
+                        let idx = self.pop_usize()?;
+                        let arg = self.pop()?;
+                        let target_ppem = self.gs.delta_base + band + ((arg >> 4) & 0x0F);
+                        if target_ppem == self.ppem
+                            && let Some(slot) = self.cvt.get_mut(idx)
+                        {
+                            let step = (arg & 0x0F) - 8;
+                            let mag = if step >= 0 { step + 1 } else { step };
+                            let shift = 6 - self.gs.delta_shift.clamp(0, 6);
+                            *slot = slot.wrapping_add(mag << shift);
+                        }
+                    }
+                }
+                0x5E => self.gs.delta_base = self.pop()?,
+                0x5F => self.gs.delta_shift = self.pop()?,
+
+                // ---- Arithmetic & rounding ----
+                0x60 => {
+                    let b = self.pop()?;
+                    let a = self.pop()?;
+                    self.push(a.wrapping_add(b))?;
+                }
+                0x61 => {
+                    let b = self.pop()?;
+                    let a = self.pop()?;
+                    self.push(a.wrapping_sub(b))?;
+                }
+                0x62 => {
+                    // DIV (26.6 / 26.6 -> 26.6)
+                    let b = self.pop()?;
+                    let a = self.pop()?;
+                    if b == 0 {
+                        return Err(());
+                    }
+                    let q = mul_div_round(i64::from(a), 64, i64::from(b)) as i32;
+                    self.push(q)?;
+                }
+                0x63 => {
+                    // MUL (26.6 * 26.6 -> 26.6)
+                    let b = self.pop()?;
+                    let a = self.pop()?;
+                    let prod = mul_div_round(i64::from(a), i64::from(b), 64) as i32;
+                    self.push(prod)?;
+                }
+                0x64 => {
+                    let a = self.pop()?;
+                    self.push(a.wrapping_abs())?;
+                }
+                0x65 => {
+                    let a = self.pop()?;
+                    self.push(a.wrapping_neg())?;
+                }
+                0x66 => {
+                    let a = self.pop()?;
+                    self.push(a & !63)?;
+                }
+                0x67 => {
+                    let a = self.pop()?;
+                    self.push(a.wrapping_add(63) & !63)?;
+                }
+                0x68..=0x6B => {
+                    // ROUND[ab]
+                    let v = self.pop()?;
+                    let r = self.round(v);
+                    self.push(r)?;
+                }
+                0x6C..=0x6F => {
+                    // NROUND[ab] (no-op with zero engine compensation)
+                    let v = self.pop()?;
+                    self.push(v)?;
+                }
+                0x76 => {
+                    let sel = self.pop()?;
+                    self.set_super_round(sel, false);
+                }
+                0x77 => {
+                    let sel = self.pop()?;
+                    self.set_super_round(sel, true);
+                }
+                0x7A => self.gs.round_state = RoundState::Off,
+                0x7C => self.gs.round_state = RoundState::UpToGrid,
+                0x7D => self.gs.round_state = RoundState::DownToGrid,
+                0x7E | 0x7F => {
+                    // SANGW / AA (deprecated, pop 1)
+                    self.pop()?;
+                }
+
+                // ---- Contour flags & misc ----
+                0x80 => {
+                    // FLIPPT
+                    let count = self.gs.loop_count;
+                    self.gs.loop_count = 1;
+                    for _ in 0..count {
+                        let p = self.pop_usize()?;
+                        if let Some(flag) = self.glyph.on_curve.get_mut(p) {
+                            *flag = !*flag;
+                        }
+                    }
+                }
+                0x81 | 0x82 => {
+                    // FLIPRGON / FLIPRGOFF
+                    let high = self.pop_usize()?;
+                    let low = self.pop_usize()?;
+                    let val = op == 0x81;
+                    if low <= high && high < self.glyph.on_curve.len() {
+                        for flag in &mut self.glyph.on_curve[low..=high] {
+                            *flag = val;
+                        }
+                    }
+                }
+                0x85 => self.gs.scan_control = self.pop()?,
+                0x88 => {
+                    // GETINFO: return basic grayscale/version info (FreeType-compatible: version 35)
+                    let sel = self.pop()?;
+                    let mut res = 0i32;
+                    if (sel & 1) != 0 {
+                        res |= 35; // TrueType engine version
+                    }
+                    self.push(res)?;
+                }
+                0x8B => {
+                    let b = self.pop()?;
+                    let a = self.pop()?;
+                    self.push(a.max(b))?;
+                }
+                0x8C => {
+                    let b = self.pop()?;
+                    let a = self.pop()?;
+                    self.push(a.min(b))?;
+                }
+                0x8D => self.gs.scan_type = self.pop()?,
+                0x8E => {
+                    // INSTCTRL (valid only in `prep`)
+                    let selector = self.pop()?;
+                    let value = self.pop()?;
+                    if self.in_prep && (selector == 1 || selector == 2) {
+                        let mask = selector as u8;
+                        if value != 0 {
+                            self.gs.instruct_control |= mask;
+                        } else {
+                            self.gs.instruct_control &= !mask;
+                        }
+                    }
+                }
+
+                // ---- MDRP[abcde] ----
+                0xC0..=0xDF => {
+                    let set_rp0 = (op & 0x10) != 0;
+                    let keep_min = (op & 0x08) != 0;
+                    let do_round = (op & 0x04) != 0;
+                    let p = self.pop_usize()?;
+
+                    let org_rp0 = *self.zone(self.gs.zp0).org.get(self.gs.rp0).ok_or(())?;
+                    let org_p = *self.zone(self.gs.zp1).org.get(p).ok_or(())?;
+                    let mut org_dist =
+                        self.project((org_p.0 - org_rp0.0, org_p.1 - org_rp0.1), self.gs.dpv);
+
+                    if (org_dist.abs().wrapping_sub(self.gs.single_width_value)).abs()
+                        < self.gs.single_width_cut_in
+                    {
+                        org_dist = if org_dist >= 0 {
+                            self.gs.single_width_value
+                        } else {
+                            -self.gs.single_width_value
+                        };
+                    }
+
+                    let mut dist = if do_round {
+                        self.round(org_dist)
+                    } else {
+                        org_dist
+                    };
+                    if keep_min {
+                        if org_dist >= 0 {
+                            if dist < self.gs.min_distance {
+                                dist = self.gs.min_distance;
+                            }
+                        } else if dist > -self.gs.min_distance {
+                            dist = -self.gs.min_distance;
+                        }
+                    }
+
+                    let cur_rp0 = self.project(
+                        *self.zone(self.gs.zp0).cur.get(self.gs.rp0).ok_or(())?,
+                        self.gs.pv,
+                    );
+                    let cur_p =
+                        self.project(*self.zone(self.gs.zp1).cur.get(p).ok_or(())?, self.gs.pv);
+                    let delta = cur_rp0.wrapping_add(dist).wrapping_sub(cur_p);
+                    self.move_point(self.gs.zp1, p, delta)?;
+
+                    self.gs.rp1 = self.gs.rp0;
+                    self.gs.rp2 = p;
+                    if set_rp0 {
+                        self.gs.rp0 = p;
+                    }
+                }
+
+                // ---- MIRP[abcde] ----
+                0xE0..=0xFF => {
+                    let set_rp0 = (op & 0x10) != 0;
+                    let keep_min = (op & 0x08) != 0;
+                    let do_round = (op & 0x04) != 0;
+                    let cvt_idx = self.pop_usize()?;
+                    let p = self.pop_usize()?;
+                    let mut cvt_dist = self.cvt.get(cvt_idx).copied().unwrap_or(0);
+
+                    if (cvt_dist.abs().wrapping_sub(self.gs.single_width_value)).abs()
+                        < self.gs.single_width_cut_in
+                    {
+                        cvt_dist = if cvt_dist >= 0 {
+                            self.gs.single_width_value
+                        } else {
+                            -self.gs.single_width_value
+                        };
+                    }
+
+                    if self.gs.zp1 == 0 {
+                        let ref_org = *self.zone(self.gs.zp0).org.get(self.gs.rp0).ok_or(())?;
+                        let tz = self.zone_mut(0);
+                        *tz.org.get_mut(p).ok_or(())? = ref_org;
+                        *tz.cur.get_mut(p).ok_or(())? = ref_org;
+                        self.move_point_orig(0, p, cvt_dist)?;
+                    }
+
+                    let org_rp0 = *self.zone(self.gs.zp0).org.get(self.gs.rp0).ok_or(())?;
+                    let org_p = *self.zone(self.gs.zp1).org.get(p).ok_or(())?;
+                    let org_dist =
+                        self.project((org_p.0 - org_rp0.0, org_p.1 - org_rp0.1), self.gs.dpv);
+
+                    if self.gs.auto_flip && (org_dist ^ cvt_dist) < 0 {
+                        cvt_dist = cvt_dist.wrapping_neg();
+                    }
+
+                    let mut dist = if do_round {
+                        let mut d = cvt_dist;
+                        if self.gs.zp0 == self.gs.zp1
+                            && (d.wrapping_sub(org_dist)).abs() > self.gs.control_value_cut_in
+                        {
+                            d = org_dist;
+                        }
+                        self.round(d)
+                    } else {
+                        cvt_dist
+                    };
+
+                    if keep_min {
+                        if org_dist >= 0 {
+                            if dist < self.gs.min_distance {
+                                dist = self.gs.min_distance;
+                            }
+                        } else if dist > -self.gs.min_distance {
+                            dist = -self.gs.min_distance;
+                        }
+                    }
+
+                    let cur_rp0 = self.project(
+                        *self.zone(self.gs.zp0).cur.get(self.gs.rp0).ok_or(())?,
+                        self.gs.pv,
+                    );
+                    let cur_p =
+                        self.project(*self.zone(self.gs.zp1).cur.get(p).ok_or(())?, self.gs.pv);
+                    let delta = cur_rp0.wrapping_add(dist).wrapping_sub(cur_p);
+                    self.move_point(self.gs.zp1, p, delta)?;
+
+                    self.gs.rp1 = self.gs.rp0;
+                    self.gs.rp2 = p;
+                    if set_rp0 {
+                        self.gs.rp0 = p;
+                    }
+                }
+
+                // ---- User-defined instruction (IDEF) or unknown opcode ----
+                other => {
+                    if let Some((start, end)) = self.get_idef(other) {
+                        let body = self.fpgm.get(start..end).ok_or(())?;
+                        self.run_program(body, depth + 1)?;
+                    } else {
+                        return Err(());
+                    }
+                }
+            }
+        }
+
+        Ok(())
+    }
+
+    fn exec_iup(&mut self, is_x: bool) {
+        let mask = if is_x { TOUCH_X } else { TOUCH_Y };
+        let mut contour_start = 0usize;
+        let glyph_pts = self.glyph.len().saturating_sub(4);
+
+        for &ep in self.end_pts {
+            if ep >= glyph_pts || ep < contour_start {
+                break;
+            }
+            let start = contour_start;
+            let end = ep;
+            contour_start = ep + 1;
+
+            // Find first touched point in contour.
+            let mut first_touched = None;
+            for i in start..=end {
+                if (self.glyph.touch[i] & mask) != 0 {
+                    first_touched = Some(i);
+                    break;
+                }
+            }
+            let Some(first) = first_touched else {
+                continue;
+            };
+
+            let mut prev = first;
+            let mut cur_idx = first + 1;
+            let mut touched_count = 1usize;
+
+            while cur_idx <= end {
+                if (self.glyph.touch[cur_idx] & mask) != 0 {
+                    touched_count += 1;
+                    iup_interpolate(&mut self.glyph, prev, cur_idx, prev + 1, cur_idx, is_x);
+                    prev = cur_idx;
+                }
+                cur_idx += 1;
+            }
+
+            if touched_count == 1 {
+                // Single touched point: shift every other point in contour by its delta.
+                let delta = if is_x {
+                    self.glyph.cur[first]
+                        .0
+                        .wrapping_sub(self.glyph.org[first].0)
+                } else {
+                    self.glyph.cur[first]
+                        .1
+                        .wrapping_sub(self.glyph.org[first].1)
+                };
+                for i in start..=end {
+                    if i == first {
+                        continue;
+                    }
+                    if is_x {
+                        self.glyph.cur[i].0 = self.glyph.cur[i].0.wrapping_add(delta);
+                    } else {
+                        self.glyph.cur[i].1 = self.glyph.cur[i].1.wrapping_add(delta);
+                    }
+                }
+            } else {
+                // Wrap around from last touched point `prev` to `first`.
+                if prev < end {
+                    iup_interpolate(&mut self.glyph, prev, first, prev + 1, end + 1, is_x);
+                }
+                if first > start {
+                    iup_interpolate(&mut self.glyph, prev, first, start, first, is_x);
+                }
+            }
+        }
+    }
+}
+
+fn iup_interpolate(
+    zone: &mut Zone,
+    p1: usize,
+    p2: usize,
+    range_start: usize,
+    range_end: usize,
+    is_x: bool,
+) {
+    if range_start >= range_end {
+        return;
+    }
+    let (mut o1, mut c1, mut o2, mut c2) = if is_x {
+        (
+            zone.org[p1].0,
+            zone.cur[p1].0,
+            zone.org[p2].0,
+            zone.cur[p2].0,
+        )
+    } else {
+        (
+            zone.org[p1].1,
+            zone.cur[p1].1,
+            zone.org[p2].1,
+            zone.cur[p2].1,
+        )
+    };
+    if o1 > o2 {
+        std::mem::swap(&mut o1, &mut o2);
+        std::mem::swap(&mut c1, &mut c2);
+    }
+    let d1 = c1.wrapping_sub(o1);
+    let d2 = c2.wrapping_sub(o2);
+    let o_span = i64::from(o2) - i64::from(o1);
+    let c_span = i64::from(c2) - i64::from(c1);
+
+    for i in range_start..range_end {
+        let ou = if is_x { zone.org[i].0 } else { zone.org[i].1 };
+        let val = if ou <= o1 {
+            ou.wrapping_add(d1)
+        } else if ou >= o2 {
+            ou.wrapping_add(d2)
+        } else {
+            c1.wrapping_add(mul_div_round(i64::from(ou) - i64::from(o1), c_span, o_span) as i32)
+        };
+        if is_x {
+            zone.cur[i].0 = val;
+        } else {
+            zone.cur[i].1 = val;
+        }
+    }
+}
+
+/// Skip past PUSH immediate payloads when scanning for `ELSE`/`EIF`/`ENDF`.
+#[inline]
+fn advance_past_push(code: &[u8], op: u8, ip: usize) -> Result<usize, ()> {
+    let next = match op {
+        0x40 => {
+            let n = usize::from(*code.get(ip).ok_or(())?);
+            ip.checked_add(1 + n).ok_or(())?
+        }
+        0x41 => {
+            let n = usize::from(*code.get(ip).ok_or(())?);
+            ip.checked_add(1 + n * 2).ok_or(())?
+        }
+        0xB0..=0xB7 => ip.checked_add(usize::from(op - 0xB0) + 1).ok_or(())?,
+        0xB8..=0xBF => ip.checked_add((usize::from(op - 0xB8) + 1) * 2).ok_or(())?,
+        _ => ip,
+    };
+    if next > code.len() { Err(()) } else { Ok(next) }
+}
+
+fn skip_to_else_or_eif(code: &[u8], mut ip: usize, stop_at_else: bool) -> Result<usize, ()> {
+    let mut depth = 0usize;
+    while ip < code.len() {
+        let op = code[ip];
+        ip += 1;
+        match op {
+            0x58 => depth += 1, // nested IF
+            0x1B if depth == 0 && stop_at_else => return Ok(ip),
+            0x59 => {
+                if depth == 0 {
+                    return Ok(ip);
+                }
+                depth -= 1;
+            }
+            _ => ip = advance_past_push(code, op, ip)?,
+        }
+    }
+    Err(())
+}
+
+fn skip_to_endf(code: &[u8], mut ip: usize) -> Result<usize, ()> {
+    while ip < code.len() {
+        let op = code[ip];
+        if op == 0x2D {
+            return Ok(ip);
+        }
+        ip = advance_past_push(code, op, ip + 1)?;
+    }
+    Err(())
+}
+
+#[inline]
+fn mul_div_round(a: i64, b: i64, c: i64) -> i64 {
+    if c == 0 {
+        return 0;
+    }
+    let prod = i128::from(a) * i128::from(b);
+    let den = i128::from(c);
+    let (p_abs, neg) = if (prod < 0) ^ (den < 0) {
+        (prod.unsigned_abs(), true)
+    } else {
+        (prod.unsigned_abs(), false)
+    };
+    let d_abs = den.unsigned_abs();
+    let q = ((p_abs + (d_abs / 2)) / d_abs) as i64;
+    if neg { -q } else { q }
+}
+
+#[inline]
+fn dot14(dx: i32, dy: i32, vx: i32, vy: i32) -> i32 {
+    let sum = i64::from(dx) * i64::from(vx) + i64::from(dy) * i64::from(vy);
+    if sum >= 0 {
+        ((sum + 0x2000) >> 14) as i32
+    } else {
+        -((-sum + 0x2000) >> 14) as i32
+    }
+}
+
+fn unit_vector(dx: i32, dy: i32, perpendicular: bool) -> (i32, i32) {
+    let (vx, vy) = if perpendicular { (-dy, dx) } else { (dx, dy) };
+    if vx == 0 && vy == 0 {
+        return if perpendicular {
+            (0, UNIT_ONE)
+        } else {
+            (UNIT_ONE, 0)
+        };
+    }
+    let fx = f64::from(vx);
+    let fy = f64::from(vy);
+    let len = fx.hypot(fy);
+    if len == 0.0 || !len.is_finite() {
+        return (UNIT_ONE, 0);
+    }
+    let ux = (fx * f64::from(UNIT_ONE) / len).round() as i32;
+    let uy = (fy * f64::from(UNIT_ONE) / len).round() as i32;
+    (ux, uy)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn vm_shifts_and_interpolates_points_with_fdef_call_and_iup() {
+        // FDEF 0: PUSHB[1] 0 (pt 0), PUSHW[1] 256 (4 px in 26.6), SHPIX, ENDF
+        let fpgm = [0xB0, 0x00, 0x2C, 0xB0, 0x00, 0xB8, 0x01, 0x00, 0x38, 0x2D];
+        let prep: &[u8] = &[];
+        let vm = PreparedVm::init(1024, &fpgm, prep, &[], MaxpVmLimits::default());
+
+        // 4-point square contour (0,0)-(100,0)-(100,100)-(0,100)
+        let mut xs = [0.0, 100.0, 100.0, 0.0];
+        let mut ys = [0.0, 0.0, 100.0, 100.0];
+        let mut on = [true; 4];
+        let end_pts = [3];
+
+        // SVTCA[x], PUSHB[1] 0, CALL, IUP[x]
+        let inst = [0x01, 0xB0, 0x00, 0x2B, 0x31];
+        assert!(vm.execute_glyph(&inst, &mut xs, &mut ys, &mut on, &end_pts, 0, 0, 500.0));
+        // At ppem=256, upem=1024: 1 FUnit = 16 in 26.6, so 256 in 26.6 = +16 FUnits!
+        // Single touched point shifts entire contour by +16 FUnits along X.
+        for (&got, expected) in xs.iter().zip([16.0, 116.0, 116.0, 16.0]) {
+            assert!(
+                (got - expected).abs() < 1e-6,
+                "got {got}, expected {expected}"
+            );
+        }
+        assert_eq!(ys, [0.0, 0.0, 100.0, 100.0]);
+    }
+
+    #[test]
+    fn vm_hostile_infinite_loop_and_recursive_call_hit_budget_cleanly() {
+        let vm = PreparedVm::init(1024, &[], &[], &[], MaxpVmLimits::default());
+        let mut xs = [10.0, 20.0];
+        let mut ys = [30.0, 40.0];
+        let mut on = [true, true];
+
+        // PUSHB[1] 0xFE (-2 signed via PUSHW -3), JMPR -> infinite backward jump
+        let loop_inst = [0xB8, 0xFF, 0xFD, 0x1C];
+        assert!(!vm.execute_glyph(&loop_inst, &mut xs, &mut ys, &mut on, &[1], 0, 0, 500.0));
+        // Unmodified on failure:
+        assert_eq!(xs, [10.0, 20.0]);
+        assert_eq!(ys, [30.0, 40.0]);
+
+        // Recursive FDEF 0 calling itself:
+        let rec_fpgm = [0xB0, 0x00, 0x2C, 0xB0, 0x00, 0x2B, 0x2D];
+        let vm2 = PreparedVm::init(1024, &rec_fpgm, &[], &[], MaxpVmLimits::default());
+        let call_inst = [0xB0, 0x00, 0x2B];
+        assert!(!vm2.execute_glyph(&call_inst, &mut xs, &mut ys, &mut on, &[1], 0, 0, 500.0));
+        assert_eq!(xs, [10.0, 20.0]);
+    }
+
+    #[test]
+    fn vm_instctrl_disables_glyph_instructions() {
+        // prep: PUSHB[2] 1 1, INSTCTRL -> sets bit 0 (disable glyph instructions)
+        let prep = [0xB1, 0x01, 0x01, 0x8E];
+        let vm = PreparedVm::init(1024, &[], &prep, &[], MaxpVmLimits::default());
+        let mut xs = [0.0, 100.0];
+        let mut ys = [0.0, 100.0];
+        let mut on = [true, true];
+        // SHPIX pt 0 by 256
+        let inst = [0x01, 0xB0, 0x00, 0xB8, 0x01, 0x00, 0x38];
+        assert!(!vm.execute_glyph(&inst, &mut xs, &mut ys, &mut on, &[1], 0, 0, 500.0));
+        assert_eq!(xs, [0.0, 100.0]);
+    }
+
+    #[test]
+    fn vm_cvt_miap_msirp_if_else_and_div_by_zero_guard() {
+        // CVT[0] = 200 FUnits, CVT[1] = 100 FUnits.
+        let cvt = [200i16, 100i16];
+        let vm = PreparedVm::init(1024, &[], &[], &cvt, MaxpVmLimits::default());
+
+        // Contour with 4 points: move pt 0 to CVT[0] (200) via MIAP[0], then move pt 1 to rp0 + 100
+        // via MSIRP[0] (at ppem=256, upem=1024, 100 FUnits = 1600 in 26.6), then IUP[x].
+        let mut xs = [0.0, 50.0, 100.0, 50.0];
+        let mut ys = [0.0, 0.0, 100.0, 100.0];
+        let mut on = [true; 4];
+        let inst = [
+            0x01, // SVTCA[x]
+            0xB1, 0x00, 0x00, // PUSHB[2] pt=0, cvt=0
+            0x3E, // MIAP[0] -> pt 0 moves to 200 FUnits, rp0 = 0
+            0xB0, 0x01, // PUSHB[1] pt=1
+            0xB8, 0x06, 0x40, // PUSHW[1] 1600 (= 100 FUnits in 26.6)
+            0x3A, // MSIRP[0] -> pt 1 moves to 200 + 100 = 300 FUnits
+            // Conditional branch: PUSHB[1] 0, IF, PUSHB[1] 0, PUSHB[1] 0, DIV, ELSE, PUSHB[1] 1, POP, EIF
+            0xB0, 0x00, 0x58, 0xB1, 0x00, 0x00, 0x62, 0x1B, 0xB0, 0x01, 0x21, 0x59,
+            0x31, // IUP[x]
+        ];
+        assert!(vm.execute_glyph(&inst, &mut xs, &mut ys, &mut on, &[3], 0, 0, 500.0));
+        assert!((xs[0] - 200.0).abs() < 1e-6);
+        assert!((xs[1] - 300.0).abs() < 1e-6);
+        // pt 2 (orig 100 >= max(0, 50)) shifts by pt 1's delta (+250) -> 350.0
+        assert!((xs[2] - 350.0).abs() < 1e-6);
+
+        // Division by zero fails cleanly without modifying coordinates.
+        let mut xs_err = [10.0, 20.0];
+        let mut ys_err = [30.0, 40.0];
+        let mut on_err = [true, true];
+        let div0 = [0xB1, 0x40, 0x00, 0x62];
+        assert!(!vm.execute_glyph(
+            &div0,
+            &mut xs_err,
+            &mut ys_err,
+            &mut on_err,
+            &[1],
+            0,
+            0,
+            500.0
+        ));
+        assert_eq!(xs_err, [10.0, 20.0]);
+    }
+}

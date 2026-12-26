@@ -7,6 +7,7 @@
 
 use crate::background::{Background, Surface};
 use crate::batch::{Batch, Target};
+use crate::paper::Paper;
 use crate::raster::{Canvas, CoverageMask, IRect, threads_for};
 use crate::work::WorkMeter;
 use nova_color::{
@@ -304,16 +305,24 @@ impl Layer {
         }
     }
 
-    /// Result of the page over white paper.
-    pub(crate) fn print(mut self, budget: &Budget, work: &WorkMeter) -> NovaResult<Pixmap> {
+    /// Result of the page over white paper, which has its size.
+    pub(crate) fn print(
+        mut self,
+        paper: Paper,
+        budget: &Budget,
+        work: &WorkMeter,
+    ) -> NovaResult<Pixmap> {
         self.settle()?;
         if !self.canvas.data.is_empty() {
             self.flush(budget, work)?;
-            return self.finish().0.to_pixmap(budget.max_memory_bytes);
+            let (mut pixmap, _) = paper.take(budget.max_memory_bytes)?;
+            self.finish().0.print(&mut pixmap.rgb);
+            return Ok(pixmap);
         }
         let rect = self.canvas.rect;
-        let mut pixmap = blank(rect, budget.max_memory_bytes)?;
-        let target = Target::Paper(&mut pixmap.rgb);
+        let (mut pixmap, white) = paper.take(budget.max_memory_bytes)?;
+        let rgb = &mut pixmap.rgb[..];
+        let target = Target::Paper { rgb, white };
         self.batch.paint(rect, target, budget, work)?;
         Ok(pixmap)
     }
@@ -483,20 +492,6 @@ impl Layer {
             }
         });
     }
-}
-
-/// Pixmap whose contents do not matter yet.
-fn blank(rect: IRect, max_bytes: usize) -> NovaResult<Pixmap> {
-    let bytes = rect.area().saturating_mul(3);
-    if bytes > max_bytes {
-        return Err(NovaError::LimitExceeded("page image too large".into()));
-    }
-    Ok(Pixmap {
-        width: rect.width() as u32,
-        height: rect.height() as u32,
-        // Zeroed memory is only touched when it is written, which the bands do in parallel.
-        rgb: vec![0; bytes],
-    })
 }
 
 fn split_optional(slice: &mut [f32], at: usize) -> (&mut [f32], &mut [f32]) {

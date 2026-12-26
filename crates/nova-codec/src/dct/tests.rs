@@ -229,6 +229,11 @@ fn adobe_ycck_and_cmyk() {
         let raw = [144, 120, 136, 129];
         let cmyk = [100, 114, 125, 129];
         assert_eq!(j.image().data, if adobe == Some(2) { cmyk } else { raw });
+        for shift in 1..=3 {
+            let scaled =
+                decode_dct_image_scaled(&j.finish(), &DctParams::default(), 4096, shift).unwrap();
+            assert_eq!(scaled, j.image());
+        }
         if adobe.is_none() {
             assert_eq!(
                 decode_dct(
@@ -388,4 +393,104 @@ fn parallel_420_partial_mcu_edges() {
     let mcu = "0000 000 ".repeat(6);
     j.scan(&[1, 2, 3], [0, 63, 0], &mcu.repeat(21 * 20));
     assert_eq!(j.image().data, vec![128; 321 * 313 * 3]);
+}
+
+#[test]
+fn scaled_low_frequencies_match_box_and_clamp() {
+    for mode in [0xc0, 0xc1] {
+        let mut j = Jpeg::new(mode, 8, 8, &[0x11]);
+        j.tables();
+        // Nonzero horizontal and vertical first harmonics.
+        j.scan(&[1], [0, 63, 0], "0011 001 101 11 101 00 000");
+        let p = DctParams::default();
+        for shift in [0, 1, 2, 3, 4, 255] {
+            let got = decode_dct_image_scaled(&j.finish(), &p, 192, shift).unwrap();
+            let mut reference = j.image();
+            reference.box_reduce(1 << shift.min(3));
+            assert_eq!(
+                (got.width, got.height, got.components),
+                (reference.width, reference.height, 1)
+            );
+            assert_eq!(got.data.len(), reference.data.len());
+            assert!(
+                got.data
+                    .iter()
+                    .zip(reference.data)
+                    .all(|(&a, b)| a.abs_diff(b) <= 1)
+            );
+            if shift == 0 {
+                assert_eq!(got, j.image());
+            }
+            if shift >= 3 {
+                assert_eq!(got.data, [122]);
+            }
+            assert!(matches!(
+                decode_dct_image_scaled(&j.finish(), &p, 191, shift),
+                Err(NovaError::LimitExceeded(_))
+            ));
+        }
+    }
+}
+
+#[test]
+fn scaled_partial_mcus_and_color_transforms() {
+    for sampling in [0x11, 0x21, 0x12, 0x22, 0x31] {
+        let mut j = Jpeg::new(0xc0, 17, 9, &[sampling, 0x11, 0x11]);
+        j.tables();
+        // Noninterleaved scans omit padding blocks on the right and bottom.
+        j.scan(&[1], [0, 63, 0], &"0000 000 ".repeat(6));
+        let n = 17usize.div_ceil(8 * usize::from(sampling >> 4))
+            * 9usize.div_ceil(8 * usize::from(sampling & 15));
+        for id in [2, 3] {
+            j.scan(
+                &[id],
+                [0, 63, 0],
+                &format!("0100 1000 000 {}", "0000 000 ".repeat(n - 1)),
+            );
+        }
+        for color_transform in [Some(0), Some(1)] {
+            let p = DctParams { color_transform };
+            for shift in 0..=3 {
+                let got = decode_dct_image_scaled(&j.finish(), &p, 4096, shift).unwrap();
+                let mut reference = decode_dct_image(&j.finish(), &p, 4096).unwrap();
+                reference.box_reduce(1 << shift);
+                assert_eq!(got, reference);
+                assert_eq!(
+                    (got.width, got.height),
+                    (17u32.div_ceil(1 << shift), 9u32.div_ceil(1 << shift))
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn scaled_progressive_box_edges_and_invalid_ac() {
+    let mut j = Jpeg::new(0xc2, 9, 3, &[0x11]);
+    j.tables();
+    j.scan(&[1], [0, 0, 0], "0000 0011 111");
+    j.scan(&[1], [1, 1, 0], "101 11 000");
+    for shift in 1..=3 {
+        let got = decode_dct_image_scaled(&j.finish(), &DctParams::default(), 4096, shift).unwrap();
+        let full = j.image();
+        let f = 1usize << shift;
+        let mut expected = vec![];
+        for band in full.data.chunks(9 * f) {
+            for x in (0..9).step_by(f) {
+                let pixels: Vec<_> = band
+                    .chunks(9)
+                    .flat_map(|row| &row[x..9.min(x + f)])
+                    .collect();
+                let sum: usize = pixels.iter().map(|&&v| usize::from(v)).sum();
+                expected.push(((sum + pixels.len() / 2) / pixels.len()) as u8);
+            }
+        }
+        assert_eq!(got.data, expected);
+    }
+    let mut bad = Jpeg::new(0xc0, 8, 8, &[0x11]);
+    bad.tables();
+    bad.scan(&[1], [0, 63, 0], "0000 011 011 011 011");
+    for shift in 0..=3 {
+        assert!(decode_dct_image_scaled(&bad.finish(), &DctParams::default(), 192, shift).is_err());
+    }
 }

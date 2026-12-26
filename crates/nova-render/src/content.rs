@@ -102,7 +102,7 @@ pub(crate) enum Scanned<'c> {
 ///
 /// `None` stands for anything out of the ordinary, tokens that reach the end of `content` included:
 /// they could be longer if it is part of something larger.
-#[inline]
+#[inline(always)]
 pub(crate) fn scan(content: &[u8], mut at: usize) -> Option<(Scanned<'_>, usize)> {
     let first = loop {
         let b = *content.get(at)?;
@@ -152,50 +152,79 @@ pub(crate) fn scan(content: &[u8], mut at: usize) -> Option<(Scanned<'_>, usize)
     }
 }
 
-/// Digits at the start of `text`, seven at most, and their value. All eight bytes are examined at
-/// once, so the time does not depend on how many digits there are.
-#[inline]
-fn short_digits(text: &[u8; 8]) -> Option<(u32, u64)> {
-    const EACH: u64 = 0x0101_0101_0101_0101;
-    let digits = u64::from_le_bytes(*text) ^ (EACH * 0x30);
+const EACH: u64 = 0x0101_0101_0101_0101;
+
+/// How many digits there are at the start of eight bytes, the first of which is the lowest one.
+#[inline(always)]
+fn digits_at_start(digits: u64) -> u32 {
     // Only what is not a digit reaches the upper half of its byte. The carry goes to the next one,
     // which does not matter any more.
     let others = (digits | digits.wrapping_add(EACH * 6)) & (EACH * 0xF0);
-    let count = others.trailing_zeros() / 8;
-    if count == 0 || count == 8 {
-        return None;
-    }
+    others.trailing_zeros() / 8
+}
+
+/// Value of the first `count` digits of eight bytes, which are from one to eight.
+#[inline(always)]
+fn value_of(digits: u64, count: u32) -> u64 {
     // Eight digits, with zeros before the first one, added up by pairs.
     let all = digits << (64 - 8 * count);
     let pairs = all.wrapping_mul(10).wrapping_add(all >> 8);
     const PAIRS: u64 = 0x0000_00FF_0000_00FF;
     let first = (pairs & PAIRS).wrapping_mul(100 + (1_000_000 << 32));
     let second = ((pairs >> 16) & PAIRS).wrapping_mul(1 + (10_000 << 32));
-    Some((count, first.wrapping_add(second) >> 32))
+    first.wrapping_add(second) >> 32
 }
 
-/// Reads a number like `12.3456`.
-#[inline]
-fn short_number(content: &[u8], at: usize) -> Option<(f64, usize)> {
+/// Reads a number like `12.3456` or `12`, with seven digits at most at each side.
+///
+/// Where the next token starts is the only thing that whoever calls has to wait for, so it is found
+/// out first, from all the bytes at once.
+#[inline(always)]
+pub(crate) fn short_number(content: &[u8], at: usize) -> Option<(f64, usize)> {
     const POW10: [u32; 8] = [1, 10, 100, 1_000, 10_000, 100_000, 1_000_000, 10_000_000];
+    /// Upper bit of the bytes that are not in `./0123456789`.
+    #[inline(always)]
+    fn others(word: u64) -> u64 {
+        let low = word & (EACH * 0x7F);
+        let from_dot = low + EACH * (0x80 - 0x2E);
+        let after_nine = low + EACH * (0x80 - 0x3A);
+        (!from_dot | after_nine | word) & (EACH * 0x80)
+    }
     let negative = content[at] == b'-';
     let start = at + usize::from(negative);
-    let (count, whole) = short_digits(content.get(start..)?.first_chunk()?)?;
-    let dot = start + count as usize;
-    if content[dot] != b'.' {
+    let text: &[u8; 16] = content.get(start..)?.first_chunk()?;
+    let word = |from: usize| Some(u64::from_le_bytes(*text.get(from..)?.first_chunk()?));
+    let (first, second) = (word(0)?, word(8)?);
+    let length = match others(first) {
+        0 => 8 + others(second).trailing_zeros() / 8,
+        others => others.trailing_zeros() / 8,
+    };
+    let end = start + length as usize;
+
+    let digits = first ^ (EACH * 0x30);
+    let whole = digits_at_start(digits);
+    if whole == 0 || whole == 8 || matches!(content.get(end)?, b'+' | b'-') {
         return None;
     }
-    let (decimals, fraction) = short_digits(content.get(dot + 1..)?.first_chunk()?)?;
-    let end = dot + 1 + decimals as usize;
-    if matches!(content[end], b'.' | b'+' | b'-') {
+    if whole == length {
+        // Integers have no negative zero.
+        let value = value_of(digits, whole) as i64;
+        return Some(((if negative { -value } else { value }) as f64, end));
+    }
+    let decimals = length - whole - 1;
+    let fraction = word(whole as usize + 1)? ^ (EACH * 0x30);
+    let is_plain = text[whole as usize] == b'.' && digits_at_start(fraction) == decimals;
+    if !is_plain || decimals == 0 || decimals == 8 {
         return None;
     }
     let scale = POW10[decimals as usize];
-    let value = (whole * u64::from(scale) + fraction) as f64 / f64::from(scale);
+    let value = value_of(digits, whole) * u64::from(scale) + value_of(fraction, decimals);
+    let value = value as f64 / f64::from(scale);
     Some((if negative { -value } else { value }, end))
 }
 
 /// Reads a number (§7.3.3) with digits enough to be exact as a quotient of two `f64`.
+#[inline(never)]
 fn number(content: &[u8], at: usize) -> Option<(f64, usize)> {
     const MAX_DIGITS: usize = 18;
     const POW10: [f64; MAX_DIGITS + 1] = [

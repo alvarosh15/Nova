@@ -12,6 +12,13 @@
 //!   added to them at the end. What is hidden by a later opaque item is never written.
 //! - Sealed chunks are immutable and can be painted again, in another page if necessary, without
 //!   computing their outlines twice.
+//!
+//! Clips usually multiply the coverage of what is painted through them. That is a good approximation
+//! for a few objects, but each one lets a little of what is below show along the edges of the clip,
+//! and with hundreds of them the result has nothing to do with the area that is inside. When there
+//! are long chains of clips, the pixels at the edges keep the colour of what is inside apart from
+//! that of what is outside, and both are put together once, in proportion to their areas, when the
+//! clip changes. See [`Rows::narrow`].
 
 use crate::apart::{Row, Step, Sums, hull};
 use crate::background::Outliner;
@@ -23,7 +30,8 @@ use crate::mix;
 use crate::picture::{self, Picture};
 use crate::pool::{bands, par_phases, take};
 use crate::raster::{CoverageMask, IRect, threads_for};
-use crate::scan::{BAND_ROWS, BandIndex, Edge, Run, Scanner, band_of, intersect_runs};
+use crate::rope::{Rope, Segments};
+use crate::scan::{BAND_ROWS, BandIndex, Edge, Points, Run, Scanner, band_of, intersect_runs};
 use crate::shape::{EdgeSink, covers};
 use crate::stamp::{Cells, Stamp};
 use crate::state::Clip;
@@ -63,7 +71,7 @@ const MAX_PICTURE_BYTES: usize = 512 << 20;
 const MIN_SPAN: i32 = 24;
 const MAX_SPANS: usize = 12;
 /// Clips deeper than this are summarized when a batch is painted, so that the next one does not
-/// have to go through them again.
+/// have to go through them again, and keep apart what is inside and outside.
 const DEEP_CLIP: u32 = 32;
 /// Memory for the clips of one band, for each thread.
 const MAX_CLIP_BYTES: usize = 32 << 20;
@@ -74,6 +82,8 @@ const WORK_STEP: u64 = 1 << 14;
 const MAX_GROUP_DEPTH: usize = 8;
 
 const NONE: u32 = u32::MAX;
+/// Ink of the items with the colour that their chunk inherits.
+const INHERITED: u32 = NONE - 1;
 
 /// Colour of an item and how it is composited.
 #[derive(Debug, Clone, Copy)]
@@ -95,6 +105,12 @@ enum Outline {
         matrix: Matrix,
         style: usize,
     },
+    /// Stroke of a path with too many segments to be among the rest.
+    Rope {
+        rope: Rope,
+        matrix: Matrix,
+        style: usize,
+    },
     /// Glyph and its position.
     Stamp(Arc<Stamp>, Point),
     /// Coverage of each pixel of the window, which has four at most.
@@ -110,7 +126,7 @@ struct Item {
     /// Pixels where it may be visible.
     window: IRect,
     clip: u32,
-    /// Where its colours come from, or `NONE` for the one in `paint`.
+    /// Where its colours come from, `NONE` for the one in `paint` or `INHERITED`.
     ink: u32,
     paint: Paint,
 }
@@ -205,19 +221,30 @@ impl Ready {
                         Err(*rule)
                     }
                 }
-                Outline::Stroke {
-                    verbs,
-                    matrix,
-                    style,
-                } => {
-                    let (verbs, style) = (&draft.verbs[verbs.clone()], &draft.styles[*style]);
-                    let apart = stroke_apart(verbs, style, *matrix, item.window, budget);
+                Outline::Stroke { matrix, style, .. } | Outline::Rope { matrix, style, .. } => {
+                    let style = &draft.styles[*style];
+                    let path = match &item.outline {
+                        Outline::Stroke { verbs, .. } => {
+                            Segments::Verbs(&draft.verbs[verbs.clone()])
+                        }
+                        Outline::Rope { rope, .. } => Segments::Rope(rope),
+                        _ => continue,
+                    };
+                    let apart = stroke_apart(path, style, *matrix, item.window, budget);
                     if let Some((mask, painted)) = apart {
                         rect = mask.rect;
                         paint.alpha *= painted as f32;
                         Ok(Area::Mask(Arc::new(mask)))
                     } else {
                         let seen = item.window.to_rect();
+                        let mut all = Vec::new();
+                        let verbs = match path {
+                            Segments::Verbs(verbs) => verbs,
+                            Segments::Rope(rope) => {
+                                rope.unpack(&mut all);
+                                &all
+                            }
+                        };
                         outline(&mut |sink| {
                             let scratch = &mut scratch;
                             let painted =
@@ -421,6 +448,8 @@ pub(crate) struct Chunk {
     traced: OnceLock<Vec<Option<Traced>>>,
     clips: Vec<UsedClip>,
     inks: Vec<Arc<Ink>>,
+    /// Colour that was not known when some items were added.
+    inherited: OnceLock<[f32; 3]>,
     rowed: Rowed,
     count: u32,
     /// The same with the ones of the groups that wait in it.
@@ -548,6 +577,8 @@ pub(crate) struct Batch {
     draft: Draft,
     /// Where the colours of the items being added come from.
     ink: Option<Arc<Ink>>,
+    /// Whether they come from whatever this batch is appended to.
+    inherits: bool,
     /// Inks used by the draft, and items of its groups.
     inks: Vec<Arc<Ink>>,
     inner: usize,
@@ -577,8 +608,9 @@ pub(crate) enum Target<'a> {
         colors: &'a mut [f32],
         group_alpha: &'a mut [f32],
     },
-    /// Empty surface that ends up on white paper: 8 bits per component.
-    Paper(&'a mut [u8]),
+    /// Empty surface that ends up on white paper: 8 bits per component. The first `white` bytes
+    /// already are.
+    Paper { rgb: &'a mut [u8], white: usize },
     /// Empty surface of which only the values of a soft mask are wanted.
     Values {
         values: &'a mut [f32],
@@ -661,6 +693,7 @@ impl Batch {
             }
         };
         let ink = match &self.ink {
+            None if self.inherits => INHERITED,
             None => NONE,
             Some(ink) => {
                 if !self.inks.last().is_some_and(|last| Arc::ptr_eq(last, ink)) {
@@ -828,6 +861,31 @@ impl Batch {
         self.push(outline, clip, window, paint, cost);
     }
 
+    /// The same as [`Batch::stroke`] for a very long path.
+    pub(crate) fn stroke_rope(
+        &mut self,
+        rope: Rope,
+        matrix: Matrix,
+        style: &StrokeStyle,
+        clip: &Clip,
+        window: IRect,
+        paint: Paint,
+    ) {
+        // It gets a chunk for itself.
+        self.close();
+        let count = rope.len();
+        self.size.verbs += count;
+        self.segments = count;
+        self.draft.styles.push(style.clone());
+        let outline = Outline::Rope {
+            rope,
+            matrix,
+            style: 0,
+        };
+        self.push(outline, clip, window, paint, count * 256);
+        self.seal();
+    }
+
     /// Paints through a mask that lies inside `window`, or is cut by it.
     pub(crate) fn mask(&mut self, mask: CoverageMask, clip: &Clip, window: IRect, paint: Paint) {
         let rect = mask.rect.intersect(window);
@@ -875,8 +933,13 @@ impl Batch {
         }
         let draft = std::mem::take(&mut self.draft);
         self.segments = 0;
+        let rope = |item: &Item| match &item.outline {
+            Outline::Rope { rope, .. } => rope.byte_size(),
+            _ => 0,
+        };
         let draft_bytes = draft.verbs.capacity() * size_of::<PathVerb>()
-            + draft.items.capacity() * size_of::<Item>();
+            + draft.items.capacity() * size_of::<Item>()
+            + draft.items.first().map_or(0, rope);
         self.chunks.push(Arc::new(Chunk {
             count: draft.items.len() as u32,
             total: draft.items.len() + std::mem::take(&mut self.inner),
@@ -887,15 +950,47 @@ impl Batch {
             traced: OnceLock::new(),
             clips: std::mem::take(&mut self.clips),
             inks: std::mem::take(&mut self.inks),
+            inherited: OnceLock::new(),
             rowed: std::mem::take(&mut self.rowed),
             cost: std::mem::take(&mut self.cost),
         }));
     }
 
     /// Closes the current chunk so that it has nothing in common with the next one.
-    fn close(&mut self) {
+    pub(crate) fn close(&mut self) {
         self.seal();
         self.row.close();
+    }
+
+    /// Computes the outlines of the chunks that are complete.
+    pub(crate) fn prepare(&mut self, budget: &Budget) {
+        for chunk in &self.chunks[self.sent..] {
+            chunk.prepare(budget);
+        }
+        self.sent = self.chunks.len();
+    }
+
+    /// Sets whether the colour of the next items is the one given to [`Batch::append`], instead of
+    /// that of their paint.
+    pub(crate) fn inherit(&mut self, inherits: bool) {
+        self.inherits = inherits;
+    }
+
+    /// Adds the items of another batch, which has no groups. Those that inherit their colour get
+    /// `rgb`.
+    pub(crate) fn append(&mut self, mut other: Self, rgb: [f32; 3]) {
+        self.close();
+        other.close();
+        for chunk in &other.chunks {
+            // It does not have any yet.
+            let _ = chunk.inherited.set(rgb);
+        }
+        let (size, added) = (&mut self.size, other.size);
+        size.verbs += added.verbs;
+        size.items += added.items;
+        size.mask_bytes += added.mask_bytes;
+        size.picture_bytes = size.picture_bytes.saturating_add(added.picture_bytes);
+        self.chunks.append(&mut other.chunks);
     }
 
     /// Position from which [`Batch::since`] returns what is added next.
@@ -944,7 +1039,7 @@ impl Batch {
         let mut cost: usize = batch.chunks.iter().map(|c| c.cost).sum();
         // Nothing follows on an empty surface, so the clip in effect is not needed any more.
         let deep = match target {
-            Target::Paper(_) | Target::Values { .. } => {
+            Target::Paper { .. } | Target::Values { .. } => {
                 cost += rect.area() / 4;
                 None
             }
@@ -962,6 +1057,7 @@ impl Batch {
         let mut every = Vec::with_capacity(batch.chunks.len());
         every_chunk(&batch.chunks, &mut every);
         let new = every.iter().copied().filter(|c| !c.is_prepared());
+        let points: Mutex<Vec<(u32, Points)>> = Mutex::default();
         let failure: Mutex<Option<NovaError>> = Mutex::new(None);
         let fail = |e: NovaError| {
             let mut failure = failure.lock().unwrap_or_else(PoisonError::into_inner);
@@ -988,7 +1084,12 @@ impl Batch {
                         colors: take(colors, area.area() * 4),
                         group_alpha: take(group_alpha, area.area()),
                     },
-                    Target::Paper(rgb) => Target::Paper(take(rgb, area.area() * 3)),
+                    Target::Paper { rgb, white } => {
+                        let rgb = take(rgb, area.area() * 3);
+                        let done = rgb.len().min(*white);
+                        *white -= done;
+                        Target::Paper { rgb, white: done }
+                    }
                     Target::Values { values, kind } => Target::Values {
                         values: take(values, area.area()),
                         kind: *kind,
@@ -1016,6 +1117,12 @@ impl Batch {
                     {
                         let at = painter.clip(node.id, NONE, area)?;
                         painter.live[at].fill(area.intersect(node.bounds), summary);
+                        let mut found = Vec::new();
+                        for y in area.y0..area.y1 {
+                            painter.live[at].partial_points(y, node.bounds, &mut found);
+                        }
+                        let mut points = points.lock().unwrap_or_else(PoisonError::into_inner);
+                        points.append(&mut found);
                     }
                     painter.report(work)
                 });
@@ -1028,7 +1135,12 @@ impl Batch {
             return Err(e);
         }
         if let (Some(node), Some(mask)) = (deep, summary) {
-            clips.nodes[node.id as usize].node.set_covered(mask);
+            let used = &clips.nodes[node.id as usize];
+            if used.is_fine {
+                let points = points.into_inner().unwrap_or_else(PoisonError::into_inner);
+                used.node.set_points(points);
+            }
+            used.node.set_covered(mask);
         }
         Ok(())
     }
@@ -1109,6 +1221,8 @@ struct Used<'a> {
     /// Position of the last item that uses it directly.
     last: u32,
     depth: u32,
+    /// Whether what is inside is kept apart from what is outside.
+    is_fine: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -1157,6 +1271,7 @@ impl<'a> Clips<'a> {
                         children: 0,
                         last: 0,
                         depth,
+                        is_fine: false,
                     });
                     known.insert(std::ptr::from_ref(node), id);
                     parent = id;
@@ -1177,7 +1292,23 @@ impl<'a> Clips<'a> {
             clips.first_row.push(row);
             row += chunk.rowed.ranges.len() as u32;
         }
+        let is_long = |used: &Used<'_>| used.depth > DEEP_CLIP || used.node.has_points();
+        if clips.nodes.iter().any(is_long) {
+            for used in &mut clips.nodes {
+                used.is_fine = used.node.is_hard();
+            }
+        }
         clips
+    }
+
+    /// Whether a clip is `ancestor` with more paths.
+    fn descends(&self, id: u32, ancestor: u32) -> bool {
+        // Clips come after the ones they are made from.
+        let mut at = id;
+        while at != NONE && at > ancestor {
+            at = self.nodes[at as usize].parent;
+        }
+        at == ancestor
     }
 
     /// The last clip used, if it is the end of a long chain.
@@ -1322,16 +1453,105 @@ struct Rows<'t> {
     spans: &'t mut [Vec<Span>],
     /// Blocks of each row whose pixels may not be transparent in `colors`.
     written: &'t mut [Blocks],
-    kept: &'t mut Vec<Span>,
     /// What the current row of strokes has painted.
     sums: &'t mut Sums,
     /// Pixels of the gradient in use, and short runs that are being put together.
     shade: Shade,
     covers: Vec<f32>,
+    /// What is outside of the clip in use in the pixels that it has in part, while the rest of the
+    /// surface has what is inside: colour multiplied by its alpha, alpha, and alpha of the group,
+    /// all of them multiplied by the area outside.
+    outside: Vec<[f32; 5]>,
     work: u64,
 }
 
+/// Calls `f` with the pixels that some runs and row `y` of a clip share, and their coverage.
+fn through(runs: &[Run], clip: &ClipRows, y: i32, mut f: impl FnMut(Run)) {
+    if !clip.is_fine() {
+        return intersect_runs(runs, clip.row(y), f);
+    }
+    // What is painted only sees the part of the pixels that is inside, whatever its area is.
+    let row = clip.row(y);
+    let mut from = 0;
+    for run in runs {
+        while row.get(from).is_some_and(|r| r.x1 <= run.x0) {
+            from += 1;
+        }
+        let mut inside = row[from..].iter().take_while(|r| r.x0 < run.x1).peekable();
+        while let Some(first) = inside.next() {
+            let mut end = first.x1;
+            while let Some(next) = inside.next_if(|r| r.x0 == end) {
+                end = next.x1;
+            }
+            f(Run {
+                x0: run.x0.max(first.x0),
+                x1: run.x1.min(end),
+                cover: run.cover,
+            });
+        }
+    }
+}
+
 impl Rows<'_> {
+    /// Changes the clip in use in row `y` from `before` to `after`, which is inside of it. What was
+    /// between them is outside from now on.
+    fn narrow(&mut self, y: i32, before: &[Run], after: &[Run]) {
+        let mut from = 0;
+        for b in before {
+            while after.get(from).is_some_and(|r| r.x1 <= b.x0) {
+                from += 1;
+            }
+            let mut x = b.x0;
+            for a in after[from..].iter().take_while(|r| r.x0 < b.x1) {
+                if b.cover < 1.0 && x < a.x0 {
+                    self.leave_out(y, x, a.x0, b.cover, 0.0);
+                }
+                if a.cover < b.cover {
+                    self.leave_out(y, a.x0.max(b.x0), a.x1.min(b.x1), b.cover, a.cover);
+                }
+                x = a.x1;
+            }
+            if b.cover < 1.0 && x < b.x1 {
+                self.leave_out(y, x, b.x1, b.cover, 0.0);
+            }
+        }
+        self.work += (before.len() + after.len()) as u64;
+    }
+
+    /// Changes from `before` to `after`, which is smaller, the area of some pixels that is inside of
+    /// the clip in use.
+    fn leave_out(&mut self, y: i32, x0: i32, x1: i32, before: f32, after: f32) {
+        let row = (y - self.area.y0) as usize;
+        self.cut(row, x0, x1, true);
+        self.work += (x1 - x0) as u64;
+        let width = self.area.width();
+        if self.outside.is_empty() {
+            self.outside.resize(width * BAND_ROWS as usize, [0.0; 5]);
+        }
+        let share = before - after;
+        for x in x0..x1 {
+            let at = row * width + (x - self.area.x0) as usize;
+            let (px, sum) = (&mut self.colors[at * 4..at * 4 + 4], &mut self.outside[at]);
+            let alpha = self.group_alpha.get(at).map_or(0.0, |g| *g);
+            let a = px[3] * share;
+            let part = [px[0] * a, px[1] * a, px[2] * a, a, alpha * share];
+            if before >= 1.0 {
+                *sum = part;
+            } else {
+                sum.iter_mut().zip(part).for_each(|(s, p)| *s += p);
+            }
+            if after <= 0.0 {
+                // Nothing else will be painted here with this clip.
+                let [r, g, b, a, alpha] = *sum;
+                let color = |c: f32| if a > 0.0 { (c / a).min(1.0) } else { 0.0 };
+                px.copy_from_slice(&[color(r), color(g), color(b), a.min(1.0)]);
+                if let Some(g) = self.group_alpha.get_mut(at) {
+                    *g = alpha.min(1.0);
+                }
+            }
+        }
+    }
+
     /// Writes opaque pixels.
     fn write(&mut self, row: usize, x0: i32, x1: i32, rgb: [f32; 3]) {
         if x0 >= x1 {
@@ -1387,30 +1607,29 @@ impl Rows<'_> {
 
     /// Takes `x0..x1` out of the spans of a row. They are put below its pixels if `keep`.
     fn cut(&mut self, row: usize, x0: i32, x1: i32, keep: bool) {
-        if self.spans[row].iter().all(|s| s.x1 <= x0 || s.x0 >= x1) {
-            return;
-        }
-        let mut spans = std::mem::take(&mut self.spans[row]);
-        let mut kept = std::mem::take(self.kept);
-        kept.clear();
-        for s in spans.drain(..) {
-            if s.x1 <= x0 || s.x0 >= x1 {
-                kept.push(s);
+        let mut i = 0;
+        while let Some(&span) = self.spans[row].get(i)
+            && span.x0 < x1
+        {
+            i += 1;
+            if span.x1 <= x0 {
                 continue;
             }
             if keep {
-                self.put_below(row, s.x0.max(x0), s.x1.min(x1), s.rgb);
+                self.put_below(row, span.x0.max(x0), span.x1.min(x1), span.rgb);
             }
-            for part in [Span { x1: x0, ..s }, Span { x0: x1, ..s }] {
-                if part.x1 - part.x0 >= MIN_SPAN && kept.len() < MAX_SPANS {
-                    kept.push(part);
+            // What is left of it at each side.
+            i -= 1;
+            self.spans[row].remove(i);
+            for part in [Span { x1: x0, ..span }, Span { x0: x1, ..span }] {
+                if part.x1 - part.x0 >= MIN_SPAN && self.spans[row].len() < MAX_SPANS {
+                    self.spans[row].insert(i, part);
+                    i += 1;
                 } else {
                     self.put_below(row, part.x0, part.x1, part.rgb);
                 }
             }
         }
-        self.spans[row] = kept;
-        *self.kept = spans;
     }
 
     /// Paints some pixels of row `y` with the same coverage.
@@ -1453,6 +1672,30 @@ impl Rows<'_> {
         if !self.group_alpha.is_empty() {
             for g in &mut self.group_alpha[from..to] {
                 *g += a - *g * a;
+            }
+        }
+    }
+
+    /// Paints the pixels of `area`, where nothing cuts them, with the coverage of those of `rect`.
+    /// The blending mode must be the normal one.
+    #[inline]
+    fn blend_few(&mut self, area: IRect, rect: IRect, covers: &[f32; 4], paint: &Paint) {
+        self.work += area.area() as u64;
+        for y in area.y0..area.y1 {
+            let row = (y - self.area.y0) as usize;
+            let covers = &covers[(y - rect.y0) as usize * rect.width()..];
+            self.mark(row, area.x0, area.x1);
+            for x in area.x0..area.x1 {
+                let a = covers[(x - rect.x0) as usize] * paint.alpha;
+                if a >= 1.0 {
+                    self.write(row, x, x + 1, paint.rgb);
+                } else if a > 0.0 {
+                    let at = row * self.area.width() + (x - self.area.x0) as usize;
+                    blend_pixel(&mut self.colors[at * 4..at * 4 + 4], paint.rgb, a);
+                    if let Some(g) = self.group_alpha.get_mut(at) {
+                        *g += a - *g * a;
+                    }
+                }
             }
         }
     }
@@ -1690,7 +1933,7 @@ impl Rows<'_> {
             }
         };
         match clip {
-            Some(clip) => intersect_runs(runs, clip.row(y), &mut add),
+            Some(clip) => through(runs, clip, y, &mut add),
             None => runs.iter().for_each(|run| add(*run)),
         }
         pieces(self, start, &mut covers);
@@ -1709,13 +1952,13 @@ impl Rows<'_> {
         if brush.is_rowed {
             return match clip {
                 Some(clip) => {
-                    intersect_runs(runs, clip.row(y), |run| self.blend_apart(y, run, paint));
+                    through(runs, clip, y, |run| self.blend_apart(y, run, paint));
                 }
                 None => runs.iter().for_each(|r| self.blend_apart(y, *r, paint)),
             };
         }
         match clip {
-            Some(clip) => intersect_runs(runs, clip.row(y), |run| self.blend(y, run, paint)),
+            Some(clip) => through(runs, clip, y, |run| self.blend(y, run, paint)),
             None => runs.iter().for_each(|run| self.blend(y, *run, paint)),
         }
     }
@@ -1754,9 +1997,12 @@ struct Painter<'c> {
     free: Vec<u32>,
     path: Vec<u32>,
     clip_bytes: usize,
+    /// Clip whose inside is apart from what is outside, or `NONE`, and its rows.
+    open: u32,
+    open_rows: ClipRows,
+    outside: Vec<[f32; 5]>,
     spans: Vec<Vec<Span>>,
     written: Vec<Blocks>,
-    kept: Vec<Span>,
     sums: Sums,
     /// Transparent pixels to paint a band apart, and room for the alpha of a group.
     colors: Vec<f32>,
@@ -1843,9 +2089,11 @@ impl<'c> Painter<'c> {
             free: Vec::new(),
             path: Vec::new(),
             clip_bytes: 0,
+            open: NONE,
+            open_rows: ClipRows::default(),
+            outside: Vec::new(),
             spans: vec![Vec::new(); rows],
             written: vec![Blocks::default(); rows],
-            kept: Vec::new(),
             sums: Sums::default(),
             colors: Vec::new(),
             alphas: Vec::new(),
@@ -1886,7 +2134,10 @@ impl<'c> Painter<'c> {
                 self.written = written;
                 result
             }
-            Target::Paper(rgb) => self.apart(chunks, area, Some(rgb), budget, work),
+            Target::Paper { rgb, white } => {
+                let is_white = white == rgb.len();
+                self.apart(chunks, area, Some((rgb, is_white)), budget, work)
+            }
             Target::Values { values, kind } => {
                 self.apart(chunks, area, None, budget, work)?;
                 let width = area.width();
@@ -1914,7 +2165,7 @@ impl<'c> Painter<'c> {
         &mut self,
         chunks: &[Arc<Chunk>],
         area: IRect,
-        paper: Option<&mut [u8]>,
+        paper: Option<(&mut [u8], bool)>,
         budget: &Budget,
         work: &WorkMeter,
     ) -> NovaResult<()> {
@@ -2002,13 +2253,12 @@ impl<'c> Painter<'c> {
         chunks: &[Arc<Chunk>],
         area: IRect,
         (colors, group_alpha, written): (&mut [f32], &mut [f32], &mut [Blocks]),
-        paper: Option<&mut [u8]>,
+        paper: Option<(&mut [u8], bool)>,
         budget: &Budget,
         work: &WorkMeter,
     ) -> NovaResult<()> {
         self.reset_clips();
         let mut spans = std::mem::take(&mut self.spans);
-        let mut kept = std::mem::take(&mut self.kept);
         let mut sums = std::mem::take(&mut self.sums);
         let mut rows = Rows {
             area,
@@ -2016,21 +2266,24 @@ impl<'c> Painter<'c> {
             group_alpha,
             spans: &mut spans,
             written,
-            kept: &mut kept,
             sums: &mut sums,
             shade: std::mem::take(&mut self.shade),
             covers: std::mem::take(&mut self.covers),
+            outside: std::mem::take(&mut self.outside),
             work: 0,
         };
+        self.open = NONE;
         let result = self.items(chunks, &mut rows, budget, work);
+        self.leave_clip(&mut rows);
+        self.work += std::mem::take(&mut rows.work);
         match paper {
-            Some(rgb) => rows.print(rgb),
+            Some((rgb, is_white)) => rows.print(rgb, is_white),
             None => rows.finish(),
         }
         self.shade = std::mem::take(&mut rows.shade);
         self.covers = std::mem::take(&mut rows.covers);
+        self.outside = std::mem::take(&mut rows.outside);
         self.spans = spans;
-        self.kept = kept;
         self.sums = sums;
         result
     }
@@ -2087,7 +2340,22 @@ impl<'c> Painter<'c> {
                     id => Some(self.clip(id, position, rows.area)?),
                 };
                 let traced = chunk.traced.get().and_then(|t| t[i as usize].as_ref());
-                if clip.is_none_or(|at| !self.live[at].is_empty()) {
+                let mut paint = part.paint;
+                if part.ink == INHERITED
+                    && let Some(rgb) = chunk.inherited.get()
+                {
+                    paint.rgb = *rgb;
+                }
+                if let Area::Pixels(covers) = &part.area
+                    && part.ink >= INHERITED
+                    && paint.mode == BlendMode::Normal
+                    && clip.is_none_or(|at| self.live[at].contains(area))
+                {
+                    // Crowded pages have millions of these.
+                    self.enter_clip(id, clip, rows);
+                    rows.blend_few(area, part.rect, covers, &paint);
+                } else if clip.is_none_or(|at| !self.live[at].is_empty()) {
+                    self.enter_clip(id, clip, rows);
                     let mut tints = std::mem::take(&mut self.tints);
                     let ink = chunk.inks.get(part.ink as usize);
                     let colors = ink.map(|ink| {
@@ -2096,7 +2364,7 @@ impl<'c> Painter<'c> {
                     });
                     rows.shade.clear();
                     let brush = Brush {
-                        paint: &part.paint,
+                        paint: &paint,
                         colors: colors.transpose()?,
                         is_rowed,
                     };
@@ -2131,7 +2399,7 @@ impl<'c> Painter<'c> {
         budget: &Budget,
     ) {
         let clip = clip.map(|at| &self.live[at]);
-        let paint = &part.paint;
+        let paint = brush.paint;
         // The work must be the same as when scanning, down to the last unit, so that limits do not
         // depend on what there was time to trace. It is known for the whole item.
         if let Some(traced) = traced
@@ -2165,11 +2433,12 @@ impl<'c> Painter<'c> {
                 }
                 let is_plain = paint.mode == BlendMode::Normal && brush.colors.is_none();
                 flat.scan(*at, area, &mut self.cells, |y, row| {
-                    let is_inside = |clip: &ClipRows| {
-                        let mut runs = clip.row(y).iter();
-                        runs.any(|r| r.cover >= 1.0 && r.x0 <= area.x0 && r.x1 >= area.x1)
+                    let row_area = IRect {
+                        y0: y,
+                        y1: y + 1,
+                        ..area
                     };
-                    if is_plain && clip.is_none_or(is_inside) {
+                    if is_plain && clip.is_none_or(|clip| clip.contains(row_area)) {
                         return rows.blend_row(y, area.x0, row, paint);
                     }
                     self.row.clear();
@@ -2259,6 +2528,47 @@ impl<'c> Painter<'c> {
 
     // ---- Clips --------------------------------------------------------------------------------
 
+    /// Gets ready to paint through a clip, whose rows are at `at` in `live`.
+    fn enter_clip(&mut self, id: u32, at: Option<usize>, rows: &mut Rows<'_>) {
+        if id == self.open {
+            return;
+        }
+        let Some(at) = at.filter(|at| self.live[*at].is_fine()) else {
+            return self.leave_clip(rows);
+        };
+        let is_inside = self.open != NONE && self.clips.descends(id, self.open);
+        if !is_inside {
+            self.leave_clip(rows);
+        }
+        let clip = &self.live[at];
+        let area = rows.area;
+        let all = [Run {
+            x0: area.x0,
+            x1: area.x1,
+            cover: 1.0,
+        }];
+        for y in area.y0..area.y1 {
+            let before = if is_inside {
+                self.open_rows.row(y)
+            } else {
+                &all[..]
+            };
+            rows.narrow(y, before, clip.row(y));
+        }
+        self.open_rows.copy_from(clip);
+        self.open = id;
+    }
+
+    /// Puts together what is inside and outside of the clip in use, if there is one.
+    fn leave_clip(&mut self, rows: &mut Rows<'_>) {
+        if self.open != NONE {
+            for y in rows.area.y0..rows.area.y1 {
+                rows.narrow(y, self.open_rows.row(y), &[]);
+            }
+            self.open = NONE;
+        }
+    }
+
     fn reset_clips(&mut self) {
         self.slots.clear();
         self.slots.resize(self.clips.nodes.len(), NONE);
@@ -2293,7 +2603,12 @@ impl<'c> Painter<'c> {
         }
         let mut last = 0;
         while let Some(id) = self.path.pop() {
-            let Used { node, parent, .. } = nodes[id as usize];
+            let Used {
+                node,
+                parent,
+                is_fine,
+                ..
+            } = nodes[id as usize];
             let to = match self.free.pop() {
                 Some(to) => to as usize,
                 None => {
@@ -2308,7 +2623,7 @@ impl<'c> Painter<'c> {
                 NONE => None,
                 parent => Some(&self.live[self.slots[parent as usize] as usize]),
             };
-            node.rows(above, area, &mut self.scanner, &mut rows);
+            node.rows(above, is_fine, area, &mut self.scanner, &mut rows);
             self.clip_bytes += rows.capacity() - before;
             self.live[to] = rows;
             self.owner[to] = id;
@@ -2348,8 +2663,9 @@ impl Rows<'_> {
         }
     }
 
-    /// Writes the band over white paper with 8 bits per component, and empties it.
-    fn print(&mut self, rgb: &mut [u8]) {
+    /// Writes the band over white paper with 8 bits per component, and empties it. If the paper
+    /// `is_white` already, what is not painted stays as it is.
+    fn print(&mut self, rgb: &mut [u8], is_white: bool) {
         let width = self.area.width();
         let column = |x: i32| (x - self.area.x0) as usize;
         for (row, out) in rgb.chunks_exact_mut(width * 3).enumerate() {
@@ -2360,6 +2676,7 @@ impl Rows<'_> {
                     let out = &mut out[from * 3..to * 3];
                     match is_written {
                         true => print_over(out, &colors[from * 4..to * 4], below),
+                        false if is_white && below == [1.0; 3] => {}
                         false => fill_paper(out, below),
                     }
                 });
@@ -2445,6 +2762,7 @@ fn print_over(out: &mut [u8], colors: &[f32], below: [f32; 3]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::paper::Paper;
     use crate::raster::{Winding, rasterize_mask};
     use crate::shape::Shape;
     use crate::stroke::{Scratch, stroke};
@@ -2666,6 +2984,68 @@ mod tests {
     }
 
     #[test]
+    fn long_chains_of_clips_show_nothing_of_what_is_covered() {
+        let (budget, work) = (Budget::default(), WorkMeter::default());
+        let origin = [Point::new(0.0, 0.0)];
+        let paint = |rgb, alpha| Paint {
+            rgb,
+            alpha,
+            mode: BlendMode::Normal,
+        };
+        // Whether something is painted below, and items painted between two flushes.
+        for (has_paper, period) in [(true, 1000), (false, 1000), (true, 120)] {
+            let mut layer = Layer::isolated(RECT, &budget).unwrap();
+            let everything = Clip::rect(RECT);
+            if has_paper {
+                let batch = layer.batch().unwrap();
+                batch.window(&everything, RECT, paint([0.0, 0.0, 1.0], 1.0));
+            }
+            // Always the same outline, with sides at different angles.
+            let mut path = Path::new();
+            path.move_to(10.3, 12.1);
+            path.line_to(70.8, 20.4);
+            path.line_to(41.5, 77.7);
+            path.close();
+            let rule = Winding::Fill(FillRule::NonZero);
+            let shape = || Shape::new(&path, &origin, rule, RECT, &budget).unwrap();
+            let mut clip = everything.clone();
+            for i in 0..=400 {
+                clip = clip.intersect(shape());
+                // Red ones, and a green one at the end with some transparency.
+                let last = paint([0.0, 1.0, 0.0], 0.5);
+                let paint = if i < 400 {
+                    paint([1.0, 0.0, 0.0], 1.0)
+                } else {
+                    last
+                };
+                layer.batch().unwrap().window(&clip, clip.bounds, paint);
+                if i % period == period - 1 {
+                    layer.flush(&budget, &work).unwrap();
+                }
+            }
+            layer.flush(&budget, &work).unwrap();
+            let once = rasterize_mask(&path, &origin, rule, RECT, &budget).unwrap();
+            let found = premultiplied(layer);
+            let width = RECT.width();
+            for (i, px) in found.chunks_exact(4).enumerate() {
+                let (x, y) = ((i % width) as i32, (i / width) as i32);
+                let cover = once.get(RECT.x0 + x, RECT.y0 + y);
+                let below = if has_paper { 1.0 - cover } else { 0.0 };
+                let expected = [cover * 0.5, cover * 0.5, below, cover + below];
+                if period > 400 {
+                    let is_close = px.iter().zip(expected).all(|(a, b)| (a - b).abs() < 1e-5);
+                    assert!(is_close, "({x},{y}): {px:?} != {expected:?}");
+                } else {
+                    // Each flush puts together what is inside and outside.
+                    let least = below.powi(400 / period + 1);
+                    let is_between = px[2] >= least - 1e-5 && px[2] <= below + 1e-5;
+                    assert!(is_between, "({x},{y}): {px:?} with {cover}");
+                }
+            }
+        }
+    }
+
+    #[test]
     fn painting_on_paper_is_the_same_as_printing_the_layer() {
         let (budget, work) = (Budget::default(), WorkMeter::default());
         for scene in 1..=40u64 {
@@ -2689,9 +3069,11 @@ mod tests {
             }
             let [direct, mut painted] = layers;
             painted.flush(&budget, &work).unwrap();
+            let paper = |white| Paper::made(RECT.width(), RECT.height(), white);
+            let white = random.below(RECT.area() * 6).min(RECT.area() * 3);
             let (direct, painted) = (
-                direct.print(&budget, &work).unwrap(),
-                painted.print(&budget, &work).unwrap(),
+                direct.print(paper(white), &budget, &work).unwrap(),
+                painted.print(paper(0), &budget, &work).unwrap(),
             );
             let most = direct
                 .rgb

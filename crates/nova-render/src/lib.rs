@@ -17,14 +17,17 @@
 
 #![forbid(unsafe_code)]
 
+mod ahead;
 mod apart;
 mod background;
 mod batch;
 mod clip;
 pub mod codec_bridge;
 mod content;
+mod curve;
 mod dash;
 mod dots;
+mod gallery;
 mod gradient;
 mod icc;
 mod image;
@@ -32,12 +35,15 @@ mod ink;
 mod interpreter;
 mod mix;
 pub mod ocg;
+mod paper;
 mod pattern;
 mod picture;
 mod pool;
+mod press;
 pub mod raster;
 pub mod resources;
 mod reuse;
+mod rope;
 mod scan;
 pub mod shading;
 mod shape;
@@ -59,6 +65,7 @@ pub use nova_core::{Budget, NovaError, NovaResult, Pixmap};
 use interpreter::Renderer;
 use nova_core::{Matrix, Rect, fit_dimensions};
 use nova_parse::{PageInfo, PdfDoc};
+use paper::Paper;
 use raster::IRect;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use transparency::Layer;
@@ -175,12 +182,8 @@ fn render_with<'a>(
     let (Ok(w), Ok(h)) = (i32::try_from(wpx), i32::try_from(hpx)) else {
         return Err(NovaError::LimitExceeded("page image too large".into()));
     };
-    let ctm = page_matrix(
-        page.crop_box,
-        page.rotate.into(),
-        f64::from(w),
-        f64::from(h),
-    );
+    let scale = f64::from(max_side_px) / width.max(height);
+    let ctm = page_matrix(page.crop_box, page.rotate.into(), scale);
     let device = IRect::new(0, 0, w, h);
     let renderer = match renderer {
         Some(renderer) => {
@@ -189,13 +192,14 @@ fn render_with<'a>(
         }
         None => renderer.insert(Renderer::new(doc, device)?),
     };
+    let paper = Paper::new(w as usize, h as usize, renderer.budget.max_memory_bytes);
     let result = renderer.page(&page, ctm);
     // Which error is reported does not depend on how fast each thread is.
     renderer.layer.settle().and(result)?;
     let warnings = std::mem::take(&mut renderer.warnings);
     let empty = Layer::isolated(IRect::EMPTY, &renderer.budget)?;
     let layer = std::mem::replace(&mut renderer.layer, empty);
-    let pixmap = layer.print(&renderer.budget, &renderer.work)?;
+    let pixmap = layer.print(paper, &renderer.budget, &renderer.work)?;
     let page = RenderedPage {
         pixmap,
         width_pt: width * page.user_unit,
@@ -215,18 +219,20 @@ fn rotated_size(page: &PageInfo) -> (f64, f64) {
 }
 
 /// Default user space to pixels, with row 0 at the top. `rotate` is clockwise (Table 30).
-fn page_matrix(crop: Rect, rotate: i64, w: f64, h: f64) -> Matrix {
+///
+/// A unit measures the same on both axes (§8.3.2.3), so the short side of the page may end part of
+/// a pixel away from the edge of the image, whose size is a whole number. Stretching the page to
+/// fill it would move everything far from the origin by up to half a pixel.
+fn page_matrix(crop: Rect, rotate: i64, scale: f64) -> Matrix {
+    let (w, h) = (crop.width() * scale, crop.height() * scale);
     let origin = Matrix::new(1.0, 0.0, 0.0, 1.0, -crop.x0, -crop.y0);
-    // To a unit square with `y` pointing down, already turned.
-    let (kx, ky) = (1.0 / crop.width(), 1.0 / crop.height());
     let turn = match rotate {
-        90 => Matrix::new(0.0, kx, ky, 0.0, 0.0, 0.0),
-        180 => Matrix::new(-kx, 0.0, 0.0, ky, 1.0, 0.0),
-        270 => Matrix::new(0.0, -kx, -ky, 0.0, 1.0, 1.0),
-        _ => Matrix::new(kx, 0.0, 0.0, -ky, 0.0, 1.0),
+        90 => Matrix::new(0.0, scale, scale, 0.0, 0.0, 0.0),
+        180 => Matrix::new(-scale, 0.0, 0.0, scale, w, 0.0),
+        270 => Matrix::new(0.0, -scale, -scale, 0.0, h, w),
+        _ => Matrix::new(scale, 0.0, 0.0, -scale, 0.0, h),
     };
-    let scale = Matrix::new(w, 0.0, 0.0, h, 0.0, 0.0);
-    origin.concat(turn).concat(scale)
+    origin.concat(turn)
 }
 
 #[cfg(test)]
@@ -238,13 +244,13 @@ mod tests {
     fn rotation_is_clockwise() {
         let crop = Rect::new(10.0, 20.0, 110.0, 220.0);
         // Pixel where the lower-left corner of the page ends up.
-        for (rotate, (w, h), expected) in [
-            (0, (100.0, 200.0), (0.0, 200.0)),
-            (90, (200.0, 100.0), (0.0, 0.0)),
-            (180, (100.0, 200.0), (100.0, 0.0)),
-            (270, (200.0, 100.0), (200.0, 100.0)),
+        for (rotate, expected) in [
+            (0, (0.0, 400.0)),
+            (90, (0.0, 0.0)),
+            (180, (200.0, 0.0)),
+            (270, (400.0, 200.0)),
         ] {
-            let m = page_matrix(crop, rotate, w, h);
+            let m = page_matrix(crop, rotate, 2.0);
             let p = m.transform_point(Point::new(10.0, 20.0));
             assert!(
                 (p.x - expected.0).abs() < 1e-9 && (p.y - expected.1).abs() < 1e-9,

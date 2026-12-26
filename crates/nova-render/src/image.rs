@@ -10,14 +10,15 @@
 
 use crate::codec_bridge::{CodecStreamDecoder, ImageFilter, dct_params, filter_spec};
 use crate::icc::Additive;
+use crate::press::Press;
 use crate::resources::{ResourceLoader, Resources};
 use crate::stream::{RowBlock, RowReader, StreamedRows, in_order};
 use nova_codec::{
-    FilterSpec, JpxColorSpace, decode_dct_image, decode_jpx_image, decode_jpx_indexed,
+    FilterSpec, JpxColorSpace, decode_dct_image_scaled, decode_jpx_image, decode_jpx_indexed,
 };
-use nova_color::{ColorSpace, linear_to_srgb, swop_ink_coverage, swop_inks_to_linear};
+use nova_color::{ColorSpace, linear_to_srgb};
 use nova_core::pool::default_threads;
-use nova_core::{Budget, NovaError, NovaResult};
+use nova_core::{Budget, Matrix, NovaError, NovaResult};
 use nova_parse::{PdfDict, PdfDoc, PdfObj, PdfStream, StreamDecoder};
 use std::ops::Range;
 use std::sync::Arc;
@@ -26,6 +27,10 @@ use std::sync::Arc;
 const MAX_PIXELS_IN_MEMORY: usize = 16_000_000;
 /// Samples of an image, or of an image and its mask, that are processed at once while decoding.
 const BLOCK_BYTES: usize = 1 << 20;
+/// Most times that the resolution of a JPEG image may be halved while it is decoded, if it is drawn
+/// small, and the samples that have to be left for each pixel. It takes the decoder up to three.
+const MAX_HALVINGS: u8 = 3;
+const MIN_SAMPLES_PER_PIXEL: f64 = 1.0;
 
 fn bad(message: &str) -> NovaError {
     NovaError::Render(format!("image: {message}"))
@@ -145,13 +150,14 @@ struct Samples {
 
 impl Samples {
     /// Decodes formats whose data tell their own dimensions, which prevail over the dictionary.
+    /// JPEG images can have their resolution halved some times meanwhile.
     fn self_described(
         codec: ImageFilter,
         encoded: &[u8],
         parms: Option<&PdfDict>,
-        color_channels: Option<usize>,
-        indexed: bool,
+        (color_channels, indexed): (Option<usize>, bool),
         budget: &Budget,
+        halvings: u8,
     ) -> NovaResult<Self> {
         // Covers the coefficients and the samples of images that are large once decoded.
         let max = budget.max_memory_bytes / 2;
@@ -162,7 +168,7 @@ impl Samples {
             bits: 8,
         };
         if codec == ImageFilter::Dct {
-            let jpeg = decode_dct_image(encoded, &dct_params(parms), max)?;
+            let jpeg = decode_dct_image_scaled(encoded, &dct_params(parms), max, halvings)?;
             return Ok(Self {
                 layout: layout(jpeg.width, jpeg.height, usize::from(jpeg.components)),
                 data: Data::Memory(jpeg.data),
@@ -202,6 +208,22 @@ impl Samples {
             alpha: Some(alpha),
         })
     }
+}
+
+/// Samples from side to side of an image whose resolution has been halved some times, unless its
+/// size is not the one that the dictionary says.
+fn extent_of_halved(
+    loader: &ResourceLoader<'_>,
+    dict: &PdfDict,
+    layout: &Layout,
+    halvings: u8,
+) -> Option<(f64, f64)> {
+    let side = |key: &str, size: usize| {
+        let whole = usize::try_from(loader.integer(dict, key)?).ok()?;
+        let extent = whole as f64 / f64::from(1u32 << halvings);
+        (extent.ceil() as usize == size).then_some(extent)
+    };
+    Some((side("Width", layout.width)?, side("Height", layout.height)?))
 }
 
 fn device_space_of(components: usize) -> Option<ColorSpace> {
@@ -257,6 +279,9 @@ impl Filters {
 pub(crate) struct Image {
     pub(crate) width: usize,
     pub(crate) height: usize,
+    /// How many samples there are from one side of the image to the other. They may not fill the
+    /// last one if the resolution has been halved.
+    extent: (f64, f64),
     /// Stencil masks only have coverage and take the current colour (§8.9.6.2).
     pub(crate) stencil: bool,
     pub(crate) interpolate: bool,
@@ -296,9 +321,8 @@ enum Converter {
     Rgb,
     /// Bytes of DeviceRGB, after `/Decode`.
     Device(Vec<[u8; 256]>),
-    /// Bytes of DeviceCMYK: how much paper each ink covers, after `/Decode`, and bytes of sRGB by
-    /// linear light.
-    Inks(Vec<[f64; 256]>, Vec<u8>),
+    /// Bytes of DeviceCMYK.
+    Inks(Box<Press>),
     /// Bytes of an RGB space whose components add up: the light of each one, after `/Decode`, as
     /// positions in a table with the bytes of sRGB.
     Light(Vec<[[f32; 3]; 256]>, Vec<u8>),
@@ -351,12 +375,42 @@ impl Image {
         })
     }
 
+    /// How many times the resolution of an image can be halved while it is decoded, because `ctm`
+    /// draws it so small that each pixel would have several samples anyway.
+    pub(crate) fn halvings(loader: &ResourceLoader<'_>, dict: &PdfDict, ctm: Matrix) -> u8 {
+        let side = |key: &str| loader.number(dict, key).unwrap_or(0.0);
+        let across = side("Width") / ctm.a.hypot(ctm.b);
+        let along = side("Height") / ctm.c.hypot(ctm.d);
+        let most = across.min(along) / MIN_SAMPLES_PER_PIXEL;
+        let is_enough = |times: &u8| f64::from(1u32 << times) <= most;
+        let times = (0..=MAX_HALVINGS).rev().find(is_enough).unwrap_or(0);
+        if times == 0 {
+            return 0;
+        }
+        let filters = Filters::read(loader, dict).ok();
+        let last = filters.as_ref().and_then(|f| f.names.last());
+        let is_jpeg = last.is_some_and(|n| ImageFilter::from_name(n) == Some(ImageFilter::Dct));
+        // Colour keys and preblended colours only make sense sample by sample.
+        let get = |key: &str| loader.doc.dict_get(dict, key).unwrap_or(PdfObj::Null);
+        let has_key = get("Mask").as_array().is_some();
+        let soft = get("SMask");
+        let has_matte = soft
+            .as_stream()
+            .is_some_and(|s| s.dict.contains_key("Matte"));
+        match is_jpeg && !has_key && !has_matte {
+            true => times,
+            false => 0,
+        }
+    }
+
+    /// Decodes an image, with its resolution halved some times if it has `halvings`.
     pub(crate) fn load(
         loader: &ResourceLoader<'_>,
         source: ImageData<'_>,
         resources: Option<&Resources>,
+        halvings: u8,
     ) -> NovaResult<Self> {
-        Self::load_as(loader, source, resources, Role::Image)
+        Self::load_as(loader, source, resources, Role::Image, halvings)
     }
 
     fn load_as(
@@ -364,6 +418,7 @@ impl Image {
         source: ImageData<'_>,
         resources: Option<&Resources>,
         role: Role,
+        halvings: u8,
     ) -> NovaResult<Self> {
         let budget = &loader.budget;
         let dict = source.dict();
@@ -393,13 +448,26 @@ impl Image {
             return Err(bad("invalid colour space"));
         }
 
+        let mut extent = None;
         let samples = match last {
             Some(codec @ (ImageFilter::Dct | ImageFilter::Jpx)) => {
                 let encoded = source.decode(loader, &filters, filters.names.len() - 1)?;
                 let parms = filters.parms.last().and_then(Option::as_ref);
                 let color_channels = space.as_ref().map(ColorSpace::num_components);
                 let indexed = matches!(space, Some(ColorSpace::Indexed { .. }));
-                Samples::self_described(codec, &encoded, parms, color_channels, indexed, budget)?
+                let channels = (color_channels, indexed);
+                let decode = |halvings| {
+                    Samples::self_described(codec, &encoded, parms, channels, budget, halvings)
+                };
+                let samples = decode(halvings)?;
+                if halvings > 0 {
+                    extent = extent_of_halved(loader, dict, &samples.layout, halvings);
+                }
+                match extent {
+                    // The dictionary was wrong about its size.
+                    None if halvings > 0 => decode(0)?,
+                    _ => samples,
+                }
             }
             _ => {
                 let layout = Layout::read(loader, dict, space.as_ref(), stencil, last)?;
@@ -471,7 +539,7 @@ impl Image {
                 });
             } else if let PdfObj::Stream(soft) = &soft {
                 let data = ImageData::Stream(soft);
-                let image = Self::load_as(loader, data, None, Role::SoftMask)?;
+                let image = Self::load_as(loader, data, None, Role::SoftMask, 0)?;
                 // `/Matte` is a colour in the space of the image.
                 let matte = loader.numbers(&soft.dict, "Matte");
                 let matte = matte.filter(|m| m.len() == components);
@@ -490,7 +558,7 @@ impl Image {
                     _ if hard.dict.contains_key("ColorSpace") => Role::SoftMask,
                     _ => Role::ExplicitMask,
                 };
-                let image = Self::load_as(loader, data, None, role)?;
+                let image = Self::load_as(loader, data, None, role, 0)?;
                 mask = Some(Mask {
                     image: Arc::new(image),
                     matte: None,
@@ -509,6 +577,7 @@ impl Image {
         Ok(Self {
             width,
             height,
+            extent: extent.unwrap_or((width as f64, height as f64)),
             stencil,
             interpolate: loader.boolean(dict, "Interpolate") == Some(true),
             bits,
@@ -527,6 +596,7 @@ impl Image {
         Ok(Self {
             width,
             height,
+            extent: (width as f64, height as f64),
             stencil: false,
             interpolate: false,
             bits: 8,
@@ -662,10 +732,7 @@ impl Converter {
             (0..=LEVELS).map(light).collect()
         };
         if bits == 8 && space == ColorSpace::DeviceCMYK {
-            let table = |&(lo, step): &(f64, f64)| {
-                std::array::from_fn(|v| swop_ink_coverage(lo + v as f64 * step))
-            };
-            return Ok(Self::Inks(steps.iter().map(table).collect(), encoded()));
+            return Ok(Self::Inks(Box::new(Press::new(&steps, encoded()))));
         }
         if let (8, 3, Some(additive)) = (bits, n, additive) {
             let table = |(c, &(lo, step)): (usize, &(f64, f64))| {
@@ -684,6 +751,38 @@ impl Converter {
 impl Image {
     pub(crate) fn size(&self) -> (usize, usize) {
         (self.width, self.height)
+    }
+
+    /// The same image, of one byte per sample, with its resolution halved as a decoder would do.
+    #[cfg(test)]
+    pub(crate) fn halved(&self) -> Self {
+        let Data::Memory(data) = &self.data else {
+            panic!("the image must be in memory");
+        };
+        let (width, height) = (self.width.div_ceil(2), self.height.div_ceil(2));
+        let mean = |i: usize| {
+            let (x, y) = (i % width * 2, i / width * 2);
+            let rows = data.chunks_exact(self.width).skip(y).take(2);
+            let samples = rows.flat_map(|row| &row[x..self.width.min(x + 2)]);
+            let count = samples.clone().count() as f64;
+            (samples.map(|v| f64::from(*v)).sum::<f64>() / count).round() as u8
+        };
+        Self {
+            width,
+            height,
+            extent: (self.extent.0 / 2.0, self.extent.1 / 2.0),
+            row_bytes: width,
+            data: Data::Memory((0..width * height).map(mean).collect()),
+            colors: self.colors.clone(),
+            key: None,
+            mask: None,
+            ..*self
+        }
+    }
+
+    /// Samples from one side of the image to the other, in each axis.
+    pub(crate) fn extent(&self) -> (f64, f64) {
+        self.extent
     }
 
     /// Whether there are data for all the samples.
@@ -732,19 +831,7 @@ impl Image {
                     *px = [at(0), at(1), at(2), 255];
                 }
             }
-            Converter::Inks(tables, light) => {
-                let levels = (light.len() - 1) as f64;
-                let mut last: (&[u8], [u8; 4]) = (&[], [0; 4]);
-                for (px, s) in out.iter_mut().zip(row[x * 4..].chunks_exact(4)) {
-                    if s != last.0 {
-                        let inks = std::array::from_fn(|i| tables[i][usize::from(s[i])]);
-                        let [r, g, b] =
-                            swop_inks_to_linear(inks).map(|v| light[(v * levels + 0.5) as usize]);
-                        last = (s, [r, g, b, 255]);
-                    }
-                    *px = last.1;
-                }
-            }
+            Converter::Inks(press) => press.convert(&row[x * 4..], out),
             Converter::Light(tables, light) => {
                 let last = light.len() - 1;
                 for (px, s) in out.iter_mut().zip(row[x * 3..].chunks_exact(3)) {
@@ -1015,7 +1102,7 @@ pub(crate) mod tests {
         let object = doc.resolve(&PdfObj::Ref(nova_parse::ObjRef::new(2, 0)));
         let object = object.unwrap();
         let stream = object.as_stream().unwrap();
-        Image::load(&loader, ImageData::Stream(stream), None).unwrap()
+        Image::load(&loader, ImageData::Stream(stream), None, 0).unwrap()
     }
 
     /// The image of object 2 and the same one decoded in pieces.

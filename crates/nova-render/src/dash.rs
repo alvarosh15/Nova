@@ -13,13 +13,28 @@ const DOT: f64 = 1e-3;
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Vertex {
     pub(crate) at: Point,
-    /// Whether it is an inner point of a curve, where the line has no join.
-    pub(crate) smooth: bool,
+    pub(crate) kind: Kind,
+}
+
+/// What there is at a point of a line.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Kind {
+    /// End of a segment, where there may be a join.
+    Corner,
+    /// Inner point of a curve, where the line has no join.
+    Smooth,
+    /// The same, so close to the previous point that it only tells how the curve leaves it.
+    Leaving,
+    /// The same, but it tells how the curve arrives at the next one.
+    Arriving,
 }
 
 impl Vertex {
     pub(crate) const fn new(at: Point) -> Self {
-        Self { at, smooth: false }
+        Self {
+            at,
+            kind: Kind::Corner,
+        }
     }
 }
 

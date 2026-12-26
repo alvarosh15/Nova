@@ -18,7 +18,7 @@ pub mod streaming_image;
 pub use ascii::{decode_ascii_hex, decode_ascii85};
 pub use ccitt::{CcittParams, decode_ccitt};
 pub use crypt::{CryptMethod, EncryptParams, SecurityHandler};
-pub use dct::{DctParams, DecodedJpeg, decode_dct, decode_dct_image};
+pub use dct::{DctParams, DecodedJpeg, decode_dct, decode_dct_image, decode_dct_image_scaled};
 pub use flate::{FlateDecoder, decode_flate};
 pub use flate_par::{ParallelFlateReader, decode_flate_parallel};
 pub use jbig2::{Jbig2Params, decode_jbig2};

@@ -315,6 +315,30 @@ impl Frame {
                 for y in 0..v {
                     let first = (mcu / nx * v + y) * p.stride + mcu % nx * h;
                     for i in first..first + h {
+                        if self.shift != 0 {
+                            // Validate the entire entropy stream, including AC
+                            // runs outside the reduced frequency square.
+                            let mut block = [0; 64];
+                            band.sequential(&mut bits, c, &mut block)?;
+                            let side = 8 >> self.shift;
+                            let area = side * side;
+                            if p.reduced.capacity() == 0 {
+                                // Frame::read already charged the full 8x8 blocks.
+                                p.reduced
+                                    .try_reserve_exact(p.block_count * area)
+                                    .map_err(|_| limit())?;
+                            }
+                            if p.reduced.len() < (i + 1) * area {
+                                p.reduced.resize((i + 1) * area, 0);
+                            }
+                            let dst = &mut p.reduced[i * area..][..area];
+                            for (v, &index) in
+                                dst.iter_mut().zip(super::raster::indices(self.shift))
+                            {
+                                *v = block[index];
+                            }
+                            continue;
+                        }
                         // Only touch blocks as they arrive, even on a truncated scan.
                         if p.blocks.capacity() == 0 {
                             p.blocks
