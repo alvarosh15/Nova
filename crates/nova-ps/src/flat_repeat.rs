@@ -412,6 +412,13 @@ pub(crate) enum FlatOp {
         b: u16,
         c: u16,
     },
+    /// `dst = |a - b| + c`
+    AbsSubAddR {
+        dst: u16,
+        a: u16,
+        b: u16,
+        c: u16,
+    },
 
     /// Exact short-circuiting trig-product comparison: `cmp(trig1(x) * trig2(y), u)`.
     /// `u_reg == u16::MAX` means threshold is `u_const`; otherwise threshold is `rregs[u_reg]`.
@@ -523,7 +530,7 @@ pub(crate) enum FlatOp {
 /// Zero-dispatch specialized kernel for guarded 2D quadratic escape-time recurrences:
 ///   while (zr*zr + zi*zi < limit) [or <=]:
 ///       zi' = [abs_out]([abs_zr](zr) * [abs_zi](zi) * k) + cy
-///       zr' = (zr*zr - zi*zi) + cx   [or -(zi*zi - zr*zr) + cx]
+///       zr' = [abs_diff](zr*zr - zi*zi) + cx   [or -(zi*zi - zr*zr) + cx]
 ///       iter' = iter + step
 #[derive(Debug, Clone)]
 pub(crate) struct Escape2DPlan {
@@ -538,6 +545,7 @@ pub(crate) struct Escape2DPlan {
     pub(crate) abs_zr: bool,
     pub(crate) abs_zi: bool,
     pub(crate) abs_out: bool,
+    pub(crate) abs_diff: bool,
     pub(crate) use_neg_sub: bool,
     pub(crate) step_i: i32,
     pub(crate) step_r: f64,
@@ -745,6 +753,13 @@ impl<'a> FlatBuilder<'a> {
                     self.absorbed.insert(y, true);
                     continue;
                 }
+                // 4b. Try `AbsSubAddR`: `AddR(AbsR(SubR(a, b) | NegSubR(a, b)), c)`
+                if self.try_mark_abs_sub_add(x, &block_defs) {
+                    continue;
+                }
+                if self.try_mark_abs_sub_add(y, &block_defs) {
+                    continue;
+                }
                 // 5. Try `MulConstAddR` or `MulAddR`: `AddR(MulR(a, b), c)`
                 if self.try_mark_mul_add(x, &block_defs) {
                     continue;
@@ -834,6 +849,27 @@ impl<'a> FlatBuilder<'a> {
             if self.is_single_use(const_r) {
                 self.absorbed.insert(const_r, true);
             }
+            return true;
+        }
+        false
+    }
+
+    fn try_mark_abs_sub_add(&mut self, abs_r: RegId, block_defs: &HashMap<RegId, RegOp>) -> bool {
+        if !self.is_single_use(abs_r) || self.absorbed.contains_key(&abs_r) {
+            return false;
+        }
+        let Some(&RegOp::AbsR(sub_r)) = block_defs.get(&abs_r) else {
+            return false;
+        };
+        if !self.is_single_use(sub_r) || self.absorbed.contains_key(&sub_r) {
+            return false;
+        }
+        if matches!(
+            block_defs.get(&sub_r),
+            Some(RegOp::SubR(_, _) | RegOp::NegSubR(_, _))
+        ) {
+            self.absorbed.insert(abs_r, true);
+            self.absorbed.insert(sub_r, true);
             return true;
         }
         false
@@ -1697,6 +1733,23 @@ impl<'a> FlatBuilder<'a> {
                     c: lc,
                 }))
             }
+            RegOp::AbsR(sub_r) => {
+                if self.absorbed.contains_key(&sub_r)
+                    && let Some(&(RegOp::SubR(a, b) | RegOp::NegSubR(a, b))) =
+                        block_defs.get(&sub_r)
+                {
+                    let (la, lb, lc) = (self.get_r(a)?, self.get_r(b)?, self.get_r(other_side)?);
+                    let (d, _) = self.alloc_local(dst)?;
+                    Some(Some(FlatOp::AbsSubAddR {
+                        dst: d,
+                        a: la,
+                        b: lb,
+                        c: lc,
+                    }))
+                } else {
+                    Some(None)
+                }
+            }
             RegOp::MulR(m1, m2) => {
                 // Check `MulMulConstAddR`: `((a * b) * k) + c`
                 if self.absorbed.contains_key(&m1)
@@ -2116,7 +2169,8 @@ fn find_flat_rdef(ops: &[FlatOp], r: u16) -> Option<FlatOp> {
             | FlatOp::MulConstAddR { dst, .. }
             | FlatOp::MulMulConstAddR { dst, .. }
             | FlatOp::NegSubAddR { dst, .. }
-            | FlatOp::SubAddR { dst, .. } => Some(dst),
+            | FlatOp::SubAddR { dst, .. }
+            | FlatOp::AbsSubAddR { dst, .. } => Some(dst),
             _ => None,
         };
         if dst == Some(r) {
@@ -2280,41 +2334,66 @@ fn try_build_escape2d_plan(lp: &RepeatLoop, kernel: &FlatRepeatKernel) -> Option
             kernel.state_out_locals[s0_slot].0,
         ),
     ] {
-        // Match `zr_out = (zr^2 - zi^2) + cx` or `(-(zi^2 - zr^2)) + cx`
+        // Match `zr_out = (zr^2 - zi^2) + cx`, `(-(zi^2 - zr^2)) + cx`, or `|zr^2 - zi^2| + cx`
         let zr_match = match find_flat_rdef(all_ops, zr_out) {
+            Some(FlatOp::AbsSubAddR { a, b, c, .. })
+                if ((is_square_of(all_ops, a, zr_in) && is_square_of(all_ops, b, zi_in))
+                    || (is_square_of(all_ops, a, zi_in) && is_square_of(all_ops, b, zr_in)))
+                    && is_inv_real(c) =>
+            {
+                Some((c, false, true))
+            }
             Some(FlatOp::SubAddR { a, b, c, .. })
                 if is_square_of(all_ops, a, zr_in)
                     && is_square_of(all_ops, b, zi_in)
                     && is_inv_real(c) =>
             {
-                Some((c, false))
+                Some((c, false, false))
             }
             Some(FlatOp::NegSubAddR { a, b, c, .. })
                 if is_square_of(all_ops, a, zi_in)
                     && is_square_of(all_ops, b, zr_in)
                     && is_inv_real(c) =>
             {
-                Some((c, true))
+                Some((c, true, false))
             }
             Some(FlatOp::AddR { a, b, .. }) => {
                 let mut found = None;
-                for (diff_r, cx_r) in [(a, b), (b, a)] {
+                for (term_r, cx_r) in [(a, b), (b, a)] {
                     if !is_inv_real(cx_r) {
                         continue;
                     }
+                    let (diff_r, abs_diff) = match find_flat_rdef(all_ops, term_r) {
+                        Some(FlatOp::AbsR { a: inner, .. }) => (inner, true),
+                        _ => (term_r, false),
+                    };
                     match find_flat_rdef(all_ops, diff_r) {
+                        Some(
+                            FlatOp::SubR { a: sa, b: sb, .. }
+                            | FlatOp::NegSubR { a: sa, b: sb, .. },
+                        ) if abs_diff
+                            && ((is_square_of(all_ops, sa, zr_in)
+                                && is_square_of(all_ops, sb, zi_in))
+                                || (is_square_of(all_ops, sa, zi_in)
+                                    && is_square_of(all_ops, sb, zr_in))) =>
+                        {
+                            found = Some((cx_r, false, true));
+                            break;
+                        }
                         Some(FlatOp::SubR { a: sa, b: sb, .. })
-                            if is_square_of(all_ops, sa, zr_in)
+                            if !abs_diff
+                                && is_square_of(all_ops, sa, zr_in)
                                 && is_square_of(all_ops, sb, zi_in) =>
                         {
-                            found = Some((cx_r, false));
+                            found = Some((cx_r, false, false));
                             break;
                         }
                         Some(FlatOp::NegSubR { a: sa, b: sb, .. })
-                            if is_square_of(all_ops, sa, zi_in)
+                            if !abs_diff
+                                && is_square_of(all_ops, sa, zi_in)
                                 && is_square_of(all_ops, sb, zr_in) =>
                         {
-                            found = Some((cx_r, true));
+                            found = Some((cx_r, true, false));
                             break;
                         }
                         _ => {}
@@ -2324,7 +2403,7 @@ fn try_build_escape2d_plan(lp: &RepeatLoop, kernel: &FlatRepeatKernel) -> Option
             }
             _ => None,
         };
-        let Some((cx_local, use_neg_sub)) = zr_match else {
+        let Some((cx_local, use_neg_sub, abs_diff)) = zr_match else {
             continue;
         };
 
@@ -2410,12 +2489,13 @@ fn try_build_escape2d_plan(lp: &RepeatLoop, kernel: &FlatRepeatKernel) -> Option
             abs_zr,
             abs_zi,
             abs_out,
+            abs_diff,
             use_neg_sub,
         ));
         break;
     }
 
-    let (zr_slot, zi_slot, cx_local, cy_local, k, abs_zr, abs_zi, abs_out, use_neg_sub) =
+    let (zr_slot, zi_slot, cx_local, cy_local, k, abs_zr, abs_zi, abs_out, abs_diff, use_neg_sub) =
         matched_pair?;
 
     // Match optional linear counter `iter`!
@@ -2472,6 +2552,7 @@ fn try_build_escape2d_plan(lp: &RepeatLoop, kernel: &FlatRepeatKernel) -> Option
         abs_zr,
         abs_zi,
         abs_out,
+        abs_diff,
         use_neg_sub,
         step_i,
         step_r,
@@ -2724,6 +2805,13 @@ fn exec_flat_ops_scalar(
             }
             FlatOp::SubAddR { dst, a, b, c } => {
                 let v = (rregs[a as usize] - rregs[b as usize]) + rregs[c as usize];
+                if !v.is_finite() {
+                    return Err(());
+                }
+                rregs[dst as usize] = v;
+            }
+            FlatOp::AbsSubAddR { dst, a, b, c } => {
+                let v = (rregs[a as usize] - rregs[b as usize]).abs() + rregs[c as usize];
                 if !v.is_finite() {
                     return Err(());
                 }
@@ -3204,11 +3292,23 @@ fn run_flat_scalar_from(
     Ok(())
 }
 
-/// Zero-dispatch scalar execution for `Escape2DPlan` (100% IEEE-754 bit-exact).
+/// Zero-dispatch scalar execution core for `Escape2DPlan` (100% IEEE-754 bit-exact).
+/// Marked `#[inline(always)]` so literal mode flags constant-fold out of the hot loop.
+#[inline(always)]
 #[allow(clippy::too_many_arguments)]
-fn run_escape2d_scalar(
+fn run_escape2d_scalar_impl(
     count: usize,
-    plan: &Escape2DPlan,
+    limit: f64,
+    k: f64,
+    step_i: i32,
+    step_r: f64,
+    iter_ty: Option<RegType>,
+    abs_zr: bool,
+    abs_zi: bool,
+    abs_out: bool,
+    abs_diff: bool,
+    use_neg_sub: bool,
+    inclusive: bool,
     cx: f64,
     cy: f64,
     zr: &mut f64,
@@ -3217,17 +3317,6 @@ fn run_escape2d_scalar(
     iter_r: &mut f64,
     start_iter: usize,
 ) -> Result<(), ()> {
-    let limit = plan.limit;
-    let inclusive = plan.inclusive;
-    let k = plan.k;
-    let abs_zr = plan.abs_zr;
-    let abs_zi = plan.abs_zi;
-    let abs_out = plan.abs_out;
-    let use_neg_sub = plan.use_neg_sub;
-    let step_i = plan.step_i;
-    let step_r = plan.step_r;
-    let iter_ty = plan.iter_slot.map(|(_, ty)| ty);
-
     let mut cur_zr = *zr;
     let mut cur_zi = *zi;
     let mut cur_ii = *iter_i;
@@ -3269,7 +3358,9 @@ fn run_escape2d_scalar(
             prod = prod.abs();
         }
         let next_zi = prod + cy;
-        let next_zr = if use_neg_sub {
+        let next_zr = if abs_diff {
+            (zr_sq - zi_sq).abs() + cx
+        } else if use_neg_sub {
             (-(zi_sq - zr_sq)) + cx
         } else {
             (zr_sq - zi_sq) + cx
@@ -3320,7 +3411,9 @@ fn run_escape2d_scalar(
                         prod = prod.abs();
                     }
                     cur_zi = prod + cy;
-                    cur_zr = if use_neg_sub {
+                    cur_zr = if abs_diff {
+                        (zr_sq - zi_sq).abs() + cx
+                    } else if use_neg_sub {
                         (-(zi_sq - zr_sq)) + cx
                     } else {
                         (zr_sq - zi_sq) + cx
@@ -3341,6 +3434,314 @@ fn run_escape2d_scalar(
     *zi = cur_zi;
     *iter_i = cur_ii;
     *iter_r = cur_ir;
+    Ok(())
+}
+
+/// Zero-dispatch scalar execution for `Escape2DPlan` (100% IEEE-754 bit-exact).
+#[allow(clippy::too_many_arguments)]
+fn run_escape2d_scalar(
+    count: usize,
+    plan: &Escape2DPlan,
+    cx: f64,
+    cy: f64,
+    zr: &mut f64,
+    zi: &mut f64,
+    iter_i: &mut i32,
+    iter_r: &mut f64,
+    start_iter: usize,
+) -> Result<(), ()> {
+    let iter_ty = plan.iter_slot.map(|(_, ty)| ty);
+    macro_rules! dispatch {
+        ($azr:expr, $azi:expr, $aout:expr, $adiff:expr, $neg:expr, $inc:expr) => {
+            run_escape2d_scalar_impl(
+                count,
+                plan.limit,
+                plan.k,
+                plan.step_i,
+                plan.step_r,
+                iter_ty,
+                $azr,
+                $azi,
+                $aout,
+                $adiff,
+                $neg,
+                $inc,
+                cx,
+                cy,
+                zr,
+                zi,
+                iter_i,
+                iter_r,
+                start_iter,
+            )
+        };
+    }
+    match (
+        plan.abs_zr,
+        plan.abs_zi,
+        plan.abs_out,
+        plan.abs_diff,
+        plan.use_neg_sub,
+        plan.inclusive,
+    ) {
+        (false, false, false, false, false, false) => {
+            dispatch!(false, false, false, false, false, false)
+        }
+        (false, false, false, true, false, false) => {
+            dispatch!(false, false, false, true, false, false)
+        }
+        (false, true, false, false, false, false) => {
+            dispatch!(false, true, false, false, false, false)
+        }
+        (true, false, false, false, false, false) => {
+            dispatch!(true, false, false, false, false, false)
+        }
+        (false, false, true, false, false, false) => {
+            dispatch!(false, false, true, false, false, false)
+        }
+        (true, true, false, false, false, false) => {
+            dispatch!(true, true, false, false, false, false)
+        }
+        (azr, azi, aout, adiff, neg, inc) => dispatch!(azr, azi, aout, adiff, neg, inc),
+    }
+}
+
+/// Core 8-wide NEON loop for `Escape2DPlan` (100% IEEE-754 bit-exact).
+/// Marked `#[inline(always)]` so literal mode flags compile to branchless NEON SIMD.
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+fn run_escape2d_batch8_impl(
+    count: usize,
+    limit: f64,
+    k: f64,
+    step_i: i32,
+    step_r: f64,
+    iter_ty: Option<RegType>,
+    abs_zr: bool,
+    abs_zi: bool,
+    abs_out: bool,
+    abs_diff: bool,
+    use_neg_sub: bool,
+    inclusive: bool,
+    cx: &[f64; 8],
+    cy: &[f64; 8],
+    zr: &mut [f64; 8],
+    zi: &mut [f64; 8],
+    iter_i: &mut [i32; 8],
+    iter_r: &mut [f64; 8],
+) -> Result<(), ()> {
+    let mut tor_zr = *zr;
+    let mut tor_zi = *zi;
+    let mut tor_ii = *iter_i;
+    let mut tor_ir = *iter_r;
+    let mut active_mask: u8 = 0xFF;
+    let mut power = 1usize;
+    let mut lam = 0usize;
+    let mut it = 0usize;
+
+    while it < count && active_mask != 0 {
+        if active_mask.count_ones() <= 2 && count - it >= 16 {
+            let mut m = active_mask;
+            while m != 0 {
+                let l = m.trailing_zeros() as usize;
+                m &= m - 1;
+                run_escape2d_scalar_impl(
+                    count,
+                    limit,
+                    k,
+                    step_i,
+                    step_r,
+                    iter_ty,
+                    abs_zr,
+                    abs_zi,
+                    abs_out,
+                    abs_diff,
+                    use_neg_sub,
+                    inclusive,
+                    cx[l],
+                    cy[l],
+                    &mut zr[l],
+                    &mut zi[l],
+                    &mut iter_i[l],
+                    &mut iter_r[l],
+                    it,
+                )?;
+            }
+            break;
+        }
+
+        if lam == power {
+            tor_zr = *zr;
+            tor_zi = *zi;
+            tor_ii = *iter_i;
+            tor_ir = *iter_r;
+            power <<= 1;
+            lam = 0;
+        }
+
+        let mut zr_sq = [0.0f64; 8];
+        let mut zi_sq = [0.0f64; 8];
+        let mut r2 = [0.0f64; 8];
+        for l in 0..8 {
+            zr_sq[l] = zr[l] * zr[l];
+            zi_sq[l] = zi[l] * zi[l];
+            r2[l] = zi_sq[l] + zr_sq[l];
+        }
+        if it == 0 {
+            check_finite_masked(&r2, active_mask)?;
+        }
+
+        let mut pass_mask = 0u8;
+        if inclusive {
+            for (l, &v) in r2.iter().enumerate() {
+                pass_mask |= u8::from(v <= limit) << l;
+            }
+        } else {
+            for (l, &v) in r2.iter().enumerate() {
+                pass_mask |= u8::from(v < limit) << l;
+            }
+        }
+        active_mask &= pass_mask;
+        if active_mask == 0 {
+            break;
+        }
+
+        if active_mask == 0xFF {
+            for l in 0..8 {
+                let a = if abs_zr { zr[l].abs() } else { zr[l] };
+                let b = if abs_zi { zi[l].abs() } else { zi[l] };
+                let mut prod = (a * b) * k;
+                if abs_out {
+                    prod = prod.abs();
+                }
+                zi[l] = prod + cy[l];
+                zr[l] = if abs_diff {
+                    (zr_sq[l] - zi_sq[l]).abs() + cx[l]
+                } else if use_neg_sub {
+                    (-(zi_sq[l] - zr_sq[l])) + cx[l]
+                } else {
+                    (zr_sq[l] - zi_sq[l]) + cx[l]
+                };
+            }
+            match iter_ty {
+                Some(RegType::Int) => {
+                    for v in iter_i.iter_mut() {
+                        *v = v.wrapping_add(step_i);
+                    }
+                }
+                Some(RegType::Real) => {
+                    for v in iter_r.iter_mut() {
+                        *v += step_r;
+                    }
+                }
+                _ => {}
+            }
+        } else {
+            // Keep 3..7 active lanes in branchless NEON SIMD; commit only active lanes!
+            let mut next_zi = [0.0f64; 8];
+            let mut next_zr = [0.0f64; 8];
+            for l in 0..8 {
+                let a = if abs_zr { zr[l].abs() } else { zr[l] };
+                let b = if abs_zi { zi[l].abs() } else { zi[l] };
+                let mut prod = (a * b) * k;
+                if abs_out {
+                    prod = prod.abs();
+                }
+                next_zi[l] = prod + cy[l];
+                next_zr[l] = if abs_diff {
+                    (zr_sq[l] - zi_sq[l]).abs() + cx[l]
+                } else if use_neg_sub {
+                    (-(zi_sq[l] - zr_sq[l])) + cx[l]
+                } else {
+                    (zr_sq[l] - zi_sq[l]) + cx[l]
+                };
+            }
+            for l in 0..8 {
+                if ((active_mask >> l) & 1) != 0 {
+                    zi[l] = next_zi[l];
+                    zr[l] = next_zr[l];
+                }
+            }
+            match iter_ty {
+                Some(RegType::Int) => {
+                    for (l, v) in iter_i.iter_mut().enumerate() {
+                        if ((active_mask >> l) & 1) != 0 {
+                            *v = v.wrapping_add(step_i);
+                        }
+                    }
+                }
+                Some(RegType::Real) => {
+                    for (l, v) in iter_r.iter_mut().enumerate() {
+                        if ((active_mask >> l) & 1) != 0 {
+                            *v += step_r;
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        it += 1;
+        lam += 1;
+
+        if lam <= 8 || (lam & 7) == 0 {
+            let mut matched = 0u8;
+            for l in 0..8 {
+                let eq = zr[l].to_bits() == tor_zr[l].to_bits()
+                    && zi[l].to_bits() == tor_zi[l].to_bits();
+                matched |= u8::from(eq) << l;
+            }
+            matched &= active_mask;
+            if matched != 0 {
+                let remaining = count - it;
+                let skips = remaining / lam;
+                if skips > 0 {
+                    let tail_start = it + skips * lam;
+                    let mut mm = matched;
+                    while mm != 0 {
+                        let l = mm.trailing_zeros() as usize;
+                        mm &= mm - 1;
+                        match iter_ty {
+                            Some(RegType::Int) => {
+                                iter_i[l] = (i64::from(iter_i[l])
+                                    + (skips as i64)
+                                        * (i64::from(iter_i[l]) - i64::from(tor_ii[l])))
+                                    as i32;
+                            }
+                            Some(RegType::Real) => {
+                                iter_r[l] += (skips as f64) * (iter_r[l] - tor_ir[l]);
+                            }
+                            _ => {}
+                        }
+                        if tail_start < count {
+                            run_escape2d_scalar_impl(
+                                count,
+                                limit,
+                                k,
+                                step_i,
+                                step_r,
+                                iter_ty,
+                                abs_zr,
+                                abs_zi,
+                                abs_out,
+                                abs_diff,
+                                use_neg_sub,
+                                inclusive,
+                                cx[l],
+                                cy[l],
+                                &mut zr[l],
+                                &mut zi[l],
+                                &mut iter_i[l],
+                                &mut iter_r[l],
+                                tail_start,
+                            )?;
+                        }
+                        active_mask &= !(1u8 << l);
+                    }
+                }
+            }
+        }
+    }
     Ok(())
 }
 
@@ -3415,187 +3816,59 @@ fn exec_escape2d_batch8(
         }
     }
 
-    let limit = plan.limit;
-    let inclusive = plan.inclusive;
-    let k = plan.k;
-    let abs_zr = plan.abs_zr;
-    let abs_zi = plan.abs_zi;
-    let abs_out = plan.abs_out;
-    let use_neg_sub = plan.use_neg_sub;
-    let step_i = plan.step_i;
-    let step_r = plan.step_r;
+    macro_rules! dispatch8 {
+        ($azr:expr, $azi:expr, $aout:expr, $adiff:expr, $neg:expr, $inc:expr) => {
+            run_escape2d_batch8_impl(
+                lp.count,
+                plan.limit,
+                plan.k,
+                plan.step_i,
+                plan.step_r,
+                iter_ty,
+                $azr,
+                $azi,
+                $aout,
+                $adiff,
+                $neg,
+                $inc,
+                &cx,
+                &cy,
+                &mut zr,
+                &mut zi,
+                &mut iter_i,
+                &mut iter_r,
+            )?
+        };
+    }
 
-    let mut tor_zr = zr;
-    let mut tor_zi = zi;
-    let mut tor_ii = iter_i;
-    let mut tor_ir = iter_r;
-    let mut active_mask: u8 = 0xFF;
-    let mut power = 1usize;
-    let mut lam = 0usize;
-    let mut it = 0usize;
-
-    while it < lp.count && active_mask != 0 {
-        if active_mask.count_ones() <= 2 && lp.count - it >= 16 {
-            let mut m = active_mask;
-            while m != 0 {
-                let l = m.trailing_zeros() as usize;
-                m &= m - 1;
-                run_escape2d_scalar(
-                    lp.count,
-                    plan,
-                    cx[l],
-                    cy[l],
-                    &mut zr[l],
-                    &mut zi[l],
-                    &mut iter_i[l],
-                    &mut iter_r[l],
-                    it,
-                )?;
-            }
-            break;
+    match (
+        plan.abs_zr,
+        plan.abs_zi,
+        plan.abs_out,
+        plan.abs_diff,
+        plan.use_neg_sub,
+        plan.inclusive,
+    ) {
+        (false, false, false, false, false, false) => {
+            dispatch8!(false, false, false, false, false, false);
         }
-
-        if lam == power {
-            tor_zr = zr;
-            tor_zi = zi;
-            tor_ii = iter_i;
-            tor_ir = iter_r;
-            power <<= 1;
-            lam = 0;
+        (false, false, false, true, false, false) => {
+            dispatch8!(false, false, false, true, false, false);
         }
-
-        let mut zr_sq = [0.0f64; 8];
-        let mut zi_sq = [0.0f64; 8];
-        let mut r2 = [0.0f64; 8];
-        for l in 0..8 {
-            zr_sq[l] = zr[l] * zr[l];
-            zi_sq[l] = zi[l] * zi[l];
-            r2[l] = zi_sq[l] + zr_sq[l];
+        (false, true, false, false, false, false) => {
+            dispatch8!(false, true, false, false, false, false);
         }
-        if it == 0 {
-            check_finite_masked(&r2, active_mask)?;
+        (true, false, false, false, false, false) => {
+            dispatch8!(true, false, false, false, false, false);
         }
-
-        let mut pass_mask = 0u8;
-        if inclusive {
-            for (l, &v) in r2.iter().enumerate() {
-                pass_mask |= u8::from(v <= limit) << l;
-            }
-        } else {
-            for (l, &v) in r2.iter().enumerate() {
-                pass_mask |= u8::from(v < limit) << l;
-            }
+        (false, false, true, false, false, false) => {
+            dispatch8!(false, false, true, false, false, false);
         }
-        active_mask &= pass_mask;
-        if active_mask == 0 {
-            break;
+        (true, true, false, false, false, false) => {
+            dispatch8!(true, true, false, false, false, false);
         }
-
-        if active_mask == 0xFF {
-            for l in 0..8 {
-                let a = if abs_zr { zr[l].abs() } else { zr[l] };
-                let b = if abs_zi { zi[l].abs() } else { zi[l] };
-                let mut prod = (a * b) * k;
-                if abs_out {
-                    prod = prod.abs();
-                }
-                zi[l] = prod + cy[l];
-                zr[l] = if use_neg_sub {
-                    (-(zi_sq[l] - zr_sq[l])) + cx[l]
-                } else {
-                    (zr_sq[l] - zi_sq[l]) + cx[l]
-                };
-            }
-            match iter_ty {
-                Some(RegType::Int) => {
-                    for v in &mut iter_i {
-                        *v = v.wrapping_add(step_i);
-                    }
-                }
-                Some(RegType::Real) => {
-                    for v in &mut iter_r {
-                        *v += step_r;
-                    }
-                }
-                _ => {}
-            }
-        } else {
-            let mut m = active_mask;
-            while m != 0 {
-                let l = m.trailing_zeros() as usize;
-                m &= m - 1;
-                let a = if abs_zr { zr[l].abs() } else { zr[l] };
-                let b = if abs_zi { zi[l].abs() } else { zi[l] };
-                let mut prod = (a * b) * k;
-                if abs_out {
-                    prod = prod.abs();
-                }
-                zi[l] = prod + cy[l];
-                zr[l] = if use_neg_sub {
-                    (-(zi_sq[l] - zr_sq[l])) + cx[l]
-                } else {
-                    (zr_sq[l] - zi_sq[l]) + cx[l]
-                };
-                match iter_ty {
-                    Some(RegType::Int) => iter_i[l] = iter_i[l].wrapping_add(step_i),
-                    Some(RegType::Real) => iter_r[l] += step_r,
-                    _ => {}
-                }
-            }
-        }
-
-        it += 1;
-        lam += 1;
-
-        if lam <= 8 || (lam & 7) == 0 {
-            let mut matched = 0u8;
-            let mut m = active_mask;
-            while m != 0 {
-                let l = m.trailing_zeros() as usize;
-                m &= m - 1;
-                if zr[l].to_bits() == tor_zr[l].to_bits() && zi[l].to_bits() == tor_zi[l].to_bits()
-                {
-                    matched |= 1u8 << l;
-                }
-            }
-            if matched != 0 {
-                let remaining = lp.count - it;
-                let skips = remaining / lam;
-                if skips > 0 {
-                    let tail_start = it + skips * lam;
-                    let mut mm = matched;
-                    while mm != 0 {
-                        let l = mm.trailing_zeros() as usize;
-                        mm &= mm - 1;
-                        match iter_ty {
-                            Some(RegType::Int) => {
-                                iter_i[l] = (i64::from(iter_i[l])
-                                    + (skips as i64)
-                                        * (i64::from(iter_i[l]) - i64::from(tor_ii[l])))
-                                    as i32;
-                            }
-                            Some(RegType::Real) => {
-                                iter_r[l] += (skips as f64) * (iter_r[l] - tor_ir[l]);
-                            }
-                            _ => {}
-                        }
-                        if tail_start < lp.count {
-                            run_escape2d_scalar(
-                                lp.count,
-                                plan,
-                                cx[l],
-                                cy[l],
-                                &mut zr[l],
-                                &mut zi[l],
-                                &mut iter_i[l],
-                                &mut iter_r[l],
-                                tail_start,
-                            )?;
-                        }
-                        active_mask &= !(1u8 << l);
-                    }
-                }
-            }
+        (azr, azi, aout, adiff, neg, inc) => {
+            dispatch8!(azr, azi, aout, adiff, neg, inc);
         }
     }
 
@@ -4230,6 +4503,17 @@ fn exec_flat_ops_batch8(
                 let mut out = [0.0f64; 8];
                 for l in 0..8 {
                     out[l] = (va[l] - vb[l]) + vc[l];
+                }
+                check_finite_masked(&out, active_mask)?;
+                rregs[dst as usize] = out;
+            }
+            FlatOp::AbsSubAddR { dst, a, b, c } => {
+                let va = rregs[a as usize];
+                let vb = rregs[b as usize];
+                let vc = rregs[c as usize];
+                let mut out = [0.0f64; 8];
+                for l in 0..8 {
+                    out[l] = (va[l] - vb[l]).abs() + vc[l];
                 }
                 check_finite_masked(&out, active_mask)?;
                 rregs[dst as usize] = out;

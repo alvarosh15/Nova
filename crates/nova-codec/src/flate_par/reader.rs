@@ -233,7 +233,9 @@ impl Drop for Pool {
 // Speculative I/O can encounter an error before we know whether the
 // DEFLATE stream reaches that byte. Replay it in order, just like data.
 struct Input<R> {
-    source: io::Take<R>,
+    // Keep a potentially large inline source buffer off the stack while
+    // moving between the speculative pipeline and sequential tail.
+    source: Box<io::Take<R>>,
     error: Option<io::Error>,
 }
 impl<R: Read> Read for Input<R> {
@@ -247,7 +249,7 @@ impl<R: Read> Read for Input<R> {
 type Tail<R> = FlateDecoder<io::Chain<VecDeque<u8>, Input<R>>>;
 
 struct Pipeline<R> {
-    pool: Pool,
+    pool: Option<Pool>,
     input: Input<R>,
     // Keep uncommitted input for lossless fallback on a non-seekable source.
     replay: VecDeque<u8>,
@@ -303,10 +305,36 @@ impl<R: Read> Pipeline<R> {
             };
             self.wrapped = wrapped;
             self.next_bit = if wrapped { 16 } else { 0 };
-            if input[self.next_bit / 8] & 6 != 4 {
+            // Stored blocks copy faster sequentially. Skip a short stored
+            // prefix when deciding whether we have a dynamic stream, e.g.
+            // after a sync flush. Fixed headers alone cannot be predicted.
+            let mut prefix = &input[self.next_bit / 8..];
+            while let Some(header) = prefix.first_chunk::<5>() {
+                if header[0] & 6 != 0 {
+                    break;
+                }
+                let len = u16::from_le_bytes([header[1], header[2]]);
+                if header[0] & 1 != 0 || len != !u16::from_le_bytes([header[3], header[4]]) {
+                    return false;
+                }
+                let Some(rest) = prefix.get(5 + usize::from(len)..) else {
+                    return false;
+                };
+                prefix = rest;
+            }
+            if !matches!(prefix.first(), Some(b) if b & 7 == 4) {
                 return false;
             }
+            // Avoid spawning and immediately joining a whole pool for
+            // stored-heavy streams and overestimated short inputs.
+            let workers = nova_core::pool::default_threads().min(8);
+            if workers > 1 {
+                self.pool = Pool::new(workers).ok();
+            }
         }
+        let Some(queue) = self.pool.as_ref().and_then(|pool| pool.send.as_ref()) else {
+            return false;
+        };
         let (send, recv) = mpsc::channel();
         let (next, boundary) = mpsc::channel();
         let previous = self.boundary.replace(boundary).unwrap_or_else(|| {
@@ -326,7 +354,7 @@ impl<R: Read> Pipeline<R> {
             cap: OUTPUT.min(self.max - self.produced),
             send,
         };
-        if self.pool.send.as_ref().unwrap().send(job).is_err() {
+        if queue.send(job).is_err() {
             return false;
         }
         self.pending.push_back(recv);
@@ -369,7 +397,9 @@ impl<R: Read> Pipeline<R> {
 /// A bounded, ordered zlib/raw DEFLATE reader for a length-delimited PDF
 /// stream. Accepts a borrowed slice, a file or a PDF raw stream reader.
 /// Input needs neither seeking nor a `'static` lifetime. The reader may
-/// prefetch within `compressed_len`, never past it.
+/// prefetch within the length passed to [`Self::new`], never past it.
+/// For an already bounded source with an estimated compressed length,
+/// use [`Self::with_length_hint`].
 ///
 /// Streams below 2 MiB use [`FlateDecoder`] directly. Larger streams use
 /// up to eight background workers and twelve queued chunks. Each worker
@@ -397,39 +427,46 @@ pub struct ParallelFlateReader<R: Read> {
 impl<R: Read> ParallelFlateReader<R> {
     /// Read up to `compressed_len` input bytes and return at most `max_output` bytes.
     pub fn new(source: R, compressed_len: u64, max_output: usize) -> Self {
+        Self::start(source.take(compressed_len), compressed_len, max_output)
+    }
+
+    /// Use `compressed_len` only to select parallel or sequential decoding.
+    /// The caller must bound the source, e.g. an [`crate::Ascii85Reader`]
+    /// over a length-delimited PDF stream. Neither whitespace nor `z` needs
+    /// to be counted before estimating the length as four fifths of the input.
+    pub fn with_length_hint(source: R, compressed_len: u64, max_output: usize) -> Self {
+        Self::start(source.take(u64::MAX), compressed_len, max_output)
+    }
+
+    fn start(source: io::Take<R>, compressed_len: u64, max_output: usize) -> Self {
         let input = Input {
-            source: source.take(compressed_len),
+            source: Box::new(source),
             error: None,
         };
-        let pool = if compressed_len >= PARALLEL_THRESHOLD as u64 && max_output >= WINDOW {
-            let n = nova_core::pool::default_threads().min(8);
-            if n > 1 { Pool::new(n).ok() } else { None }
-        } else {
-            None
-        };
-        let (pipeline, tail) = if let Some(pool) = pool {
-            (
-                Some(Pipeline {
-                    pool,
-                    input,
-                    replay: VecDeque::with_capacity(AHEAD * STRIDE + SEARCH_BYTES),
-                    pending: VecDeque::new(),
-                    history: None,
-                    boundary: None,
-                    next_bit: 0,
-                    wrapped: false,
-                    produced: 0,
-                    max: max_output,
-                    spare: Buffers::default(),
-                }),
-                None,
-            )
-        } else {
-            (
-                None,
-                Some(FlateDecoder::new(VecDeque::new().chain(input), max_output)),
-            )
-        };
+        let (pipeline, tail) =
+            if compressed_len >= PARALLEL_THRESHOLD as u64 && max_output >= WINDOW {
+                (
+                    Some(Pipeline {
+                        pool: None,
+                        input,
+                        replay: VecDeque::with_capacity(AHEAD * STRIDE + SEARCH_BYTES),
+                        pending: VecDeque::new(),
+                        history: None,
+                        boundary: None,
+                        next_bit: 0,
+                        wrapped: false,
+                        produced: 0,
+                        max: max_output,
+                        spare: Buffers::default(),
+                    }),
+                    None,
+                )
+            } else {
+                (
+                    None,
+                    Some(FlateDecoder::new(VecDeque::new().chain(input), max_output)),
+                )
+            };
         Self {
             pipeline,
             tail,

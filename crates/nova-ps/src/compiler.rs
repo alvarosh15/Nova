@@ -1646,14 +1646,101 @@ impl LowerCtx {
                             });
                         } else {
                             let ar = self.materialize(a, out, pending_ops, pending_peak);
-                            let s = self.emit_op(
-                                RegType::Real,
-                                RegOp::AbsR(ar),
-                                out,
-                                pending_ops,
-                                pending_peak,
-                            );
-                            stack.push(s);
+                            // Exact IEEE-754 algebraic canonicalizations (all Real values in
+                            // Type 4 PS are strictly finite, so no NaNs):
+                            // 1) AbsR(AbsR(x)) == AbsR(x)
+                            // 2) AbsR(NegR(x)) == AbsR(x)
+                            // 3) AbsR(NegSubR(x, y)) == AbsR(SubR(min(x, y), max(x, y)))
+                            // 4) AbsR(SubR(x, y))    == AbsR(SubR(min(x, y), max(x, y)))
+                            // Proof for (3) & (4): for all finite x, y under IEEE-754
+                            // round-to-nearest-even, (x - y) == -(y - x) when x != y (same
+                            // magnitude, opposite sign bit), and when x == y both |x - y| and
+                            // |y - x| are +0.0 (bit pattern 0x0). Overflow to ±inf is also
+                            // symmetric in magnitude, so SubR finiteness checks match identically.
+                            match self.def_ops[ar as usize] {
+                                Some(RegOp::AbsR(_)) => {
+                                    stack.push(SymSlot {
+                                        reg: Some(ar),
+                                        ty: RegType::Real,
+                                        konst: None,
+                                    });
+                                }
+                                Some(RegOp::NegR(inner)) => {
+                                    if !Self::is_reg_on_stack(stack, ar)
+                                        && self.replace_last_op(
+                                            out,
+                                            ar,
+                                            RegOp::AbsR(inner),
+                                            pending_ops,
+                                            pending_peak,
+                                        )
+                                    {
+                                        stack.push(SymSlot {
+                                            reg: Some(ar),
+                                            ty: RegType::Real,
+                                            konst: None,
+                                        });
+                                    } else {
+                                        let s = self.emit_op(
+                                            RegType::Real,
+                                            RegOp::AbsR(inner),
+                                            out,
+                                            pending_ops,
+                                            pending_peak,
+                                        );
+                                        stack.push(s);
+                                    }
+                                }
+                                Some(RegOp::NegSubR(x, y)) => {
+                                    let canon = RegOp::SubR(x.min(y), x.max(y));
+                                    if !Self::is_reg_on_stack(stack, ar)
+                                        && let Some(last) = out.last_mut()
+                                        && let Stmt::Op { dst, op } = &mut last.stmt
+                                        && *dst == ar
+                                    {
+                                        *op = canon;
+                                        self.def_ops[ar as usize] = Some(canon);
+                                    }
+                                    let s = self.emit_op(
+                                        RegType::Real,
+                                        RegOp::AbsR(ar),
+                                        out,
+                                        pending_ops,
+                                        pending_peak,
+                                    );
+                                    stack.push(s);
+                                }
+                                Some(RegOp::SubR(x, y)) => {
+                                    if x > y
+                                        && !Self::is_reg_on_stack(stack, ar)
+                                        && let Some(last) = out.last_mut()
+                                        && let Stmt::Op { dst, op } = &mut last.stmt
+                                        && *dst == ar
+                                    {
+                                        let canon = RegOp::SubR(y, x);
+                                        *op = canon;
+                                        self.def_ops[ar as usize] = Some(canon);
+                                    }
+                                    let s = self.emit_op(
+                                        RegType::Real,
+                                        RegOp::AbsR(ar),
+                                        out,
+                                        pending_ops,
+                                        pending_peak,
+                                    );
+                                    stack.push(s);
+                                }
+                                _ => {
+                                    let s = self.emit_op(
+                                        RegType::Real,
+                                        RegOp::AbsR(ar),
+                                        out,
+                                        pending_ops,
+                                        pending_peak,
+                                    );
+                                    stack.push(s);
+                                }
+                            }
                         }
                     }
                     RegType::Bool => return None,
@@ -10856,6 +10943,264 @@ mod tests {
                 .unwrap();
         for &x in &[0.0, 1.0, 5.0, 100.0, 50_000.0, 100_000.0] {
             assert_bit_identical(&f, &[x], &budget);
+        }
+    }
+
+    #[test]
+    fn abs_diff_escape_loop_canonicalization_and_escape2d_plan() {
+        let budget = Budget {
+            max_ps_ops: 5_000_000,
+            ..Budget::default()
+        };
+        // Mix all algebraic variants of `zr' = |zr^2 - zi^2| + cx, zi' = 1.99*zr*zi + cy`:
+        // `exch sub abs`, `sub neg abs`, `sub abs`, unary `+` literals, `1 copy`, `0 index`,
+        // `dup exch`, `+4 ge not`, `+4 exch gt`, `-1 sub`, `+1 exch add`, `3 1 roll` / `3 -2 roll`.
+        let variants = [
+            "2 copy dup mul exch 1 copy mul add +4 lt { 2 copy mul +1.99 exch mul 3 1 roll dup mul exch dup mul exch sub abs 4 index add exch 3 index add 3 -1 roll -1 sub 3 -2 roll } if ",
+            "2 copy dup mul exch dup mul add +4 lt { 2 copy mul +1.99 mul 3 -2 roll dup mul exch dup mul sub neg abs 4 index add exch 3 index add 3 -1 roll +1 add 3 1 roll } if ",
+            "2 copy dup mul exch 0 index mul add +4 lt { 2 copy mul +1.99 exch mul 3 1 roll dup mul exch dup mul sub abs 4 index add exch 3 index add 3 2 roll +1 exch add 3 1 roll } if ",
+            "2 copy dup mul exch dup exch mul add +4 ge not { 2 copy mul +1.990 mul 3 1 roll dup mul exch dup mul exch sub abs 4 index exch add exch 3 index add 3 2 roll +1 add 3 -2 roll } if ",
+            "2 copy dup mul 2 -1 roll dup mul add +4 exch gt { 2 copy exch mul +1.99 mul 3 -2 roll dup mul 2 1 roll dup mul sub neg abs 4 index add 2 1 roll 3 index exch add 3 2 roll -1 sub 3 1 roll } if ",
+        ];
+        let mut code = String::from("{ 0 0 0 ");
+        for i in 0..1_000 {
+            code.push_str(variants[i % variants.len()]);
+        }
+        code.push_str("pop pop 3 -2 roll pop pop dup +1000 exch le { pop 0 0 0 } { sqrt +35.2 exch mul dup +197 add sin -1 sub +2 div exch dup +254 add sin +1 add +2 div exch +315 exch add sin +1 add +2 div } ifelse }");
+
+        let f = PostScriptFunction::parse(
+            vec![(-1.7794, 0.9854), (-1.4266, 1.3382)],
+            vec![(0.0, 1.0), (0.0, 1.0), (0.0, 1.0)],
+            code.as_bytes(),
+        )
+        .unwrap();
+        let stats = f.compile_stats();
+        assert!(stats.is_compiled);
+        assert_eq!(
+            stats.num_repeat_loops, 1,
+            "all |zr^2 - zi^2| variants must fold into 1 RepeatLoop: {stats:?}"
+        );
+        assert_eq!(stats.num_linear_counters, 1);
+
+        if let super::CompiledProgram::Compiled(ref cf) = *f.get_compiled_for_test() {
+            let mut saw_abs_diff_plan = false;
+            for stmt in &cf.body {
+                if let super::Stmt::RepeatLoop(lp) = stmt
+                    && let Some(ref fk) = lp.flat_kernel
+                    && let Some(ref plan) = fk.escape2d_plan
+                {
+                    assert!(plan.abs_diff, "expected Escape2DPlan.abs_diff == true");
+                    assert!(!plan.abs_zr && !plan.abs_zi && !plan.abs_out);
+                    saw_abs_diff_plan = true;
+                }
+            }
+            assert!(saw_abs_diff_plan, "must build Escape2DPlan with abs_diff");
+        }
+
+        let pts: Vec<[f64; 2]> = vec![
+            [-0.0, -0.0],
+            [-0.0, 0.0],
+            [0.0, -0.0],
+            [0.0, 0.0],
+            [-1.7794, -1.4266],
+            [0.9854, 1.3382],
+            [-0.5, 0.25],
+            [-0.75, 0.01],
+            [-0.2, -0.3],
+            [0.15, -0.45],
+            [-1.1, 0.05],
+            [-0.35, 0.65],
+            [-0.9, -0.2],
+            [0.3, 0.3],
+            [-0.6, -0.6],
+            [-0.1, 0.1],
+        ];
+        for pt in &pts {
+            assert_bit_identical(&f, pt, &budget);
+        }
+        assert_batch_bit_identical(&f, &pts, &budget);
+    }
+
+    #[test]
+    fn abs_diff_two_phase_trig_trap_folds_with_escape2d_and_abs_sub_add() {
+        let budget = Budget {
+            max_ps_ops: 10_000_000,
+            ..Budget::default()
+        };
+        let p1_vars = [
+            "2 copy dup mul exch dup mul add +4 ge not { 2 copy mul +1.90 mul 3 1 roll dup mul exch dup mul sub neg abs 4 index add exch 3 index add 3 2 roll +1 add 3 -2 roll } if ",
+            "2 copy dup mul exch 0 index mul add +4 exch gt { 2 copy mul +1.9 mul 3 1 roll dup mul exch dup mul exch sub abs 4 index add exch 3 index add 3 -1 roll +1 add 3 -2 roll } if ",
+            "2 copy 1 copy mul exch dup mul add +4 lt { 2 copy mul +1.9 exch mul 3 -2 roll dup mul exch dup mul exch sub abs 4 index add exch 3 index add 3 2 roll -1 sub 3 1 roll } if ",
+        ];
+        let p2_vars = [
+            "2 copy dup mul exch dup mul add +4 lt { 2 copy mul +1.9 mul 3 -2 roll dup mul exch dup mul exch sub abs 4 index add exch 3 index add 3 -1 roll +1 add 3 -2 roll } if 2 copy +33554 mul sin exch +33554 mul sin mul +.8440 gt { exch pop +100 exch } if ",
+            "2 copy dup mul exch 0 index mul add +4 ge not { 2 copy mul +1.90 mul 3 1 roll dup mul exch dup mul sub neg abs 4 index add exch 3 index add 3 2 roll -1 sub 3 1 roll } if 2 copy +33554 exch mul sin exch +33554 mul sin mul +0.844 le not { 2 1 roll pop +100 exch } if ",
+        ];
+        let mut code = String::from("{ 0 0 0 ");
+        for i in 0..80 {
+            code.push_str(p1_vars[i % p1_vars.len()]);
+        }
+        for i in 0..320 {
+            code.push_str(p2_vars[i % p2_vars.len()]);
+        }
+        code.push_str("pop pop 3 -2 roll pop pop dup +400 ge { pop 0 0 0 } { sqrt +46.30 mul dup +140 add sin +1 add +2 div exch dup +198 add sin +1 exch add +2 div exch +239 add sin +1 add +2 div } ifelse }");
+
+        let f = PostScriptFunction::parse(
+            vec![(-0.3353, 0.3313), (-0.3386, 0.328)],
+            vec![(0.0, 1.0), (0.0, 1.0), (0.0, 1.0)],
+            code.as_bytes(),
+        )
+        .unwrap();
+        let stats = f.compile_stats();
+        assert!(stats.is_compiled);
+        assert_eq!(
+            stats.num_repeat_loops, 2,
+            "expected 2 RepeatLoops: {stats:?}"
+        );
+        assert_eq!(stats.num_linear_counters, 2);
+
+        if let super::CompiledProgram::Compiled(ref cf) = *f.get_compiled_for_test() {
+            let mut loop_idx = 0usize;
+            for stmt in &cf.body {
+                if let super::Stmt::RepeatLoop(lp) = stmt {
+                    let fk = lp.flat_kernel.as_ref().expect("expected FlatRepeatKernel");
+                    if loop_idx == 0 {
+                        let plan = fk
+                            .escape2d_plan
+                            .as_ref()
+                            .expect("Phase 1 must build Escape2DPlan");
+                        assert!(plan.abs_diff);
+                    } else {
+                        assert!(
+                            fk.ops.iter().any(|o| matches!(
+                                o,
+                                crate::flat_repeat::FlatOp::AbsSubAddR { .. }
+                            )),
+                            "Phase 2 must fuse AbsSubAddR"
+                        );
+                        assert!(
+                            fk.ops.iter().any(|o| matches!(
+                                o,
+                                crate::flat_repeat::FlatOp::TrigMulCmp { .. }
+                            )),
+                            "Phase 2 must fuse TrigMulCmp"
+                        );
+                    }
+                    loop_idx += 1;
+                }
+            }
+            assert_eq!(loop_idx, 2);
+        }
+
+        let pts: Vec<[f64; 2]> = (0..16)
+            .map(|i| {
+                let fx = (i % 4) as f64 / 3.0;
+                let fy = (i / 4) as f64 / 3.0;
+                [-0.3353 + fx * 0.6666, -0.3386 + fy * 0.6666]
+            })
+            .collect();
+        for pt in &pts {
+            assert_bit_identical(&f, pt, &budget);
+        }
+        assert_batch_bit_identical(&f, &pts, &budget);
+    }
+
+    #[test]
+    fn abs_canonicalizations_and_escape2d_abs_combinations_bit_exact() {
+        let budget = Budget {
+            max_ps_ops: 5_000_000,
+            ..Budget::default()
+        };
+
+        // Direct IEEE-754 edge test for `abs(neg(x))`, `abs(abs(x))`, `abs(neg(a - b)) == abs(b - a)`
+        let edge_code =
+            b"{ 2 copy 2 copy sub neg abs 3 1 roll exch sub abs add 3 1 roll neg abs exch abs abs add add }";
+        let f_edge = PostScriptFunction::parse(
+            vec![(-1e100, 1e100), (-1e100, 1e100)],
+            vec![(0.0, 1e105)],
+            edge_code,
+        )
+        .unwrap();
+        let edge_pts: Vec<[f64; 2]> = vec![
+            [-0.0, -0.0],
+            [-0.0, 0.0],
+            [0.0, -0.0],
+            [0.0, 0.0],
+            [1.5, 1.5],
+            [-1.5, -1.5],
+            [1.5, -1.5],
+            [-1e-300, 1e-300],
+        ];
+        for pt in &edge_pts {
+            assert_bit_identical(&f_edge, pt, &budget);
+        }
+        assert_batch_bit_identical(&f_edge, &edge_pts, &budget);
+
+        // Escape2DPlan with `abs_diff = true` combined with `abs_zr`, `abs_zi`, `abs_out`, and `<=`!
+        let combos = [
+            // (abs_zr, abs_zi, abs_out, inclusive, body_ps)
+            (
+                true,
+                true,
+                false,
+                false,
+                "2 copy dup mul exch dup mul add +4 lt { 2 copy abs exch abs mul +2.0 mul 3 1 roll dup mul exch dup mul sub neg abs 4 index add exch 3 index add 3 -1 roll +1 add 3 1 roll } if ",
+            ),
+            (
+                false,
+                false,
+                true,
+                true,
+                "2 copy dup mul exch dup mul add +4 le { 2 copy mul +1.95 mul abs 3 1 roll dup mul exch dup mul exch sub abs 4 index add exch 3 index add 3 -1 roll +1 add 3 1 roll } if ",
+            ),
+        ];
+
+        let pts: Vec<[f64; 2]> = vec![
+            [-0.0, -0.0],
+            [0.0, 0.0],
+            [-0.5, 0.25],
+            [-0.8, -0.15],
+            [0.3, -0.4],
+            [-1.2, 0.1],
+            [0.5, 0.5],
+            [-0.25, -0.75],
+        ];
+
+        for (exp_azr, exp_azi, exp_aout, exp_inc, step) in combos {
+            let mut code = String::from("{ 0 0 0 ");
+            for _ in 0..200 {
+                code.push_str(step);
+            }
+            code.push_str("pop pop 3 1 roll pop pop 200.0 div }");
+            let f = PostScriptFunction::parse(
+                vec![(-2.0, 2.0), (-2.0, 2.0)],
+                vec![(0.0, 1.0)],
+                code.as_bytes(),
+            )
+            .unwrap();
+            let stats = f.compile_stats();
+            assert_eq!(stats.num_repeat_loops, 1);
+            if let super::CompiledProgram::Compiled(ref cf) = *f.get_compiled_for_test() {
+                let mut found = false;
+                for stmt in &cf.body {
+                    if let super::Stmt::RepeatLoop(lp) = stmt
+                        && let Some(ref fk) = lp.flat_kernel
+                        && let Some(ref plan) = fk.escape2d_plan
+                    {
+                        assert!(plan.abs_diff);
+                        assert_eq!(plan.abs_zr, exp_azr);
+                        assert_eq!(plan.abs_zi, exp_azi);
+                        assert_eq!(plan.abs_out, exp_aout);
+                        assert_eq!(plan.inclusive, exp_inc);
+                        found = true;
+                    }
+                }
+                assert!(found, "expected Escape2DPlan for combo");
+            }
+            for pt in &pts {
+                assert_bit_identical(&f, pt, &budget);
+            }
+            assert_batch_bit_identical(&f, &pts, &budget);
         }
     }
 }

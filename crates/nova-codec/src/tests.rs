@@ -258,7 +258,11 @@ fn stored(payload: &[u8], last: bool) -> Vec<u8> {
 }
 
 fn dynamic_header(w: &mut Writer) {
-    w.field(5, 3); // final, dynamic
+    write_dynamic_header(w, true);
+}
+
+fn write_dynamic_header(w: &mut Writer, last: bool) {
+    w.field(4 | u16::from(last), 3);
     w.field(29, 5); // 286 literal/length symbols
     w.field(0, 5); // 1 distance symbol
     w.field(14, 4); // 18 code lengths
@@ -270,18 +274,23 @@ fn dynamic_header(w: &mut Writer) {
 
 fn dynamic_run(matches: usize) -> Vec<u8> {
     let mut w = Writer::default();
-    dynamic_header(&mut w);
+    write_dynamic_run(&mut w, matches, true);
+    w.bytes
+}
+
+fn write_dynamic_run(w: &mut Writer, matches: usize, last: bool) {
+    write_dynamic_header(w, last);
     // 'A' = 0, EOB = 10, length 258 = 11, distance 1 = 0.
     let zeros = |w: &mut Writer, count| {
         w.huffman(3, 2);
         w.field(count - 11u16, 7);
     };
-    zeros(&mut w, 65);
+    zeros(w, 65);
     w.huffman(1, 2);
-    zeros(&mut w, 138);
-    zeros(&mut w, 52);
+    zeros(w, 138);
+    zeros(w, 52);
     w.huffman(2, 2);
-    zeros(&mut w, 28);
+    zeros(w, 28);
     w.huffman(2, 2);
     w.huffman(1, 2);
     w.huffman(0, 1);
@@ -290,7 +299,6 @@ fn dynamic_run(matches: usize) -> Vec<u8> {
         w.huffman(0, 1);
     }
     w.huffman(2, 2);
-    w.bytes
 }
 
 #[test]
@@ -609,5 +617,6 @@ fn flate_late_read_error_preserves_valid_prefix() {
     ));
 }
 
+mod ascii;
 mod flate_throughput;
 mod streaming_image;

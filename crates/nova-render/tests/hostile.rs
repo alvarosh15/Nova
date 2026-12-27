@@ -161,6 +161,98 @@ fn absurd_images() {
     }
 }
 
+/// zlib stream with 258 spaces for each one of the `copies`, and then `rest`.
+fn spaces(copies: usize, rest: &str) -> Vec<u8> {
+    let (mut out, mut bits, mut length) = (vec![0x78, 0x01], 0u32, 0);
+    let mut push = |value: u32, count: u32| {
+        bits |= value << length;
+        length += count;
+        while length >= 8 {
+            out.push(bits as u8);
+            bits >>= 8;
+            length -= 8;
+        }
+    };
+    // Codes start with their highest bit.
+    let code = |code: u32, count: u32| (code.reverse_bits() >> (32 - count), count);
+    let (space, copy, end) = (code(0x30 + 32, 8), code(0xC5, 8), (0, 7));
+    push(0b010, 3); // fixed codes
+    push(space.0, space.1);
+    for _ in 1..copies {
+        push(copy.0, copy.1);
+        push(0, 5); // from the previous byte
+    }
+    for _ in 1..258 {
+        push(space.0, space.1);
+    }
+    push(end.0, end.1);
+    push(0b001, 3); // stored, and the last one
+    push(0, 7);
+    let size = rest.len() as u16;
+    out.extend(size.to_le_bytes());
+    out.extend((!size).to_le_bytes());
+    out.extend(rest.bytes());
+    let (mut a, mut b) = (1u32, 0u32);
+    let all = std::iter::repeat_n(b' ', copies * 258).chain(rest.bytes());
+    for byte in all {
+        a = (a + u32::from(byte)) % 65521;
+        b = (b + a) % 65521;
+    }
+    out.extend((b << 16 | a).to_be_bytes());
+    out
+}
+
+#[test]
+fn forms_that_become_much_longer() {
+    let entries = format!("{FORM} /Filter /FlateDecode");
+    let rest = "1 0 0 rg 0 0 50 50 re f";
+    // Short, but too long to keep; long; and short with little memory for each stream.
+    for (copies, stored, limit) in [
+        (60_000, 40 << 10..256 << 10, 512 << 20),
+        (170_000, 256 << 10..512 << 10, 1 << 20),
+        (30_000, 40 << 10..256 << 10, 1 << 20),
+    ] {
+        let data = spaces(copies, rest);
+        assert!(stored.contains(&data.len()), "{} bytes", data.len());
+        let doc = Doc::new().resources("/XObject << /F 10 0 R >>");
+        let doc = doc.stream(10, &entries, data);
+        let budget = Budget {
+            max_stream_output_bytes: limit,
+            ..Budget::default()
+        };
+        let (page, warnings) = render_within(doc.bytes(format!("/F Do {REST}")), budget).unwrap();
+        assert_eq!(warnings, Vec::<String>::new());
+        let page = Picture(page);
+        page.check((20, 20), RED, 0);
+        page.check((95, 95), GREEN, 0);
+    }
+}
+
+#[test]
+fn long_forms_inside_one_another() {
+    // More of them than what other threads read at once.
+    let blank = " ".repeat(300_000);
+    let last = 50;
+    for group in ["", "/Group << /S /Transparency /I true /K true >>"] {
+        let mut doc = Doc::new().resources("/XObject << /F 10 0 R >> /ExtGState << /G 9 0 R >>");
+        doc = doc.object(9, "<< /ca 0.5 >>");
+        for i in 10..=last {
+            // The last one draws the first one, which is not drawn again.
+            let next = if i == last { 10 } else { i + 1 };
+            let entries = format!("{FORM} {group} /Resources << /XObject << /F {next} 0 R >> >>");
+            let content = format!("{blank} /F Do 1 0 0 rg {} 0 1 50 re f", i - 10);
+            doc = doc.stream(i, &entries, content);
+        }
+        let start = Instant::now();
+        let picture = damaged(&doc, "/F Do");
+        for x in 0..=last - 10 {
+            picture.check((x, 20), RED, 0);
+        }
+        picture.check((45, 20), WHITE, 0);
+        assert!(start.elapsed() < Duration::from_secs(60));
+    }
+}
+
 /// Checks that a document is refused soon because of its limits.
 #[track_caller]
 fn assert_limited(file: Vec<u8>, budget: Budget) {

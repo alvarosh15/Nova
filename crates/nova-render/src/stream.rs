@@ -8,11 +8,12 @@
 use crate::image::Filters;
 use crate::interpreter::is_fatal;
 use crate::resources::ResourceLoader;
-use nova_codec::{FilterSpec, ParallelFlateReader, unfilter_png_row};
+use nova_codec::{FilterSpec, FlateDecoder, FlateParams, ParallelFlateReader, unfilter_png_row};
 use nova_core::{NovaError, NovaResult};
 use nova_parse::{PdfDoc, PdfStream};
 use std::collections::BTreeMap;
 use std::io::{self, Read};
+use std::ops::Range;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel, sync_channel};
 use std::sync::{Mutex, PoisonError};
@@ -99,56 +100,265 @@ impl Read for ReadAhead {
     }
 }
 
-/// A content stream of a page and how to read it.
-pub(crate) struct ContentPart {
-    stream: PdfStream,
-    kind: PartKind,
+/// Decoder of ASCII85 data (ISO 32000-1 §7.4.3) that only keeps a piece of them in memory. It
+/// accepts the same data as the filter of `nova-codec`, and gives what there is before an error.
+struct Ascii85<R> {
+    source: R,
+    input: Vec<u8>,
+    /// Which bytes of `input` have been read from the source, and are still to be decoded.
+    ready: Range<usize>,
+    /// Digits of a group that is not complete, and how many.
+    value: u64,
+    count: u32,
+    /// Whether the last character is the first one of the end mark.
+    is_ending: bool,
+    /// Set when there are no more data, with what is wrong with them.
+    end: Option<Result<(), &'static str>>,
+    /// Decoded bytes that nobody has read yet: the last ones of these.
+    left: [u8; 4],
+    left_count: usize,
 }
 
-enum PartKind {
-    Stored,
-    Flate,
-    /// Decoded in memory before reading it.
-    Other,
+impl<R: Read> Ascii85<R> {
+    /// Characters taken at once.
+    const INPUT: usize = 1 << 17;
+
+    fn new(source: R) -> Self {
+        Self {
+            source,
+            input: Vec::new(),
+            ready: 0..0,
+            value: 0,
+            count: 0,
+            is_ending: false,
+            end: None,
+            left: [0; 4],
+            left_count: 0,
+        }
+    }
+
+    /// Decodes some groups, or none only if the data end. Those that are not complete go to `left`.
+    fn decode(&mut self, out: &mut [[u8; 4]]) -> io::Result<usize> {
+        let mut done = 0;
+        while done < out.len() && self.end.is_none() {
+            if self.ready.is_empty() {
+                if done > 0 {
+                    break;
+                }
+                self.input.resize(Self::INPUT, 0);
+                self.ready = 0..self.source.read(&mut self.input)?;
+                if self.ready.is_empty() {
+                    self.finish();
+                    break;
+                }
+            }
+            if self.count == 0 && !self.is_ending {
+                // Nearly everything is lines of whole groups.
+                let (groups, _) = self.input[self.ready.clone()].as_chunks::<5>();
+                let before = done;
+                for (group, out) in groups.iter().zip(&mut out[done..]) {
+                    let digits = group.map(|c| c.wrapping_sub(b'!'));
+                    let value = digits.iter().fold(0, |v, d| v * 85 + u64::from(*d));
+                    let are_digits = digits.iter().fold(true, |all, d| all & (*d < 85));
+                    let Some(value) = u32::try_from(value).ok().filter(|_| are_digits) else {
+                        break;
+                    };
+                    *out = value.to_be_bytes();
+                    done += 1;
+                }
+                self.ready.start += (done - before) * 5;
+                if done == out.len() || self.ready.is_empty() {
+                    continue;
+                }
+            }
+            let byte = self.input[self.ready.start];
+            self.ready.start += 1;
+            if let Some(group) = self.push(byte) {
+                out[done] = group;
+                done += 1;
+            }
+        }
+        Ok(done)
+    }
+
+    /// Takes a character, and returns the group that it completes.
+    fn push(&mut self, byte: u8) -> Option<[u8; 4]> {
+        match byte {
+            b'>' if self.is_ending => {
+                self.is_ending = false;
+                self.finish();
+            }
+            _ if self.is_ending => self.finish(),
+            b'~' => self.is_ending = true,
+            b'z' if self.count == 0 => return Some([0; 4]),
+            b'!'..=b'u' => {
+                self.value = self.value * 85 + u64::from(byte - b'!');
+                self.count += 1;
+                if self.count == 5 {
+                    self.count = 0;
+                    let value = u32::try_from(std::mem::take(&mut self.value));
+                    if value.is_err() {
+                        self.end = Some(Err("ASCII85 tuple overflow"));
+                    }
+                    return value.ok().map(u32::to_be_bytes);
+                }
+            }
+            0 | 9 | 10 | 12 | 13 | b' ' => {}
+            _ => self.end = Some(Err("invalid ASCII85 digit or misplaced z")),
+        }
+        None
+    }
+
+    /// Ends the data, with what is left of them. A group of some digits has one byte less.
+    fn finish(&mut self) {
+        let missing = 5 - self.count;
+        let value = (0..missing).fold(self.value, |value, _| value * 85 + 84);
+        self.end = Some(match (self.is_ending, self.count, u32::try_from(value)) {
+            (true, ..) => Err("invalid ASCII85 terminator"),
+            (_, 0, _) => Ok(()),
+            (_, 1, _) => Err("one-digit ASCII85 tail"),
+            (.., Err(_)) => Err("ASCII85 tuple overflow"),
+            (_, count, Ok(value)) => {
+                self.left_count = count as usize - 1;
+                let bytes = value.to_be_bytes();
+                self.left[4 - self.left_count..].copy_from_slice(&bytes[..self.left_count]);
+                Ok(())
+            }
+        });
+    }
+}
+
+impl<R: Read> Read for Ascii85<R> {
+    fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+        if out.is_empty() {
+            return Ok(0);
+        }
+        loop {
+            if self.left_count > 0 {
+                let n = out.len().min(self.left_count);
+                out[..n].copy_from_slice(&self.left[4 - self.left_count..][..n]);
+                self.left_count -= n;
+                return Ok(n);
+            }
+            match self.end {
+                Some(Ok(())) => return Ok(0),
+                Some(Err(what)) => return Err(io::Error::new(io::ErrorKind::InvalidData, what)),
+                None => {}
+            }
+            let (groups, _) = out.as_chunks_mut::<4>();
+            if groups.is_empty() {
+                let mut group = [[0; 4]];
+                if self.decode(&mut group)? > 0 {
+                    (self.left, self.left_count) = (group[0], 4);
+                }
+                continue;
+            }
+            let count = self.decode(groups)?;
+            if count > 0 {
+                return Ok(count * 4);
+            }
+        }
+    }
+}
+
+/// Filters of a stream that can be decoded in pieces: ASCII85, Flate, both in this order, or none.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Coding {
+    ascii85: bool,
+    flate: Option<FlateParams>,
+}
+
+impl Coding {
+    /// Coding of `stream`. `None` if it has other filters, is encrypted or its data are elsewhere.
+    fn new(doc: &PdfDoc, stream: &PdfStream, filters: &[FilterSpec]) -> Option<Self> {
+        if doc.is_encrypted() || stream.dict.contains_key("F") {
+            return None;
+        }
+        let (ascii85, rest) = match filters {
+            [FilterSpec::Ascii85, rest @ ..] => (true, rest),
+            all => (false, all),
+        };
+        let flate = match rest {
+            [] => None,
+            [FilterSpec::Flate(params)] => Some(*params),
+            _ => return None,
+        };
+        Some(Self { ascii85, flate })
+    }
+
+    /// Starts to decode `stream`, with other threads if it is long and `in_parallel`. It is an
+    /// error if Flate gives more than `max` bytes. Its predictor is not undone.
+    fn open<'a>(
+        self,
+        doc: &'a PdfDoc,
+        stream: &PdfStream,
+        max: usize,
+        in_parallel: bool,
+    ) -> Box<dyn Read + Send + 'a> {
+        /// Shortest data that several threads decompress.
+        const LONG: u64 = 2 << 20;
+        let (stored, length) = (doc.stream_raw_reader(stream), stream.data_len);
+        let is_long = in_parallel && length >= LONG;
+        match (self.ascii85, self.flate.is_some()) {
+            (false, false) => Box::new(stored),
+            (true, false) => Box::new(Ascii85::new(stored)),
+            (false, true) if is_long => Box::new(ParallelFlateReader::new(stored, length, max)),
+            (false, true) => Box::new(FlateDecoder::new(stored, max)),
+            (true, true) if is_long => {
+                let approx = length.saturating_mul(4) / 5;
+                Box::new(ParallelFlateReader::with_length_hint(
+                    Ascii85::new(stored),
+                    approx,
+                    max,
+                ))
+            }
+            (true, true) => Box::new(FlateDecoder::new(Ascii85::new(stored), max)),
+        }
+    }
+}
+
+/// A content stream and how to read it.
+#[derive(Clone)]
+pub(crate) struct ContentPart {
+    stream: PdfStream,
+    /// `None` if it has to be decoded in memory before reading it.
+    coding: Option<Coding>,
 }
 
 impl ContentPart {
     pub(crate) fn new(loader: &ResourceLoader<'_>, stream: &PdfStream) -> Self {
-        let kind = if loader.doc.is_encrypted() || stream.dict.contains_key("F") {
-            PartKind::Other
-        } else {
-            match Filters::read(loader, &stream.dict).map(|f| f.single()) {
-                Ok(Some(None)) => PartKind::Stored,
-                Ok(Some(Some(FilterSpec::Flate(params))))
-                    if params.predictor.as_ref().is_none_or(|p| p.predictor == 1) =>
-                {
-                    PartKind::Flate
-                }
-                _ => PartKind::Other,
-            }
+        let filters = Filters::read(loader, &stream.dict).ok();
+        let coding = filters.and_then(|f| Coding::new(loader.doc, stream, &f.specs()));
+        let has_predictor = |coding: &Coding| {
+            let predictor = coding.flate.and_then(|params| params.predictor);
+            predictor.is_some_and(|p| p.predictor != 1)
         };
         Self {
             stream: stream.clone(),
-            kind,
+            coding: coding.filter(|coding| !has_predictor(coding)),
         }
     }
 
-    fn open<'a>(&self, doc: &'a PdfDoc) -> NovaResult<Box<dyn Read + Send + 'a>> {
-        let stored = || doc.stream_raw_reader(&self.stream);
-        Ok(match self.kind {
-            PartKind::Stored => Box::new(stored()),
+    /// Whether it can be read without having all of it in memory.
+    pub(crate) fn is_streamed(&self) -> bool {
+        self.coding.is_some()
+    }
+
+    /// Reads it from the start, with the help of other threads if `in_parallel`.
+    pub(crate) fn open<'a>(
+        &self,
+        doc: &'a PdfDoc,
+        in_parallel: bool,
+    ) -> NovaResult<Box<dyn Read + Send + 'a>> {
+        Ok(match self.coding {
             // Who runs the content charges every byte, so its length needs no other limit.
-            PartKind::Flate => Box::new(ParallelFlateReader::new(
-                stored(),
-                self.stream.data_len,
-                usize::MAX,
-            )),
-            PartKind::Other => Box::new(io::Cursor::new(doc.stream_decoded_bytes(&self.stream)?)),
+            Some(coding) => coding.open(doc, &self.stream, usize::MAX, in_parallel),
+            None => Box::new(io::Cursor::new(doc.stream_decoded_bytes(&self.stream)?)),
         })
     }
 }
 
-/// What happened while reading the content of a page.
+/// What happened while reading some content.
 #[derive(Default)]
 pub(crate) struct ContentOutcome {
     pub(crate) errors: Vec<NovaError>,
@@ -156,12 +366,13 @@ pub(crate) struct ContentOutcome {
     pub(crate) decoded_any: bool,
 }
 
-/// Content streams of a page one after another, with white space after each one. Each is read up
+/// Content streams one after another, with white space after each one. Each is read up
 /// to its first damage.
 pub(crate) struct ContentReader<'a> {
     doc: &'a PdfDoc,
     parts: std::vec::IntoIter<ContentPart>,
     current: Option<Box<dyn Read + Send + 'a>>,
+    in_parallel: bool,
     decoded_any: bool,
     outcome: &'a Mutex<ContentOutcome>,
 }
@@ -170,12 +381,14 @@ impl<'a> ContentReader<'a> {
     pub(crate) fn new(
         doc: &'a PdfDoc,
         parts: Vec<ContentPart>,
+        in_parallel: bool,
         outcome: &'a Mutex<ContentOutcome>,
     ) -> Self {
         Self {
             doc,
             parts: parts.into_iter(),
             current: None,
+            in_parallel,
             decoded_any: false,
             outcome,
         }
@@ -211,7 +424,7 @@ impl Read for ContentReader<'_> {
             let Some(part) = self.parts.next() else {
                 return Ok(0);
             };
-            match part.open(self.doc) {
+            match part.open(self.doc, self.in_parallel) {
                 Ok(reader) => self.current = Some(reader),
                 Err(e) => {
                     if is_fatal(&e) {
@@ -238,7 +451,7 @@ enum Prediction {
 #[derive(Debug, Clone)]
 pub(crate) struct StreamedRows {
     stream: PdfStream,
-    compressed: bool,
+    coding: Coding,
     prediction: Prediction,
     row_bytes: usize,
     /// Bytes per pixel, one at least.
@@ -247,23 +460,17 @@ pub(crate) struct StreamedRows {
 }
 
 impl StreamedRows {
-    /// `None` unless the stream only has a Flate filter, or none at all, and its predictor works on
-    /// the same rows as the image. `filter` is `None` when there are no filters.
+    /// `None` unless the filters of the stream are those of a [`Coding`], and the predictor works on
+    /// the same rows as the image.
     pub(crate) fn new(
         doc: &PdfDoc,
         stream: &PdfStream,
-        filter: Option<&FilterSpec>,
+        filters: &[FilterSpec],
         row_bytes: usize,
         rows: usize,
     ) -> Option<Self> {
-        if doc.is_encrypted() || stream.dict.contains_key("F") {
-            return None;
-        }
-        let (compressed, predictor) = match filter {
-            None => (false, None),
-            Some(FilterSpec::Flate(params)) => (true, params.predictor),
-            Some(_) => return None,
-        };
+        let coding = Coding::new(doc, stream, filters)?;
+        let predictor = coding.flate.and_then(|params| params.predictor);
         let (prediction, pixel_bytes) = match predictor.filter(|p| p.predictor != 1) {
             None => (Prediction::None, 1),
             Some(p) => {
@@ -284,7 +491,7 @@ impl StreamedRows {
         };
         Some(Self {
             stream: stream.clone(),
-            compressed,
+            coding,
             prediction,
             row_bytes,
             pixel_bytes,
@@ -317,23 +524,12 @@ impl StreamedRows {
 
     /// Starts to decode the rows in a thread of `scope`.
     pub(crate) fn open<'s>(&self, doc: &'s PdfDoc, scope: &'s Scope<'s, '_>) -> RowReader {
-        let stored = doc.stream_raw_reader(&self.stream);
         let tag = usize::from(self.prediction == Prediction::Png);
         let total = (self.row_bytes + tag).saturating_mul(self.rows);
-        let input = match self.compressed {
-            true => {
-                let max = total.saturating_add(MAX_EXCESS);
-                read_ahead(
-                    scope,
-                    ParallelFlateReader::new(stored, self.stream.data_len, max),
-                    CHUNK_BYTES,
-                    CHUNKS_AHEAD,
-                )
-            }
-            false => read_ahead(scope, stored, CHUNK_BYTES, CHUNKS_AHEAD),
-        };
+        let max = total.saturating_add(MAX_EXCESS);
+        let samples = self.coding.open(doc, &self.stream, max, true);
         RowReader {
-            input,
+            input: read_ahead(scope, samples, CHUNK_BYTES, CHUNKS_AHEAD),
             prediction: self.prediction,
             row_bytes: self.row_bytes,
             pixel_bytes: self.pixel_bytes,
@@ -618,6 +814,115 @@ mod tests {
             })
             .unwrap();
             assert_eq!(seen, (0..500).collect::<Vec<u64>>());
+        }
+    }
+
+    /// Decodes ASCII85 data that arrive in pieces of `piece` bytes, `size` bytes at a time. Returns
+    /// what there is before the error, if there is one.
+    fn ascii85_in_pieces(data: &[u8], piece: usize, size: usize) -> (Vec<u8>, bool) {
+        struct Pieces<'a>(&'a [u8], usize);
+        impl Read for Pieces<'_> {
+            fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+                let n = self.1.min(out.len());
+                self.0.read(&mut out[..n])
+            }
+        }
+        let mut reader = Ascii85::new(Pieces(data, piece));
+        let (mut found, mut buffer) = (Vec::new(), vec![0; size]);
+        loop {
+            match reader.read(&mut buffer) {
+                Ok(0) => {
+                    assert_eq!(reader.read(&mut buffer).unwrap(), 0);
+                    return (found, true);
+                }
+                Ok(n) => found.extend(&buffer[..n]),
+                Err(e) => {
+                    assert_eq!(e.kind(), io::ErrorKind::InvalidData);
+                    assert!(reader.read(&mut buffer).is_err());
+                    return (found, false);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn ascii85_in_pieces_is_the_same_as_whole() {
+        let long: Vec<u8> = (0..6000u32).map(|i| b'!' + (i * i % 71) as u8).collect();
+        let lines: Vec<u8> = long
+            .chunks(61)
+            .flat_map(|l| [l, b"\r\n"].concat())
+            .collect();
+        let cases: [&[u8]; 28] = [
+            b"",
+            b"~>",
+            b"  \n ~>",
+            b"z~>",
+            b"zz!!!!!z",
+            b"87cURD]i,\"Ebo80~>",
+            b"87cURD]i,\"Ebo80",
+            b"87cUR D]i,\"\0Ebo8\x0c0~>ignored {}",
+            b"87cURD]~>",
+            b"87cURD]i~>",
+            b"87cURD]i,~>",
+            b"s8W-!~>",
+            // Wrong.
+            b"s8W-\"~>",
+            b"uuuuu~>",
+            b"uuuu~>",
+            b"87cURD~>",
+            b"87cUz~>",
+            b"87cURz~>",
+            b"87cUR~",
+            b"87cUR~ >",
+            b"87cUR~~>",
+            b"87cURx87cUR~>",
+            b"87cUR8x7cUR~>",
+            b"87cUR87c\x80R~>",
+            b"<~87cUR~>",
+            b">",
+            &long,
+            &lines,
+        ];
+        for data in cases {
+            let expected = nova_codec::decode_ascii85(data, usize::MAX);
+            for piece in [1, 2, 3, 5, 7, 64, 100_000] {
+                for size in [1, 2, 3, 4, 5, 6, 11, 4096] {
+                    let (found, is_right) = ascii85_in_pieces(data, piece, size);
+                    let case = String::from_utf8_lossy(&data[..data.len().min(30)]);
+                    match &expected {
+                        Ok(expected) => assert!(is_right && found == *expected, "{case}"),
+                        Err(_) => assert!(!is_right, "{case}"),
+                    }
+                }
+            }
+        }
+        // What there is before the damage is not lost.
+        assert_eq!(ascii85_in_pieces(b"87cUR8x7cUR~>", 100, 100).0, b"Hell");
+    }
+
+    #[test]
+    fn ascii85_takes_no_more_than_what_is_asked_for() {
+        // Each character stands for four bytes, and there is no end of them.
+        let mut reader = Ascii85::new(io::repeat(b'z'));
+        let mut buffer = vec![1; 1 << 20];
+        reader.read_exact(&mut buffer).unwrap();
+        assert!(buffer.iter().all(|v| *v == 0));
+        assert!(reader.input.capacity() <= Ascii85::<io::Repeat>::INPUT);
+        // Neither does Flate, which has a limit of its own.
+        let doc = crate::image::tests::document(&[(String::new(), b"z".repeat(3 << 20))]);
+        let object = doc.resolve(&nova_parse::PdfObj::Ref(nova_parse::ObjRef::new(2, 0)));
+        let object = object.unwrap();
+        let filters = [
+            FilterSpec::Ascii85,
+            FilterSpec::Flate(FlateParams::default()),
+        ];
+        let stream = object.as_stream().unwrap();
+        let coding = Coding::new(&doc, stream, &filters).unwrap();
+        for in_parallel in [false, true] {
+            let mut out = Vec::new();
+            let mut reader = coding.open(&doc, stream, 1000, in_parallel);
+            assert!(reader.read_to_end(&mut out).is_err());
+            assert!(out.len() <= 1000);
         }
     }
 

@@ -63,6 +63,17 @@ pub(crate) fn predict(input: &[u8]) -> Option<usize> {
         let bytes = input.get(i..i + 16)?;
         let word = u128::from_le_bytes(bytes.try_into().ok()?);
         let bits = word as u64;
+        // Byte-aligned stored blocks may precede the next dynamic header.
+        // Screen all four positions for LEN ^ NLEN == 0xffff together.
+        // A candidate has zero BTYPE/padding bits and both complement
+        // bytes match. Only the first zero byte matters (later lanes
+        // may see a borrow from the subtraction).
+        let mismatch = !(bits ^ (bits >> 16));
+        let check = ((mismatch >> 8) | (mismatch >> 16) | (bits & 0xfefefefe)) as u32;
+        let stored = check.wrapping_sub(0x01010101) & !check & 0x80808080;
+        if stored != 0 {
+            return Some(i * 8 + (stored.trailing_zeros() as usize & !7));
+        }
         let mut phases =
             ((bits >> 2) & !(bits >> 1) & (bits >> 12) & (bits >> 11) & (bits >> 16)) as u32;
         while phases != 0 {

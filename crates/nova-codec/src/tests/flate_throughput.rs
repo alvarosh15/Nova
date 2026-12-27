@@ -610,3 +610,126 @@ fn dynamic_literal_length_pairs_verify_history_before_committing() {
         }
     }
 }
+
+// Mix byte-aligned stored data, fixed distance-one copies of the last
+// stored literal and dynamic runs. Inject plausible false boundaries.
+fn mixed_stream(blocks: usize, dynamic_prefix: bool) -> (Vec<u8>, Vec<u8>) {
+    let mut w = Writer::default();
+    let mut plain = Vec::new();
+    if dynamic_prefix {
+        // A short stored prefix followed by dynamic data exercises
+        // speculation before the oversized run triggers fallback.
+        w.bytes.extend(super::stored(&[], false));
+        super::write_dynamic_run(&mut w, 128, false);
+        plain.resize(1 + 128 * 258, b'A');
+    }
+    for block in 0..blocks {
+        let byte = block as u8;
+        let mut payload = vec![byte; 60_000];
+        payload[32_000..32_005].copy_from_slice(&[0, 0, 0, 255, 255]);
+        w.field(0, 3);
+        w.used = 0; // align to the next byte
+        w.bytes.extend(&super::stored(&payload, false)[1..]);
+        plain.extend(payload);
+
+        w.field(2, 3);
+        for _ in 0..32 {
+            w.huffman(197, 8);
+            w.huffman(0, 5);
+        }
+        w.huffman(0, 7);
+        plain.resize(plain.len() + 32 * 258, byte);
+
+        // A wide smooth stripe forces a lossless transition from a
+        // verified chunk to the sequential tail (>5 MiB expansion).
+        let matches = if block == blocks / 2 { 21_000 } else { 512 };
+        super::write_dynamic_run(&mut w, matches, block + 1 == blocks);
+        plain.resize(plain.len() + 1 + 258 * matches, b'A');
+    }
+    (w.bytes, plain)
+}
+
+#[test]
+fn ascii85_mixed_blocks_length_estimates_and_large_runs() {
+    use crate::{Ascii85Reader, FlateDecoder, ParallelFlateReader, decode_ascii85};
+    use std::io::Read;
+
+    let (compressed, expected) = mixed_stream(40, true);
+    let len = compressed.len() as u64;
+    assert!(len * 95 / 100 >= 2 << 20);
+    let encoded = super::ascii::encode85(&compressed);
+    assert_eq!(
+        decode_ascii85(&encoded, compressed.len()).unwrap(),
+        compressed
+    );
+    let source = || Ascii85Reader::new(&encoded[..], compressed.len());
+    let mut plain = Vec::new();
+    FlateDecoder::new(source(), expected.len())
+        .read_to_end(&mut plain)
+        .unwrap();
+    assert!(plain == expected);
+    for hint in [
+        len * 95 / 100,
+        len * 105 / 100,
+        encoded.len() as u64 * 4 / 5,
+    ] {
+        let mut reader = ParallelFlateReader::with_length_hint(source(), hint, expected.len());
+        plain.clear();
+        reader.read_to_end(&mut plain).unwrap();
+        assert!(plain == expected);
+    }
+    let mut reader = ParallelFlateReader::with_length_hint(source(), len, expected.len() - 1);
+    plain.clear();
+    assert!(reader.read_to_end(&mut plain).is_err());
+    assert!(plain == expected[..expected.len() - 1]);
+}
+
+#[test]
+#[ignore = "release mixed stream throughput"]
+fn mixed_throughput() {
+    use crate::{FlateDecoder, ParallelFlateReader};
+    use std::io::Read;
+    let (src, plain) = mixed_stream(320, false);
+    let mut dst = vec![0; 256 << 10];
+    for _ in 0..4 {
+        for parallel in [false, true] {
+            let start = Instant::now();
+            let mut r: Box<dyn Read> = if parallel {
+                Box::new(ParallelFlateReader::new(
+                    &src[..],
+                    src.len() as u64,
+                    plain.len(),
+                ))
+            } else {
+                Box::new(FlateDecoder::new(&src[..], plain.len()))
+            };
+            let mut n = 0;
+            loop {
+                let m = r.read(&mut dst).unwrap();
+                if m == 0 {
+                    break;
+                }
+                std::hint::black_box(&dst[..m]);
+                n += m;
+            }
+            eprintln!(
+                "parallel={parallel} {} {} {:?}",
+                src.len(),
+                n,
+                start.elapsed()
+            );
+            assert_eq!(n, plain.len());
+        }
+    }
+}
+
+#[test]
+fn stored_header_before_dynamic_at_each_byte_alignment() {
+    let (wrapped, _) = dynamic_stream_with_distance(1, true);
+    for offset in 0..4 {
+        let mut stream = vec![0x42; offset];
+        stream.extend(super::stored(b"plain", false));
+        stream.extend(&wrapped[2..]);
+        assert_eq!(crate::flate_par::predict(&stream), Some(8 * offset));
+    }
+}

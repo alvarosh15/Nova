@@ -3,6 +3,7 @@
 
 mod support;
 
+use nova_core::Budget;
 use support::*;
 
 // ---- Paths ------------------------------------------------------------------------------------
@@ -390,17 +391,19 @@ fn long_content() -> String {
     squares(12_000)
 }
 
+/// Document with a form `X` whose content is decoded before running it, because of its filter.
+fn form_in_memory(entries: &str, content: &str) -> Doc {
+    let entries = format!("/Subtype /Form /BBox [0 0 100 100] /Filter /RunLengthDecode {entries}");
+    let data = run_length(content.as_bytes());
+    let doc = Doc::new().resources("/XObject << /X 10 0 R >>");
+    doc.stream(10, &entries, data)
+}
+
 #[test]
 fn long_content_runs_while_it_is_decoded() {
     let content = long_content();
     assert!(content.len() > 300_000);
-    // Forms are always decoded first.
-    let form = Doc::new().resources("/XObject << /F 10 0 R >>").stream(
-        10,
-        "/Subtype /Form /BBox [0 0 100 100]",
-        &content,
-    );
-    let expected = form.render("/F Do").0.pixmap;
+    let expected = form_in_memory("", &content).render("/X Do").0.pixmap;
     assert!(Doc::new().render(&content).0.pixmap.rgb == expected.rgb);
 
     // In several streams with different filters, cut between the operands of an operator.
@@ -501,7 +504,7 @@ fn varied_content(seed: u64, length: usize) -> String {
     out
 }
 
-/// Contents that are run in several threads, compared with forms, which never are.
+/// Contents that are run in several threads, compared with forms that are not.
 #[test]
 fn long_content_of_any_kind_is_the_same_as_a_form() {
     let resources = "/Font << /F << /Type /Font /Subtype /Type1 /BaseFont /Helvetica >> >> \
@@ -537,9 +540,7 @@ fn long_content_of_any_kind_is_the_same_as_a_form() {
         format!("q 0.3 w 0 0 m {endless} S Q 0 0 1 rg 5 5 m {endless} f* 1 1 9 9 re f"),
     ];
     for (i, content) in contents.iter().enumerate() {
-        let form = Doc::new()
-            .resources(&format!("/XObject << /X 10 0 R >> {resources}"))
-            .stream(10, "/Subtype /Form /BBox [0 0 100 100]", content);
+        let form = form_in_memory("", content).resources(resources);
         let (expected, warnings) = render(form.bytes("/X Do")).unwrap();
         let (found, others) = render(Doc::new().resources(resources).bytes(content)).unwrap();
         assert!(found.pixmap.rgb == expected.pixmap.rgb, "content {i}");
@@ -578,11 +579,7 @@ fn many_rectangles_in_a_path_are_the_same_as_a_form() {
         ("", "W n 0 0 100 100 re f"),
     ] {
         let content = format!("1 0 0 rg {state} {path} {paint} ");
-        let form = Doc::new().resources("/XObject << /X 10 0 R >>").stream(
-            10,
-            "/Subtype /Form /BBox [0 0 100 100]",
-            &content,
-        );
+        let form = form_in_memory("", &content);
         let expected = form.render("/X Do").0.pixmap.rgb;
         let found = Doc::new().render(&content).0.pixmap.rgb;
         assert!(found.iter().any(|v| *v < 230), "{state} {paint}");
@@ -597,12 +594,7 @@ fn content_is_the_same_whatever_its_length() {
     // Around the sizes from which it is decoded while it runs.
     for count in [150, 250, 1000, 6000, 9000] {
         let content = squares(count);
-        let form = Doc::new().resources("/XObject << /F 10 0 R >>").stream(
-            10,
-            "/Subtype /Form /BBox [0 0 100 100]",
-            &content,
-        );
-        let expected = form.render("/F Do").0.pixmap;
+        let expected = form_in_memory("", &content).render("/X Do").0.pixmap;
         let found = Doc::new().render(&content).0.pixmap;
         assert!(found.rgb == expected.rgb, "{count} squares");
         // A token longer than what is examined at once.
@@ -611,6 +603,120 @@ fn content_is_the_same_whatever_its_length() {
         let (page, _) = render(Doc::new().bytes(&content)).unwrap();
         assert!(page.pixmap.rgb == expected.rgb, "{count} squares");
     }
+}
+
+/// Long forms run while they are decoded, whatever they are and whoever draws them.
+#[test]
+fn long_forms_are_the_same_as_in_memory() {
+    let resources = "/Font << /F << /Type /Font /Subtype /Type1 /BaseFont /Helvetica >> >> \
+                     /ExtGState << /G0 << /ca 0.5 /CA 0.7 >> /G1 << /ca 1 /CA 1 >> \
+                     /M << /BM /Multiply >> >>";
+    // Blank spaces make it long without taking long.
+    let varied = varied_content(3, 50_000).replace("Q\n", &format!("Q\n{}", " ".repeat(100_000)));
+    let content = format!("{varied} /M gs 0.5 0.7 0.9 rg 10 10 50 50 re f ");
+    assert!(content.len() > 300_000);
+    let data = content.as_bytes();
+    let files = [
+        ("", data.to_vec()),
+        ("/Filter /FlateDecode", flate(data)),
+        ("/Filter /ASCII85Decode", ascii85(data)),
+        (
+            "/Filter [/ASCII85Decode /FlateDecode]",
+            ascii85(&flate(data)),
+        ),
+    ];
+    // Drawn twice in the same circumstances, and in others.
+    let page = "0.9 0.8 0.2 rg 0 0 70 70 re f /X Do /X Do q /G0 gs 0.4 0 0 0.4 50 50 cm /X Do Q";
+    for (i, group) in [
+        "",
+        "/Group << /S /Transparency >>",
+        "/Group << /S /Transparency /I true >>",
+        "/Group << /S /Transparency /K true >>",
+        "/Group << /S /Transparency /I true /K true >>",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let form = form_in_memory(group, &content).resources(resources);
+        let (expected, warnings) = render(form.bytes(page)).unwrap();
+        assert!(expected.pixmap.rgb.iter().any(|v| *v != 255));
+        for (filter, data) in files.iter().skip(i % 2).step_by(if i == 0 { 1 } else { 2 }) {
+            let entries = format!("/Subtype /Form /BBox [0 0 100 100] {group} {filter}");
+            let doc = Doc::new().resources(&format!("/XObject << /X 10 0 R >> {resources}"));
+            let doc = doc.stream(10, &entries, data);
+            let (found, others) = render(doc.bytes(page)).unwrap();
+            assert!(found.pixmap.rgb == expected.pixmap.rgb, "{group} {filter}");
+            assert_eq!(others, warnings, "{group} {filter}");
+        }
+    }
+}
+
+/// The limit of what a stream may take in memory is not for what is never there.
+#[test]
+fn long_forms_do_not_have_to_fit_in_memory() {
+    let content = long_content();
+    let budget = Budget {
+        max_stream_output_bytes: 100_000,
+        ..Budget::default()
+    };
+    let expected = Doc::new().render(&content).0.pixmap;
+    for group in ["", "/Group << /S /Transparency >>"] {
+        for (filter, data) in [
+            ("/FlateDecode", flate(content.as_bytes())),
+            ("[/A85 /Fl]", ascii85(&flate(content.as_bytes()))),
+        ] {
+            let entries = format!("/Subtype /Form /BBox [0 0 100 100] /Filter {filter} {group}");
+            let doc = Doc::new().resources("/XObject << /X 10 0 R >>");
+            let file = doc.stream(10, &entries, &data).bytes("/X Do");
+            let (page, warnings) = render_within(file, budget).unwrap();
+            assert_eq!(warnings, Vec::<String>::new());
+            assert!(page.pixmap.rgb == expected.rgb, "{filter} {group}");
+        }
+        assert!(render_within(form_in_memory(group, &content).bytes("/X Do"), budget).is_err());
+    }
+    // As a soft mask, which is not drawn with `Do`.
+    let mask = "/ExtGState << /M << /SMask << /S /Luminosity /G 10 0 R >> >> >>";
+    let group = "/Group << /S /Transparency /CS /DeviceRGB >>";
+    let content = format!("1 g 0 0 50 100 re f {content}");
+    let expected = form_in_memory(group, &content).resources(mask);
+    let entries = format!("/Subtype /Form /BBox [0 0 100 100] {group}");
+    let found = Doc::new().resources(mask).stream(10, &entries, &content);
+    let page = "/M gs 0 0 1 rg 0 0 100 100 re f";
+    assert!(found.render(page).0.pixmap.rgb == expected.render(page).0.pixmap.rgb);
+}
+
+#[test]
+fn long_damaged_forms_are_painted_up_to_the_damage() {
+    let content = format!("0 0 1 rg 0 0 40 40 re f {}", long_content());
+    let mut data = flate(content.as_bytes());
+    // Length of the third stored block.
+    data[2 + 2 * (5 + 0xFFFF) + 1] ^= 1;
+    let mut encoded = ascii85(content.as_bytes());
+    encoded[200_000] = b'}';
+    let page = "/X Do 0 1 0 rg 60 60 40 40 re f";
+    let form = |filter: &str, data: &[u8]| {
+        let entries = format!("/Subtype /Form /BBox [0 0 100 100] /Filter {filter}");
+        let doc = Doc::new().resources("/XObject << /X 10 0 R >>");
+        doc.stream(10, &entries, data).render_damaged(page)
+    };
+    for (filter, data) in [
+        ("/FlateDecode", &data),
+        ("[/A85 /Fl]", &ascii85(&data)),
+        ("/A85", &encoded),
+    ] {
+        let (picture, warnings) = form(filter, data);
+        // An operator may be cut too.
+        let reported = warnings.iter().filter(|w| w.starts_with("form: "));
+        assert_eq!(reported.count(), 1, "{filter}: {warnings:?}");
+        assert_ne!(picture.at(20, 20), WHITE, "{filter}");
+        picture.check((80, 80), GREEN, 0);
+    }
+    // Nothing at all can be read.
+    data[2] = 7;
+    let (picture, warnings) = form("/FlateDecode", &data);
+    assert_eq!(warnings.len(), 1, "{warnings:?}");
+    picture.check((20, 20), WHITE, 0);
+    picture.check((80, 80), GREEN, 0);
 }
 
 #[test]

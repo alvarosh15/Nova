@@ -172,7 +172,7 @@ impl Renderer<'_> {
             ..copy.kind
         };
         let canvas = self.on_own_device(surface, resolution.detail, kind, |r| {
-            r.run_nested(Some(key), &mut inner, &form.content)
+            r.run_content(Some(key), &mut inner, &form.content)
         })?;
         if hairlines != self.hairlines {
             // They were out of sight until now, or the width comes from who invokes the group.

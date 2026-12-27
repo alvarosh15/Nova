@@ -252,13 +252,12 @@ pub(crate) struct Filters {
 }
 
 impl Filters {
-    /// The only filter, `Some(None)` if there is none at all, or `None` if there are several.
-    pub(crate) fn single(&self) -> Option<Option<FilterSpec>> {
-        match &self.names[..] {
-            [] => Some(None),
-            [name] => Some(Some(filter_spec(name, self.parms[0].as_ref()))),
-            _ => None,
-        }
+    /// The filters with their parameters.
+    pub(crate) fn specs(&self) -> Vec<FilterSpec> {
+        let filters = self.names.iter().zip(&self.parms);
+        filters
+            .map(|(name, parms)| filter_spec(name, parms.as_ref()))
+            .collect()
     }
 
     pub(crate) fn read(loader: &ResourceLoader<'_>, dict: &PdfDict) -> NovaResult<Self> {
@@ -677,11 +676,10 @@ fn streamed(
     if layout.width.checked_mul(layout.height)? <= MAX_PIXELS_IN_MEMORY {
         return None;
     }
-    let filter = filters.single()?;
     StreamedRows::new(
         loader.doc,
         stream,
-        filter.as_ref(),
+        &filters.specs(),
         layout.row_bytes()?,
         layout.height,
     )
@@ -1116,6 +1114,26 @@ pub(crate) mod tests {
         out
     }
 
+    pub(crate) fn ascii85(data: &[u8]) -> Vec<u8> {
+        let mut out = Vec::new();
+        for (i, chunk) in data.chunks(4).enumerate() {
+            let mut group = [0; 4];
+            group[..chunk.len()].copy_from_slice(chunk);
+            let value = u32::from_be_bytes(group);
+            if value == 0 && chunk.len() == 4 {
+                out.push(b'z');
+            } else {
+                let digits = [4, 3, 2, 1, 0].map(|i| b'!' + (value / 85u32.pow(i) % 85) as u8);
+                out.extend(&digits[..=chunk.len()]);
+            }
+            if i % 24 == 23 {
+                out.push(b'\n');
+            }
+        }
+        out.extend(b"~>");
+        out
+    }
+
     pub(crate) fn noise(n: usize, seed: u64) -> Vec<u8> {
         let mut state = seed;
         let mut next = || {
@@ -1174,10 +1192,8 @@ pub(crate) mod tests {
         let stream = object.as_stream().unwrap();
         let in_pieces = |image: &Image, stream: &PdfStream| {
             let filters = Filters::read(&loader, &stream.dict).unwrap();
-            let filter = filters.names.first();
-            let filter = filter.map(|name| filter_spec(name, filters.parms[0].as_ref()));
             let (row, rows) = (image.row_bytes, image.height);
-            let rows = StreamedRows::new(doc, stream, filter.as_ref(), row, rows);
+            let rows = StreamedRows::new(doc, stream, &filters.specs(), row, rows);
             Data::Stream(rows.expect("it can be decoded in pieces"))
         };
         let mut other = image.in_memory(doc).unwrap();
@@ -1222,6 +1238,14 @@ pub(crate) mod tests {
                  /Columns {W} >>"
             )
         };
+        // The same as `png`, with ASCII85 before.
+        let encoded = |colors: usize| {
+            let png = png(colors, 8).replace("/DecodeParms <<", "/DecodeParms [null <<");
+            png.replace(
+                "/Filter /FlateDecode",
+                "/Filter [/ASCII85Decode /FlateDecode]",
+            ) + "]"
+        };
         let tiff = format!("{flate} /DecodeParms << /Predictor 2 /Colors 3 /Columns {W} >>");
         // Extra entries, colour space, components, bits.
         let cases = [
@@ -1239,6 +1263,9 @@ pub(crate) mod tests {
             (png(1, 16) + " /Decode [1 0]", "/DeviceGray", 1, 16),
             (png(3, 8) + " /Mask [0 90 0 255 0 255]", "/DeviceRGB", 3, 8),
             (png(3, 8) + " /SMask 3 0 R", "/DeviceRGB", 3, 8),
+            ("/Filter /ASCII85Decode".into(), "/DeviceRGB", 3, 8),
+            (encoded(3), "/DeviceRGB", 3, 8),
+            (encoded(1) + " /SMask 3 0 R", "/DeviceGray", 1, 8),
         ];
         let matrices = [
             Matrix::new(40.0, 0.0, 0.0, -40.0, 3.3, 44.6),
@@ -1259,8 +1286,12 @@ pub(crate) mod tests {
                 }
                 data.extend(samples);
             }
-            let data = match extra.contains(flate) {
+            let data = match extra.contains("/FlateDecode") {
                 true => stored(&data),
+                false => data,
+            };
+            let data = match extra.contains("/ASCII85Decode") {
+                true => ascii85(&data),
                 false => data,
             };
             let image = format!(
@@ -1306,24 +1337,35 @@ pub(crate) mod tests {
             Matrix::new(10.0, 0.0, 0.0, -10.0, 0.0, 10.0),
             IRect::new(0, 0, 10, 4),
         );
-        for (data, fails) in [
+        let damaged = [
             (good.clone(), false),
             (broken, true),
             (good[..900].to_vec(), true),
             (stored(&noise(1500, 1)), true),
             // Some excess is harmless.
             (stored(&noise(1700, 1)), false),
-        ] {
-            let doc = document(&[(dict.to_owned(), good.clone())]);
+        ];
+        let encoded = dict.replace("/FlateDecode", "[/ASCII85Decode /FlateDecode]");
+        let mut wrong = ascii85(&good);
+        wrong[700] = b'x';
+        let damaged = damaged.into_iter().flat_map(|(data, fails)| {
+            let again = (encoded.clone(), ascii85(&data), fails);
+            [(dict.to_owned(), data, fails), again]
+        });
+        for (dict, data, fails) in damaged.chain([(encoded.clone(), wrong, true)]) {
+            let doc = document(&[(dict.clone(), good.clone())]);
+            let doc = match dict.contains("/ASCII85Decode") {
+                true => document(&[(dict.clone(), ascii85(&good))]),
+                false => doc,
+            };
             let (_, mut image) = both(&doc);
-            let other = document(&[(dict.to_owned(), data)]);
+            let other = document(&[(dict, data)]);
             let loader = ResourceLoader::new(&other, *other.budget());
             let object = other.resolve(&PdfObj::Ref(nova_parse::ObjRef::new(2, 0)));
             let object = object.unwrap();
             let stream = object.as_stream().unwrap();
             let filters = Filters::read(&loader, &stream.dict).unwrap();
-            let filter = filter_spec(&filters.names[0], None);
-            let rows = StreamedRows::new(&other, stream, Some(&filter), 40, 40).unwrap();
+            let rows = StreamedRows::new(&other, stream, &filters.specs(), 40, 40).unwrap();
             image.data = Data::Stream(rows);
             let result = draw(image, ctm, bounds, &other);
             assert_eq!(result.is_err(), fails);
@@ -1345,15 +1387,28 @@ pub(crate) mod tests {
             parms.insert("Colors", PdfObj::Int(colors));
             parms.insert("Columns", PdfObj::Int(columns));
             let filter = filter_spec(name, Some(&parms));
-            StreamedRows::new(&doc, stream, Some(&filter), 40, 40).is_some()
+            StreamedRows::new(&doc, stream, &[filter], 40, 40).is_some()
         };
-        assert!(StreamedRows::new(&doc, stream, None, 40, 40).is_some());
+        assert!(StreamedRows::new(&doc, stream, &[], 40, 40).is_some());
         assert!(accepts(b"FlateDecode", 1, 9, 9));
         assert!(accepts(b"FlateDecode", 15, 1, 40));
         assert!(accepts(b"FlateDecode", 2, 4, 10)); // same bytes per row
         assert!(!accepts(b"FlateDecode", 15, 1, 41));
         assert!(!accepts(b"FlateDecode", 3, 1, 40));
         assert!(!accepts(b"LZWDecode", 1, 1, 40));
-        assert!(!accepts(b"ASCII85Decode", 1, 1, 40));
+        assert!(!accepts(b"ASCIIHexDecode", 1, 1, 40));
+        assert!(accepts(b"ASCII85Decode", 1, 1, 40));
+        let accepts = |names: &[&[u8]]| {
+            let filters: Vec<_> = names.iter().map(|name| filter_spec(name, None)).collect();
+            StreamedRows::new(&doc, stream, &filters, 40, 40).is_some()
+        };
+        assert!(accepts(&[b"ASCII85Decode", b"FlateDecode"]));
+        assert!(!accepts(&[b"FlateDecode", b"ASCII85Decode"]));
+        assert!(!accepts(&[b"FlateDecode", b"FlateDecode"]));
+        assert!(!accepts(&[
+            b"ASCII85Decode",
+            b"FlateDecode",
+            b"FlateDecode"
+        ]));
     }
 }

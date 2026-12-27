@@ -70,6 +70,11 @@ const MAX_PATH_MARGIN: usize = 1 << 20;
 const MAX_TEXT_VERBS: usize = 1 << 20;
 const FORM_CACHE_BYTES: usize = 256 << 20;
 const IMAGE_CACHE_BYTES: usize = 512 << 20;
+/// Most bytes of the content of a form that is decoded before running it.
+const MAX_FORM_IN_MEMORY: usize = 8 << 20;
+/// Contents that run while other threads read them, one inside another. Deeper ones are decoded by
+/// the thread that runs them, so that the number of threads does not grow with the depth.
+const MAX_CONTENTS_AHEAD: usize = 3;
 /// Memory for what forms have painted, and length of the shortest form worth remembering.
 const REPLAY_CACHE_BYTES: usize = 64 << 20;
 const MIN_REPLAY_CONTENT: usize = 1024;
@@ -227,7 +232,60 @@ pub(crate) struct Form {
     pub(crate) bbox: Option<Rect>,
     pub(crate) group: Option<GroupKind>,
     pub(crate) resources: Option<Rc<Resources>>,
-    pub(crate) content: Vec<u8>,
+    pub(crate) content: FormContent,
+}
+
+/// Content stream of a form.
+pub(crate) enum FormContent {
+    Memory(Vec<u8>),
+    /// Long one, to be decoded each time that it runs.
+    Stream(ContentPart),
+}
+
+impl FormContent {
+    fn read(loader: &ResourceLoader<'_>, stream: &PdfStream) -> NovaResult<Self> {
+        /// Most bytes that one may become with the filters of what can be read in pieces.
+        const MAX_RATIO: usize = 1032;
+        let most = MAX_FORM_IN_MEMORY.min(loader.budget.max_stream_output_bytes);
+        let part = (stream.data_len > (most / MAX_RATIO) as u64)
+            .then(|| ContentPart::new(loader, stream))
+            .filter(ContentPart::is_streamed);
+        let Some(part) = part else {
+            return loader.decode(stream).map(Self::Memory);
+        };
+        if stream.data_len > LONG_CONTENT {
+            return Ok(Self::Stream(part));
+        }
+        // Few bytes may still become too many.
+        let mut content = Vec::new();
+        let mut reader = part.open(loader.doc, false)?.take(most as u64 + 1);
+        let result = reader.read_to_end(&mut content);
+        if content.len() > most {
+            return Ok(Self::Stream(part));
+        }
+        match result {
+            Ok(_) => loader.add_decoded(content.len()),
+            // The usual way decides what to do with damaged data.
+            Err(_) => content = loader.decode(stream)?,
+        }
+        Ok(Self::Memory(content))
+    }
+
+    /// Bytes that it keeps in memory.
+    fn byte_size(&self) -> usize {
+        match self {
+            Self::Memory(content) => content.len(),
+            Self::Stream(_) => 0,
+        }
+    }
+
+    /// Whether what it paints is worth remembering.
+    fn is_long(&self) -> bool {
+        match self {
+            Self::Memory(content) => content.len() >= MIN_REPLAY_CONTENT,
+            Self::Stream(_) => true,
+        }
+    }
 }
 
 /// What a form without a group added to the batch, to add it again without running it.
@@ -338,6 +396,8 @@ pub(crate) struct Renderer<'a> {
     /// Streams being run, from the outermost one, to detect recursion.
     active: Vec<ObjRef>,
     depth: usize,
+    /// How many of them are being read by other threads.
+    contents_ahead: usize,
     forms: WeightedCache<ObjRef, Rc<Form>>,
     images: WeightedCache<ImageKey, KnownImage>,
     /// Images that are being decoded in other threads.
@@ -391,6 +451,7 @@ impl<'a> Renderer<'a> {
             below: Vec::new(),
             active: Vec::new(),
             depth: 0,
+            contents_ahead: 0,
             forms: WeightedCache::new(FORM_CACHE_BYTES),
             images: WeightedCache::new(IMAGE_CACHE_BYTES),
             gallery: None,
@@ -425,6 +486,7 @@ impl<'a> Renderer<'a> {
         self.layer_bytes = 0;
         self.active.clear();
         self.depth = 0;
+        self.contents_ahead = 0;
         // Rendering them is part of the work of each page.
         self.masks.clear();
         self.cells = WeightedCache::new(TEXTURE_CACHE_BYTES);
@@ -563,27 +625,46 @@ impl<'a> Renderer<'a> {
         };
         let outcome = Mutex::new(ContentOutcome::default());
         std::thread::scope(|scope| {
-            let reader = ContentReader::new(doc, parts, &outcome);
+            let reader = ContentReader::new(doc, parts, true, &outcome);
             let (reader, copy) = Watched::new(reader, &search);
-            let readers = default_threads().saturating_sub(1).min(TAPE_READERS);
-            if window < LONG_WINDOW || readers < 2 {
-                let mut content = read_ahead(scope, reader, window, CONTENT_AHEAD);
-                return self.with_gallery(scope, search, copy, |r| {
-                    r.nested(None, |r| r.run_long(ctx, &mut content, window))
-                });
-            }
-            let budget = self.budget;
-            let mut tapes = read_tapes(scope, reader, window, TAPES_AHEAD, readers, budget);
             self.with_gallery(scope, search, copy, |r| {
-                r.nested(None, |r| r.run_tapes(ctx, &mut tapes))
+                r.nested(None, |r| r.run_ahead(scope, ctx, reader, window))
             })
         })?;
+        self.report_content("page content", outcome)
+    }
+
+    /// Runs content while threads of `scope` read it, `window` bytes at a time.
+    fn run_ahead<'s>(
+        &mut self,
+        scope: &'s Scope<'s, '_>,
+        ctx: &mut Ctx,
+        reader: impl Read + Send + 's,
+        window: usize,
+    ) -> NovaResult<()> {
+        self.contents_ahead += 1;
+        let readers = default_threads().saturating_sub(1).min(TAPE_READERS);
+        let result = if window < LONG_WINDOW || readers < 2 {
+            let mut content = read_ahead(scope, reader, window, CONTENT_AHEAD);
+            self.run_long(ctx, &mut content, window)
+        } else {
+            let budget = self.budget;
+            let mut tapes = read_tapes(scope, reader, window, TAPES_AHEAD, readers, budget);
+            self.run_tapes(ctx, &mut tapes)
+        };
+        self.contents_ahead -= 1;
+        result
+    }
+
+    /// Reports what was wrong with the data of some content that has run. It is an error if there
+    /// was nothing to run.
+    fn report_content(&mut self, what: &str, outcome: Mutex<ContentOutcome>) -> NovaResult<()> {
         let outcome = outcome.into_inner().unwrap_or_else(PoisonError::into_inner);
         for (i, e) in outcome.errors.into_iter().enumerate() {
             if is_fatal(&e) || (i == 0 && !outcome.decoded_any) {
                 return Err(e);
             }
-            self.warn(format!("page content: {e}"));
+            self.warn(format!("{what}: {e}"));
         }
         Ok(())
     }
@@ -691,6 +772,31 @@ impl<'a> Renderer<'a> {
         self.nested(key, |r| {
             r.run(ctx, content, &mut Vec::new(), false).map(|_| ())
         })
+    }
+
+    /// Runs the content of a form. A long one runs while it is decoded, up to its first damage.
+    pub(crate) fn run_content(
+        &mut self,
+        key: Option<ObjRef>,
+        ctx: &mut Ctx,
+        content: &FormContent,
+    ) -> NovaResult<()> {
+        let part = match content {
+            FormContent::Memory(content) => return self.run_nested(key, ctx, content),
+            FormContent::Stream(part) => part,
+        };
+        let doc = self.loader.doc;
+        let outcome = Mutex::new(ContentOutcome::default());
+        let in_parallel = self.contents_ahead < MAX_CONTENTS_AHEAD;
+        self.nested(key, |r| {
+            let parts = vec![part.clone()];
+            let mut reader = ContentReader::new(doc, parts, in_parallel, &outcome);
+            match in_parallel {
+                true => std::thread::scope(|scope| r.run_ahead(scope, ctx, reader, LONG_WINDOW)),
+                false => r.run_long(ctx, &mut reader, LONG_WINDOW),
+            }
+        })?;
+        self.report_content("form", outcome)
     }
 
     /// Runs `f`, which runs the content stream identified by `key`, one level deeper.
@@ -1389,7 +1495,7 @@ impl<'a> Renderer<'a> {
         let layer = Layer::isolated(ctx.gs.clip.bounds, &self.budget)?;
         let rect = layer.rect();
         let layer = self.on_layer(layer, |r| {
-            r.run_nested(dict.group_ref, &mut ctx, &form.content)
+            r.run_content(dict.group_ref, &mut ctx, &form.content)
         })?;
         let transfer = dict.transfer.as_deref();
         match layer.into_waiting() {
@@ -2423,10 +2529,10 @@ impl<'a> Renderer<'a> {
             resources: resources
                 .as_dict()
                 .map(|r| Rc::new(Resources::new(r.clone()))),
-            content: self.loader.decode(stream)?,
+            content: FormContent::read(&self.loader, stream)?,
         });
         if let Some(key) = key {
-            let weight = form.content.len() + 1024;
+            let weight = form.content.byte_size() + 1024;
             self.forms.insert(key, Rc::clone(&form), weight);
         }
         Ok(form)
@@ -2439,7 +2545,7 @@ impl<'a> Renderer<'a> {
             return self.draw_group(ctx, key, form);
         }
         let Some(key) = key.filter(|_| {
-            form.content.len() >= MIN_REPLAY_CONTENT
+            form.content.is_long()
                 && ctx.tiles.is_single()
                 && ctx.gs.soft_mask.is_none()
                 && ctx.gs.fill.pattern.is_none()
@@ -2508,7 +2614,7 @@ impl<'a> Renderer<'a> {
             return Ok(());
         }
         let Some(mut kind) = form.group else {
-            return self.run_nested(key, &mut inner, &form.content);
+            return self.run_content(key, &mut inner, &form.content);
         };
         // An opaque object hides the previous ones in any kind of group.
         kind.knockout = kind.knockout && self.loader.may_show_through(&inner.resources);
@@ -2521,7 +2627,7 @@ impl<'a> Renderer<'a> {
         let transparent =
             kind.knockout || kind.isolated && sees_backdrop || !outer.is_opaque(false);
         if !transparent && !self.layer.is_knockout() {
-            return self.run_nested(key, &mut inner, &form.content);
+            return self.run_content(key, &mut inner, &form.content);
         }
         state.clip = Clip::rect(rect);
         let kind = GroupKind {
@@ -2530,7 +2636,7 @@ impl<'a> Renderer<'a> {
         };
         let layer = self.nested_layer(rect, kind)?;
         self.paint_group(&outer, layer, None, outer.fill_alpha, |r| {
-            r.run_nested(key, &mut inner, &form.content)
+            r.run_content(key, &mut inner, &form.content)
         })
     }
 

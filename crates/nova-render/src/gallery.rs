@@ -8,6 +8,7 @@
 use crate::content::{Operand, Scanned, scan};
 use crate::image::{Image, ImageData};
 use crate::resources::ResourceLoader;
+use crate::stream::ContentPart;
 use crate::text::OutlineFont;
 use nova_core::{Budget, Matrix, pool::default_threads};
 use nova_parse::lexer::{is_regular, is_whitespace};
@@ -26,7 +27,7 @@ const MAX_WAITING_BYTES: usize = 96 << 20;
 const MAX_FORM_BYTES: u64 = 256 << 10;
 const MAX_FORMS: usize = 64;
 const MAX_FORM_DEPTH: usize = 4;
-/// Bytes of a content that is read by pieces that are looked at.
+/// Bytes of a content that are looked at.
 const MAX_BYTES: usize = 4 << 20;
 /// Saved graphics states that are followed.
 const MAX_SAVED: usize = 1 << 10;
@@ -392,7 +393,10 @@ impl<'scope, 'env: 'scope> Look<'_, 'scope, 'env> {
         let doc = self.search.doc;
         let own = doc.dict_get(&form.dict, "Resources").ok();
         let resources = own.as_ref().and_then(PdfObj::as_dict).unwrap_or(resources);
-        if let Ok(content) = doc.stream_decoded_bytes(form) {
+        if let Ok(reader) = ContentPart::new(&self.loader, form).open(doc, false) {
+            let mut content = Vec::new();
+            // What there is before any damage is as good as the rest.
+            let _ = reader.take(MAX_BYTES as u64).read_to_end(&mut content);
             self.look(Content::Whole(&content), resources, ctm, depth + 1);
         }
     }
