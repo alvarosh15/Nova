@@ -733,3 +733,78 @@ fn stored_header_before_dynamic_at_each_byte_alignment() {
         assert_eq!(crate::flate_par::predict(&stream), Some(8 * offset));
     }
 }
+
+#[test]
+fn resume_with_prefetched_bits_and_history_at_every_phase() {
+    use crate::FlateDecoder;
+    use std::{collections::VecDeque, io::Read};
+    for phase in 0..8 {
+        let mut w = Writer::default();
+        w.field(2, 3);
+        // Nine-bit literal codes shift the next header by one bit each.
+        for _ in 0..phase {
+            w.huffman(400, 9);
+        }
+        for _ in 0..32769 {
+            w.huffman(48 + 65, 8);
+        }
+        w.huffman(0, 7);
+        let expected_skip = w.used;
+        w.field(3, 3);
+        w.huffman(197, 8);
+        w.huffman(29, 5);
+        w.field(8191, 13);
+        w.huffman(0, 7);
+        for split in [17, w.bytes.len()] {
+            let input = VecDeque::from(w.bytes[..split].to_vec()).chain(&w.bytes[split..]);
+            let mut reader = FlateDecoder::new(input, usize::MAX);
+            reader.stop_after(1024);
+            let mut plain = Vec::new();
+            reader.read_to_end(&mut plain).unwrap();
+            assert!(reader.paused());
+            let (replay, source, window, total, skip) = reader.into_paused();
+            assert_eq!(skip, usize::from(expected_skip));
+            assert_eq!(total, 32769 + phase);
+            let mut next = FlateDecoder::resume(
+                replay.chain(source),
+                total + 258,
+                total,
+                window,
+                false,
+                skip as u8,
+            );
+            next.read_to_end(&mut plain).unwrap();
+            assert_eq!(&plain[total..], &[65; 258]);
+            assert_eq!(plain, sequential(&w.bytes, usize::MAX).unwrap());
+        }
+    }
+}
+
+#[test]
+fn long_fixed_block_between_dynamic_and_stored_runs() {
+    use crate::ParallelFlateReader;
+    use std::io::Read;
+    let mut w = Writer::default();
+    super::write_dynamic_run(&mut w, 32, false);
+    w.field(2, 3);
+    for _ in 0..300_000 {
+        w.huffman(49, 8);
+    }
+    w.huffman(0, 7);
+    for i in 0..36 {
+        w.field(u16::from(i == 35), 3);
+        w.used = 0;
+        w.bytes.extend(&super::stored(&vec![i; 65535], false)[1..]);
+    }
+    let expected = sequential(&w.bytes, usize::MAX).unwrap();
+    let mut out = Vec::new();
+    let mut reader = ParallelFlateReader::new(&w.bytes[..], w.bytes.len() as u64, expected.len());
+    reader.read_to_end(&mut out).unwrap();
+    assert!(out == expected);
+    // An error in the resumed stream must preserve the same prefix.
+    w.bytes.pop();
+    out.clear();
+    let mut reader = ParallelFlateReader::new(&w.bytes[..], w.bytes.len() as u64, expected.len());
+    assert!(reader.read_to_end(&mut out).is_err());
+    assert!(out == expected[..expected.len() - 1]);
+}

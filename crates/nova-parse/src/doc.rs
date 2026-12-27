@@ -1,7 +1,7 @@
 //! Document access: opening, object resolution and stream data.
 
 use crate::cache::GenCache;
-use crate::crypt::DocSecurity;
+use crate::crypt::{DocSecurity, SecurityState};
 use crate::decode::StreamDecoder;
 use crate::lexer::{Lexer, parse_error};
 use crate::loader::{Loader, Located, Miss};
@@ -111,7 +111,7 @@ impl PdfDoc {
     /// Switches to `table` if it leads to a catalog with a page tree.
     fn adopt(&mut self, table: XrefTable, is_rebuilt: bool) -> NovaResult<()> {
         self.table = table;
-        self.loader.set_security(None);
+        self.loader.set_security(SecurityState::None);
         self.objects = Mutex::new(GenCache::new(
             (self.loader.budget.max_memory_bytes / 8).min(MAX_OBJECT_CACHE),
         ));
@@ -120,11 +120,15 @@ impl PdfDoc {
         }
         // Authenticate `/Encrypt` (if present) before resolving `/Root`, then clear cached
         // pre-auth objects so everything downstream is decrypted cleanly.
-        if let Some(sec) = DocSecurity::from_doc(self)? {
-            self.loader.set_security(Some(Arc::new(sec)));
-            self.objects = Mutex::new(GenCache::new(
-                (self.loader.budget.max_memory_bytes / 8).min(MAX_OBJECT_CACHE),
-            ));
+        let sec_state = DocSecurity::from_doc(self)?;
+        let active = matches!(sec_state, SecurityState::Active(_));
+        if !matches!(sec_state, SecurityState::None) {
+            self.loader.set_security(sec_state);
+            if active {
+                self.objects = Mutex::new(GenCache::new(
+                    (self.loader.budget.max_memory_bytes / 8).min(MAX_OBJECT_CACHE),
+                ));
+            }
         }
         let root = self
             .table

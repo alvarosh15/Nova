@@ -8,9 +8,23 @@ use crate::doc::PdfDoc;
 use crate::object::{ObjRef, PdfDict, PdfObj, PdfStream};
 use nova_codec::{CryptMethod, EncryptParams, SecurityHandler};
 use nova_core::{NovaError, NovaResult};
+use std::sync::Arc;
 
 const MAX_ENCRYPT_RESOLVE_STEPS: usize = 128;
 const MAX_DECRYPT_NODES: usize = 250_000;
+
+/// Document-level encryption state resolved from the trailer `/Encrypt` entry (§7.6).
+#[derive(Debug, Clone, Default)]
+pub(crate) enum SecurityState {
+    /// Document is not encrypted (or only embedded files are encrypted via `/EFF`).
+    #[default]
+    None,
+    /// Authenticated security handler ready to decrypt strings and streams.
+    Active(Arc<DocSecurity>),
+    /// Trailer specifies a non-null `/Encrypt` entry, but its object is syntactically damaged or
+    /// not a dictionary, so streams may contain undecryptable ciphertext.
+    Damaged,
+}
 
 #[derive(Debug)]
 pub(crate) struct DocSecurity {
@@ -20,9 +34,9 @@ pub(crate) struct DocSecurity {
 }
 
 impl DocSecurity {
-    pub(crate) fn from_doc(doc: &PdfDoc) -> NovaResult<Option<Self>> {
+    pub(crate) fn from_doc(doc: &PdfDoc) -> NovaResult<SecurityState> {
         let Some(enc_entry) = doc.trailer().get(b"Encrypt") else {
-            return Ok(None);
+            return Ok(SecurityState::None);
         };
         let encrypt_ref = enc_entry.as_ref();
 
@@ -37,9 +51,20 @@ impl DocSecurity {
             doc.resolve(obj)
         };
 
-        let enc_obj = resolve_bounded(enc_entry, &mut steps)?;
+        // Per ISO 32000-1 §7.3.7 & §7.3.10, a null `/Encrypt` or reference to a missing object is
+        // equivalent to an absent entry. If `/Encrypt` is syntactically damaged or not a
+        // dictionary, record `SecurityState::Damaged` so the document opens without decryption;
+        // resource limit and I/O errors still propagate.
+        let enc_obj = match resolve_bounded(enc_entry, &mut steps) {
+            Ok(obj) => obj,
+            Err(NovaError::Parse(_)) => return Ok(SecurityState::Damaged),
+            Err(e) => return Err(e),
+        };
+        if enc_obj.is_null() {
+            return Ok(SecurityState::None);
+        }
         let Some(enc) = enc_obj.as_dict() else {
-            return Err(NovaError::Parse("/Encrypt is not a dictionary".into()));
+            return Ok(SecurityState::Damaged);
         };
 
         // Only Standard security handler is supported.
@@ -237,16 +262,16 @@ impl DocSecurity {
         let handler = if stream_method == CryptMethod::None && string_method == CryptMethod::None {
             match SecurityHandler::authenticate(&params, b"") {
                 Ok(h) => h,
-                Err(_) => return Ok(None),
+                Err(_) => return Ok(SecurityState::None),
             }
         } else {
             SecurityHandler::authenticate(&params, b"")?
         };
-        Ok(Some(Self {
+        Ok(SecurityState::Active(Arc::new(Self {
             handler,
             encrypt_ref,
             encrypt_metadata,
-        }))
+        })))
     }
 
     /// Recursively decrypts all `PdfObj::String` values within `obj` belonging to indirect object `r`.

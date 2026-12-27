@@ -12,11 +12,10 @@ use std::thread::{self, JoinHandle};
 
 const STRIDE: usize = 112 << 10;
 const INPUT: usize = STRIDE + SEARCH_BYTES;
-// Reuse scratch for up to 14x expansion. Beyond that grow on demand.
-// Eight worker-local u16 buffers and thirteen u8 outputs (including the
-// consumer) stay below the former ten 8 Mi-symbol buffer limit.
-const INIT_OUTPUT: usize = 14 * STRIDE;
-const OUTPUT: usize = 5 << 20;
+// Eight symbolic buffers (u16) and thirteen byte buffers, including
+// the consumer, bound retained output to 43.5 MiB. Higher expansion
+// uses the sequential reader until a verified block boundary.
+const OUTPUT: usize = 1536 << 10;
 const AHEAD: usize = 12;
 
 // Only 256 + WINDOW entries are populated. Keeping an entry for
@@ -46,7 +45,7 @@ struct Job {
     next: mpsc::Sender<Boundary>,
     max: usize,
     cap: usize,
-    send: mpsc::Sender<Option<Chunk>>,
+    send: mpsc::Sender<Chunk>,
 }
 
 struct Boundary {
@@ -57,34 +56,31 @@ struct Boundary {
 
 struct Chunk {
     buffers: Buffers,
-    end: usize,
-    history: Arc<Lookup>,
+    result: Option<(usize, Arc<Lookup>)>,
 }
 
-fn expand(
-    buffers: &Buffers,
-    symbols: &mut Vec<u16>,
+fn expand<T: crate::flate::Sample>(
+    input: &[u8],
+    symbols: &mut Vec<T>,
     start: usize,
     cap: usize,
-    seed: &[u16],
-    cancel: &AtomicBool,
+    seed: &[T],
 ) -> Option<(usize, usize, usize)> {
-    let input = &buffers.compressed;
     let mut machine = Deflate::segment(input, start, STRIDE * 8, WINDOW).ok()?;
-    let mut size = cap.min(INIT_OUTPUT);
-    symbols.resize(size, 0);
+    if symbols.capacity() < cap {
+        symbols.try_reserve_exact(cap - symbols.len()).ok()?;
+    }
     let mut n = 0;
+    let mut size = symbols.len().max(INPUT).min(cap);
     loop {
-        if cancel.load(Ordering::Relaxed) {
-            return None;
+        if symbols.len() < size {
+            symbols.resize(size, T::from(0));
         }
-        machine.pump(symbols, seed, 0, &mut n).ok()?;
-        if machine.done() || size >= cap {
+        machine.pump(&mut symbols[..size], seed, 0, &mut n).ok()?;
+        if machine.done() || size == cap {
             break;
         }
         size = (size * 2).min(cap);
-        symbols.try_reserve_exact(size - symbols.len()).ok()?;
-        symbols.resize(size, 0);
     }
     let (end, last, required) = machine.boundary();
 
@@ -109,7 +105,12 @@ fn resolve(out: &mut [u8], symbols: &[u16], lookup: &Lookup) {
 }
 
 impl Job {
-    fn run(mut self, symbols: &mut Vec<u16>, seed: &[u16], cancel: &AtomicBool) -> Option<Chunk> {
+    fn run(
+        &mut self,
+        symbols: &mut Vec<u16>,
+        seed: &[u16],
+        cancel: &AtomicBool,
+    ) -> Option<(usize, Arc<Lookup>)> {
         // Decode speculatively, but never trust a candidate until the
         // preceding worker proves its exact bit position. On a false
         // positive retry this window only, from the verified boundary.
@@ -118,24 +119,37 @@ impl Job {
             Err(mpsc::TryRecvError::Empty) => None,
             Err(mpsc::TryRecvError::Disconnected) => return None,
         };
+        let input = &self.buffers.compressed;
+        // Stored runs can be read straight into bytes once verified.
+        // A mispredicted split also has real history on its second try.
         let guess = known
             .as_ref()
             .map(|b| b.bit)
-            .or_else(|| super::predict(&self.buffers.compressed));
-        let result =
-            guess.and_then(|start| expand(&self.buffers, symbols, start, self.cap, seed, cancel));
-        // FIFO dispatch means the predecessor has already started. A
-        // failed or cancelled job drops its sender, waking its successor.
+            .or_else(|| super::predict(input))
+            .filter(|&bit| bit % 8 != 0 || input[bit / 8] & 6 != 0);
+        let result = guess.and_then(|start| expand(input, symbols, start, self.cap, seed));
         let prior = known.or_else(|| self.previous.recv().ok())?;
-        let (end, len, required) = if guess == Some(prior.bit) {
-            result?
+        if cancel.load(Ordering::Relaxed) {
+            return None;
+        }
+        let direct = guess != Some(prior.bit);
+        let (end, len, required) = if direct {
+            let result = expand(
+                input,
+                &mut self.buffers.bytes,
+                prior.bit,
+                self.cap,
+                &prior.lookup[256..256 + WINDOW],
+            )?;
+            self.buffers.bytes.truncate(result.1);
+            result
         } else {
-            expand(&self.buffers, symbols, prior.bit, self.cap, seed, cancel)?
+            result?
         };
         if required > prior.produced || len > self.max - prior.produced {
             return None;
         }
-        let symbols = &symbols[..len];
+
         // Resolve just the rolling window on the dependency chain. Even
         // a reference copied across many blocks is a single table lookup.
         // The consumer returns old tables with the spare buffer. A
@@ -149,30 +163,36 @@ impl Job {
         let next = Arc::get_mut(&mut history)?;
         let n = len.min(WINDOW);
         next[256..256 + WINDOW - n].copy_from_slice(&prior.lookup[256 + n..256 + WINDOW]);
-        resolve(
-            &mut next[256 + WINDOW - n..256 + WINDOW],
-            &symbols[len - n..],
-            &prior.lookup,
-        );
+        let convert = |dst: &mut [u8], src: &[u16]| {
+            if required == 0 {
+                for (b, &v) in dst.iter_mut().zip(src) {
+                    *b = v as u8;
+                }
+            } else {
+                resolve(dst, src, &prior.lookup);
+            }
+        };
+        let suffix = &mut next[256 + WINDOW - n..256 + WINDOW];
+        if direct {
+            suffix.copy_from_slice(&self.buffers.bytes[len - n..]);
+        } else {
+            convert(suffix, &symbols[len - n..len]);
+        }
         let _ = self.next.send(Boundary {
             bit: end,
             produced: prior.produced + len,
             lookup: Arc::clone(&history),
         });
-        let bytes = &mut self.buffers.bytes;
-        if bytes.capacity() < len {
-            bytes
-                .try_reserve_exact(len.max(INIT_OUTPUT.min(self.cap)) - bytes.len())
-                .ok()?;
+        if !direct {
+            let bytes = &mut self.buffers.bytes;
+            if bytes.capacity() < len {
+                bytes.try_reserve_exact(self.cap - bytes.len()).ok()?;
+            }
+            bytes.resize(len, 0);
+            convert(&mut bytes[..len - n], &symbols[..len - n]);
+            bytes[len - n..].copy_from_slice(&history[256 + WINDOW - n..256 + WINDOW]);
         }
-        bytes.resize(len, 0);
-        resolve(&mut bytes[..len - n], &symbols[..len - n], &prior.lookup);
-        bytes[len - n..].copy_from_slice(&history[256 + WINDOW - n..256 + WINDOW]);
-        Some(Chunk {
-            buffers: self.buffers,
-            end,
-            history,
-        })
+        Some((end, history))
     }
 }
 
@@ -203,16 +223,15 @@ impl Pool {
                         break;
                     }
                     let job = recv.lock().unwrap_or_else(|e| e.into_inner()).recv();
-                    let Ok(job) = job else { break };
+                    let Ok(mut job) = job else { break };
                     if cancel.load(Ordering::Relaxed) {
                         break;
                     }
-                    let send = job.send.clone();
-                    let chunk = job.run(&mut symbols, &seed, &cancel);
-                    if symbols.capacity() > INIT_OUTPUT {
-                        symbols = Vec::new();
-                    }
-                    let _ = send.send(chunk);
+                    let result = job.run(&mut symbols, &seed, &cancel);
+                    let _ = job.send.send(Chunk {
+                        buffers: job.buffers,
+                        result,
+                    });
                 }
             })?);
         }
@@ -253,36 +272,36 @@ struct Pipeline<R> {
     input: Input<R>,
     // Keep uncommitted input for lossless fallback on a non-seekable source.
     replay: VecDeque<u8>,
-    pending: VecDeque<mpsc::Receiver<Option<Chunk>>>,
+    pending: VecDeque<mpsc::Receiver<Chunk>>,
     history: Option<Arc<Lookup>>,
     boundary: Option<mpsc::Receiver<Boundary>>,
     next_bit: usize,
     wrapped: bool,
     produced: usize,
     max: usize,
-    spare: Buffers,
+    spare: Vec<Buffers>,
 }
 
 impl<R: Read> Pipeline<R> {
     fn enqueue(&mut self) -> bool {
-        let overlap = if self.replay.is_empty() {
-            0
-        } else {
-            SEARCH_BYTES
-        };
+        let start = self.pending.len() * STRIDE;
+        let overlap = (self.replay.len() - start).min(INPUT);
         if self.input.source.limit() < (INPUT - overlap) as u64 {
             return false;
         }
-        let mut buffers = std::mem::take(&mut self.spare);
+        let mut buffers = self.spare.pop().unwrap_or_default();
         let input = &mut buffers.compressed;
         input.resize(INPUT, 0);
         // Windows overlap so a block starting before the nominal split
         // can finish in this worker, even across a non-byte-aligned EOB.
         if overlap != 0 {
             let (a, b) = self.replay.as_slices();
-            let right = overlap.min(b.len());
-            input[overlap - right..overlap].copy_from_slice(&b[b.len() - right..]);
-            input[..overlap - right].copy_from_slice(&a[a.len() - (overlap - right)..]);
+            let left = a.len().saturating_sub(start).min(overlap);
+            if left > 0 {
+                input[..left].copy_from_slice(&a[start..start + left]);
+            }
+            let right_start = start.saturating_sub(a.len());
+            input[left..overlap].copy_from_slice(&b[right_start..right_start + overlap - left]);
         }
         let mut at = overlap;
         while at < INPUT {
@@ -297,7 +316,7 @@ impl<R: Read> Pipeline<R> {
                 Ok(n) => at += n,
             }
         }
-        let first = self.replay.is_empty() && self.history.is_none();
+        let first = self.pool.is_none();
         self.replay.extend(&input[overlap..]);
         if first {
             let Ok(wrapped) = Deflate::wrapper(input) else {
@@ -305,9 +324,9 @@ impl<R: Read> Pipeline<R> {
             };
             self.wrapped = wrapped;
             self.next_bit = if wrapped { 16 } else { 0 };
-            // Stored blocks copy faster sequentially. Skip a short stored
-            // prefix when deciding whether we have a dynamic stream, e.g.
-            // after a sync flush. Fixed headers alone cannot be predicted.
+            // Skip a stored prefix, e.g. after a sync flush. Pure stored
+            // streams copy faster without a pool. A non-final fixed block
+            // may also be followed by predictable dynamic blocks.
             let mut prefix = &input[self.next_bit / 8..];
             while let Some(header) = prefix.first_chunk::<5>() {
                 if header[0] & 6 != 0 {
@@ -322,7 +341,7 @@ impl<R: Read> Pipeline<R> {
                 };
                 prefix = rest;
             }
-            if !matches!(prefix.first(), Some(b) if b & 7 == 4) {
+            if !matches!(prefix.first(), Some(b) if matches!(b & 7, 2 | 4)) {
                 return false;
             }
             // Avoid spawning and immediately joining a whole pool for
@@ -341,8 +360,8 @@ impl<R: Read> Pipeline<R> {
             let (send, recv) = mpsc::channel();
             let _ = send.send(Boundary {
                 bit: self.next_bit,
-                produced: 0,
-                lookup: new_lookup(),
+                produced: self.produced,
+                lookup: self.history.clone().unwrap_or_else(new_lookup),
             });
             recv
         });
@@ -364,17 +383,17 @@ impl<R: Read> Pipeline<R> {
     fn next(&mut self, out: &mut Vec<u8>) -> Option<()> {
         // One result receiver per job bounds both queues together.
         while self.pending.len() < AHEAD && self.produced < self.max && self.enqueue() {}
-        let mut chunk = self.pending.pop_front()?.recv().ok()??;
-        chunk.buffers.lookup = self.history.replace(chunk.history);
+        let mut chunk = self.pending.pop_front()?.recv().ok()?;
+        let Some((end, history)) = chunk.result else {
+            self.spare.push(chunk.buffers);
+            return None;
+        };
+        chunk.buffers.lookup = self.history.replace(history);
         std::mem::swap(out, &mut chunk.buffers.bytes);
         self.produced += out.len();
-        self.next_bit = chunk.end;
+        self.next_bit = end;
         self.replay.drain(..STRIDE);
-        let mut reuse = chunk.buffers;
-        if reuse.bytes.capacity() > INIT_OUTPUT {
-            reuse.bytes = Vec::new();
-        }
-        self.spare = reuse;
+        self.spare.push(chunk.buffers);
         Some(())
     }
 
@@ -394,6 +413,67 @@ impl<R: Read> Pipeline<R> {
     }
 }
 
+struct Restart {
+    pool: Pool,
+    wrapped: bool,
+    max: usize,
+    spare: Vec<Buffers>,
+    pending: VecDeque<mpsc::Receiver<Chunk>>,
+}
+
+// Keep the pool while an oversized segment streams directly into the
+// caller's buffer. Outstanding speculative results are no longer usable,
+// but we can reclaim their allocations when the reader reaches the next
+// boundary. At EOF or on error there is no restart.
+impl Restart {
+    fn suspend<R: Read>(pipeline: &mut Pipeline<R>) -> Option<Self> {
+        if pipeline.replay.len() >= STRIDE
+            && pipeline.input.source.limit() > 0
+            && pipeline.produced < pipeline.max
+        {
+            return pipeline.pool.take().map(|pool| Restart {
+                pool,
+                wrapped: pipeline.wrapped,
+                max: pipeline.max,
+                spare: std::mem::take(&mut pipeline.spare),
+                pending: std::mem::take(&mut pipeline.pending),
+            });
+        }
+        None
+    }
+
+    fn resume<R: Read>(self, tail: Tail<R>) -> Pipeline<R> {
+        let Self {
+            pool,
+            wrapped,
+            max,
+            mut spare,
+            pending,
+        } = self;
+        for rx in pending {
+            if let Ok(chunk) = rx.recv() {
+                spare.push(chunk.buffers);
+            }
+        }
+        let (replay, input, window, produced, next_bit) = tail.into_paused();
+        let mut history = new_lookup();
+        Arc::get_mut(&mut history).unwrap()[256..256 + WINDOW].copy_from_slice(&window);
+        Pipeline {
+            pool: Some(pool),
+            input,
+            replay,
+            pending: VecDeque::new(),
+            history: Some(history),
+            boundary: None,
+            next_bit,
+            wrapped,
+            produced,
+            max,
+            spare,
+        }
+    }
+}
+
 /// A bounded, ordered zlib/raw DEFLATE reader for a length-delimited PDF
 /// stream. Accepts a borrowed slice, a file or a PDF raw stream reader.
 /// Input needs neither seeking nor a `'static` lifetime. The reader may
@@ -403,9 +483,9 @@ impl<R: Read> Pipeline<R> {
 ///
 /// Streams below 2 MiB use [`FlateDecoder`] directly. Larger streams use
 /// up to eight background workers and twelve queued chunks. Each worker
-/// reuses a symbolic window and up to 5 Mi samples of scratch space.
-/// If speculation fails, sequential decoding resumes
-/// at the last verified boundary. Dropping the reader joins all workers.
+/// reuses a symbolic window and up to 1.5 Mi samples of scratch space.
+/// Oversized blocks stream sequentially from the last verified boundary.
+/// The worker pool resumes after the block. Dropping the reader joins all workers.
 /// Read to EOF to detect malformed data or output in excess of `max_output`.
 ///
 /// ```
@@ -420,6 +500,7 @@ impl<R: Read> Pipeline<R> {
 pub struct ParallelFlateReader<R: Read> {
     pipeline: Option<Pipeline<R>>,
     tail: Option<Tail<R>>,
+    restart: Option<Restart>,
     output: Vec<u8>,
     pos: usize,
 }
@@ -457,7 +538,7 @@ impl<R: Read> ParallelFlateReader<R> {
                         wrapped: false,
                         produced: 0,
                         max: max_output,
-                        spare: Buffers::default(),
+                        spare: Vec::new(),
                     }),
                     None,
                 )
@@ -470,6 +551,7 @@ impl<R: Read> ParallelFlateReader<R> {
         Self {
             pipeline,
             tail,
+            restart: None,
             output: vec![],
             pos: 0,
         }
@@ -482,7 +564,16 @@ impl<R: Read> Read for ParallelFlateReader<R> {
         }
         while self.pos == self.output.len() {
             if let Some(tail) = &mut self.tail {
-                return tail.read(dst);
+                let n = tail.read(dst)?;
+                if !tail.paused() {
+                    return Ok(n);
+                }
+                let state = self.restart.take().unwrap();
+                self.pipeline = Some(state.resume(self.tail.take().unwrap()));
+                if n > 0 {
+                    return Ok(n);
+                }
+                continue;
             }
             if self
                 .pipeline
@@ -492,7 +583,13 @@ impl<R: Read> Read for ParallelFlateReader<R> {
                 .is_none()
             {
                 self.output.clear();
-                self.tail = Some(self.pipeline.take().unwrap().fallback());
+                let mut pipeline = self.pipeline.take().unwrap();
+                self.restart = Restart::suspend(&mut pipeline);
+                let mut tail = pipeline.fallback();
+                if self.restart.is_some() {
+                    tail.stop_after(STRIDE);
+                }
+                self.tail = Some(tail);
             }
             self.pos = 0;
         }

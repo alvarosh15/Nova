@@ -14,7 +14,7 @@ use crate::flate::{Adler, Deflate, WINDOW, remember, sequential};
 
 const PARALLEL_THRESHOLD: usize = 2 << 20;
 const MIN_CHUNK: usize = 512 << 10;
-const SEARCH_BYTES: usize = 64 << 10;
+const SEARCH_BYTES: usize = 80 << 10;
 
 /// Decode a zlib or raw DEFLATE stream. Small streams and any unsuccessful
 /// speculation use the same sequential decoder as streaming reads.
@@ -52,11 +52,10 @@ fn possible_alphabet(header: u128) -> bool {
     part(0) + part(12) + part(24) + part(36) + part(48) == 128
 }
 
-// Guess the next block in a long stream. Large distance alphabets
-// (at least 25 codes) and at least twelve code lengths are common when using
-// the full sliding window. Check 32 alignments at once before parsing.
-// A less typical header is handled by the ordinary search or by the
-// reader's verified retry if we skipped over the correct boundary.
+// Guess a boundary for streaming speculation. Check 32 alignments at
+// once for the common cases of full-window and run-length compression
+// (25+ or 1–2 distance codes respectively). Other headers use the
+// reader's verified retry, without an expensive second scan.
 pub(crate) fn predict(input: &[u8]) -> Option<usize> {
     let mut attempts = 0;
     for i in (0..SEARCH_BYTES).step_by(4) {
@@ -69,13 +68,16 @@ pub(crate) fn predict(input: &[u8]) -> Option<usize> {
         // bytes match. Only the first zero byte matters (later lanes
         // may see a borrow from the subtraction).
         let mismatch = !(bits ^ (bits >> 16));
-        let check = ((mismatch >> 8) | (mismatch >> 16) | (bits & 0xfefefefe)) as u32;
+        let check = ((mismatch >> 8) | (mismatch >> 16) | bits) as u32;
         let stored = check.wrapping_sub(0x01010101) & !check & 0x80808080;
         if stored != 0 {
             return Some(i * 8 + (stored.trailing_zeros() as usize & !7));
         }
+        let full = (bits >> 12) & (bits >> 11);
+        let short = !((bits >> 9) | (bits >> 10) | (bits >> 11) | (bits >> 12));
         let mut phases =
-            ((bits >> 2) & !(bits >> 1) & (bits >> 12) & (bits >> 11) & (bits >> 16)) as u32;
+            ((bits >> 2) & !(bits >> 1) & (bits >> 16) & (full | (short & (bits >> 15)))) as u32;
+
         while phases != 0 {
             let shift = phases.trailing_zeros() as usize;
             phases &= phases - 1;
@@ -90,7 +92,7 @@ pub(crate) fn predict(input: &[u8]) -> Option<usize> {
             }
         }
     }
-    search(input, 0, attempts)
+    None
 }
 
 // Search all eight bit phases for dynamic headers. Stored blocks also

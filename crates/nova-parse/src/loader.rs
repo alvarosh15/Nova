@@ -2,7 +2,7 @@
 //! compressed object streams. Holds no document-level policy (see `doc.rs`).
 
 use crate::cache::GenCache;
-use crate::crypt::DocSecurity;
+use crate::crypt::SecurityState;
 use crate::decode::StreamDecoder;
 use crate::lexer::{Lexer, RefMode, Token, parse_error, parse_object_from};
 use crate::object::{ObjRef, PdfDict, PdfObj, PdfStream};
@@ -53,8 +53,8 @@ pub(crate) struct Loader {
     pub(crate) source: PdfSource,
     pub(crate) decoder: Arc<dyn StreamDecoder>,
     pub(crate) budget: Budget,
-    /// Active PDF security handler (set once `/Encrypt` is authenticated in `PdfDoc::adopt`).
-    pub(crate) security: Mutex<Option<Arc<DocSecurity>>>,
+    /// Document security state (set once `/Encrypt` is resolved in `PdfDoc::adopt`).
+    pub(crate) security: Mutex<SecurityState>,
     /// Decoded object streams, keyed by file offset of the container.
     objstms: Mutex<GenCache<u64, Arc<ObjStm>>>,
     /// `from -> next endstream` results, so repeated fallback scans stay linear overall.
@@ -120,7 +120,7 @@ impl Loader {
             source,
             decoder,
             budget,
-            security: Mutex::new(None),
+            security: Mutex::new(SecurityState::None),
             objstms: Mutex::new(GenCache::new(
                 (budget.max_memory_bytes / 2).min(MAX_OBJSTM_CACHE),
             )),
@@ -247,14 +247,6 @@ impl Loader {
         if first == Token::Keyword(b"endobj") {
             return Ok((PdfObj::Null, None, 0));
         }
-        let first = match first {
-            Token::Keyword(word)
-                if !matches!(word, b"true" | b"false" | b"null") && lx.try_damaged_dict_start() =>
-            {
-                Token::DictStart
-            }
-            other => other,
-        };
         let object = parse_object_from(lx, first, &self.budget, RefMode::Allow)?;
         let weight = lx.pos() - start;
         let data = match (&object, base) {
@@ -296,7 +288,7 @@ impl Loader {
         // decrypted as part of the ObjStm stream itself per ISO 32000-1 §7.6.1).
         if !from_objstm
             && let Some(r) = obj_ref
-            && let Some(sec) = self.current_security()
+            && let SecurityState::Active(sec) = self.security_state()
         {
             sec.decrypt_object(&mut out, r, self.budget.max_recursion_depth)?;
         }
@@ -304,14 +296,14 @@ impl Loader {
         Ok((out, weight))
     }
 
-    pub(crate) fn current_security(&self) -> Option<Arc<DocSecurity>> {
+    pub(crate) fn security_state(&self) -> SecurityState {
         self.security
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .clone()
     }
 
-    pub(crate) fn set_security(&self, sec: Option<Arc<DocSecurity>>) {
+    pub(crate) fn set_security(&self, sec: SecurityState) {
         *self.security.lock().unwrap_or_else(PoisonError::into_inner) = sec;
     }
 
@@ -483,7 +475,8 @@ impl Loader {
             return Err(too_long());
         }
         let mut raw = self.raw_bytes(stream)?;
-        if let Some(sec) = self.current_security() {
+        let security = self.security_state();
+        if let SecurityState::Active(ref sec) = security {
             raw = sec.decrypt_stream_bytes(stream, raw, &names_ref, &parms_ref)?;
         }
         if f_names.is_empty() {
@@ -492,9 +485,19 @@ impl Loader {
             }
             return Ok(raw);
         }
-        let decoded = self
+        let decoded = match self
             .decoder
-            .decode_stream(&raw, f_names, f_parms, &self.budget)?;
+            .decode_stream(&raw, f_names, f_parms, &self.budget)
+        {
+            Ok(decoded) => decoded,
+            // When `/Encrypt` itself was syntactically damaged or not a dictionary, streams may
+            // still contain undecrypted ciphertext that fails filter decoding; yield empty bytes
+            // rather than aborting page rendering, while preserving limit/I/O errors.
+            Err(NovaError::Codec(_)) if matches!(security, SecurityState::Damaged) => {
+                return Ok(Vec::new());
+            }
+            Err(e) => return Err(e),
+        };
         if decoded.len() > max_output {
             return Err(too_long());
         }

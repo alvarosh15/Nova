@@ -239,12 +239,11 @@ fn paint_shading(
             if functions.is_empty() {
                 return Ok(());
             }
-            let Some(inv_mat) = matrix.invert() else {
+            let Some(from_device) = FromDevice::new(*matrix, ctm) else {
                 return Ok(());
             };
-            let dev_to_dom = inv_ctm.concat(inv_mat);
             let to_domain = |p: Point| {
-                let p = dev_to_dom.transform_point(p);
+                let p = from_device.apply(p);
                 let inside = (domain[0]..=domain[1]).contains(&p.x)
                     && (domain[2]..=domain[3]).contains(&p.y);
                 inside.then_some([p.x, p.y])
@@ -435,6 +434,59 @@ fn paint_shading(
     }
 
     Ok(())
+}
+
+/// Takes points of the device to the domain of a function-based shading.
+///
+/// A function may be so sensitive that the last bits of its variables decide the colour of a pixel.
+/// The product of both inverses would add up the errors of all their coefficients, so the matrices
+/// are undone one after the other, and the origin of the last one is subtracted before scaling.
+#[derive(Debug, Clone, Copy)]
+struct FromDevice {
+    /// Device space to shading space.
+    to_shading: Matrix,
+    /// Origin of the domain in shading space.
+    origin: Point,
+    /// Inverse of the matrix of the shading, without its translation.
+    to_domain: Matrix,
+}
+
+impl FromDevice {
+    /// `matrix` maps the domain to shading space, and `ctm` this one to the device. `None` if any
+    /// of them has no inverse.
+    fn new(matrix: Matrix, ctm: Matrix) -> Option<Self> {
+        let linear = Matrix {
+            e: 0.0,
+            f: 0.0,
+            ..matrix
+        };
+        Some(Self {
+            to_shading: precise_inverse(ctm)?,
+            origin: Point::new(matrix.e, matrix.f),
+            to_domain: precise_inverse(linear)?,
+        })
+    }
+
+    #[inline(always)]
+    fn apply(&self, p: Point) -> Point {
+        let p = self.to_shading.transform_point(p);
+        let from_origin = Point::new(p.x - self.origin.x, p.y - self.origin.y);
+        self.to_domain.transform_point(from_origin)
+    }
+}
+
+/// Inverse of a matrix. Each coefficient is rounded only once if the matrix keeps the directions of
+/// the axes, or swaps them.
+fn precise_inverse(m: Matrix) -> Option<Matrix> {
+    let inverse = m.invert()?;
+    let precise = if m.b == 0.0 && m.c == 0.0 {
+        Matrix::new(1.0 / m.a, 0.0, 0.0, 1.0 / m.d, -m.e / m.a, -m.f / m.d)
+    } else if m.a == 0.0 && m.d == 0.0 {
+        Matrix::new(0.0, 1.0 / m.c, 1.0 / m.b, 0.0, -m.f / m.b, -m.e / m.c)
+    } else {
+        inverse
+    };
+    Some(precise)
 }
 
 /// ISO 32000-1 §8.7.4.5.4 radial quadratic solver: picks the largest valid `s` with `r(s) >= 0`.
@@ -1543,6 +1595,67 @@ mod tests {
         x1: 58,
         y1: 46,
     };
+
+    #[test]
+    fn points_of_the_domain_are_as_exact_as_their_size_allows() {
+        // With whole numbers, the position in the domain is a quotient that is rounded once.
+        let (scale, height) = (7.0, 1009.0);
+        let (sx, sy, x0, y0) = (361.0, 353.0, 643.0, 484.0);
+        let page = Matrix::new(scale, 0.0, 0.0, -scale, 0.0, height);
+        let turned = Matrix::new(0.0, scale, scale, 0.0, 0.0, 0.0);
+        let matrix = Matrix::new(sx, 0.0, 0.0, -sy, x0, y0);
+        let swapped = Matrix::new(0.0, sx, sy, 0.0, x0, y0);
+        for i in 0..1000 {
+            let p = Point::new(f64::from(i) + 0.5, f64::from(i * 7 % 1000) + 0.5);
+            let across = |v: f64, origin: f64, size: f64| (v - origin * scale) / (size * scale);
+            let up = height - p.y;
+            for (matrix, ctm, x, y) in [
+                (matrix, page, across(p.x, x0, sx), -across(up, y0, sy)),
+                (matrix, turned, across(p.y, x0, sx), -across(p.x, y0, sy)),
+                (swapped, page, across(up, y0, sx), across(p.x, x0, sy)),
+                (swapped, turned, across(p.x, y0, sx), across(p.y, x0, sy)),
+            ] {
+                let found = FromDevice::new(matrix, ctm).unwrap().apply(p);
+                // What the origin of the shading, of up to `x0` units, takes with it.
+                let error = 2.0 * x0 * f64::EPSILON / sy;
+                assert!((found.x - x).abs() <= error, "{p:?}: {found:?} {x}");
+                assert!((found.y - y).abs() <= error, "{p:?}: {found:?} {y}");
+            }
+        }
+    }
+
+    #[test]
+    fn inverses_agree_with_the_general_formula() {
+        for m in [
+            Matrix::new(0.25, 0.0, 0.0, -3.0, 5.0, -7.0),
+            Matrix::new(0.0, -0.5, 9.0, 0.0, 5.0, -7.0),
+            Matrix::new(0.6, 0.8, -1.6, 1.2, 5.0, -7.0),
+            Matrix::new(2.0, 0.0, 1.0, 4.0, 5.0, -7.0),
+        ] {
+            let inverse = precise_inverse(m).unwrap();
+            let whole = FromDevice::new(m, m).unwrap();
+            for p in [Point::new(0.0, 0.0), Point::new(-31.5, 12.25)] {
+                let q = inverse.transform_point(m.transform_point(p));
+                assert!((q.x - p.x).hypot(q.y - p.y) < 1e-12, "{m:?}: {q:?}");
+                let q = whole.apply(m.transform_point(m.transform_point(p)));
+                assert!((q.x - p.x).hypot(q.y - p.y) < 1e-12, "{m:?}: {q:?}");
+            }
+        }
+        for (a, b, c, d) in [
+            (0.0, 0.0, 0.0, 0.0),
+            (1.0, 0.0, 0.0, 0.0),
+            (0.0, 0.0, 5.0, 0.0),
+            (1.0, 2.0, 2.0, 4.0),
+            (f64::NAN, 0.0, 0.0, 1.0),
+            (f64::INFINITY, 0.0, 0.0, 1.0),
+            (1e-20, 0.0, 0.0, 1e-20),
+        ] {
+            let m = Matrix::new(a, b, c, d, 1.0, 1.0);
+            assert!(precise_inverse(m).is_none(), "{m:?}");
+            assert!(FromDevice::new(m, Matrix::IDENTITY).is_none(), "{m:?}");
+            assert!(FromDevice::new(Matrix::IDENTITY, m).is_none(), "{m:?}");
+        }
+    }
 
     fn program(code: &str, outputs: usize) -> Arc<PdfFunction> {
         let domain = vec![(0.0, 50.0), (0.0, 50.0)];

@@ -1180,41 +1180,145 @@ fn million_level_page_tree() {
 }
 
 #[test]
-fn damaged_dict_start_recovers_indirect_object() {
-    for body in [
+fn strict_dict_start_rejects_damaged_opening() {
+    let mut pdf = minimal();
+    pdf.obj(
+        5,
         "E< /Type /Page /Parent 2 0 R /Contents 4 0 R /MediaBox [0 0 120 80] >>",
+    )
+    .obj(
+        6,
         "junk<< /Type /Page /Parent 2 0 R /Contents 4 0 R /MediaBox [0 0 120 80] >>",
-    ] {
+    )
+    .obj(7, "E< >>")
+    .obj(8, "E 1 2 3")
+    .obj(9, "E<not_a_dict>");
+    let doc = open(pdf.finish());
+    for num in 5..=9 {
+        assert!(
+            doc.get_object(ObjRef::new(num, 0)).is_err(),
+            "object {num} with invalid dictionary opening must fail to parse"
+        );
+    }
+}
+
+#[test]
+fn damaged_or_non_dict_encrypt_opens_without_decryption() {
+    let build_with_encrypt = |enc_obj: Option<&str>, trailer_enc: &str| {
+        let mut pdf = minimal();
+        if let Some(body) = enc_obj {
+            pdf.obj(12, body);
+        }
+        let at = pdf.xref(&format!("/Size 13 /Root 1 0 R /Encrypt {trailer_enc}"));
+        pdf.startxref(at);
+        pdf.buf
+    };
+
+    // Damaged `/Encrypt` object syntax (`E<` instead of `<<`) is ignored cleanly.
+    let damaged_enc = format!(
+        "E< /V 5 /R 6 /Length 256 /P -4 /Filter /Standard \
+         /O <{0}> /U <{0}> /OE <{1}> /UE <{1}> /Perms <{2}> \
+         /CF << /StdCF << /CFM /AESV3 /Length 32 >> >> \
+         /StmF /StdCF /StrF /StdCF >>",
+        "aa".repeat(48),
+        "bb".repeat(32),
+        "cc".repeat(16),
+    );
+    let doc = open(build_with_encrypt(Some(&damaged_enc), "12 0 R"));
+    assert_eq!(doc.page_count(), 1);
+    assert_eq!(text(&doc, &doc.page(0).unwrap()), "0 0 10 10 re f");
+
+    // Undefined `/Encrypt` reference (`99 0 R` -> null) and non-dict `/Encrypt` open cleanly.
+    for (body, ref_str) in [(None, "99 0 R"), (Some("42"), "12 0 R"), (None, "null")] {
+        let doc = open(build_with_encrypt(body, ref_str));
+        assert_eq!(doc.page_count(), 1);
+    }
+
+    // Valid `/Encrypt` dictionary with unsupported `/Filter` must still fail.
+    assert!(
+        try_open(build_with_encrypt(
+            Some("<< /Filter /Adobe.PubSec /V 4 /R 4 >>"),
+            "12 0 R"
+        ))
+        .is_err()
+    );
+
+    // Streams that fail codec decoding under damaged `/Encrypt` yield empty bytes rather than
+    // failing page rendering, while budget limits and unencrypted codec errors still propagate.
+    struct FailingCodec(bool);
+    impl StreamDecoder for FailingCodec {
+        fn decode_stream(
+            &self,
+            _data: &[u8],
+            _filters: &[&[u8]],
+            _parms: &[Option<&PdfDict>],
+            _budget: &Budget,
+        ) -> NovaResult<Vec<u8>> {
+            if self.0 {
+                Err(NovaError::LimitExceeded("budget".into()))
+            } else {
+                Err(NovaError::Codec("ciphertext".into()))
+            }
+        }
+    }
+    let build_filtered = |enc_obj: Option<&str>, trailer_enc: Option<&str>| {
         let mut pdf = Pdf::new();
         pdf.obj(1, CATALOG)
             .obj(2, "<</Type/Pages/Kids[3 0 R]/Count 1>>")
-            .obj(3, body)
-            .stream(4, "", "1 0 0 rg");
-        let doc = open(pdf.finish());
-        let page = doc.page(0).unwrap();
-        assert_eq!(page.media_box, Rect::new(0.0, 0.0, 120.0, 80.0));
-        assert_eq!(text(&doc, &page), "1 0 0 rg");
-    }
-
-    // Empty damaged dict still recovers cleanly.
-    let mut pdf = minimal();
-    pdf.obj(5, "E< >>");
-    let doc = open(pdf.finish());
-    assert_eq!(
-        doc.get_object(ObjRef::new(5, 0))
+            .obj(3, "<</Type/Page/Contents 4 0 R/MediaBox[0 0 200 50]>>")
+            .stream(4, "/Filter /FlateDecode", "encrypted-bytes");
+        if let Some(body) = enc_obj {
+            pdf.obj(12, body);
+        }
+        let trailer = match trailer_enc {
+            Some(e) => format!("/Size 13 /Root 1 0 R /Encrypt {e}"),
+            None => "/Size 13 /Root 1 0 R".into(),
+        };
+        let at = pdf.xref(&trailer);
+        pdf.startxref(at);
+        pdf.buf
+    };
+    let doc_damaged = PdfDoc::from_bytes(
+        build_filtered(Some(&damaged_enc), Some("12 0 R")),
+        Arc::new(FailingCodec(false)),
+        Budget::default(),
+    )
+    .unwrap();
+    let page = doc_damaged.page(0).unwrap();
+    assert!(
+        doc_damaged
+            .stream_decoded_bytes(&page.content_streams[0])
             .unwrap()
-            .as_dict()
-            .unwrap()
-            .len(),
-        0
+            .is_empty()
     );
 
-    // Genuine invalid keywords not starting a dict must still fail cleanly.
-    let mut pdf = minimal();
-    pdf.obj(5, "E 1 2 3").obj(6, "E<not_a_dict>");
-    let doc = open(pdf.finish());
-    assert!(doc.get_object(ObjRef::new(5, 0)).is_err());
-    assert!(doc.get_object(ObjRef::new(6, 0)).is_err());
+    // Budget errors must never be swallowed even when `/Encrypt` is damaged.
+    let doc_limit = PdfDoc::from_bytes(
+        build_filtered(Some(&damaged_enc), Some("12 0 R")),
+        Arc::new(FailingCodec(true)),
+        Budget::default(),
+    )
+    .unwrap();
+    let page = doc_limit.page(0).unwrap();
+    assert!(matches!(
+        doc_limit.stream_decoded_bytes(&page.content_streams[0]),
+        Err(NovaError::LimitExceeded(_))
+    ));
+
+    // Normal unencrypted PDFs (or `/Encrypt null`) still report codec errors directly.
+    for trailer_enc in [None, Some("null"), Some("99 0 R")] {
+        let doc_plain = PdfDoc::from_bytes(
+            build_filtered(None, trailer_enc),
+            Arc::new(FailingCodec(false)),
+            Budget::default(),
+        )
+        .unwrap();
+        let page = doc_plain.page(0).unwrap();
+        assert!(matches!(
+            doc_plain.stream_decoded_bytes(&page.content_streams[0]),
+            Err(NovaError::Codec(_))
+        ));
+    }
 }
 
 #[test]

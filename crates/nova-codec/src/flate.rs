@@ -1,6 +1,7 @@
 //! Streaming RFC 1950/1951 decoder. PDF compatibility permits raw DEFLATE
 //! and missing or mismatched zlib checksums. Wrapped streams can also
 //! end between complete compressed symbols or blocks after emitting data.
+use std::collections::VecDeque;
 use std::io::{self, BufRead, BufReader, Read};
 use std::sync::OnceLock;
 
@@ -214,6 +215,7 @@ struct Tree {
     root: u8,
     pairs: Option<Box<[u32; 1 << ROOT_BITS]>>,
     distances: Vec<Distance>,
+    literals: Option<Box<[u32; 1 << ROOT_BITS]>>,
 }
 
 impl Tree {
@@ -284,8 +286,41 @@ impl Tree {
             table,
             root,
             distances: Vec::new(),
+            literals: None,
             pairs: None,
         })
+    }
+
+    // Literal-heavy and run-length streams have very short frequent codes.
+    // Pack up to three complete literals per index. The low nibbles give
+    // bits consumed and bytes produced. Zero takes the checked path.
+    fn prepare_literals(&mut self) {
+        // Longer codes never fit in pairs, so leave those trees on
+        // the ordinary four-literal path.
+        if !self
+            .table
+            .iter()
+            .any(|e| e.base() < 256 && e.width() <= ROOT_BITS / 2)
+        {
+            return;
+        }
+        let mut words = Box::new([0u32; 1 << ROOT_BITS]);
+        let mask = (1usize << self.root) - 1;
+        for (i, word) in words.iter_mut().enumerate() {
+            let mut used = 0;
+            for k in 0..3 {
+                let e = self.table[(i >> used) & mask];
+                if e.base() >= 256 || used + e.width() > ROOT_BITS {
+                    break;
+                }
+                used += e.width();
+                *word = (*word & !255)
+                    | ((e.base() as u32) << (8 + 8 * k))
+                    | u32::from(used)
+                    | ((k + 1) << 4);
+            }
+        }
+        self.literals = Some(words);
     }
 
     // Pack one optional literal and one short length into a single
@@ -368,7 +403,8 @@ impl Trees {
     // >=57 bits: enough for a maximum match (15+5+15+13) or four literals.
     // Leave EOB, invalid codes, unverified history and short tails untouched
     // for the checked streaming path. No speculative I/O or output overrun.
-    fn batch<T: Copy + From<u8>>(
+    #[inline(never)]
+    fn batch<T: Copy + From<u8>, const LITERALS: bool>(
         &self,
         source: &mut Bits<impl Read>,
         buf: &mut [T],
@@ -394,7 +430,26 @@ impl Trees {
                 count += 8 * take;
                 input = &input[usize::from(take)..];
             }
-            if let Some(pairs) = &self.literal.pairs {
+            if LITERALS && let Some(words) = &self.literal.literals {
+                let mut word = words[bits as usize & ((1 << ROOT_BITS) - 1)];
+                if word != 0 {
+                    for _ in 0..4 {
+                        let width = word as u8 & 15;
+                        buf[pos] = T::from((word >> 8) as u8);
+                        buf[pos + 1] = T::from((word >> 16) as u8);
+                        buf[pos + 2] = T::from((word >> 24) as u8);
+                        pos += usize::from(word as u8 >> 4);
+                        bits >>= width;
+                        count -= width;
+                        word = words[bits as usize & ((1 << ROOT_BITS) - 1)];
+                        if word == 0 {
+                            break;
+                        }
+                    }
+                    continue;
+                }
+            }
+            if !LITERALS && let Some(pairs) = &self.literal.pairs {
                 let pair = pairs[bits as usize & ((1 << ROOT_BITS) - 1)];
                 let next = bits >> (pair as u8);
                 let len = (pair >> 24) as usize;
@@ -570,6 +625,7 @@ enum Block {
     Stored(usize),
     Fixed,
     Dynamic(Trees),
+    Paused,
     Done,
 }
 
@@ -625,6 +681,30 @@ impl<'a> Deflate<&'a [u8]> {
     }
 }
 
+// BufReader bypasses its own storage for large reads into a byte output.
+// The symbolic decoder widens buffered bytes without a temporary allocation.
+pub(crate) trait Sample: Copy + From<u8> {
+    fn stored(source: &mut BufReader<impl Read>, out: &mut [Self]) -> io::Result<usize>;
+}
+
+impl Sample for u8 {
+    fn stored(source: &mut BufReader<impl Read>, out: &mut [Self]) -> io::Result<usize> {
+        source.read(out)
+    }
+}
+
+impl Sample for u16 {
+    fn stored(source: &mut BufReader<impl Read>, out: &mut [Self]) -> io::Result<usize> {
+        let input = source.fill_buf()?;
+        let n = input.len().min(out.len());
+        for (dst, &byte) in out[..n].iter_mut().zip(input) {
+            *dst = u16::from(byte);
+        }
+        source.consume(n);
+        Ok(n)
+    }
+}
+
 impl<R: Read> Deflate<R> {
     fn new(source: R) -> Self {
         Self {
@@ -641,8 +721,12 @@ impl<R: Read> Deflate<R> {
     }
 
     fn begin_block(&mut self) -> NovaResult<()> {
-        if self.last || self.bits.position() >= self.stop_bit {
-            self.block = Block::Done;
+        if self.last || (self.stop_bit != usize::MAX && self.bits.position() >= self.stop_bit) {
+            self.block = if self.last {
+                Block::Done
+            } else {
+                Block::Paused
+            };
             return Ok(());
         }
         self.last = self.bits.take(1)? != 0;
@@ -658,7 +742,11 @@ impl<R: Read> Deflate<R> {
             1 => Block::Fixed,
             2 => {
                 let mut trees = Trees::dynamic(&mut self.bits)?;
-                trees.literal.prepare_pairs();
+                if trees.distance.root <= 1 {
+                    trees.literal.prepare_literals();
+                } else {
+                    trees.literal.prepare_pairs();
+                }
                 if trees.literal.pairs.is_some() {
                     trees.distance.distances = trees
                         .distance
@@ -677,11 +765,11 @@ impl<R: Read> Deflate<R> {
     }
 
     pub(crate) fn done(&self) -> bool {
-        matches!(self.block, Block::Done)
+        matches!(self.block, Block::Done | Block::Paused)
     }
 
     // 'written' also reports a valid prefix on error (Read contract).
-    pub(crate) fn pump<T: Copy + From<u8>>(
+    pub(crate) fn pump<T: Sample>(
         &mut self,
         buf: &mut [T],
         history: &[T],
@@ -713,7 +801,7 @@ impl<R: Read> Deflate<R> {
                 }
             }
             let trees = match &mut self.block {
-                Block::Done => break,
+                Block::Done | Block::Paused => break,
                 Block::Header => {
                     self.begin_block()?;
                     continue;
@@ -731,18 +819,12 @@ impl<R: Read> Deflate<R> {
                         // A partial byte above count still belongs to the
                         // reader. The direct copy consumes it here.
                         self.bits.pending = 0;
-                        let bytes = match self.bits.source.fill_buf() {
+                        let n = (*left).min(buf.len() - *written);
+                        let n = match T::stored(&mut self.bits.source, &mut buf[*written..][..n]) {
                             Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                            Ok(0) => return Err(invalid("truncated Flate stream")),
                             other => other?,
                         };
-                        if bytes.is_empty() {
-                            return Err(invalid("truncated Flate stream"));
-                        }
-                        let n = bytes.len().min(*left).min(buf.len() - *written);
-                        for (dst, &src) in buf[*written..][..n].iter_mut().zip(bytes) {
-                            *dst = T::from(src);
-                        }
-                        self.bits.source.consume(n);
                         self.bits.consumed = self.bits.consumed.wrapping_add(n);
                         *written += n;
                         *left -= n;
@@ -754,13 +836,23 @@ impl<R: Read> Deflate<R> {
             };
             if buf.len() - *written >= 258 && self.bits.source.buffer().len() >= 8 {
                 let before = *written;
-                let required = trees.batch(
-                    &mut self.bits,
-                    buf,
-                    history,
-                    (produced, self.seeded),
-                    written,
-                );
+                let required = if trees.literal.literals.is_some() {
+                    trees.batch::<T, true>(
+                        &mut self.bits,
+                        buf,
+                        history,
+                        (produced, self.seeded),
+                        written,
+                    )
+                } else {
+                    trees.batch::<T, false>(
+                        &mut self.bits,
+                        buf,
+                        history,
+                        (produced, self.seeded),
+                        written,
+                    )
+                };
                 self.required_history = self.required_history.max(required);
                 if *written != before {
                     continue;
@@ -950,6 +1042,16 @@ impl<R: Read> FlateDecoder<R> {
         reader
     }
 
+    /// Stop at the first block boundary after this many additional input
+    /// bytes. Only the parallel reader uses this to skip an oversized job.
+    pub(crate) fn stop_after(&mut self, bytes: usize) {
+        self.decoder.stop_bit = self.decoder.bits.position() + bytes * 8;
+    }
+
+    pub(crate) fn paused(&self) -> bool {
+        matches!(self.decoder.block, Block::Paused)
+    }
+
     /// None for raw DEFLATE or when no complete trailer has been read.
     pub fn checksum_valid(&self) -> Option<bool> {
         self.checksum
@@ -981,7 +1083,7 @@ impl<R: Read> FlateDecoder<R> {
                 return Err(limit());
             }
         }
-        if self.decoder.done() && self.decoder.wrapped {
+        if self.decoder.done() && self.decoder.wrapped && self.decoder.last {
             self.checksum = self
                 .decoder
                 .bits
@@ -1012,6 +1114,26 @@ impl<R: Read> FlateDecoder<R> {
             self.error = Some(error);
         }
         Ok(written)
+    }
+}
+
+impl<R: Read> FlateDecoder<io::Chain<VecDeque<u8>, R>> {
+    /// Undo both levels of prefetch, preserving the unconsumed portion of
+    /// the first byte in wire order. The bits below skip are never read.
+    pub(crate) fn into_paused(mut self) -> (VecDeque<u8>, R, Vec<u8>, usize, usize) {
+        debug_assert!(self.paused());
+        self.window.rotate_left(self.produced % WINDOW);
+        let bits = self.decoder.bits;
+        let skip = bits.position() % 8;
+        let count = usize::from(bits.count).div_ceil(8);
+        let prefix = (bits.pending << skip).to_le_bytes();
+        let reader = bits.source;
+        let buffered = reader.buffer().to_vec();
+        let (mut replay, source) = reader.into_inner().into_inner();
+        for &byte in prefix[..count].iter().chain(&buffered).rev() {
+            replay.push_front(byte);
+        }
+        (replay, source, self.window, self.produced, skip)
     }
 }
 

@@ -121,6 +121,7 @@ fn tiff(row: &mut [u8], samples: usize, colors: usize, bits: usize) {
     // bit of a byte and may have padding after the final component.
     match bits {
         8 if colors == 1 => sub::<1>(row),
+        8 if colors == 2 => sub::<2>(row),
         8 if colors == 3 => sub::<3>(row),
         8 if colors == 4 => sub::<4>(row),
         8 => {
@@ -170,6 +171,19 @@ pub fn unfilter_png_row(filter: u8, row: &mut [u8], prev_row: &[u8], bpp: usize)
             }
             return Ok(());
         }
+        4 if prev_row.is_empty() => {
+            tiff(row, row.len(), bpp, 8);
+            return Ok(());
+        }
+        3 | 4 if !prev_row.is_empty() && bpp <= 4 => {
+            match bpp {
+                1 => dependent::<1>(row, prev_row, filter),
+                2 => dependent::<2>(row, prev_row, filter),
+                3 => dependent::<3>(row, prev_row, filter),
+                _ => dependent::<4>(row, prev_row, filter),
+            }
+            return Ok(());
+        }
         3 | 4 => {}
         _ => return Err(invalid("invalid PNG filter")),
     }
@@ -192,15 +206,50 @@ pub fn unfilter_png_row(filter: u8, row: &mut [u8], prev_row: &[u8], bpp: usize)
     Ok(())
 }
 
+fn dependent<const C: usize>(row: &mut [u8], prev: &[u8], filter: u8) {
+    let (pixels, tail) = row.as_chunks_mut::<C>();
+    let (above, rest) = prev.as_chunks::<C>();
+    let mut left = [0u8; C];
+    let mut corner = [0u8; C];
+    if filter == 3 {
+        for (pixel, up) in pixels.iter_mut().zip(above) {
+            for c in 0..C {
+                left[c] =
+                    pixel[c].wrapping_add(((u16::from(left[c]) + u16::from(up[c])) >> 1) as u8);
+            }
+            *pixel = left;
+        }
+    } else {
+        for (pixel, up) in pixels.iter_mut().zip(above) {
+            for c in 0..C {
+                left[c] = pixel[c].wrapping_add(paeth(left[c], up[c], corner[c]));
+            }
+            corner = *up;
+            *pixel = left;
+        }
+    }
+    for (c, (sample, &up)) in tail.iter_mut().zip(rest).enumerate() {
+        let p = if filter == 3 {
+            ((u16::from(left[c]) + u16::from(up)) >> 1) as u8
+        } else {
+            paeth(left[c], up, corner[c])
+        };
+        *sample = sample.wrapping_add(p);
+    }
+}
+
+// Of the two neighbours, the one farther from the corner is nearer
+// the Paeth estimate. The corner wins only in the open middle third
+// between them. Equality at either threshold favours the neighbour.
+#[inline]
 fn paeth(left: u8, above: u8, corner: u8) -> u8 {
-    let p = i16::from(left) + i16::from(above) - i16::from(corner);
-    let a = p.abs_diff(left.into());
-    let b = p.abs_diff(above.into());
-    let c = p.abs_diff(corner.into());
-    if a <= b && a <= c {
-        left
-    } else if b <= c {
-        above
+    let lo = left.min(above);
+    let hi = left.max(above);
+    let cut = 3 * i16::from(corner) - i16::from(above) - i16::from(left);
+    if cut <= i16::from(lo) {
+        hi
+    } else if cut >= i16::from(hi) {
+        lo
     } else {
         corner
     }

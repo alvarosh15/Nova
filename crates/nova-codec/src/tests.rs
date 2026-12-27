@@ -620,3 +620,44 @@ fn flate_late_read_error_preserves_valid_prefix() {
 mod ascii;
 mod flate_throughput;
 mod streaming_image;
+
+#[test]
+fn png_filters_match_scalar_reference_with_partial_pixels() {
+    for bpp in 1..=7 {
+        for size in bpp..=bpp + 65 {
+            let prev: Vec<_> = (0..size).map(|i| (i * 53 + size * 71) as u8).collect();
+            for above in [&[][..], prev.as_slice()] {
+                for filter in 0..=4 {
+                    let mut row: Vec<_> = (0..size).map(|i| (i * 97 + size * 31) as u8).collect();
+                    let mut expected = row.clone();
+                    for i in 0..size {
+                        let a = if i >= bpp {
+                            i32::from(expected[i - bpp])
+                        } else {
+                            0
+                        };
+                        let b = i32::from(above.get(i).copied().unwrap_or(0));
+                        let c = if i >= bpp {
+                            i32::from(above.get(i - bpp).copied().unwrap_or(0))
+                        } else {
+                            0
+                        };
+                        let p = match filter {
+                            0 => 0,
+                            1 => a,
+                            2 => b,
+                            3 => (a + b) / 2,
+                            _ => [a, b, c]
+                                .into_iter()
+                                .min_by_key(|v| (a + b - c - v).abs())
+                                .unwrap(),
+                        };
+                        expected[i] = expected[i].wrapping_add(p as u8);
+                    }
+                    unfilter_png_row(filter, &mut row, above, bpp).unwrap();
+                    assert_eq!(row, expected);
+                }
+            }
+        }
+    }
+}
