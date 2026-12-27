@@ -660,3 +660,63 @@ fn restart_rows_partial_edges_and_ordered_failures() {
         assert!(decode_dct(&j.finish(), &params, 8 << 20).is_err());
     }
 }
+
+#[test]
+fn striped_color_matches_general_scan_and_respects_late_markers() {
+    // At least 2048 MCUs, odd edges, nonzero predictors, sparse AC,
+    // DC-only chroma and stuffed bytes across word boundaries.
+    for sampling in [0x11u8, 0x12, 0x21, 0x22] {
+        let h = u16::from(sampling >> 4);
+        let v = u16::from(sampling & 15);
+        let mut j = Jpeg::new(0xc0, 65 * 8 * h - 1, 33 * 8 * v - 3, &[sampling, 17, 17]);
+        j.tables();
+        let mcu = format!(
+            "0000 101 11 001 0 000 {} 0000 000 0000 000 ",
+            "0000 000 ".repeat(usize::from(h * v - 1))
+        );
+        let row = format!(
+            "0100 1000 000 {} 0100 0011 000 0100 1111 000 {}",
+            "0000 000 ".repeat(usize::from(h * v - 1)),
+            mcu.repeat(64)
+        );
+        let p = DctParams::default();
+        let decode = |input: &[u8]| decode_dct_image(input, &p, 8 << 20);
+        let mut slow = Jpeg(j.0.clone());
+        slow.segment(0xdd, &65535u16.to_be_bytes());
+        slow.scan(&[1, 2, 3], [0, 63, 0], &row.repeat(33));
+        let expected = decode(&slow.finish()).unwrap();
+        let mut serial = Jpeg(j.0.clone());
+        serial.scan(&[1, 2, 3], [0, 63, 0], &row.repeat(33));
+        assert_eq!(decode(&serial.finish()).unwrap(), expected);
+        let half = |input: &[u8]| decode_dct_image_scaled(input, &p, 8 << 20, 1).unwrap();
+        assert_eq!(half(&serial.finish()), half(&slow.finish()));
+        assert!(decode(&serial.0[..serial.0.len() - 5]).is_err());
+        let raw = decode_dct_image(
+            &serial.finish(),
+            &DctParams {
+                color_transform: Some(0),
+            },
+            8 << 20,
+        )
+        .unwrap();
+        serial.segment(0xee, b"Adobe\0\0\0\0\0\0\0");
+        assert_eq!(decode(&serial.finish()).unwrap(), raw);
+        j.segment(0xdd, &65u16.to_be_bytes());
+        j.scan(&[1, 2, 3], [0, 63, 0], &row);
+        let mut marker = 0;
+        for i in 0..32 {
+            j.0.extend([255, 255, 0xd0 + i % 8]);
+            marker = j.0.len() - 1;
+            j.bits(&row);
+        }
+        let mut reference = Jpeg(j.0.clone());
+        reference.segment(0xfe, b"after scan");
+        assert_eq!(half(&j.finish()), half(&reference.finish()));
+        assert_eq!(
+            decode(&j.finish()).unwrap(),
+            decode(&reference.finish()).unwrap()
+        );
+        j.0[marker] ^= 1;
+        assert!(decode(&j.finish()).is_err());
+    }
+}

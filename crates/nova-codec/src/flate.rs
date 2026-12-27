@@ -179,11 +179,41 @@ impl Entry {
     }
 }
 
+// The common match path needs both the code width (to extract extra
+// bits) and total width (to advance the stream). A zero entry leaves
+// subtable and reserved codes to the checked decoder.
+#[derive(Clone, Copy)]
+struct Distance(u64);
+
+impl Distance {
+    fn new(entry: Entry) -> Self {
+        if entry.0 & Entry::SUB != 0 || entry.base() == Entry::RESERVED {
+            return Self(0);
+        }
+        let extra = entry.extra();
+        Self(
+            u64::from(entry.width())
+                | (u64::from(entry.width() - extra) << 8)
+                | (u64::from(entry.base()) << 16)
+                | (((1u64 << extra) - 1) << 32),
+        )
+    }
+    fn value(self, bits: u64) -> usize {
+        let base = (self.0 >> 16) as u16;
+        let code = (self.0 >> 8) as u8;
+        usize::from(base) + ((bits >> code) & (self.0 >> 32)) as usize
+    }
+    fn width(self) -> u8 {
+        self.0 as u8
+    }
+}
+
 #[derive(Default)]
 struct Tree {
     table: Vec<Entry>,
     root: u8,
     pairs: Option<Box<[u32; 1 << ROOT_BITS]>>,
+    distances: Vec<Distance>,
 }
 
 impl Tree {
@@ -253,6 +283,7 @@ impl Tree {
         Ok(Self {
             table,
             root,
+            distances: Vec::new(),
             pairs: None,
         })
     }
@@ -365,50 +396,29 @@ impl Trees {
             }
             if let Some(pairs) = &self.literal.pairs {
                 let pair = pairs[bits as usize & ((1 << ROOT_BITS) - 1)];
-                if pair != 0 {
-                    let mut next = bits >> (pair as u8);
-                    let mut left = count - pair as u8;
-                    let len = (pair >> 24) as usize;
-                    if len == 0 {
-                        buf[pos] = T::from((pair >> 16) as u8);
-                        pos += 1;
-                        bits = next;
-                        count = left;
-                        continue;
-                    }
-                    let Some(&d) = self.distance.table.get(next as usize & dmask) else {
+                let next = bits >> (pair as u8);
+                let len = (pair >> 24) as usize;
+                if len != 0 {
+                    let Some(&d) = self.distance.distances.get(next as usize & dmask) else {
                         break;
                     };
-                    let d = self.distance.resolve(d, next);
-                    if d.base() == Entry::RESERVED {
-                        break;
-                    }
-                    let dist = d.read(&mut next, &mut left);
                     let at = pos + ((pair >> 8) & 1) as usize;
-                    // With no prefix the copy overwrites this store.
-                    // On invalid history neither symbol is committed, so
-                    // the checked path can still return a valid literal.
-                    buf[pos] = T::from((pair >> 16) as u8);
+                    let dist = d.value(next);
+                    // A zero distance also fails this test. Commit neither
+                    // symbol until the entire source prefix is available.
                     if dist >= len && dist <= at {
+                        buf[pos] = T::from((pair >> 16) as u8);
                         buf.copy_within(at - dist..at - dist + 32, at);
-                    } else if dist > at {
-                        let need = (dist - at).saturating_sub(produced);
-                        if need > seeded {
-                            break;
-                        }
-                        required = required.max(need);
-                        let from = produced.wrapping_sub(dist - at) & (history.len() - 1);
-                        if from + 32 <= history.len() && dist - at >= len {
-                            buf[at..at + 32].copy_from_slice(&history[from..from + 32]);
-                        } else {
-                            copy_match(buf, at, len, dist, history, produced);
-                        }
-                    } else {
-                        copy_local(buf, at, len, dist);
+                        pos = at + len;
+                        bits = next >> d.width();
+                        count -= pair as u8 + d.width();
+                        continue;
                     }
+                } else if pair != 0 {
+                    buf[pos] = T::from((pair >> 16) as u8);
+                    pos += 1;
                     bits = next;
-                    count = left;
-                    pos = at + len;
+                    count -= pair as u8;
                     continue;
                 }
             }
@@ -649,6 +659,16 @@ impl<R: Read> Deflate<R> {
             2 => {
                 let mut trees = Trees::dynamic(&mut self.bits)?;
                 trees.literal.prepare_pairs();
+                if trees.literal.pairs.is_some() {
+                    trees.distance.distances = trees
+                        .distance
+                        .table
+                        .iter()
+                        .take(1 << trees.distance.root)
+                        .copied()
+                        .map(Distance::new)
+                        .collect();
+                }
                 Block::Dynamic(trees)
             }
             _ => return Err(invalid("reserved DEFLATE block type")),
@@ -1019,4 +1039,28 @@ pub(crate) fn sequential(input: &[u8], max_output: usize) -> NovaResult<Vec<u8>>
 
 pub fn decode_flate(input: &[u8], max_output: usize) -> NovaResult<Vec<u8>> {
     crate::flate_par::decode_flate_parallel(input, max_output)
+}
+
+#[test]
+fn primary_distances_match_checked_codes() {
+    // All RFC 1951 distance codes at both extremes of the extra field.
+    for width in 1..=ROOT_BITS {
+        for symbol in 0..30 {
+            let entry = Entry::leaf(Alphabet::Distance, symbol, width);
+            let d = Distance::new(entry);
+            for bits in [0, u64::MAX, 0x5555_aaaa] {
+                let (mut input, mut count) = (bits, 64);
+                assert_eq!(d.value(bits), entry.read(&mut input, &mut count));
+                assert_eq!(d.width(), 64 - count);
+            }
+        }
+    }
+    for entry in [
+        Entry::default(),
+        Entry(Entry::SUB),
+        Entry::leaf(Alphabet::Distance, 30, 5),
+    ] {
+        let d = Distance::new(entry);
+        assert_eq!((d.value(u64::MAX), d.width()), (0, 0));
+    }
 }

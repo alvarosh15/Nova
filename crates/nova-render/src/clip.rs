@@ -5,9 +5,9 @@
 //! of clips costs in proportion to the outlines that are visible, not to the area they enclose.
 //!
 //! The coverage of an intersection is the product of the coverages if the outlines have nothing to
-//! do with each other. In a long chain they do: the same outline many times would end up leaving
-//! nothing of the pixels that it crosses. There, each clip also keeps which of some points of those
-//! pixels it takes, and the coverage comes from the ones that all the clips have in common.
+//! do with each other. Often they do: the same outline many times would end up leaving nothing of
+//! the pixels that it crosses. Each clip also keeps which of some points of those pixels it takes,
+//! and the coverage comes from the ones that all the clips have in common.
 
 use crate::pool::{bands, par_jobs, take};
 use crate::raster::{CoverageMask, IRect, threads_for};
@@ -87,11 +87,6 @@ impl ClipNode {
 
     pub(crate) fn is_hard(&self) -> bool {
         self.is_hard
-    }
-
-    /// Whether the points of its pixels are known, because its chain is a long one.
-    pub(crate) fn has_points(&self) -> bool {
-        self.points.get().is_some()
     }
 
     /// The node this one depends on, unless its own coverage is already known.
@@ -192,6 +187,7 @@ impl ClipNode {
         let area = area.intersect(self.bounds);
         out.reset(area);
         out.is_fine = is_fine;
+        out.is_hard = self.is_hard;
         match self.covered.get() {
             Some(Some(mask)) => {
                 for y in area.y0..area.y1 {
@@ -309,6 +305,11 @@ pub(crate) struct ClipRows {
     /// Points that each run takes in its pixels, if `is_fine`.
     points: Vec<Points>,
     is_fine: bool,
+    /// Whether it is an area, since nothing in it is soft.
+    pub(crate) is_hard: bool,
+    /// Whether what is inside is composited once with what is outside, instead of each object with
+    /// what is below.
+    pub(crate) is_apart: bool,
     /// Where the runs of each row start, plus the end of the last one.
     starts: [u32; BAND_ROWS as usize + 1],
     /// Rows started so far.
@@ -321,22 +322,6 @@ impl ClipRows {
         self.runs.clear();
         self.points.clear();
         self.rows = 0;
-    }
-
-    /// Becomes the same as `other`.
-    pub(crate) fn copy_from(&mut self, other: &Self) {
-        self.area = other.area;
-        self.runs.clone_from(&other.runs);
-        self.points.clone_from(&other.points);
-        self.is_fine = other.is_fine;
-        self.starts = other.starts;
-        self.rows = other.rows;
-    }
-
-    /// Whether what is inside is composited once with what is outside, instead of each object with
-    /// what is below.
-    pub(crate) fn is_fine(&self) -> bool {
-        self.is_fine
     }
 
     /// Whether the clip leaves some pixels whole.

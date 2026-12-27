@@ -10,13 +10,13 @@
 
 use crate::curve::flatten;
 use crate::pattern::extent;
-use crate::pool::par_jobs;
+use crate::pool::{bands, par_jobs};
 use crate::raster::{CoverageMask, FLATNESS, IRect};
 use crate::rope::{Cut, Piece, Segments};
-use crate::scan::Edge;
+use crate::scan::{Edge, Scanner};
 use crate::shape::{EdgeOut, EdgeSink};
 use crate::stroke::{FrameStroke, Offset, Scratch, stroke};
-use nova_core::path::{PathVerb, StrokeStyle};
+use nova_core::path::{FillRule, PathVerb, StrokeStyle};
 use nova_core::pool::default_threads;
 use nova_core::{Budget, Matrix, Point, Rect};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -504,6 +504,55 @@ impl EdgeOut for Tally {
     }
 }
 
+/// Pixels of something that touches four at most.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct Speck {
+    pub(crate) rect: IRect,
+    /// Coverage of each one.
+    pub(crate) cover: [f32; 4],
+    /// Where it lies inside of them, if it is known.
+    pub(crate) bounds: Option<Rect>,
+}
+
+impl Speck {
+    /// Pixels that it may have.
+    pub(crate) const MAX: usize = 4;
+
+    /// The one with some edges, whose pixels are those of `rect`.
+    pub(crate) fn scan(edges: &[Edge], rule: FillRule, rect: IRect, scanner: &mut Scanner) -> Self {
+        let mut cover = [0.0; Self::MAX];
+        for band in bands(rect) {
+            scanner.scan(edges, None, rule, band, |y, runs| {
+                let row = (y - rect.y0) as usize * rect.width();
+                for run in runs {
+                    for x in run.x0..run.x1 {
+                        if let Some(cover) = cover.get_mut(row + (x - rect.x0) as usize) {
+                            *cover = run.cover;
+                        }
+                    }
+                }
+            });
+        }
+        let nothing = Rect {
+            x0: f64::INFINITY,
+            y0: f64::INFINITY,
+            x1: f64::NEG_INFINITY,
+            y1: f64::NEG_INFINITY,
+        };
+        let bounds = edges.iter().fold(nothing, |b, e| Rect {
+            x0: b.x0.min(e.x0).min(e.x1),
+            y0: b.y0.min(e.y0).min(e.y1),
+            x1: b.x1.max(e.x0).max(e.x1),
+            y1: b.y1.max(e.y0).max(e.y1),
+        });
+        Self {
+            rect,
+            cover,
+            bounds: Some(bounds),
+        }
+    }
+}
+
 /// Coverage of contours so small that they touch four pixels at most.
 #[derive(Default)]
 pub(crate) struct Specks {
@@ -512,17 +561,12 @@ pub(crate) struct Specks {
 }
 
 impl Specks {
-    /// Pixels touched by the interior of a path transformed by `m`, and coverage of each one.
-    /// `None` unless they are inside `window` and the path is a single contour that goes around its
-    /// middle once, so that both filling rules agree and its coverage is a sum of areas.
-    pub(crate) fn fill(
-        &mut self,
-        verbs: &[PathVerb],
-        m: Matrix,
-        window: IRect,
-    ) -> Option<(IRect, [f32; 4])> {
+    /// Pixels touched by the interior of a path transformed by `m`. `None` unless they are inside
+    /// `window` and the path is a single contour that goes around its middle once, so that both
+    /// filling rules agree and its coverage is a sum of areas.
+    pub(crate) fn fill(&mut self, verbs: &[PathVerb], m: Matrix, window: IRect) -> Option<Speck> {
         const MAX_VERBS: usize = 32;
-        const MAX_PIXELS: usize = 4;
+        const MAX_PIXELS: usize = Speck::MAX;
         let (&PathVerb::MoveTo(start), rest) = verbs.split_first()? else {
             return None;
         };
@@ -558,10 +602,15 @@ impl Specks {
             return None;
         }
         let area = area_around_middle(points)?;
+        let speck = |cover| Speck {
+            rect,
+            cover,
+            bounds: Some(bounds),
+        };
         let mut alpha = [0.0; MAX_PIXELS];
         if rect.area() == 1 {
             alpha[0] = area.min(1.0) as f32;
-            return Some((rect, alpha));
+            return Some(speck(alpha));
         }
         if rect.width() <= 2 && rect.height() <= 2 {
             let origin = Point::new(f64::from(rect.x0), f64::from(rect.y0));
@@ -572,7 +621,7 @@ impl Specks {
             for (out, area) in alpha[..rect.area()].iter_mut().zip(pixels) {
                 *out = area_to_cover(*area);
             }
-            return Some((rect, alpha));
+            return Some(speck(alpha));
         }
         self.tally.reset(rect);
         self.tally.polygon(points, 1);
@@ -582,7 +631,7 @@ impl Specks {
                 *out = cover;
             }
         }
-        Some((rect, alpha))
+        Some(speck(alpha))
     }
 }
 
@@ -973,7 +1022,11 @@ mod tests {
             let center = (random.unit() * 60.0, 3.0 + random.unit() * 45.0);
             let size = random.unit() * 1.2;
             let path = star(&mut random, center, size, 3 + scene % 6);
-            let Some((rect, alpha)) = specks.fill(&path.verbs, Matrix::IDENTITY, WINDOW) else {
+            let speck = specks.fill(&path.verbs, Matrix::IDENTITY, WINDOW);
+            let Some(Speck {
+                rect, cover: alpha, ..
+            }) = speck
+            else {
                 continue;
             };
             found += 1;
@@ -997,10 +1050,10 @@ mod tests {
             specks.fill(&path.verbs, Matrix::IDENTITY, WINDOW)
         };
         let square = [(5.25, 5.25), (5.75, 5.25), (5.75, 5.75), (5.25, 5.75)];
-        assert_eq!(
-            fill(&square),
-            Some((IRect::new(5, 5, 6, 6), [0.25, 0.0, 0.0, 0.0]))
-        );
+        let speck = fill(&square).unwrap();
+        assert_eq!(speck.rect, IRect::new(5, 5, 6, 6));
+        assert_eq!(speck.cover, [0.25, 0.0, 0.0, 0.0]);
+        assert_eq!(speck.bounds, Some(Rect::new(5.25, 5.25, 5.75, 5.75)));
         let bow_tie = [square[0], square[2], square[1], square[3]];
         assert_eq!(fill(&bow_tie), None);
         let twice: Vec<_> = square.iter().chain(&square).copied().collect();

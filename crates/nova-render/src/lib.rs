@@ -34,6 +34,7 @@ mod image;
 mod ink;
 mod interpreter;
 mod mix;
+mod mosaic;
 pub mod ocg;
 mod paper;
 mod pattern;

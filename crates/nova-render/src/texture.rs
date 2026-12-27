@@ -14,11 +14,14 @@ use std::rc::Rc;
 /// Units per side of a texture, for the coordinates of textures that do not repeat.
 const UNIT_BITS: u32 = 40;
 /// Texels for each pixel of the page, per side.
-const TEXELS: f64 = 8.0;
+const TEXELS: f64 = 16.0;
 /// Points examined at most in each pixel of the page, per side. What a pixel takes of a texel is
 /// anything, so they have to be more than the texels. Inside of a texture there is no need for so
 /// many: whatever is there is averaged again.
-const POINTS: usize = 12;
+const POINTS: usize = 24;
+/// Work units of each pixel of a copy, at most. There are more points, but looking at one takes a
+/// small fraction of what a unit does.
+const MOST_WORK: usize = 64;
 /// Limits of the size of a texture: per side, and logarithm of the total.
 const MIN_SIDE: usize = 64;
 const MAX_BITS: u32 = 20;
@@ -114,10 +117,9 @@ impl Resolution {
         }
     }
 
-    /// Work units that it takes to copy the texture on `area`. Points that are closer than texels
-    /// take much less time.
+    /// Work units that it takes to copy the texture on `area`.
     pub(crate) fn work(&self, area: IRect) -> u64 {
-        let points = (self.grid * self.grid).min((TEXELS * TEXELS) as usize);
+        let points = (self.grid * self.grid).min(MOST_WORK);
         (area.area() as u64).saturating_mul(points as u64)
     }
 

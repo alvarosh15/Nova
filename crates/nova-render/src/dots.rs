@@ -4,6 +4,7 @@ use crate::batch::{Batch, Paint};
 use crate::raster::IRect;
 use crate::stamp::Stamp;
 use crate::state::Clip;
+use crate::tally::Speck;
 use crate::text::{Glyph, Outline};
 use nova_core::{Budget, Matrix, NovaResult, Point, Rect};
 use std::sync::Arc;
@@ -122,7 +123,12 @@ impl Dots {
             rest = &rest[count..];
             if alpha.iter().any(|a| *a > 0.0) {
                 let rect = IRect::new(x, y, x + count as i32, y + 1);
-                batch.pixels(rect, alpha, clip, paint);
+                let speck = Speck {
+                    rect,
+                    cover: alpha,
+                    bounds: None,
+                };
+                batch.pixels(&speck, clip, paint);
             }
         }
         self.used = 0;

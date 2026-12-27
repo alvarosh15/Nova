@@ -16,6 +16,7 @@
 
 use crate::raster::IRect;
 use crate::sweep::{Active, Line, Measured, Room, Side};
+use nova_core::Rect;
 use nova_core::path::FillRule;
 
 /// Rows of a band. Bands are aligned to multiples of this number in device space.
@@ -289,6 +290,32 @@ impl Front {
     }
 }
 
+/// Points of a pixel that a box takes. If it lies between them, they are the nearest ones to the
+/// middle of its height, along its width.
+pub(crate) fn box_points(b: Rect, x: i32, y: i32) -> Points {
+    let (x, y) = (f64::from(x), f64::from(y));
+    let inside = |v: f64| v.clamp(0.0, 1.0);
+    let (left, right) = (inside(b.x0 - x), inside(b.x1 - x));
+    let (top, bottom) = (inside(b.y0 - y), inside(b.y1 - y));
+    // First point of a line that is not to the left.
+    let first = |x: f64, line: usize| (x * PER_LINE as f64 - SHIFTS[line]).ceil().max(0.0) as i64;
+    let some = |from: i64, to: i64, line: usize| {
+        ((1u64 << to) - (1u64 << from)) << (line * PER_LINE as usize)
+    };
+    let height = SHIFTS.len() as f64;
+    let line = |y: f64| (y * height - 0.5).ceil().max(0.0) as usize;
+    let points = (line(top)..line(bottom).min(SHIFTS.len())).fold(0, |points, line| {
+        let to = first(right, line).min(PER_LINE);
+        points | some(first(left, line).min(to), to, line)
+    });
+    if points != 0 {
+        return points;
+    }
+    let line = ((0.5 * (top + bottom) * height) as usize).min(SHIFTS.len() - 1);
+    let from = first(left, line).min(PER_LINE - 1);
+    some(from, first(right, line).clamp(from + 1, PER_LINE), line)
+}
+
 /// Working memory of the scan converter, reused from one shape to the next.
 #[derive(Default)]
 pub(crate) struct Scanner {
@@ -319,6 +346,8 @@ pub(crate) struct Scanner {
     pending: Vec<(f64, f64)>,
     crossings: Vec<u64>,
     runs: Vec<Run>,
+    /// Room to separate some of them.
+    split: Vec<Run>,
     /// Points of the pixels of each run, if they are wanted.
     points: Vec<Points>,
     wants_points: bool,
@@ -466,9 +495,21 @@ impl Scanner {
     /// Fills `points` for the row that starts at `top`, whose lines and runs are known.
     fn find_points(&mut self, top: f64, rule: FillRule) {
         const LINES: usize = SHIFTS.len();
+        self.work += self.crossing.len() as u64;
         self.points.clear();
-        let known = |r: &Run| if r.cover >= 1.0 { Points::MAX } else { 0 };
-        self.points.extend(self.runs.iter().map(known));
+        if self.runs.iter().all(|r| r.cover >= 1.0) {
+            self.points.resize(self.runs.len(), Points::MAX);
+            return;
+        }
+        if let [a, b] = self.crossing[..] {
+            let bottom = top + 1.0;
+            let [a, b] = [a, b].map(|i| self.lines[i as usize]);
+            let is_whole = |e: &Line| e.y0 <= top && e.y1 >= bottom;
+            // One of them is enough for any rule to be inside, and both to be outside.
+            if is_whole(&a) && is_whole(&b) && a.dir + b.dir == 0 {
+                return self.find_points_between(&a, &b, top);
+            }
+        }
         self.ends.iter_mut().for_each(Vec::clear);
         for i in &self.crossing {
             let e = &self.lines[*i as usize];
@@ -484,10 +525,15 @@ impl Scanner {
                 ends.push((*at as i64, e.dir));
             }
         }
-        for (line, ends) in self.ends.iter_mut().enumerate() {
+        for ends in &mut self.ends {
             if !ends.is_sorted_by_key(|e| e.0) {
                 ends.sort_unstable_by_key(|e| e.0);
             }
+        }
+        self.split_runs();
+        let known = |r: &Run| if r.cover >= 1.0 { Points::MAX } else { 0 };
+        self.points.extend(self.runs.iter().map(known));
+        for (line, ends) in self.ends.iter().enumerate() {
             let mut from = 0;
             let mut winding = 0;
             for (i, &(start, dir)) in ends.iter().enumerate() {
@@ -508,14 +554,81 @@ impl Scanner {
                         break;
                     }
                     if run.cover < 1.0 {
-                        let (a, b) = ((start - x).max(0), (end - x).min(PER_LINE));
+                        let (a, b) = ((start - x).max(0), end.saturating_sub(x).min(PER_LINE));
                         let taken = (1u64 << b.max(a)) - (1u64 << a);
                         *points |= taken << (line * PER_LINE as usize);
                     }
                 }
             }
         }
-        self.work += self.crossing.len() as u64;
+    }
+
+    /// The same if there is nothing else than what lies between two lines that cross all of it.
+    fn find_points_between(&mut self, a: &Line, b: &Line, top: f64) {
+        const LINES: usize = SHIFTS.len();
+        let mut ends = [(0, 0); LINES];
+        for (line, (ends, shift)) in ends.iter_mut().zip(SHIFTS).enumerate() {
+            let y = top + (line as f64 + 0.5) / LINES as f64;
+            let at = |e: &Line| (e.x_at(y) * PER_LINE as f64 - shift).ceil() as i64;
+            let (a, b) = (at(a), at(b));
+            *ends = (a.min(b), a.max(b));
+        }
+        let points = |x: i32| {
+            let first = i64::from(x) * PER_LINE;
+            let place = |end: i64| end.saturating_sub(first).clamp(0, PER_LINE);
+            ends.iter().rev().fold(0, |points, (from, to)| {
+                points << PER_LINE | ((1u64 << place(*to)) - (1u64 << place(*from)))
+            })
+        };
+        let runs = std::mem::take(&mut self.runs);
+        self.split.clear();
+        for run in &runs {
+            let (from, to) = (i64::from(run.x0) * PER_LINE, i64::from(run.x1) * PER_LINE);
+            let is_within = |end: i64| from < end && end < to;
+            if run.cover >= 1.0 {
+                self.split.push(*run);
+                self.points.push(Points::MAX);
+            } else if run.x1 - run.x0 > 1 && ends.iter().any(|e| is_within(e.0) || is_within(e.1)) {
+                for x0 in run.x0..run.x1 {
+                    let x1 = x0 + 1;
+                    self.split.push(Run { x0, x1, ..*run });
+                    self.points.push(points(x0));
+                }
+            } else {
+                self.split.push(*run);
+                self.points.push(points(run.x0));
+            }
+        }
+        self.runs = std::mem::replace(&mut self.split, runs);
+    }
+
+    /// Separates the pixels that have the same coverage but not the same points, because the shape
+    /// starts or ends between them.
+    fn split_runs(&mut self) {
+        let has_ends = |run: &Run| {
+            let (from, to) = (i64::from(run.x0) * PER_LINE, i64::from(run.x1) * PER_LINE);
+            self.ends.iter().any(|ends| {
+                let next = ends.partition_point(|e| e.0 <= from);
+                ends.get(next).is_some_and(|e| e.0 < to)
+            })
+        };
+        let is_mixed = |run: &Run| run.cover < 1.0 && run.x1 - run.x0 > 1 && has_ends(run);
+        if !self.runs.iter().any(is_mixed) {
+            return;
+        }
+        let mut split = std::mem::take(&mut self.split);
+        split.clear();
+        for run in &self.runs {
+            match is_mixed(run) {
+                true => split.extend((run.x0..run.x1).map(|x0| Run {
+                    x0,
+                    x1: x0 + 1,
+                    ..*run
+                })),
+                false => split.push(*run),
+            }
+        }
+        self.split = std::mem::replace(&mut self.runs, split);
     }
 
     /// Fills `lines` and `sides` with the edges of a band, and `order` with the latter by the row
@@ -1057,6 +1170,90 @@ pub(crate) fn intersect_runs(a: &[Run], b: &[Run], mut f: impl FnMut(Run)) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_points_of_a_box_are_those_of_its_edges() {
+        let mut scanner = Scanner::default();
+        for (x0, y0, x1, y1) in [
+            (0.1, 0.2, 1.7, 1.9),
+            (0.3, 0.3, 0.62, 0.62),
+            (0.0, 0.0, 2.0, 2.0),
+            (0.95, 0.05, 1.05, 1.95),
+        ] {
+            for (x, y) in [(0, 0), (-7, 13)] {
+                let (left, top) = (f64::from(x), f64::from(y));
+                let b = Rect::new(x0 + left, y0 + top, x1 + left, y1 + top);
+                let edges = contour(&[(b.x0, b.y0), (b.x1, b.y0), (b.x1, b.y1), (b.x0, b.y1)]);
+                let area = IRect::new(x, y, x + 2, y + 2);
+                scanner.scan_points(&edges, None, FillRule::NonZero, area, |y, runs, points| {
+                    for (run, points) in runs.iter().zip(points) {
+                        for x in run.x0..run.x1 {
+                            assert_eq!(box_points(b, x, y), *points, "{b:?} {x} {y}");
+                        }
+                    }
+                });
+            }
+        }
+        let far = Rect::new(-f64::INFINITY, -1e300, 1e300, f64::INFINITY);
+        assert_eq!(box_points(far, 3, 4), Points::MAX);
+        let nowhere = Rect {
+            x0: f64::NAN,
+            ..far
+        };
+        assert_ne!(box_points(nowhere, i32::MIN, i32::MAX), 0);
+    }
+
+    #[test]
+    fn shapes_may_end_beyond_an_area_with_negative_coordinates() {
+        let mut scanner = Scanner::default();
+        let edges = contour(&[(-9.5, 0.25), (99.0, 0.25), (99.0, 1.0), (-9.5, 1.0)]);
+        let area = IRect::new(-12, 0, -5, 1);
+        scanner.scan_points(&edges, None, FillRule::NonZero, area, |_, runs, points| {
+            assert_eq!(runs.len(), 2);
+            assert_eq!(points, [0xff00_ff00_ff00_0000, 0xffff_ffff_ffff_0000]);
+        });
+    }
+
+    #[test]
+    fn equal_coverage_does_not_mean_the_same_points() {
+        let mut scanner = Scanner::default();
+        // The right half of a pixel and the left half of the next one.
+        let edges = contour(&[(0.5, 0.0), (1.5, 0.0), (1.5, 1.0), (0.5, 1.0)]);
+        let mut found = Vec::new();
+        let area = IRect::new(-2, 0, 40, 1);
+        scanner.scan_points(&edges, None, FillRule::NonZero, area, |_, runs, points| {
+            found.extend(runs.iter().copied().zip(points.iter().copied()));
+        });
+        let [(a, left), (b, right)] = found[..] else {
+            panic!("{found:?}");
+        };
+        assert_eq!((a.x0, a.x1, b.x0, b.x1), (0, 1, 1, 2));
+        assert_eq!((a.cover, b.cover), (0.5, 0.5));
+        assert_eq!(
+            (left, right),
+            (0xff00_ff00_ff00_ff00, 0x00ff_00ff_00ff_00ff)
+        );
+        // There is no need to separate the ones that are the same.
+        let edges = contour(&[(0.0, 0.0), (30.0, 0.0), (30.0, 0.5), (0.0, 0.5)]);
+        scanner.scan_points(&edges, None, FillRule::NonZero, area, |_, runs, points| {
+            assert_eq!((runs.len(), points), (1, &[0xffff_ffff][..]));
+        });
+    }
+
+    #[test]
+    fn slivers_take_the_nearest_points() {
+        let points = |x0, y0, x1, y1| box_points(Rect { x0, y0, x1, y1 }, 5, 9);
+        // At the bottom of the pixel, along its left half.
+        assert_eq!(points(4.0, 9.95, 5.5, 12.0), 0xff << 48);
+        assert_eq!(points(5.0, 8.0, 7.0, 9.01), 0xffff);
+        for b in [
+            points(5.9999, 9.5, 5.99991, 9.5001),
+            points(6.0, 10.0, 6.0, 10.0),
+            points(-1e300, f64::NAN, 1e300, 1e300),
+        ] {
+            assert!(b.count_ones() >= 1, "{b:x}");
+        }
+    }
 
     fn edge(x0: f64, y0: f64, x1: f64, y1: f64) -> Edge {
         if y0 < y1 {

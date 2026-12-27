@@ -1,6 +1,7 @@
 //! Painting in another thread while the content of the page is still being interpreted.
 
 use crate::batch::{Batch, Chunk, Target};
+use crate::mosaic::{self, Mosaic};
 use crate::raster::IRect;
 use crate::work::WorkMeter;
 use nova_core::pool::default_threads;
@@ -82,6 +83,8 @@ pub(crate) struct Surface {
     pub(crate) rect: IRect,
     pub(crate) colors: Vec<f32>,
     pub(crate) group_alpha: Vec<f32>,
+    /// Where the next batch may go on, for each row. It is empty before the first one.
+    pub(crate) mosaics: Vec<Mosaic>,
 }
 
 impl Surface {
@@ -91,9 +94,13 @@ impl Surface {
         budget: &Budget,
         work: &WorkMeter,
     ) -> NovaResult<()> {
+        if self.mosaics.is_empty() {
+            self.mosaics = mosaic::for_rows(self.rect);
+        }
         let target = Target::Canvas {
             colors: &mut self.colors,
             group_alpha: &mut self.group_alpha,
+            mosaics: &mut self.mosaics,
         };
         batch.paint(self.rect, target, budget, work)
     }
@@ -124,6 +131,7 @@ impl Background {
                 rect: IRect::EMPTY,
                 colors: Vec::new(),
                 group_alpha: Vec::new(),
+                mosaics: Vec::new(),
             });
             let mut result = Ok(());
             // After an error nothing else can be sent.
@@ -196,6 +204,7 @@ mod tests {
             rect: RECT,
             colors: vec![0.0; RECT.area() * 4],
             group_alpha: Vec::new(),
+            mosaics: Vec::new(),
         }
     }
 

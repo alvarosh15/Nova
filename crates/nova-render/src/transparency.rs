@@ -7,6 +7,7 @@
 
 use crate::background::{Background, Surface};
 use crate::batch::{Batch, Target};
+use crate::mosaic::Mosaic;
 use crate::paper::Paper;
 use crate::raster::{Canvas, CoverageMask, IRect, threads_for};
 use crate::work::WorkMeter;
@@ -192,6 +193,8 @@ pub struct Layer {
     lacks_backdrop: bool,
     /// Alpha accumulated by the elements of a non-isolated group, without its backdrop.
     group_alpha: Vec<f32>,
+    /// Where the next batch may go on, for each row.
+    mosaics: Vec<Mosaic>,
     /// Accumulated shape, kept only when an enclosing knockout group needs it.
     shape: Option<CoverageMask>,
     knockout: bool,
@@ -215,6 +218,7 @@ impl Layer {
             backdrop: None,
             lacks_backdrop: false,
             group_alpha: Vec::new(),
+            mosaics: Vec::new(),
             shape: None,
             knockout: false,
         })
@@ -278,12 +282,14 @@ impl Layer {
             rect: self.canvas.rect,
             colors: std::mem::take(&mut self.canvas.data),
             group_alpha: std::mem::take(&mut self.group_alpha),
+            mosaics: std::mem::take(&mut self.mosaics),
         }
     }
 
     fn take_back(&mut self, surface: Surface) {
         self.canvas.data = surface.colors;
         self.group_alpha = surface.group_alpha;
+        self.mosaics = surface.mosaics;
     }
 
     /// Number that changes when something is painted that did not wait in the batch, or when the
@@ -459,6 +465,8 @@ impl Layer {
         let width = rect.width();
         let skip = (area.y0 - rect.y0) as usize * width;
         let rows = area.height();
+        let changed = self.mosaics.iter_mut().skip((area.y0 - rect.y0) as usize);
+        changed.take(rows).for_each(Mosaic::close);
         let mut colors = &mut self.canvas.data[skip * 4..(skip + rows * width) * 4];
         let mut alphas: &mut [f32] = match self.group_alpha.is_empty() {
             true => &mut [],

@@ -18,6 +18,7 @@ use nova_ps::{PdfFunction, PostScriptFunction, PsInstr, PsOp};
 use crate::gradient::Ramps;
 use crate::pool::par_jobs;
 use crate::raster::{Canvas, CoverageMask, IRect, Winding, rasterize_mask, threads_for};
+use crate::texture::size_on_device;
 use crate::work::WorkMeter;
 
 /// Complete shading definition ready for evaluation.
@@ -249,21 +250,36 @@ fn paint_shading(
                 inside.then_some([p.x, p.y])
             };
             let space = &shading.color_space;
-            let pixels = Pixels::new(canvas, through, functions, work)?;
+            let mut pixels = Pixels::new(canvas, through, functions, work)?;
+            let to_device = matrix.concat(ctm);
+            let size = size_on_device(to_device, (domain[1] - domain[0], domain[3] - domain[2]));
+            let grid = SampleGrid::new(size);
+            pixels.charge_samples(grid, size, functions, work)?;
             if let Some(programs) = Programs::new(functions) {
-                pixels.paint(BatchBuffers::default, |buffers, points, colors| {
-                    programs.colors(points, to_domain, space, budget, buffers, colors)
-                })?;
+                pixels.paint(
+                    || (BatchBuffers::default(), Samples::default()),
+                    |(buffers, samples), points, colors| {
+                        samples.average(grid, to_domain, points, colors, |points, colors| {
+                            programs.colors(points, to_domain, space, budget, buffers, colors)
+                        })
+                    },
+                )?;
             } else {
-                pixels.paint(Vec::new, |comps, points, colors| {
-                    for (p, color) in points.iter().zip(colors) {
-                        if let Some(at) = to_domain(*p) {
-                            *color =
-                                Some(eval_shading_color(space, functions, &at, budget, comps)?);
-                        }
-                    }
-                    Ok(())
-                })?;
+                pixels.paint(
+                    || (Vec::new(), Samples::default()),
+                    |(comps, samples), points, colors| {
+                        samples.average(grid, to_domain, points, colors, |points, colors| {
+                            for (p, color) in points.iter().zip(colors) {
+                                if let Some(at) = to_domain(*p) {
+                                    let rgb =
+                                        eval_shading_color(space, functions, &at, budget, comps)?;
+                                    *color = Some(rgb);
+                                }
+                            }
+                            Ok(())
+                        })
+                    },
+                )?;
             }
         }
         ShadingKind::Axial {
@@ -506,6 +522,25 @@ impl<'a> Pixels<'a> {
         Ok(pixels)
     }
 
+    /// Charges the evaluation of `functions` at the points of `grid` in the pixels of a domain of
+    /// `size`, besides their centres.
+    fn charge_samples(
+        &mut self,
+        grid: SampleGrid,
+        size: (f64, f64),
+        functions: &[Arc<PdfFunction>],
+        work: &WorkMeter,
+    ) -> NovaResult<()> {
+        if grid.0 > 1 {
+            let most = ((size.0 + 2.0) * (size.1 + 2.0)).ceil() as u64;
+            let points = most.min(self.canvas.rect.area() as u64) * (grid.0 * grid.0) as u64;
+            let effort = points.saturating_mul(evaluation_cost(functions));
+            work.charge(effort)?;
+            self.effort = self.effort.saturating_add(effort);
+        }
+        Ok(())
+    }
+
     /// Paints every row. `eval` receives the centres of some pixels and writes their colours, or
     /// leaves `None` where nothing is painted. Each thread keeps a state of its own.
     ///
@@ -581,6 +616,91 @@ fn seen_points(rect: IRect, through: &[&CoverageMask], y: i32, points: &mut Vec<
     for mask in through {
         let row = mask.row(y, rect.x0, rect.x1);
         points.retain(|p| row[(p.x.floor() as i32 - rect.x0) as usize] > 0.0);
+    }
+}
+
+/// Points where a function is evaluated in each pixel, per side.
+///
+/// A function can change a lot from a pixel to the next one, and then the value at the centre says
+/// nothing about the rest of the pixel. In a shading of a few pixels, a handful of such values may
+/// have a colour that is not in the shading at all, seen from any other distance. The smaller it is,
+/// the more points its pixels get, so that every shading is known by a similar number of them.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct SampleGrid(usize);
+
+impl SampleGrid {
+    /// Points across the domain of a shading that are enough to know it.
+    const ENOUGH: f64 = 128.0;
+    const MOST: f64 = 8.0;
+
+    /// For a domain with sides of the given lengths, in pixels.
+    fn new(size: (f64, f64)) -> Self {
+        let points = Self::ENOUGH / size.0.max(size.1);
+        // The centre is enough for what has no size.
+        let points = if points.is_finite() { points } else { 1.0 };
+        Self(points.ceil().clamp(1.0, Self::MOST) as usize)
+    }
+}
+
+/// Buffers of a thread that evaluates a function several times in each pixel.
+#[derive(Default)]
+struct Samples {
+    points: Vec<Point>,
+    colors: Vec<Option<[f64; 3]>>,
+    /// Pixels with points, by their position, and where the points of each one end.
+    pixels: Vec<(usize, usize)>,
+}
+
+impl Samples {
+    /// Writes the average colour that `eval` gives in the part inside the domain of the pixels with
+    /// the given centres. Pixels whose centre is outside are not painted.
+    fn average(
+        &mut self,
+        grid: SampleGrid,
+        to_domain: impl Fn(Point) -> Option<[f64; 2]>,
+        centers: &[Point],
+        colors: &mut [Option<[f64; 3]>],
+        mut eval: impl FnMut(&[Point], &mut [Option<[f64; 3]>]) -> NovaResult<()>,
+    ) -> NovaResult<()> {
+        let SampleGrid(side) = grid;
+        if side <= 1 {
+            return eval(centers, colors);
+        }
+        self.points.clear();
+        self.pixels.clear();
+        let at = |k: usize| (k as f64 + 0.5) / side as f64 - 0.5;
+        for (i, center) in centers.iter().enumerate() {
+            if to_domain(*center).is_none() {
+                continue;
+            }
+            let from = self.points.len();
+            let points = (0..side * side)
+                .map(|k| Point::new(center.x + at(k % side), center.y + at(k / side)));
+            self.points
+                .extend(points.filter(|p| to_domain(*p).is_some()));
+            if self.points.len() == from {
+                self.points.push(*center);
+            }
+            self.pixels.push((i, self.points.len()));
+        }
+        self.colors.clear();
+        self.colors.resize(self.points.len(), None);
+        if eval(&self.points, &mut self.colors).is_err() {
+            // The function may fail only at points that nobody has to look at.
+            return eval(centers, colors);
+        }
+        let mut from = 0;
+        for (i, end) in &self.pixels {
+            let mut sum = [0.0; 3];
+            let mut count = 0.0;
+            for rgb in self.colors[from..*end].iter().flatten() {
+                sum.iter_mut().zip(rgb).for_each(|(s, c)| *s += c);
+                count += 1.0;
+            }
+            colors[*i] = (count > 0.0).then(|| sum.map(|s| s / count));
+            from = *end;
+        }
+        Ok(())
     }
 }
 
@@ -1452,7 +1572,7 @@ mod tests {
         render_shading(shading, ctm, REGION, through, false, &budget, &work).map(|c| c.data)
     }
 
-    /// What each pixel should be, evaluated one by one.
+    /// What each pixel should be, evaluated point by point.
     fn expected(shading: &Shading) -> Vec<f32> {
         let ShadingKind::FunctionBased {
             domain,
@@ -1465,25 +1585,40 @@ mod tests {
         let budget = Budget::default();
         let ctm = Matrix::new(1.0, 0.1, 0.0, 1.0, 0.25, 0.0);
         let inverse = ctm.invert().unwrap().concat(matrix.invert().unwrap());
+        // Enough to have 128 of them across the domain, which takes some 50 pixels.
+        const SIDE: usize = 3;
+        let is_inside = |p: Point| {
+            (domain[0]..=domain[1]).contains(&p.x) && (domain[2]..=domain[3]).contains(&p.y)
+        };
         let mut out = Vec::new();
         for y in REGION.y0..REGION.y1 {
             for x in REGION.x0..REGION.x1 {
-                let p = Point::new(f64::from(x) + 0.5, f64::from(y) + 0.5);
-                let p = inverse.transform_point(p);
-                let outside =
-                    p.x < domain[0] || p.x > domain[1] || p.y < domain[2] || p.y > domain[3];
-                if outside {
+                let place = |dx: f64, dy: f64| {
+                    let p = Point::new(f64::from(x) + dx, f64::from(y) + dy);
+                    inverse.transform_point(p)
+                };
+                if !is_inside(place(0.5, 0.5)) {
                     out.extend([0.0; 4]);
                     continue;
                 }
-                let mut comps = Vec::new();
-                for f in functions {
-                    let mut values = vec![0.0; f.num_outputs()];
-                    f.eval(&[p.x, p.y], &mut values, &budget).unwrap();
-                    comps.extend(values);
+                let at = |k: usize| (k as f64 + 0.5) / SIDE as f64;
+                let (mut sum, mut count) = ([0.0; 3], 0.0);
+                for k in 0..SIDE * SIDE {
+                    let p = place(at(k % SIDE), at(k / SIDE));
+                    if !is_inside(p) {
+                        continue;
+                    }
+                    let mut comps = Vec::new();
+                    for f in functions {
+                        let mut values = vec![0.0; f.num_outputs()];
+                        f.eval(&[p.x, p.y], &mut values, &budget).unwrap();
+                        comps.extend(values);
+                    }
+                    let rgb = shading.color_space.to_rgb(&comps, &budget).unwrap();
+                    sum.iter_mut().zip(rgb).for_each(|(s, c)| *s += c);
+                    count += 1.0;
                 }
-                let rgb = shading.color_space.to_rgb(&comps, &budget).unwrap();
-                out.extend(rgb.map(|c| c as f32));
+                out.extend(sum.map(|c| (c / count) as f32));
                 out.push(1.0);
             }
         }
@@ -1518,8 +1653,67 @@ mod tests {
             assert!(Programs::new(functions).is_some(), "case {i}");
             let expected = expected(case);
             assert!(expected.iter().any(|v| *v > 0.0 && *v < 1.0), "case {i}");
-            assert!(render(case, &[]).unwrap() == expected, "case {i}");
+            let found = render(case, &[]).unwrap();
+            assert_eq!(found.len(), expected.len());
+            let is_close = found
+                .iter()
+                .zip(&expected)
+                .all(|(a, b)| (a - b).abs() < 1e-6);
+            assert!(is_close, "case {i}");
         }
+    }
+
+    #[test]
+    fn small_shadings_have_their_average_colour() {
+        for (size, side) in [
+            ((3.0, 2.0), 8),
+            ((40.0, 1.0), 4),
+            ((127.0, 5.0), 2),
+            ((128.0, 5.0), 1),
+            ((1e30, 1.0), 1),
+            ((0.0, 0.0), 1),
+            ((f64::NAN, f64::NAN), 1),
+        ] {
+            assert_eq!(SampleGrid::new(size), SampleGrid(side), "{size:?}");
+        }
+        // Many black and white stripes in a square of four pixels, which are gray from here. The
+        // centres of all of them are in white ones.
+        let code = "{ pop 0.32 mul 0.25 add dup floor sub 0.5 lt { 1 } { 0 } ifelse }";
+        let mut stripes = shading(ColorSpace::DeviceGray, vec![program(code, 1)]);
+        if let ShadingKind::FunctionBased { matrix, .. } = &mut stripes.kind {
+            *matrix = Matrix::new(0.08, 0.0, 0.0, 0.08, 2.0, 7.0);
+        }
+        let (budget, work) = (Budget::default(), WorkMeter::default());
+        let ctm = Matrix::IDENTITY;
+        let canvas = render_shading(&stripes, ctm, REGION, &[], false, &budget, &work).unwrap();
+        assert_eq!(canvas.pixel(1, 8), [0.0; 4]);
+        for (x, y) in [(2, 7), (5, 10), (3, 8)] {
+            let [r, g, b, a] = canvas.pixel(x, y);
+            assert!(r == g && g == b && a == 1.0);
+            assert!((0.45..0.55).contains(&r), "{r} at {x} {y}");
+        }
+        // Only the pixels of the square are evaluated more than once.
+        let evaluations = 36 * 64 + REGION.area() as u64;
+        let ShadingKind::FunctionBased { functions, .. } = &stripes.kind else {
+            unreachable!()
+        };
+        let most = evaluations * evaluation_cost(functions) + REGION.area() as u64 * 4;
+        assert!(work.used() <= most, "{} > {most}", work.used());
+    }
+
+    #[test]
+    fn points_that_fail_beside_the_centres_do_not_matter() {
+        // Divides by zero in the first eighth of each pixel.
+        let code = "{ pop dup floor sub 0.125 lt { 1 0 idiv } { 0.5 } ifelse }";
+        let mut case = shading(ColorSpace::DeviceGray, vec![program(code, 1)]);
+        if let ShadingKind::FunctionBased { matrix, domain, .. } = &mut case.kind {
+            *matrix = Matrix::new(1.0, 0.0, 0.0, 1.0, 2.0, 7.0);
+            *domain = [0.0, 5.0, 0.0, 5.0];
+        }
+        let (budget, work) = (Budget::default(), WorkMeter::default());
+        let ctm = Matrix::IDENTITY;
+        let canvas = render_shading(&case, ctm, REGION, &[], false, &budget, &work).unwrap();
+        assert_eq!(canvas.pixel(4, 9), [0.5, 0.5, 0.5, 1.0]);
     }
 
     #[test]

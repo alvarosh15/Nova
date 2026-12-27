@@ -10,9 +10,9 @@ const ORDER: [usize; 64] = [
     52, 45, 38, 31, 39, 46, 53, 60, 61, 54, 47, 55, 62, 63,
 ];
 
-type Matrix = [[f64; 8]; 8];
+pub(super) type Matrix = [[f64; 8]; 8];
 
-fn basis() -> Matrix {
+pub(super) fn basis() -> Matrix {
     std::array::from_fn(|x| {
         std::array::from_fn(|u| {
             if u == 0 {
@@ -66,15 +66,20 @@ fn exact(freq: &[[i32; 8]; 8], basis: &Matrix, x: usize, y: usize, shift: u8) ->
 }
 
 fn transform(block: &mut Block, q: &Quant, basis: &Matrix, precision: u8) {
+    let end = if block[1..] == [0; 63] { 1 } else { 64 };
+    transform_prefix(block, q, basis, precision, end);
+}
+
+fn transform_prefix(block: &mut Block, q: &Quant, basis: &Matrix, precision: u8, end: usize) {
     let shift = precision - 5;
-    if block[1..] == [0; 63] {
+    if end == 1 {
         let dc = i32::from(block[0]) * i32::from(q[0]);
         block.fill((128 + ((dc + (1 << (shift - 1))) >> shift)).clamp(0, 255) as i16);
         return;
     }
     let mut freq = [[0i32; 8]; 8];
     let mut norm = 0u64;
-    for (i, &natural) in ORDER.iter().enumerate() {
+    for (i, &natural) in ORDER[..end].iter().enumerate() {
         let v = i32::from(block[i]) * i32::from(q[i]);
         norm += u64::from(v.unsigned_abs());
         freq[natural / 8][natural % 8] = v;
@@ -92,35 +97,34 @@ fn transform(block: &mut Block, q: &Quant, basis: &Matrix, precision: u8) {
         }
         return;
     }
+    // Keep rows contiguous through both passes. Independent columns
+    // share the same butterfly and rounding constants.
     let mut tmp = [[0i32; 8]; 8];
-    for (v, &row) in freq.iter().enumerate() {
-        let values = if row[1..] == [0; 7] {
+    for (dst, &row) in tmp.iter_mut().zip(&freq) {
+        *dst = if row[1..] == [0; 7] {
             [row[0] << 18; 8]
         } else {
             butterfly!(row)
         };
-        for x in 0..8 {
-            tmp[x][v] = values[x];
-        }
     }
     let bits = shift + 36;
     // Each product of two basis factors differs by < 2/2^18.
     let error = (norm << 19) as i64;
-    for (x, col) in tmp.into_iter().enumerate() {
-        let values = if col[1..] == [0; 7] {
-            [i64::from(col[0]) << 18; 8]
-        } else {
-            butterfly!(col.map(i64::from))
-        };
+    let mut ambiguous = 0u64;
+    for x in 0..8 {
+        let col: [i64; 8] = std::array::from_fn(|v| i64::from(tmp[v][x]));
+        let values = butterfly!(col);
         for (y, value) in values.into_iter().enumerate() {
             let rounded = value + (1i64 << (bits - 1));
             let rem = (rounded + error) & ((1i64 << bits) - 1);
-            block[y * 8 + x] = if rem <= 2 * error {
-                exact(&freq, basis, x, y, shift)
-            } else {
-                (128 + (rounded >> bits)).clamp(0, 255) as i16
-            };
+            ambiguous |= u64::from(rem <= 2 * error) << (y * 8 + x);
+            block[y * 8 + x] = (128 + (rounded >> bits)).clamp(0, 255) as i16;
         }
+    }
+    while ambiguous != 0 {
+        let i = ambiguous.trailing_zeros() as usize;
+        block[i] = exact(&freq, basis, i % 8, i / 8, shift);
+        ambiguous &= ambiguous - 1;
     }
 }
 
@@ -140,6 +144,102 @@ fn samples(p: &Plane, x: usize, y: usize) -> &[i16] {
 }
 
 impl Frame {
+    pub(super) fn common_sampling(&self) -> bool {
+        self.planes.len() == 3
+            && self.max_h <= 2
+            && self.max_v <= 2
+            && self.planes[0].h == self.max_h
+            && self.planes[0].v == self.max_v
+            && self.planes[1..].iter().all(|p| p.h == 1 && p.v == 1)
+    }
+
+    pub(super) fn reconstruct<const H: usize>(
+        &self,
+        blocks: &mut [(Block, usize)],
+        out: &mut [u8],
+        basis: &Matrix,
+        tables: &[Quant; 3],
+    ) {
+        if self.shift == 0 {
+            self.color_stripe::<H, 8>(blocks, out, |block, end, plane| {
+                transform_prefix(block, &tables[plane], basis, self.precision, end);
+            });
+        } else {
+            let (small, quant) = reduced_tables::<4>(basis, tables, 1);
+            self.color_stripe::<H, 4>(blocks, out, |block, _, plane| {
+                let mut square = std::array::from_fn::<_, 16, _>(|i| block[indices(1)[i]]);
+                reduced_idct::<4>(&mut square, &quant[plane], &small, self.precision);
+                block[..16].copy_from_slice(&square);
+            });
+        }
+    }
+
+    // A row of interleaved MCUs in scan order, including edge padding.
+    fn color_stripe<const H: usize, const N: usize>(
+        &self,
+        blocks: &mut [(Block, usize)],
+        out: &mut [u8],
+        idct: impl Fn(&mut Block, usize, usize),
+    ) {
+        let width = self.width.div_ceil(8 / N);
+        let row_bytes = width * 3;
+        let lumas = self.max_v * H;
+        for (row, group) in out
+            .chunks_mut(N * self.max_v * row_bytes)
+            .zip(blocks.chunks_exact_mut(self.mcus_x * (lumas + 2)))
+        {
+            for (mx, mcu) in group.chunks_exact_mut(lumas + 2).enumerate() {
+                let (y, chroma) = mcu.split_at_mut(lumas);
+                for (i, (block, end)) in chroma.iter_mut().enumerate() {
+                    idct(block, *end, i + 1);
+                }
+                for (dy, rows) in row.chunks_mut(N * row_bytes).enumerate() {
+                    for dx in 0..H {
+                        let x = (mx * H + dx) * N;
+                        if x >= width {
+                            break;
+                        }
+                        let (block, end) = &mut y[dy * H + dx];
+                        idct(block, *end, 0);
+                        self.write_block::<H, N>(rows, x, dy, block, [&chroma[0].0, &chroma[1].0]);
+                    }
+                }
+            }
+        }
+    }
+
+    #[inline]
+    fn write_block<const H: usize, const N: usize>(
+        &self,
+        rows: &mut [u8],
+        x: usize,
+        dy: usize,
+        luma: &Block,
+        [cb, cr]: [&Block; 2],
+    ) {
+        let width = self.width.div_ceil(8 / N);
+        let dx = x / N % H;
+        for (j, row) in rows.chunks_exact_mut(width * 3).enumerate() {
+            let cy = (dy * N + j) / self.max_v;
+            let y = &luma.as_chunks::<N>().0[j];
+            let u = &cb.as_chunks::<N>().0[cy];
+            let v = &cr.as_chunks::<N>().0[cy];
+            let pixels = row[3 * x..].as_chunks_mut::<3>().0;
+            // Keep the full-block loop fixed-size for vectorization.
+            let color = |i: usize| {
+                let c = (dx * N + i) / H;
+                rgb(y[i], u[c], v[c])
+            };
+            if let Some(full) = pixels.first_chunk_mut::<N>() {
+                *full = std::array::from_fn(color);
+            } else {
+                for (i, pixel) in pixels.iter_mut().enumerate() {
+                    *pixel = color(i);
+                }
+            }
+        }
+    }
+
     // Reconstruct one MCU at a time into stack-local blocks and write
     // directly to the worker's output rows. No intermediate pixel planes.
     fn color_band<const H: usize>(
@@ -166,17 +266,7 @@ impl Frame {
                         break;
                     }
                     let luma = decode(0, mx * H + dx, my * self.max_v + dy);
-                    let width = (self.width - x).min(8);
-                    for (j, row) in rows.chunks_exact_mut(row_bytes).enumerate() {
-                        let cy = (dy * 8 + j) / self.max_v;
-                        let start = cy * 8 + dx * 8 / H;
-                        for (i, pixel) in
-                            row[3 * x..3 * (x + width)].chunks_exact_mut(3).enumerate()
-                        {
-                            let c = start + i / H;
-                            pixel.copy_from_slice(&rgb(luma[j * 8 + i], cb[c], cr[c]));
-                        }
-                    }
+                    self.write_block::<H, 8>(rows, x, dy, &luma, [&cb, &cr]);
                 }
             }
         }
@@ -216,6 +306,22 @@ impl Frame {
         }
     }
 
+    pub(super) fn convert_color(&self, params: &DctParams, adobe: Option<u8>) -> bool {
+        let count = self.planes.len();
+        // An Adobe APP14 marker takes precedence over PDF ColorTransform.
+        match (count, adobe) {
+            (1, _) => false,
+            (3, Some(t)) => t == 1,
+            (4, Some(t)) => t == 2,
+            // Without an explicit PDF transform, respect the common SOF
+            // convention for literal RGB. Numeric IDs still default to YCbCr.
+            (3, None) if params.color_transform.is_none() => {
+                !self.planes.iter().map(|p| p.id).eq(*b"RGB")
+            }
+            _ => params.color_transform == Some(1),
+        }
+    }
+
     pub(super) fn render(
         mut self,
         params: &DctParams,
@@ -245,18 +351,7 @@ impl Frame {
             }
         }
         let count = self.planes.len();
-        // An Adobe APP14 marker takes precedence over PDF ColorTransform.
-        let convert_color = match (count, adobe) {
-            (1, _) => false,
-            (3, Some(t)) => t == 1,
-            (4, Some(t)) => t == 2,
-            // Without an explicit PDF transform, respect the common SOF
-            // convention for literal RGB. Numeric IDs still default to YCbCr.
-            (3, None) if params.color_transform.is_none() => {
-                !self.planes.iter().map(|p| p.id).eq(*b"RGB")
-            }
-            _ => params.color_transform == Some(1),
-        };
+        let convert_color = self.convert_color(params, adobe);
         match self.shift {
             1 => return self.reduced_image::<4>(&quant, convert_color, threads, &basis),
             2 => return self.reduced_image::<2>(&quant, convert_color, threads, &basis),
@@ -267,18 +362,11 @@ impl Frame {
         data.try_reserve_exact(self.output_len)
             .map_err(|_| limit())?;
         data.resize(self.output_len, 0);
-        let common = convert_color
-            && count == 3
-            && self.max_h <= 2
-            && self.max_v <= 2
-            && self.planes[0].h == self.max_h
-            && self.planes[0].v == self.max_v
-            && self.planes[1..].iter().all(|p| p.h == 1 && p.v == 1);
         if count == 4 && self.max_h == 1 && self.max_v == 1 {
             pool::par_chunks_mut(&mut data, self.width * 32, threads, |my, rows| {
                 self.four_band(my, rows, &basis, &quant, convert_color);
             });
-        } else if common {
+        } else if convert_color && self.common_sampling() {
             let tables = [&quant[0], &quant[1], &quant[2]];
             pool::par_chunks_mut(
                 &mut data,
@@ -408,6 +496,27 @@ fn reduced_idct<const N: usize>(
     }
 }
 
+fn reduced_tables<const N: usize>(
+    full: &Matrix,
+    quant: &[Quant],
+    shift: u8,
+) -> ([[i64; N]; N], [[i64; 16]; 4]) {
+    let factor = 8 / N;
+    let basis = std::array::from_fn(|x| {
+        std::array::from_fn(|u| {
+            let sum: f64 = full[x * factor..][..factor].iter().map(|b| b[u]).sum();
+            (sum * 4096. / factor as f64).round() as i64
+        })
+    });
+    let mut tables = [[0i64; 16]; 4];
+    for (q, table) in tables.iter_mut().zip(quant) {
+        for (dst, &k) in q.iter_mut().zip(indices(shift)) {
+            *dst = i64::from(table[k]);
+        }
+    }
+    (basis, tables)
+}
+
 impl Frame {
     fn reduced_image<const N: usize>(
         self,
@@ -423,18 +532,7 @@ impl Frame {
         // Keep small reduced planes local. Thread startup dominates DC-only
         // reconstruction for even moderately sized input frames.
         let threads = threads.min(1 + width * height / 100_000);
-        let basis = std::array::from_fn(|x| {
-            std::array::from_fn(|u| {
-                let sum: f64 = full[x * factor..][..factor].iter().map(|b| b[u]).sum();
-                (sum * 4096. / factor as f64).round() as i64
-            })
-        });
-        let mut tables = [[0i64; 16]; 4];
-        for (q, table) in tables.iter_mut().zip(quant) {
-            for (dst, &k) in q.iter_mut().zip(indices(self.shift)) {
-                *dst = i64::from(table[k]);
-            }
-        }
+        let (basis, tables) = reduced_tables::<N>(full, quant, self.shift);
         let mut data = Vec::new();
         // Full interleaved size was checked against the budget in Frame::read.
         let len = width * height * count;

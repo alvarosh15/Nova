@@ -304,7 +304,11 @@ fn decode_scaled(
                     .as_mut()
                     .ok_or_else(|| invalid("JPEG scan without frame"))?;
                 let header = r.segment()?;
-                f.scan(header, &mut r, &tables)?;
+                if let Some(image) =
+                    f.scan(header, &mut r, &tables, f.convert_color(params, adobe))?
+                {
+                    return Ok(image);
+                }
                 // A sequential frame is complete once every component has
                 // supplied its full scan. Some cameras append metadata in
                 // place of EOI. Keep marker and restart checks inside scans

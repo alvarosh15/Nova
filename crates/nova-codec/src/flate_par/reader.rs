@@ -12,10 +12,10 @@ use std::thread::{self, JoinHandle};
 
 const STRIDE: usize = 112 << 10;
 const INPUT: usize = STRIDE + SEARCH_BYTES;
-// Reuse scratch for up to 15x expansion. Beyond that grow on demand.
+// Reuse scratch for up to 14x expansion. Beyond that grow on demand.
 // Eight worker-local u16 buffers and thirteen u8 outputs (including the
 // consumer) stay below the former ten 8 Mi-symbol buffer limit.
-const INIT_OUTPUT: usize = 15 * STRIDE;
+const INIT_OUTPUT: usize = 14 * STRIDE;
 const OUTPUT: usize = 5 << 20;
 const AHEAD: usize = 12;
 
