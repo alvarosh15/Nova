@@ -53,15 +53,15 @@ open apps/macos/NovaPDF.app
 
 ## Mediciones locales de referencia
 
-Medición local en Apple M1 Pro (arm64, 8 núcleos, 16 GB RAM) contra `pdf-arena` `6e199f13` (ver histórico detallado en [docs/METRICS.md](docs/METRICS.md)):
+Medición local en Apple M1 Pro (arm64, 8 núcleos 6P+2E, 16 GB RAM) contra `pdf-arena` `91fcc8b8` (ver histórico detallado en [docs/METRICS.md](docs/METRICS.md)):
 
 - **Conformidad:** 101 / 101 (100.0 %)
 - **Estabilidad:** 152 / 152 hostiles + 150 / 150 fuzz (100.0 %)
 - **Páginas corrientes:** 320 / 320 (100.0 %)
-- **Rendimiento:** 16 / 16 monstruos OK (100.0 %, ~28.5 s totales)
-- **PDFs reales:** 100.0 % en los 1.000 PDFs de internet (2.428 / 2.428) y 99.9 % en `pdf.js` (784 / 785)
-- **Interactividad local:** 99.7 % (`pasar` 1.00, `abrir` 1.00, `ampliar` 1.00, `scroll` 2 ms, `salto` 2 ms, `zoom` 5 ms, `gigante` 356 ms)
-- **Fidelidad:** 98.4 % (**99.6 %** global en el ranking estricto de 7 ejes)
+- **Rendimiento:** 16 / 16 monstruos OK (100.0 %, ~31.5 s totales; `gigapixel` mixto 2,78 GB en 4.4 s y 93 MB RSS)
+- **PDFs reales:** 100.0 % en los 1.000 PDFs de internet (2.428 / 2.428) y 100.0 % en `pdf.js` (785 / 785) — **3.213 / 3.213**
+- **Interactividad local:** 99.7 % (`pasar` 1.00, `abrir` 1.00, `ampliar` 1.00, `scroll` 1 ms, `salto` 2 ms, `zoom` 5 ms, `gigante` 344 ms)
+- **Fidelidad:** 98.5 % (`oraculo` 0.11, `firmamento` 0.05, `enigma` 0.03, `guiones` 0.03, `helipuerto` 0.07, `cebolla` 0.08) — **99.6 %** global (#4 / 51 en el ranking estricto de 7 ejes)
 
 Más detalles en [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md), [docs/METRICS.md](docs/METRICS.md) y [docs/TASKBOARD.md](docs/TASKBOARD.md).
 
