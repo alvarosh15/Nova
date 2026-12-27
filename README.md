@@ -60,8 +60,8 @@ Medición local en Apple M1 Pro (arm64, 8 núcleos, 16 GB RAM) contra `pdf-arena
 - **Páginas corrientes:** 320 / 320 (100.0 %)
 - **Rendimiento:** 16 / 16 monstruos OK (100.0 %, ~29.1 s totales)
 - **PDFs reales:** 100.0 % en los 1.000 PDFs de internet (2.428 / 2.428) y 99.9 % en `pdf.js` (784 / 785)
-- **Interactividad local:** 98.9 % (`pasar` 0.99, `abrir` 1.00, `ampliar` 0.98, `scroll` 2 ms, `salto` 3 ms, `zoom` 5 ms, `gigante` 387 ms)
-- **Fidelidad:** 98.1 % (**99.4 %** global en el ranking estricto de 7 ejes)
+- **Interactividad local:** 99.5 % (`pasar` 1.00, `abrir` 1.00, `ampliar` 1.00, `scroll` 1 ms, `salto` 2 ms, `zoom` 5 ms, `gigante` 345 ms)
+- **Fidelidad:** 98.1 % (**99.5 %** global en el ranking estricto de 7 ejes)
 
 Más detalles en [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md), [docs/METRICS.md](docs/METRICS.md) y [docs/TASKBOARD.md](docs/TASKBOARD.md).
 
