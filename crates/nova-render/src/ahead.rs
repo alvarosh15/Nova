@@ -10,12 +10,13 @@
 //! segment as usual. Both ways give the same result, so it does not depend on which one it was.
 
 use crate::batch::{Batch, Paint};
-use crate::content::{Operand, ShownText, name, numbers, string};
+use crate::content::{Operand, ShownText};
 use crate::dots::{GlyphSource, Line, Placed, PlacedGlyphs, Spacing};
+use crate::op::Op;
 use crate::raster::IRect;
 use crate::resources::device_space;
 use crate::state::{Clip, Color};
-use crate::tape::{Step, Tape};
+use crate::tape::{Args, Step, Tape};
 use crate::text::{Glyph, SharedFont};
 use crate::work::OPERATOR_COST;
 use nova_color::{BlendMode, ColorSpace};
@@ -108,7 +109,15 @@ impl Tint {
     }
 
     fn new(device: Device, given: &[f64], budget: &Budget) -> Option<Self> {
-        let rgb = device.space().to_rgb(given, budget).ok()?.map(|c| c as f32);
+        let rgb = match (device, given) {
+            // The same without the memory that spaces need to know how many components they have.
+            (Device::Rgb, &[r, g, b]) if budget.max_recursion_depth > 0 => {
+                let is_number = !(r.is_nan() || g.is_nan() || b.is_nan());
+                is_number.then_some([r, g, b].map(|c| c.clamp(0.0, 1.0)))?
+            }
+            _ => device.space().to_rgb(given, budget).ok()?,
+        };
+        let rgb = rgb.map(|c| c as f32);
         let mut components = [0.0; 4];
         components[..device.count()].copy_from_slice(given.get(..device.count())?);
         Some(Self {
@@ -200,37 +209,51 @@ enum Kind {
     Other,
 }
 
-fn kind(operator: &[u8], last: Option<Operand<'_>>) -> Kind {
-    match operator {
-        b"q" => Kind::Save,
-        b"Q" => Kind::Restore,
-        b"cm" | b"w" | b"J" | b"j" | b"M" | b"d" | b"i" | b"ri" | b"g" | b"rg" | b"k" | b"G"
-        | b"RG" | b"K" | b"Tf" | b"Tc" | b"Tw" | b"Tz" | b"TL" | b"Ts" => Kind::Simple,
-        b"sc" | b"scn" | b"SC" | b"SCN" => match last {
+fn kind(op: Op, args: Args<'_>) -> Kind {
+    match op {
+        Op::Save => Kind::Save,
+        Op::Restore => Kind::Restore,
+        Op::Color(_) => match args.last() {
             Some(Operand::Number(_)) => Kind::Simple,
             _ => Kind::Other,
         },
-        b"cs" | b"CS" => match last.as_ref().and_then(Operand::name) {
-            Some(name) if device_space(name).is_some() => Kind::Simple,
-            _ => Kind::Other,
+        Op::Space(_) => match args.name().and_then(device_space) {
+            Some(_) => Kind::Simple,
+            None => Kind::Other,
         },
-        b"BT" => Kind::BeginText,
-        b"ET" => Kind::EndText,
-        b"Td" | b"TD" | b"Tm" | b"T*" | b"Tj" | b"TJ" | b"'" | b"\"" => Kind::Text,
-        b"m" | b"l" | b"c" | b"v" | b"y" | b"h" | b"re" | b"W" | b"W*" => Kind::Open,
-        _ => Kind::Other,
-    }
-}
-
-/// Rule to fill and whether to stroke, for the painting operators that do not change the path.
-pub(crate) fn simple_painting(operator: &[u8]) -> Option<(Option<FillRule>, bool)> {
-    match operator {
-        b"f" | b"F" => Some((Some(FillRule::NonZero), false)),
-        b"f*" => Some((Some(FillRule::EvenOdd), false)),
-        b"S" => Some((None, true)),
-        b"B" => Some((Some(FillRule::NonZero), true)),
-        b"B*" => Some((Some(FillRule::EvenOdd), true)),
-        _ => None,
+        Op::Concat
+        | Op::LineWidth
+        | Op::LineCap
+        | Op::LineJoin
+        | Op::MiterLimit
+        | Op::Dash
+        | Op::Hint
+        | Op::Gray(_)
+        | Op::Rgb(_)
+        | Op::Cmyk(_)
+        | Op::Font
+        | Op::CharSpace
+        | Op::WordSpace
+        | Op::HorizontalScale
+        | Op::Leading
+        | Op::Rise => Kind::Simple,
+        Op::BeginText => Kind::BeginText,
+        Op::EndText => Kind::EndText,
+        Op::Move
+        | Op::MoveAndLead
+        | Op::TextMatrix
+        | Op::NextLine
+        | Op::Show
+        | Op::ShowArray
+        | Op::NextLineShow
+        | Op::NextLineSpaceShow => Kind::Text,
+        Op::Path => Kind::Open,
+        Op::Fill
+        | Op::FillEvenOdd
+        | Op::Stroke
+        | Op::FillStroke
+        | Op::FillEvenOddStroke
+        | Op::Other => Kind::Other,
     }
 }
 
@@ -268,9 +291,7 @@ pub(crate) fn segments(tape: &Tape, out: &mut Vec<Segment>) {
             Step::Path(path) => {
                 let path = tape.path(*path);
                 let paints = match tape.steps.get(next) {
-                    Some(Step::Operator { at, length, .. }) => {
-                        simple_painting(tape.name(*at, *length)).is_some()
-                    }
+                    Some(Step::Operator { op, .. }) => op.painting().is_some(),
                     _ => false,
                 };
                 next += usize::from(paints);
@@ -280,13 +301,8 @@ pub(crate) fn segments(tape: &Tape, out: &mut Vec<Segment>) {
                 painted = 1;
                 if is_simple { Kind::Simple } else { Kind::Other }
             }
-            Step::Operator {
-                at,
-                length,
-                operands,
-            } => {
-                let last = tape.operands(operands).next_back();
-                let kind = kind(tape.name(*at, *length), last);
+            Step::Operator { op, operands, .. } => {
+                let kind = kind(*op, tape.args(operands));
                 is_clear = !matches!(kind, Kind::Open);
                 match kind {
                     _ if i == 0 => Kind::Other,
@@ -377,15 +393,14 @@ impl Runner {
             batch: Batch::unhurried(),
             work: 0,
         };
-        let mut args = Vec::new();
         let mut steps = tape.steps[steps].iter();
         while let Some(step) = steps.next() {
             match step {
                 Step::Path(path) => {
-                    let Some(Step::Operator { at, length, .. }) = steps.next() else {
+                    let Some(Step::Operator { op, .. }) = steps.next() else {
                         return None;
                     };
-                    let (fill, stroke) = simple_painting(tape.name(*at, *length))?;
+                    let (fill, stroke) = op.painting()?;
                     let path = tape.path(*path);
                     if path.has_strands() {
                         return None;
@@ -393,15 +408,9 @@ impl Runner {
                     run.work += (u64::from(path.operators) + 1) * OPERATOR_COST;
                     run.shape(tape.verbs(path), fill, stroke)?;
                 }
-                Step::Operator {
-                    at,
-                    length,
-                    operands,
-                } => {
-                    args.clear();
-                    args.extend(tape.operands(operands));
+                Step::Operator { op, operands, .. } => {
                     run.work += OPERATOR_COST;
-                    run.operator(tape.name(*at, *length), &args, wanted)?;
+                    run.operator(*op, tape.args(operands), wanted)?;
                 }
             }
             run.batch.prepare(budget);
@@ -457,21 +466,17 @@ impl GlyphSource for SharedGlyphs<'_> {
     #[inline]
     fn place(&mut self, glyph: Glyph) -> NovaResult<Option<&Placed>> {
         let id = glyph.id;
-        if self.placed.get(id).is_none() {
-            let Some(outline) = self.font.outline(id) else {
-                self.is_missing = true;
-                return Ok(None);
-            };
-            let placed = outline.map(|o| Placed::new(o, self.matrix, self.budget));
-            self.placed.insert(id, placed.transpose()?);
+        if let Some(at) = self.placed.find(id) {
+            return Ok(self.placed.at(at));
         }
+        let Some(outline) = self.font.outline(id) else {
+            self.is_missing = true;
+            return Ok(None);
+        };
+        let placed = outline.map(|o| Placed::new(o, self.matrix, self.budget));
+        self.placed.insert(id, placed.transpose()?);
         Ok(self.placed.get(id).flatten())
     }
-}
-
-/// The operands, if they are numbers.
-fn given<const N: usize>(args: &[Operand<'_>]) -> Option<[f64; N]> {
-    numbers(args).ok()
 }
 
 impl Run<'_> {
@@ -525,83 +530,60 @@ impl Run<'_> {
         }
     }
 
-    fn operator(
-        &mut self,
-        operator: &[u8],
-        args: &[Operand<'_>],
-        wanted: &mut Vec<Vec<u8>>,
-    ) -> Option<()> {
-        let device = |device: Device| {
-            let first = args.len().checked_sub(device.count())?;
-            let mut components = [0.0; 4];
-            for (to, from) in components.iter_mut().zip(&args[first..]) {
-                *to = from.number().filter(|v| v.is_finite())?;
-            }
-            Tint::new(device, &components[..device.count()], self.budget)
-        };
-        let is_stroke = operator.first().is_some_and(u8::is_ascii_uppercase);
-        match operator {
-            b"q" => self.saved.push((self.look.clone(), self.set)),
-            b"Q" => (self.look, self.set) = self.saved.pop()?,
-            b"cm" => {
-                let [a, b, c, d, e, f] = given(args)?;
+    #[inline]
+    fn operator(&mut self, op: Op, args: Args<'_>, wanted: &mut Vec<Vec<u8>>) -> Option<()> {
+        match op {
+            Op::Save => self.saved.push((self.look.clone(), self.set)),
+            Op::Restore => (self.look, self.set) = self.saved.pop()?,
+            Op::Concat => {
+                let [a, b, c, d, e, f] = args.numbers()?;
                 self.look.ctm = Matrix::new(a, b, c, d, e, f).concat(self.look.ctm);
             }
 
             // Colour.
-            b"g" | b"G" => {
-                let tint = device(Device::Gray)?;
-                self.tint(is_stroke, tint);
-            }
-            b"rg" | b"RG" => {
-                let tint = device(Device::Rgb)?;
-                self.tint(is_stroke, tint);
-            }
-            b"k" | b"K" => {
-                let tint = device(Device::Cmyk)?;
-                self.tint(is_stroke, tint);
-            }
-            b"cs" | b"CS" => {
-                let space = Device::of(&device_space(name(args).ok()?)?)?;
+            Op::Gray(stroke) => self.color(stroke, Device::Gray, args)?,
+            Op::Rgb(stroke) => self.color(stroke, Device::Rgb, args)?,
+            Op::Cmyk(stroke) => self.color(stroke, Device::Cmyk, args)?,
+            Op::Space(stroke) => {
+                let space = Device::of(&device_space(args.name()?)?)?;
                 let initial = space.space().default_color();
                 let tint = Tint::new(space, &initial, self.budget)?;
-                self.tint(is_stroke, tint);
+                self.tint(stroke, tint);
             }
-            b"sc" | b"scn" | b"SC" | b"SCN" => {
-                let (current, is_set, used) = match is_stroke {
+            Op::Color(stroke) => {
+                let (current, is_set, used) = match stroke {
                     true => (self.look.stroke, self.set.stroke, &mut self.used.stroke),
                     false => (self.look.fill, self.set.fill, &mut self.used.fill),
                 };
                 *used |= !is_set;
-                let tint = device(current?.device?)?;
-                self.tint(is_stroke, tint);
+                self.color(stroke, current?.device?, args)?;
             }
 
             // Strokes.
-            b"w" | b"J" | b"j" | b"M" | b"d" => {
+            Op::LineWidth | Op::LineCap | Op::LineJoin | Op::MiterLimit | Op::Dash => {
                 (self.used.style, self.set.style) = (true, true);
-                self.stroke_style(operator, args)?;
+                self.stroke_style(op, args)?;
             }
-            b"i" | b"ri" => {}
+            Op::Hint => {}
 
             // Text.
-            b"BT" => self.look.text = Some((Matrix::IDENTITY, Matrix::IDENTITY)),
-            b"ET" => {}
-            b"Tc" | b"Tw" | b"Tz" | b"TL" | b"Ts" => {
+            Op::BeginText => self.look.text = Some((Matrix::IDENTITY, Matrix::IDENTITY)),
+            Op::EndText => {}
+            Op::CharSpace | Op::WordSpace | Op::HorizontalScale | Op::Leading | Op::Rise => {
                 (self.used.spacing, self.set.spacing) = (true, true);
-                let [value] = given(args)?;
+                let [value] = args.numbers()?;
                 let look = &mut self.look;
-                match operator {
-                    b"Tc" => look.spacing.char_space = value,
-                    b"Tw" => look.spacing.word_space = value,
-                    b"Tz" => look.spacing.h_scale = value / 100.0,
-                    b"TL" => look.leading = value,
+                match op {
+                    Op::CharSpace => look.spacing.char_space = value,
+                    Op::WordSpace => look.spacing.word_space = value,
+                    Op::HorizontalScale => look.spacing.h_scale = value / 100.0,
+                    Op::Leading => look.leading = value,
                     _ => look.spacing.rise = value,
                 }
             }
-            b"Tf" => {
-                let [size] = given(args)?;
-                let name = args.len().checked_sub(2).and_then(|i| args[i].name())?;
+            Op::Font => {
+                let [size] = args.numbers()?;
+                let name = args.before(1)?.name()?;
                 let fonts = &self.scene.fonts;
                 let known = self.look.font.map(|(at, _)| at);
                 let at = known
@@ -616,38 +598,38 @@ impl Run<'_> {
                 fonts[at].1.as_ref()?;
                 self.look.font = Some((at, size));
             }
-            b"Td" => {
-                let [x, y] = given(args)?;
+            Op::Move => {
+                let [x, y] = args.numbers()?;
                 self.next_line(x, y)?;
             }
-            b"TD" => {
-                let [x, y] = given(args)?;
+            Op::MoveAndLead => {
+                let [x, y] = args.numbers()?;
                 (self.used.spacing, self.set.spacing) = (true, true);
                 self.look.leading = -y;
                 self.next_line(x, y)?;
             }
-            b"Tm" => {
-                let [a, b, c, d, e, f] = given(args)?;
+            Op::TextMatrix => {
+                let [a, b, c, d, e, f] = args.numbers()?;
                 let tm = Matrix::new(a, b, c, d, e, f);
                 self.look.text = Some((tm, tm));
             }
-            b"T*" => self.next_leading()?,
-            b"Tj" => self.show(string(args).ok()?)?,
-            b"'" => {
+            Op::NextLine => self.next_leading()?,
+            Op::Show => self.show(args.string()?)?,
+            Op::NextLineShow => {
                 self.next_leading()?;
-                self.show(string(args).ok()?)?;
+                self.show(args.string()?)?;
             }
-            b"\"" => {
-                let text = string(args).ok()?;
-                let [word_space, char_space] = given(&args[..args.len() - 1])?;
+            Op::NextLineSpaceShow => {
+                let text = args.string()?;
+                let [word_space, char_space] = args.before(1)?.numbers()?;
                 (self.used.spacing, self.set.spacing) = (true, true);
                 self.look.spacing.word_space = word_space;
                 self.look.spacing.char_space = char_space;
                 self.next_leading()?;
                 self.show(text)?;
             }
-            b"TJ" => {
-                for item in args.last().and_then(Operand::shown)? {
+            Op::ShowArray => {
+                for item in args.last()?.shown()? {
                     match item {
                         ShownText::Text(bytes) => self.show(bytes)?,
                         ShownText::Gap(gap) => {
@@ -664,16 +646,28 @@ impl Run<'_> {
         Some(())
     }
 
-    fn stroke_style(&mut self, operator: &[u8], args: &[Operand<'_>]) -> Option<()> {
-        let [value] = given(args)?;
+    /// Sets a colour of a device space.
+    fn color(&mut self, stroke: bool, device: Device, args: Args<'_>) -> Option<()> {
+        let tint = match device {
+            Device::Gray => Tint::new(device, &args.numbers::<1>()?, self.budget),
+            Device::Rgb => Tint::new(device, &args.numbers::<3>()?, self.budget),
+            Device::Cmyk => Tint::new(device, &args.numbers::<4>()?, self.budget),
+        };
+        self.tint(stroke, tint?);
+        Some(())
+    }
+
+    fn stroke_style(&mut self, op: Op, args: Args<'_>) -> Option<()> {
+        let [value] = args.numbers()?;
         let style = &mut self.look.style;
-        match operator {
-            b"w" => style.line_width = value.abs(),
-            b"J" => style.line_cap = LineCap::from_pdf(value as i64),
-            b"j" => style.line_join = LineJoin::from_pdf(value as i64),
-            b"M" => style.miter_limit = value,
+        match op {
+            Op::LineWidth => style.line_width = value.abs(),
+            Op::LineCap => style.line_cap = LineCap::from_pdf(value as i64),
+            Op::LineJoin => style.line_join = LineJoin::from_pdf(value as i64),
+            Op::MiterLimit => style.miter_limit = value,
             _ => {
-                let array = args.len().checked_sub(2).and_then(|i| args[i].array())?;
+                let array = args.before(1)?.last()?;
+                let array = array.array()?;
                 style.dash_array = array.iter().filter_map(PdfObj::as_f64).collect();
                 style.dash_phase = value;
             }
@@ -733,5 +727,38 @@ impl Run<'_> {
             return None;
         }
         self.advance(x)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn colours_are_those_of_their_space() {
+        let budget = Budget::default();
+        for value in [-1.0, -0.0, 0.0, 0.3, 0.608, 1.0, 7.5, f64::INFINITY] {
+            for device in [Device::Gray, Device::Rgb, Device::Cmyk] {
+                let given = &[value, 0.25, 0.671, 0.1][..device.count()];
+                let expected = device.space().to_rgb(given, &budget).unwrap();
+                let tint = Tint::new(device, given, &budget).expect("they are numbers");
+                assert_eq!(
+                    tint.rgb.map(f32::to_bits),
+                    expected.map(|c| (c as f32).to_bits())
+                );
+                assert_eq!(tint.components[..device.count()], *given);
+            }
+        }
+        for i in 0..3 {
+            let mut given = [0.5; 3];
+            given[i] = f64::NAN;
+            assert!(Tint::new(Device::Rgb, &given, &budget).is_none());
+        }
+        assert!(Tint::new(Device::Rgb, &[0.5; 2], &budget).is_none());
+        let none = Budget {
+            max_recursion_depth: 0,
+            ..budget
+        };
+        assert!(Tint::new(Device::Rgb, &[0.5; 3], &none).is_none());
     }
 }

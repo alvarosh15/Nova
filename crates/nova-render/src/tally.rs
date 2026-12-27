@@ -36,6 +36,9 @@ const PIXELS_PER_VERB: usize = 128;
 const PART_VERBS: usize = 1 << 14;
 /// Strips that boxes may form.
 const MAX_STRIPS: usize = 1 << 14;
+/// Rectangles that a part may have, and strips from which there is room for all of them.
+const PART_BOXES: usize = PART_VERBS / 5;
+const MANY_STRIPS: usize = 64;
 
 #[inline(always)]
 fn to_fixed(v: f64) -> i64 {
@@ -741,6 +744,10 @@ impl Strips {
         if strips.len() >= MAX_STRIPS {
             *list = None;
             return;
+        }
+        if strips.len() == MANY_STRIPS && strips.capacity() < PART_BOXES {
+            // Along one of the axes there are often as many as boxes.
+            strips.reserve_exact(PART_BOXES - MANY_STRIPS);
         }
         strips.push(strip);
     }

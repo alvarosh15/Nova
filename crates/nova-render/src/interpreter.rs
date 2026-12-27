@@ -3,7 +3,7 @@
 //! Errors in one object of the page skip that object and leave a warning. Exceeding a limit of the
 //! [`Budget`] or failing to read the file abort the page: its result would not be reliable.
 
-use crate::ahead::{Done, Look, Scene, Segment, Tint, simple_painting};
+use crate::ahead::{Done, Look, Scene, Segment, Tint};
 use crate::batch::{Chunk, Paint};
 use crate::content::{Operand, Scanned, ShownText, name, numbers, parse_operand, scan, string};
 use crate::dots::{Line, Spacing, bounds_on, dot_rect, is_small, share_dot};
@@ -1070,6 +1070,7 @@ impl<'a> Renderer<'a> {
                     at,
                     length,
                     operands,
+                    ..
                 } => (*at, *length, operands),
                 Step::Path(path) => {
                     let path = tape.path(*path);
@@ -1082,9 +1083,9 @@ impl<'a> Renderer<'a> {
                         continue;
                     }
                     // Most paths are painted at once, without having to be kept.
-                    if let Some(Step::Operator { at, length, .. }) = steps.peek()
+                    if let Some(Step::Operator { at, length, op, .. }) = steps.peek()
                         && let operator = tape.name(*at, *length)
-                        && let Some((fill, stroke)) = simple_painting(operator)
+                        && let Some((fill, stroke)) = op.painting()
                         && ctx.path.is_empty()
                         && ctx.pending_clip.is_none()
                     {

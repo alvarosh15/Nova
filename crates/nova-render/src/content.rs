@@ -217,8 +217,7 @@ pub(crate) fn scan(content: &[u8], mut at: usize) -> Option<(Scanned<'_>, usize)
         b'(' => {
             let start = at + 1;
             let rest = content.get(start..)?;
-            let special = |b: &u8| matches!(b, b'(' | b')' | b'\\' | b'\r');
-            let length = rest.iter().position(special)?;
+            let length = plain_length(rest)?;
             let end = start + length + 1;
             if rest[length] != b')' || end >= content.len() {
                 return None;
@@ -286,6 +285,30 @@ fn array_with_operators(lexer: &mut Lexer<'_>, budget: &Budget) -> Option<Vec<Pd
 
 const EACH: u64 = 0x0101_0101_0101_0101;
 
+/// Position of the first byte of a literal string that is not just a character.
+#[inline(always)]
+fn plain_length(text: &[u8]) -> Option<usize> {
+    /// Upper bit of the first byte that is zero, and maybe of others after it.
+    #[inline(always)]
+    fn zeros(word: u64) -> u64 {
+        word.wrapping_sub(EACH) & !word & (EACH * 0x80)
+    }
+    let mut at = 0;
+    while let Some(word) = text[at..].first_chunk() {
+        let word = u64::from_le_bytes(*word);
+        // Parentheses only differ in the last bit.
+        let found = zeros((word & (EACH * 0xFE)) ^ (EACH * 0x28))
+            | zeros(word ^ (EACH * 0x5C))
+            | zeros(word ^ (EACH * 0x0D));
+        if found != 0 {
+            return Some(at + found.trailing_zeros() as usize / 8);
+        }
+        at += 8;
+    }
+    let special = |b: &u8| matches!(b, b'(' | b')' | b'\\' | b'\r');
+    Some(at + text[at..].iter().position(special)?)
+}
+
 /// How many digits there are at the start of eight bytes, the first of which is the lowest one.
 #[inline(always)]
 fn digits_at_start(digits: u64) -> u32 {
@@ -298,12 +321,10 @@ fn digits_at_start(digits: u64) -> u32 {
 /// Value of eight digits, the first of which is in the lowest byte.
 #[inline(always)]
 fn value_of(digits: u64) -> u64 {
-    // They are added up by pairs.
-    let pairs = digits.wrapping_mul(10).wrapping_add(digits >> 8);
-    const PAIRS: u64 = 0x0000_00FF_0000_00FF;
-    let first = (pairs & PAIRS).wrapping_mul(100 + (1_000_000 << 32));
-    let second = ((pairs >> 16) & PAIRS).wrapping_mul(1 + (10_000 << 32));
-    first.wrapping_add(second) >> 32
+    // They are added up by pairs: from eight digits to four numbers, then two and then one.
+    let pairs = (digits.wrapping_mul(10).wrapping_add(digits >> 8)) & 0x00FF_00FF_00FF_00FF;
+    let fours = (pairs.wrapping_mul(100).wrapping_add(pairs >> 16)) & 0x0000_FFFF_0000_FFFF;
+    (fours.wrapping_mul(10_000).wrapping_add(fours >> 32)) & 0xFFFF_FFFF
 }
 
 /// Value of the first `count` digits of eight bytes, which are from one to eight.
@@ -380,50 +401,91 @@ pub(crate) fn spaced_number(text: &[u8; SPACED]) -> Option<(f64, usize)> {
 }
 
 /// The same without the sign, which is given.
+///
+/// The digits at both sides of the point are joined, so that they are converted at once.
 #[inline(always)]
 fn spaced_digits<const NEGATIVE: bool>(text: &[u8; 16]) -> Option<(f64, usize)> {
-    /// Upper bit of the first byte up to the space, and maybe of others after it.
-    #[inline(always)]
-    fn blanks(word: u64) -> u64 {
-        word.wrapping_sub(EACH * 0x21) & !word & (EACH * 0x80)
-    }
     const BLANK: u64 = 1 << b' ' | 1 << b'\n' | 1 << b'\r' | 1 << b'\t' | 1 << 12 | 1;
-    let first = u64::from_le_bytes(*text.first_chunk()?);
-    let second = u64::from_le_bytes(*text.last_chunk()?);
-    // Where the next token starts is what whoever calls has to wait for.
-    let (before, blank) = match blanks(first) {
-        0 => (8, blanks(second)),
-        blank => (0, blank),
+    /// By what to divide ten digits, given how many of them are before the point.
+    const SCALES: [f64; 8] = [1e10, 1e9, 1e8, 1e7, 1e6, 1e5, 1e4, 1e3];
+    /// Ten digits and the point.
+    const USUAL_LENGTH: u32 = 11;
+    /// Bit that digits have, unlike the point and white space.
+    const DIGIT: u64 = EACH << 4;
+    let first = u64::from_le_bytes(*text.first_chunk()?) ^ (EACH * 0x30);
+    let others = first & DIGIT;
+    let after = others & others.wrapping_sub(1);
+    // Whoever calls needs to know where the next token starts before going on. The usual lengths
+    // are told apart by comparing, although counting is shorter, because the processor foresees
+    // the results: numbers written by the same program are alike.
+    let length = if after != 0 {
+        after.trailing_zeros() / 8
+    } else {
+        let second = (u64::from_le_bytes(*text.last_chunk()?) ^ (EACH * 0x30)) & DIGIT;
+        let is_other = |byte: u32| second & (0x10 << (8 * byte)) != 0;
+        if is_other(0) {
+            8
+        } else if is_other(1) {
+            9
+        } else if is_other(2) {
+            10
+        } else if is_other(3) {
+            11
+        } else {
+            8 + second.trailing_zeros() / 8
+        }
     };
-    if blank == 0 {
+    if others == 0 {
         return None;
     }
-    let length = before + blank.trailing_zeros() / 8;
-    let is_blank = BLANK >> (text[length as usize & 15] & 63) & 1 == 1;
-
-    let digits = first ^ (EACH * 0x30);
-    let whole = digits_at_start(digits);
-    if length == 0 || whole > 7 || !is_blank {
-        return None;
-    }
-    let whole_value = value_of((digits << 8) << (56 - 8 * whole));
-    let end = length as usize + 1;
-    if whole == length {
+    let bits = others.trailing_zeros() & 0x38;
+    let whole = (bits / 8) as usize;
+    let digits = first & !(u64::MAX << bits);
+    let is_blank = |at: usize| {
+        let byte = text[at & 15];
+        matches!(byte, b' ' | b'\n') || byte <= b' ' && BLANK >> (byte & 63) & 1 == 1
+    };
+    if text[whole] != b'.' {
+        if whole == 0 || !is_blank(whole) || has_others(digits, 0) {
+            return None;
+        }
         // Integers have no negative zero.
-        let value = whole_value as i64;
-        return Some(((if NEGATIVE { -value } else { value }) as f64, end));
+        let value = value_of(digits << (64 - bits)) as i64;
+        return Some(((if NEGATIVE { -value } else { value }) as f64, whole + 1));
     }
-    let decimals = length - whole - 1;
-    let from = whole as usize + 1;
-    let fraction = u64::from_le_bytes(*text[from..].first_chunk()?) ^ (EACH * 0x30);
-    let is_plain = text[from - 1] == b'.' && digits_at_start(fraction) == decimals;
-    if !is_plain || decimals > 7 || length == 1 {
+    let fraction = u64::from_le_bytes(*text[whole + 1..].first_chunk()?) ^ (EACH * 0x30);
+    let decimals = length - whole as u32 - 1;
+    if decimals > 7 || length == 1 || !is_blank(length as usize) {
         return None;
     }
-    // As many zeros as there may be decimals.
-    let fraction = value_of(fraction & !(u64::MAX << (8 * decimals)));
-    let value = (whole_value * 100_000_000 + fraction) as f64 / 1e8;
-    Some((if NEGATIVE { -value } else { value }, end))
+    let fraction = fraction & !(u64::MAX << (8 * decimals));
+    if length > USUAL_LENGTH {
+        // There are some digits before the point, because there cannot be so many after it.
+        if has_others(digits, fraction) {
+            return None;
+        }
+        let value = value_of(digits << (64 - bits)) * 100_000_000 + value_of(fraction);
+        let value = value as f64 / 1e8;
+        return Some((if NEGATIVE { -value } else { value }, length as usize + 1));
+    }
+    let digits = digits | fraction << bits;
+    // The ninth and the tenth.
+    let rest = fraction >> (56 - bits) >> 8;
+    if has_others(digits, rest) {
+        return None;
+    }
+    let rest = (rest * 10 + (rest >> 8)) & 0xFF;
+    let value = (value_of(digits) * 100 + rest) as f64 / SCALES[whole];
+    Some((if NEGATIVE { -value } else { value }, length as usize + 1))
+}
+
+/// Whether any byte of `a` or `b` is not the value of a digit.
+#[inline(always)]
+fn has_others(a: u64, b: u64) -> bool {
+    // Only what is not a digit reaches the upper half of its byte. The carry goes to the next one,
+    // which does not matter any more.
+    let reach = |digits: u64| digits | digits.wrapping_add(EACH * 6);
+    (reach(a) | reach(b)) & (EACH * 0xF0) != 0
 }
 
 /// Reads a number (§7.3.3) with digits enough to be exact as a quotient of two `f64`.
@@ -698,6 +760,28 @@ mod tests {
         }
         // Those that are not have too many digits.
         assert!(read > words.len() * 6 * 3 / 2, "{read}");
+    }
+
+    #[test]
+    fn strings_end_at_the_first_special_byte() {
+        let mut seed = 0x9E37_79B9_7F4A_7C15u64;
+        for _ in 0..20_000 {
+            let mut text = Vec::new();
+            for _ in 0..40 {
+                seed ^= seed << 13;
+                seed ^= seed >> 7;
+                seed ^= seed << 17;
+                text.push(match seed >> 58 {
+                    // Those that differ from the special ones in one bit are the easiest to miss.
+                    0 => b"()\\\r"[(seed >> 20) as usize % 4],
+                    1..16 => b"()\\\r"[(seed >> 20) as usize % 4] ^ 1 << (seed >> 30 & 7),
+                    _ => (seed >> 40) as u8,
+                });
+            }
+            let text = &text[(seed >> 50) as usize % 40..];
+            let special = |b: &u8| matches!(b, b'(' | b')' | b'\\' | b'\r');
+            assert_eq!(plain_length(text), text.iter().position(special));
+        }
     }
 
     /// What an array shows, read in some way.

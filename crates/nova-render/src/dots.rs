@@ -314,9 +314,21 @@ impl PlacedGlyphs {
     /// `Some(None)` is a glyph without area.
     #[inline]
     pub(crate) fn get(&self, id: u32) -> Option<Option<&Placed>> {
-        let place = self.glyphs.get(id as usize % Self::COUNT)?;
-        let is_there = place.generation == self.generation && place.id == id;
-        is_there.then_some(place.glyph.as_ref())
+        self.find(id).map(|at| self.at(at))
+    }
+
+    /// Position of a glyph for [`PlacedGlyphs::at`], if it is there.
+    #[inline]
+    pub(crate) fn find(&self, id: u32) -> Option<usize> {
+        let at = id as usize % Self::COUNT;
+        let place = self.glyphs.get(at)?;
+        (place.generation == self.generation && place.id == id).then_some(at)
+    }
+
+    /// `None` is a glyph without area.
+    #[inline]
+    pub(crate) fn at(&self, at: usize) -> Option<&Placed> {
+        self.glyphs.get(at)?.glyph.as_ref()
     }
 
     pub(crate) fn insert(&mut self, id: u32, glyph: Option<Placed>) {

@@ -12,6 +12,7 @@ use crate::ahead::{Runner, Scene, Segment, segments};
 use crate::content::{
     Operand, SPACED, Scanned, Shown, parse_operand, scan, shown_array, spaced_number,
 };
+use crate::op::Op;
 use crate::rope::{Frame, Strand};
 use nova_core::path::PathVerb;
 use nova_core::{Budget, Point};
@@ -34,10 +35,11 @@ pub(crate) enum Step {
     /// Operators that append segments, the first of which starts a subpath: position among the
     /// paths.
     Path(u32),
-    /// Any other one: position of its name, and operands.
+    /// Any other one: position of its name, what it stands for, and operands.
     Operator {
         at: u32,
         length: u8,
+        op: Op,
         operands: Range<u32>,
     },
 }
@@ -89,6 +91,8 @@ pub(crate) struct Tape {
     pub(crate) segments: Vec<Segment>,
     /// Fonts that would be needed to run more of them.
     pub(crate) wanted: Vec<Vec<u8>>,
+    /// Frames of the longest strand of the last text read, since the next one may have as many.
+    frames: usize,
     /// Position from which the text has to be run as such. All of it is in the steps if this is its
     /// length.
     pub(crate) end: usize,
@@ -146,10 +150,13 @@ struct Run {
     /// Code of the last one, and how many segments they have.
     code: u64,
     framed: usize,
+    /// Room to make for them at first, and the most that there have been.
+    expected: usize,
+    most: usize,
 }
 
 impl Run {
-    fn new() -> Self {
+    fn new(expected: usize) -> Self {
         let origin = Point::new(0.0, 0.0);
         Self {
             start: origin,
@@ -162,6 +169,8 @@ impl Run {
             frames: Vec::new(),
             code: 0,
             framed: 0,
+            expected,
+            most: 0,
         }
     }
 
@@ -252,6 +261,9 @@ impl Run {
         self.subpath = verbs.len();
         self.framed += frame.len();
         self.code = frame.code();
+        if self.frames.capacity() == 0 {
+            self.frames.reserve_exact(self.expected);
+        }
         self.frames.push(frame);
     }
 
@@ -266,6 +278,7 @@ impl Run {
                 strands.push(Arc::new(Strand::new(&verbs[self.from..split])));
                 verbs.drain(self.from..split);
             }
+            self.most = self.most.max(self.frames.len());
             strands.push(Arc::new(Strand::frames(std::mem::take(&mut self.frames))));
         } else {
             let rest = verbs.split_off(split);
@@ -429,6 +442,7 @@ impl Tape {
             shown,
             verbs,
             strands,
+            frames,
             ..
         } = self;
         strands.clear();
@@ -439,7 +453,9 @@ impl Tape {
         shown.clear();
         verbs.clear();
         let text = &text[..];
-        let mut run = Run::new();
+        // Even the shortest frame takes longer than this.
+        const MIN_FRAME: usize = 8;
+        let mut run = Run::new((*frames).min(text.len() / MIN_FRAME));
         // Operands of the next operator: these ones and then the numbers.
         let mut from = 0;
         let mut numbers = Numbers::default();
@@ -470,6 +486,7 @@ impl Tape {
             steps.push(Step::Operator {
                 at: at as u32,
                 length: operator.len() as u8,
+                op: Op::of(operator),
                 operands: *from as u32..operands.len() as u32,
             });
             *from = operands.len();
@@ -487,6 +504,14 @@ impl Tape {
                         if let Some((value, length)) = word.and_then(spaced_number) {
                             numbers.push(value, operands);
                             at += length;
+                            continue;
+                        }
+                    }
+                    Some(b'+') if matches!(text.get(at + 1), Some(b'0'..=b'9' | b'.')) => {
+                        let word = text[at + 1..].first_chunk();
+                        if let Some((value, length)) = word.and_then(spaced_number) {
+                            numbers.push(value, operands);
+                            at += 1 + length;
                             continue;
                         }
                     }
@@ -512,6 +537,28 @@ impl Tape {
                         if is_path {
                             at = run.follow(text, at, verbs, strands);
                         }
+                        continue;
+                    }
+                    // The operators with two letters, but for inline images.
+                    Some(b'A'..=b'Z' | b'a'..=b'z')
+                        if matches!(text.get(at + 1), Some(b'A'..=b'Z' | b'a'..=b'z'))
+                            && matches!(text.get(at + 2), Some(b' ' | b'\n' | b'/'))
+                            && text[at..at + 2] != *b"BI" =>
+                    {
+                        let operator = &text[at..at + 2];
+                        add(
+                            &mut run,
+                            operator,
+                            at,
+                            &mut numbers,
+                            operands,
+                            &mut from,
+                            steps,
+                            paths,
+                            verbs,
+                            strands,
+                        );
+                        at += 2;
                         continue;
                     }
                     Some(b'[') => {
@@ -610,6 +657,7 @@ impl Tape {
             paths.push(path);
         }
         numbers.flush(operands);
+        *frames = run.most + run.most / 32;
         self.left = from as u32..operands.len() as u32;
     }
 
@@ -654,17 +702,94 @@ impl Tape {
         &self,
         range: &Range<u32>,
     ) -> impl DoubleEndedIterator<Item = Operand<'_>> {
-        let stored = &self.operands[range.start as usize..range.end as usize];
-        let slice = |from: u32, to: u32| &self.text[from as usize..to as usize];
-        stored.iter().map(move |o| match *o {
+        self.args(range).all()
+    }
+
+    /// The same without looking at them yet.
+    #[inline]
+    pub(crate) fn args(&self, range: &Range<u32>) -> Args<'_> {
+        Args {
+            tape: self,
+            stored: &self.operands[range.start as usize..range.end as usize],
+        }
+    }
+}
+
+/// Operands of an operator of a tape, which are only looked at when they are asked for.
+#[derive(Clone, Copy)]
+pub(crate) struct Args<'a> {
+    tape: &'a Tape,
+    stored: &'a [Stored],
+}
+
+impl<'a> Args<'a> {
+    #[inline]
+    fn operand(self, stored: &Stored) -> Operand<'a> {
+        let tape = self.tape;
+        let slice = |from: u32, to: u32| &tape.text[from as usize..to as usize];
+        match *stored {
             Stored::Number(v) => Operand::Number(v),
             Stored::Name(from, to) => Operand::Name(slice(from, to)),
             Stored::String(from, to) => Operand::String(slice(from, to)),
-            Stored::Object(i) => Operand::Shared(&self.objects[i as usize]),
+            Stored::Object(i) => Operand::Shared(&tape.objects[i as usize]),
             Stored::Shown(from, to) => {
-                Operand::Shown(&self.shown[from as usize..to as usize], &self.text)
+                Operand::Shown(&tape.shown[from as usize..to as usize], &tape.text)
             }
+        }
+    }
+
+    pub(crate) fn all(self) -> impl DoubleEndedIterator<Item = Operand<'a>> {
+        self.stored.iter().map(move |o| self.operand(o))
+    }
+
+    /// All of them but the last `count`, or `None` if there are not so many.
+    #[inline]
+    pub(crate) fn before(self, count: usize) -> Option<Self> {
+        let count = self.stored.len().checked_sub(count)?;
+        Some(Self {
+            stored: &self.stored[..count],
+            ..self
         })
+    }
+
+    pub(crate) fn last(self) -> Option<Operand<'a>> {
+        self.stored.last().map(|o| self.operand(o))
+    }
+
+    /// The last `N`, if they are finite numbers.
+    #[inline]
+    pub(crate) fn numbers<const N: usize>(self) -> Option<[f64; N]> {
+        let last: &[Stored; N] = self.stored.last_chunk()?;
+        let mut out = [0.0; N];
+        for (to, from) in out.iter_mut().zip(last) {
+            let value = match from {
+                Stored::Number(v) => *v,
+                Stored::Object(i) => self.tape.objects[*i as usize].as_f64()?,
+                _ => return None,
+            };
+            *to = Some(value).filter(|v| v.is_finite())?;
+        }
+        Some(out)
+    }
+
+    /// The last one, if it is a name.
+    #[inline]
+    pub(crate) fn name(self) -> Option<&'a [u8]> {
+        match *self.stored.last()? {
+            Stored::Name(from, to) => Some(&self.tape.text[from as usize..to as usize]),
+            Stored::Object(i) => self.tape.objects[i as usize].as_name(),
+            _ => None,
+        }
+    }
+
+    /// The last one, if it is a string.
+    #[inline]
+    pub(crate) fn string(self) -> Option<&'a [u8]> {
+        match *self.stored.last()? {
+            Stored::String(from, to) => Some(&self.tape.text[from as usize..to as usize]),
+            Stored::Object(i) => self.tape.objects[i as usize].as_str_bytes(),
+            _ => None,
+        }
     }
 }
 
@@ -805,6 +930,7 @@ fn good_cut(text: &[u8], max: usize) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::op::Op;
     use crate::rope::Rope;
     use nova_core::path::Path;
 
@@ -875,6 +1001,46 @@ mod tests {
         assert_eq!(operands[6].string(), Some(&b"z)"[..]));
         let left: Vec<_> = read.operands(&read.left).collect();
         assert_eq!(left, [Operand::Number(7.0)]);
+    }
+
+    #[test]
+    fn the_usual_white_space_only_saves_time() {
+        // Operators and numbers with a carriage return after them are read one by one.
+        let steps = |text: &str| {
+            let read = tape(text);
+            assert_eq!(read.end, text.len(), "{text}");
+            // Arrays are the same if they show the same.
+            let value = |o: Operand<'_>| {
+                let shown = o
+                    .shown()
+                    .map(|items| format!("{:?}", items.collect::<Vec<_>>()));
+                shown.unwrap_or_else(|| format!("{:?}", o.into_owned()))
+            };
+            let step = |s: &Step| match s {
+                Step::Path(_) => (Op::Path, Vec::new()),
+                Step::Operator { op, operands, .. } => {
+                    (*op, read.operands(operands).map(value).collect())
+                }
+            };
+            let steps: Vec<(Op, Vec<String>)> = read.steps.iter().map(step).collect();
+            (outline(&read), steps, segments_of(&read))
+        };
+        for text in [
+            "q BT /F 1 Tf +.5 +0. 0 -1.25 12345.678901 +7 Tm (a b) Tj [(c) -3 ] TJ T* ET Q ",
+            "q +0.608 0.671 .82 rg 1 2 m 3 4 l 0 0 1 1 re f* +12345678.5 0 Td xy 1 w QQ B* ",
+            "q 1 0 0 1 0 0 cm /P gs 0 0 9 9 re W n /X Do MP EM re 1 2 3 re S ",
+        ] {
+            let slow = text.replace(' ', "\r").replace("(a\rb)", "(a b)");
+            assert_eq!(steps(text), steps(&slow), "{text}");
+            assert_eq!(steps(&text.replace(' ', "\n")).0, steps(&slow).0, "{text}");
+        }
+        // A name may follow at once, and an operator may go on.
+        let (names, all, _) = steps("BT/F 1 Tf/G 2 Tf BTx BT ");
+        assert_eq!(names, ["BT", "Tf", "Tf", "BTx", "BT"]);
+        assert_eq!(all[3].0, Op::Other);
+        for text in ["q +-5 w ", "q + 5 w ", "q +. w "] {
+            assert_eq!(tape(text).end, tape(&text.replace(' ', "\r")).end, "{text}");
+        }
     }
 
     #[test]
