@@ -119,51 +119,100 @@ fn clamp01(v: f64) -> f64 {
     if v.is_nan() { 0.0 } else { v.clamp(0.0, 1.0) }
 }
 
-/// Colours in sRGB (0 to 255) of paper covered by each combination of solid US Web Coated (SWOP) v2
+/// CIELAB coordinates (D50, 2° observer, white backing) of paper with each combination of solid
 /// inks, indexed by `c + 2*m + 4*y + 8*k`.
 ///
-/// Solid cyan and the inks printed over it are more saturated than what sRGB can show, and that
-/// matters for their tints, which are inside. Those channels are negative, as they come out of the
-/// CIELAB coordinates of the inks relative to the paper (ISO 12647-2) before clipping.
-const SWOP_SOLIDS: [[f64; 3]; 16] = [
-    [255.0, 255.0, 255.0],  // 0000 W
-    [-120.0, 174.0, 239.0], // 1000 C
-    [236.0, 0.0, 140.0],    // 0100 M
-    [46.0, 49.0, 146.0],    // 1100 CM
-    [255.0, 242.0, -20.0],  // 0010 Y
-    [-87.0, 166.0, 81.0],   // 1010 CY
-    [237.0, 28.0, 36.0],    // 0110 MY
-    [54.0, 54.0, 57.0],     // 1110 CMY
-    [35.0, 31.0, 32.0],     // 0001 K
-    [0.0, 27.0, 38.0],      // 1001 CK
-    [37.0, 0.0, 19.0],      // 0101 MK
-    [10.0, 7.0, 25.0],      // 1101 CMK
-    [39.0, 34.0, 0.0],      // 0011 YK
-    [0.0, 28.0, 12.0],      // 1011 CYK
-    [39.0, 4.0, 5.0],       // 0111 MYK
-    [0.0, 0.0, 0.0],        // 1111 CMYK
+/// They are the 16 patches with inks of 0 % and 100 % of the characterization data FOGRA39L
+/// (Fogra, 2006), published in the CMYK registry of the ICC
+/// (<https://registry.color.org/cmyk-registry/fogra39>). They stand for offset printing on coated
+/// paper (types 1 and 2) according to ISO 12647-2:2004/Amd 1:2007, whose aims for the solids and
+/// their overprints without black are the first eight.
+const FOGRA39_SOLIDS: [[f64; 3]; 16] = [
+    [95.00, 0.00, -2.00],    // 0000 paper
+    [55.00, -37.00, -50.00], // 1000 C
+    [48.00, 74.00, -3.00],   // 0100 M
+    [24.00, 22.00, -46.00],  // 1100 CM
+    [89.00, -5.00, 93.00],   // 0010 Y
+    [50.00, -65.00, 27.00],  // 1010 CY
+    [47.00, 68.00, 48.00],   // 0110 MY
+    [23.00, 0.00, 0.00],     // 1110 CMY
+    [16.00, 0.00, 0.00],     // 0001 K
+    [10.41, -8.20, -10.25],  // 1001 CK
+    [10.42, 13.93, 1.35],    // 0101 MK
+    [7.88, 5.79, -5.94],     // 1101 CMK
+    [15.71, -3.08, 11.68],   // 0011 YK
+    [11.32, -12.88, 3.56],   // 1011 CYK
+    [11.33, 8.61, 7.28],     // 0111 MYK
+    [8.71, -0.07, 2.06],     // 1111 CMYK
 ];
 
-/// [`SWOP_SOLIDS`] in linear light, where the light reflected by the dots of a tint adds up.
-static SWOP_SOLIDS_LINEAR: LazyLock<[[f64; 3]; 16]> = LazyLock::new(|| {
-    SWOP_SOLIDS.map(|color| color.map(|v| srgb_to_linear(v.abs() / 255.0).copysign(v)))
+/// Tone value increase of cyan, magenta, yellow and black at 50 %, which is how much more paper
+/// their dots cover there: the colorimetric values that the registry gives for FOGRA39.
+const FOGRA39_INCREASE: [f64; 4] = [0.150, 0.137, 0.144, 0.172];
+
+/// CIELAB to XYZ relative to `white` (ISO 32000-1 §8.6.5.4, CIE 15).
+fn lab_to_xyz([l_star, a_star, b_star]: [f64; 3], white: [f64; 3]) -> [f64; 3] {
+    let m = (l_star + 16.0) / 116.0;
+    let g = |x: f64| {
+        if x >= 6.0 / 29.0 {
+            x * x * x
+        } else {
+            (108.0 / 841.0) * (x - 4.0 / 29.0)
+        }
+    };
+    [
+        white[0] * g(m + a_star / 500.0),
+        white[1] * g(m),
+        white[2] * g(m - b_star / 200.0),
+    ]
+}
+
+/// Linear light, in the primaries of sRGB, of [`FOGRA39_SOLIDS`], with the same indices.
+///
+/// The paper is the white of the page (media-relative colorimetry, ISO 32000-1 §8.6.5.8), and the
+/// four inks together are its black: each of X, Y and Z is scaled so that both are exact, which is
+/// what black point compensation does (ISO 18619). Then come the Bradford adaptation from D50 to
+/// D65 and the matrix of IEC 61966-2-1.
+///
+/// Solid cyan and others are more saturated than what sRGB can show, and that matters for their
+/// tints, which are inside, so nothing is clipped here.
+static SOLID_INKS: LazyLock<[[f64; 3]; 16]> = LazyLock::new(|| {
+    let solids = FOGRA39_SOLIDS.map(|lab| lab_to_xyz(lab, D50_WHITE_POINT));
+    let (paper, black) = (solids[0], solids[15]);
+    let linear = solids.map(|xyz| {
+        let scale = |i: usize| D50_WHITE_POINT[i] * (xyz[i] - black[i]) / (paper[i] - black[i]);
+        let adapted = adapt_bradford_to_d65(std::array::from_fn(scale), D50_WHITE_POINT);
+        mul_mat3_vec3(&XYZ_D65_TO_LINEAR_SRGB, adapted)
+    });
+    // The matrix has seven digits, but nothing has to remain of that in the white of the page.
+    linear.map(|rgb| std::array::from_fn(|i| rgb[i] / linear[0][i]))
 });
 
-/// Area that an ink covers on paper for a nominal `tint` in `[0.0, 1.0]`. The dots of a web offset
-/// press spread, most of all in the midtones: a tint of 50 % covers 68 %.
+/// Linear light, in the primaries of sRGB, reflected by paper with each combination of solid cyan,
+/// magenta, yellow and black inks, indexed by `c + 2*m + 4*y + 8*k`. Some are out of `[0.0, 1.0]`.
+pub fn solid_inks_linear() -> &'static [[f64; 3]; 16] {
+    &SOLID_INKS
+}
+
+/// Area that `ink` (0 to 3 for cyan, magenta, yellow and black) covers on paper for a nominal
+/// `tint` in `[0.0, 1.0]`. Dots spread when they are printed, most of all in the midtones.
+///
+/// The increase is a parabola, zero in paper and in solid ink, with the published value at 50 %.
+/// At 40 % it is less than one point away from the other values of the registry.
 #[inline]
-pub fn swop_ink_coverage(tint: f64) -> f64 {
+pub fn ink_coverage(ink: usize, tint: f64) -> f64 {
     let t = clamp01(tint);
-    t + 0.72 * t * (1.0 - t)
+    t + 4.0 * FOGRA39_INCREASE[ink] * t * (1.0 - t)
 }
 
 /// Linear light, in the primaries of sRGB, reflected by paper with cyan, magenta, yellow and black
-/// inks that cover the areas given by [`swop_ink_coverage`]. Each combination of inks takes the
-/// area it has when the dots of the four are placed independently (Neugebauer equations).
+/// inks that cover the areas given by [`ink_coverage`]. Each combination of inks takes the area it
+/// has when the dots of the four are placed independently (Neugebauer equations, with the areas of
+/// Demichel), and their light adds up (Murray-Davies).
 #[inline]
-pub fn swop_inks_to_linear(coverage: [f64; 4]) -> [f64; 3] {
+pub fn inks_to_linear(coverage: [f64; 4]) -> [f64; 3] {
     // One ink at a time: each step halves the combinations that are left.
-    let mut colors = *SWOP_SOLIDS_LINEAR;
+    let mut colors = *SOLID_INKS;
     for (left, ink) in [8, 4, 2, 1].into_iter().zip(coverage) {
         for i in 0..left {
             let (without, with) = (colors[2 * i], colors[2 * i + 1]);
@@ -173,11 +222,14 @@ pub fn swop_inks_to_linear(coverage: [f64; 4]) -> [f64; 3] {
     colors[0].map(clamp01)
 }
 
-/// Converts `DeviceCMYK` `(c, m, y, k)` in `[0.0, 1.0]` to sRGB `[r, g, b]` as US Web Coated
-/// (SWOP) v2 inks, with a Neugebauer model of their 16 combinations and the dot gain of web offset.
+/// Converts `DeviceCMYK` `(c, m, y, k)` in `[0.0, 1.0]` to sRGB `[r, g, b]` as the inks of the
+/// printing condition FOGRA39 (ISO 12647-2:2004/Amd 1:2007, offset on coated paper), with a
+/// Neugebauer model of their 16 combinations and their published tone value increase.
 #[inline]
-pub fn cmyk_to_srgb_swop(c: f64, m: f64, y: f64, k: f64) -> [f64; 3] {
-    swop_inks_to_linear([c, m, y, k].map(swop_ink_coverage)).map(linear_to_srgb)
+pub fn cmyk_to_srgb(c: f64, m: f64, y: f64, k: f64) -> [f64; 3] {
+    let tints = [c, m, y, k];
+    let coverage = std::array::from_fn(|ink| ink_coverage(ink, tints[ink]));
+    inks_to_linear(coverage).map(linear_to_srgb)
 }
 
 /// PDF Color Spaces (ISO 32000-1 §8.6).
@@ -188,7 +240,7 @@ pub enum ColorSpace {
     /// 3 components `(R, G, B)` in `[0, 1]`.
     DeviceRGB,
     /// 4 components `(C, M, Y, K)` in `[0, 1]`. Initial color is `(0, 0, 0, 1)` (black).
-    /// Without a profile, they are taken as US Web Coated (SWOP) v2 inks.
+    /// Without a profile, they are taken as the inks of FOGRA39 (see [`cmyk_to_srgb`]).
     DeviceCMYK,
     /// Indexed palette lookup into a `base` color space (§8.6.6.3).
     Indexed {
@@ -474,7 +526,7 @@ impl ColorSpace {
                 clamp01(components[1]),
                 clamp01(components[2]),
             ]),
-            Self::DeviceCMYK => Ok(cmyk_to_srgb_swop(
+            Self::DeviceCMYK => Ok(cmyk_to_srgb(
                 components[0],
                 components[1],
                 components[2],
@@ -530,24 +582,7 @@ impl ColorSpace {
                 let a_star = components[1].clamp(a_lo, a_hi);
                 let b_star = components[2].clamp(b_lo, b_hi);
 
-                // ISO 32000-1 §8.6.5.4 Stage 1 & Stage 2:
-                let m = (l_star + 16.0) / 116.0;
-                let l = m + a_star / 500.0;
-                let n = m - b_star / 200.0;
-
-                let g = |x: f64| -> f64 {
-                    if x >= 6.0 / 29.0 {
-                        x * x * x
-                    } else {
-                        (108.0 / 841.0) * (x - 4.0 / 29.0)
-                    }
-                };
-
-                let xyz = [
-                    white_point[0] * g(l),
-                    white_point[1] * g(m),
-                    white_point[2] * g(n),
-                ];
+                let xyz = lab_to_xyz([l_star, a_star, b_star], *white_point);
                 Ok(xyz_to_srgb(xyz, *white_point))
             }
             Self::CalGray {

@@ -1,5 +1,5 @@
 //! Core types, error handling, resource budgets, 2D geometry (`f64`), pixmap/PPM I/O,
-//! and bounded worker-pool primitives shared across all NovaPDF crates.
+//! and bounded worker-pool primitives shared across all Nova crates.
 
 #![forbid(unsafe_code)]
 
@@ -12,7 +12,7 @@ use std::path::Path;
 
 pub type NovaResult<T> = Result<T, NovaError>;
 
-/// Unified error type across the entire NovaPDF engine.
+/// Unified error type across the entire Nova engine.
 /// Malformed or hostile PDFs MUST return a clean `NovaError` rather than panicking.
 #[derive(Debug)]
 pub enum NovaError {
@@ -68,11 +68,13 @@ pub struct Budget {
 impl Default for Budget {
     fn default() -> Self {
         Self {
-            max_memory_bytes: 4 * 1024 * 1024 * 1024, // fits in the memory of most machines
+            // Saturate on 32-bit hosts. Streaming images can have more pixels
+            // than fit in one allocation, so bound decoded buffers separately.
+            max_memory_bytes: 4usize.saturating_mul(1024 * 1024 * 1024),
             max_recursion_depth: 64,
             max_stream_output_bytes: 512 * 1024 * 1024,
-            max_image_pixels: 4_000_000_000, // supports streaming gigapixel (~2.15e9 px) safely
-            max_page_tree_steps: 2_000_000,  // supports 1M degenerate page tree iteratively
+            max_image_pixels: 4_000_000_000,
+            max_page_tree_steps: 2_000_000,
             max_ps_stack: 4096,
             max_ps_ops: 2_000_000,
         }

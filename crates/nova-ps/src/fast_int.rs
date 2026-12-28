@@ -2046,8 +2046,7 @@ fn combine_u32<const OP1: u8, const OP2: u8>(
 }
 
 /// Runs `plan` for `rounds_to_run` iterations on `[u32; N]` state registers `(s0, s1)`.
-/// With `N = 64`, LLVM's Loop Vectorizer emits pure ARM64 NEON (`umull.2d` + `umull2.2d` +
-/// `uzp2.4s` + `ushr.4s`/`ushl.4s` + `mls.4s`) with 100% pipe saturation and 8x lower L2 traffic!
+/// Independent lanes allow LLVM to vectorize integer arithmetic and modular reduction.
 pub(crate) fn exec_fast_int_plan_batch<const N: usize>(
     plan: &FastIntPlan,
     s0: &mut [u32; N],

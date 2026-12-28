@@ -1,9 +1,8 @@
 //! Pure-Rust TrueType bytecode virtual machine (`fpgm`, `prep`, `cvt `, `glyf` instructions).
 //!
 //! Implements the TrueType Instruction Set (Apple TrueType Reference Manual / OpenType TT
-//! Instruction Set) so TrueType fonts that position or assemble strokes via bytecode — including
-//! CJK stroke-constructed fonts such as DFKaiShu, MingLiU, and PMingLiU — produce accurate
-//! vector outlines.
+//! Instruction Set) so TrueType fonts that position or assemble composite strokes via bytecode
+//! produce accurate vector outlines.
 //!
 //! Hostile-font safety guarantees:
 //! - Strict instruction execution budgets (`MAX_OPS_INIT`, `MAX_OPS_GLYPH`) prevent infinite
@@ -26,16 +25,6 @@ pub(crate) const MAX_OPS_GLYPH: usize = 100_000;
 
 /// 1.0 in TrueType 2.14 signed fixed-point (`1 << 14 = 16384`).
 const UNIT_ONE: i32 = 0x4000;
-/// Singular-projection guard threshold in 2.14 fixed point (`1/16 = 1024`).
-///
-/// For unit projection vector `pv` and freedom vector `fv`, `dot14(fv, pv) == round(cos(theta) * 16384)`.
-/// Moving a point by signed projection distance `d` along `fv` requires displacement
-/// `(d / cos(theta)) * fv = (d * 16384 / dot) * fv`. When `fv` and `pv` are nearly orthogonal
-/// (`|cos(theta)| < 1/16`, i.e. `|dot| < MIN_PROJ_DOT`), dividing by `dot` would cause unbounded
-/// coordinate blowup (or division by zero at 90 degrees). Per OpenType TrueType vector rules,
-/// clamp the singular denominator magnitude to `UNIT_ONE` so the step falls back cleanly to `±d`
-/// along `fv`.
-const MIN_PROJ_DOT: i32 = UNIT_ONE / 16;
 
 const TOUCH_X: u8 = 1;
 const TOUCH_Y: u8 = 2;
@@ -826,11 +815,7 @@ impl<'a> ExecCtx<'a> {
                 )
             }
         } else {
-            let denom = projection_divisor(fv, pv);
-            (
-                mul_div_round(i64::from(dist), i64::from(fv.0), i64::from(denom)) as i32,
-                mul_div_round(i64::from(dist), i64::from(fv.1), i64::from(denom)) as i32,
-            )
+            projected_displacement(dist, fv, pv)
         };
 
         let z = self.zone_mut(zone_id);
@@ -856,11 +841,7 @@ impl<'a> ExecCtx<'a> {
                 mul_div_pow2_round(dist, fv.1, 14),
             )
         } else {
-            let denom = projection_divisor(fv, pv);
-            (
-                mul_div_round(i64::from(dist), i64::from(fv.0), i64::from(denom)) as i32,
-                mul_div_round(i64::from(dist), i64::from(fv.1), i64::from(denom)) as i32,
-            )
+            projected_displacement(dist, fv, pv)
         };
         let z = self.zone_mut(zone_id);
         let org = z.org.get_mut(pt).ok_or(())?;
@@ -2408,16 +2389,24 @@ fn skip_to_endf(code: &[u8], mut ip: usize, ops_left: &mut usize) -> Result<usiz
     Err(())
 }
 
-/// Computes the 2.14 projection denominator `dot(fv, pv)` with singular-projection clamping
-/// when `fv` and `pv` are nearly orthogonal (`|cos(theta)| < 1/16`, i.e. `|dot| < MIN_PROJ_DOT`).
+/// Computes the 2D displacement `(dx, dy)` along unit freedom vector `fv` required to change
+/// a point's projection along unit projection vector `pv` by `dist` (in 26.6 fixed-point).
+///
+/// Solving `(t * fv) · pv = dist` yields `t = dist / (fv · pv)`, so
+/// `(dx, dy) = (dist * fv.x / dot, dist * fv.y / dot)` where `dot = dot14(fv, pv)`.
+/// When `dot == 0` (`fv ⊥ pv`), movement along `fv` has zero component along `pv` and the
+/// equation has no finite solution, so the displacement is `(0, 0)`.
 #[inline]
-fn projection_divisor(fv: (i32, i32), pv: (i32, i32)) -> i32 {
+fn projected_displacement(dist: i32, fv: (i32, i32), pv: (i32, i32)) -> (i32, i32) {
     let dot = dot14(fv.0, fv.1, pv.0, pv.1);
-    if dot.wrapping_abs() < MIN_PROJ_DOT {
-        if dot < 0 { -UNIT_ONE } else { UNIT_ONE }
-    } else {
-        dot
+    if dot == 0 {
+        return (0, 0);
     }
+    let dx = mul_div_round(i64::from(dist), i64::from(fv.0), i64::from(dot))
+        .clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32;
+    let dy = mul_div_round(i64::from(dist), i64::from(fv.1), i64::from(dot))
+        .clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32;
+    (dx, dy)
 }
 
 #[inline]
@@ -2974,5 +2963,37 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn projected_displacement_handles_orthogonal_oblique_and_overflow() {
+        // Strictly orthogonal vectors (`fv ⊥ pv`, `dot == 0`): no finite solution -> (0, 0).
+        assert_eq!(
+            projected_displacement(1024, (UNIT_ONE, 0), (0, UNIT_ONE)),
+            (0, 0)
+        );
+        assert_eq!(
+            projected_displacement(-512, (0, -UNIT_ONE), (UNIT_ONE, 0)),
+            (0, 0)
+        );
+
+        // Antiparallel vectors (`fv == -pv`, `dot == -UNIT_ONE`): moves along `pv` with exact sign.
+        assert_eq!(
+            projected_displacement(640, (-UNIT_ONE, 0), (UNIT_ONE, 0)),
+            (640, 0)
+        );
+
+        // Oblique 45-degree vectors: `fv = (1, 0)`, `pv = (1/sqrt(2), 1/sqrt(2))`.
+        // To move projection along `pv` by `d = 640`, displacement along `fv` is `d * sqrt(2) ≈ 905`.
+        let diag = (f64::from(UNIT_ONE) / std::f64::consts::SQRT_2).round() as i32;
+        let (dx, dy) = projected_displacement(640, (UNIT_ONE, 0), (diag, diag));
+        assert_eq!(dy, 0);
+        assert!((dx - 905).abs() <= 1, "expected ~905, got {dx}");
+
+        // Extreme hostile input with tiny non-zero dot product saturates cleanly to `i32` bounds.
+        let (dx_max, dy_max) = projected_displacement(i32::MAX, (UNIT_ONE, 0), (1, UNIT_ONE));
+        assert_eq!((dx_max, dy_max), (i32::MAX, 0));
+        let (dx_min, dy_min) = projected_displacement(i32::MIN, (UNIT_ONE, 0), (1, UNIT_ONE));
+        assert_eq!((dx_min, dy_min), (i32::MIN, 0));
     }
 }

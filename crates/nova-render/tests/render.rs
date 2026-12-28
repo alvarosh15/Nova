@@ -146,6 +146,93 @@ fn dashes() {
 }
 
 #[test]
+fn fine_dashes_of_one_path_that_cross() {
+    // Each line leaves half of what is below, so a quarter is left where there are both.
+    let cross = "20 w [0.0005 0.0005] 0 d 0 50 m 100 50 l 50 0 m 50 100 l S";
+    let picture = Doc::new().render(cross);
+    picture.check((50, 50), [64; 3], 2);
+    picture.check((44, 57), [64; 3], 2);
+    picture.check((10, 50), [128; 3], 2);
+    picture.check((50, 90), [128; 3], 2);
+    picture.check((10, 10), WHITE, 0);
+    // As when they are two paths.
+    let apart = Doc::new().render(cross.replace(" 50 0 m", " S 50 0 m"));
+    apart.check((50, 50), [64; 3], 1);
+}
+
+/// `count` dots at random inside of a square of 30 points, and the area of their union, computed
+/// with points a hundredth apart.
+fn random_dots(count: usize, size: f64, is_round: bool) -> (String, f64) {
+    const GRID: usize = 3000;
+    let mut taken = vec![false; GRID * GRID];
+    let mut seed = 9u64;
+    let mut random = || {
+        seed = seed.wrapping_mul(0x5851_F42D_4C95_7F2D).wrapping_add(1);
+        (seed >> 32) as f64 / (1u64 << 32) as f64 * (30.0 - size)
+    };
+    let mut content = String::from("1 0 0 1 10 10 cm 0 g ");
+    let half = size * 0.5;
+    let k = half * 0.552_284_75;
+    for _ in 0..count {
+        let (x, y) = (random(), random());
+        let (cx, cy) = (x + half, y + half);
+        if is_round {
+            let (l, r, b, t) = (cx - half, cx + half, cy - half, cy + half);
+            let curves = [
+                [r, cy + k, cx + k, t, cx, t],
+                [cx - k, t, l, cy + k, l, cy],
+                [l, cy - k, cx - k, b, cx, b],
+                [cx + k, b, r, cy - k, r, cy],
+            ];
+            content += &format!("{r:.5} {cy:.5} m ");
+            for curve in curves {
+                for v in curve {
+                    content += &format!("{v:.5} ");
+                }
+                content += "c ";
+            }
+            content += "f ";
+        } else {
+            content += &format!("{x:.5} {y:.5} {size} {size} re f ");
+        }
+        let cells = |from: f64| (from * 100.0 - 0.5).ceil() as usize..;
+        let place = |cell: usize| (cell as f64 + 0.5) / 100.0;
+        for row in cells(y).take_while(|row| place(*row) < y + size) {
+            for column in cells(x).take_while(|column| place(*column) < x + size) {
+                let far = (place(column) - cx).hypot(place(row) - cy);
+                taken[row * GRID + column] |= !is_round || far <= half;
+            }
+        }
+    }
+    let union = taken.iter().filter(|t| **t).count() as f64 / 1e4;
+    (content, union)
+}
+
+#[test]
+fn crowds_of_dots_paint_their_union() {
+    for (size, is_round, counts) in [
+        (0.05, false, [20_000, 61_000, 120_000]),
+        (0.1, true, [10_000, 40_000, 90_000]),
+    ] {
+        for count in counts {
+            let (content, union) = random_dots(count, size, is_round);
+            let one = size
+                * size
+                * if is_round {
+                    std::f64::consts::PI / 4.0
+                } else {
+                    1.0
+                };
+            let sum = one * count as f64;
+            let ink = Doc::new().render(content).ink();
+            let case = format!("{count} of {size}: {ink}, union {union}, sum {sum}");
+            assert!(ink <= sum * 1.01, "{case}");
+            assert!((ink / union - 1.0).abs() < 0.04, "{case}");
+        }
+    }
+}
+
+#[test]
 fn lines_side_by_side() {
     // From 10.5 to 13.5, in any order.
     let lines = "1 w 10 11 m 90 11 l S 90 13 m 10 13 l S 10 12 m 90 12 l S";
@@ -831,9 +918,10 @@ fn cmyk_is_the_same_wherever_it_is_used() {
     }
     // Black ink on paper is lighter than the black of the screen.
     let black = Doc::new().render("0 0 0 1 k 0 0 100 100 re f");
-    black.check((50, 50), [35, 31, 32], 0);
-    let green = Doc::new().render("0.75 0 1 0 k 0 0 100 100 re f");
-    green.check((50, 50), [57, 181, 74], 12);
+    black.check((50, 50), [30, 30, 32], 2);
+    // Solid magenta and yellow, L*a*b* 47, 68, 48 on a paper of 95, 0, -2 (ISO 12647-2).
+    let red = Doc::new().render("0 1 1 0 k 0 0 100 100 re f");
+    red.check((50, 50), [227, 9, 21], 6);
 }
 
 #[test]

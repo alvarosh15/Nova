@@ -32,6 +32,15 @@ pub(crate) struct Piece {
     pub(crate) is_guess: bool,
     /// Whether it belongs to something so small that it may be one of a crowd.
     pub(crate) is_dot: bool,
+    /// Sides of a dot, relative to the pixel and inside it.
+    pub(crate) bounds: Bounds,
+}
+
+/// Left, top, right and bottom.
+pub(crate) type Bounds = [f32; 4];
+
+fn area_of([x0, y0, x1, y1]: Bounds) -> f32 {
+    (x1 - x0).max(0.0) * (y1 - y0).max(0.0)
 }
 
 impl Piece {
@@ -42,7 +51,18 @@ impl Piece {
             points,
             is_guess: points == 0,
             is_dot: false,
+            bounds: [0.0; 4],
         }
+    }
+
+    /// Most that it can add to an area that includes `other`: what is left of it without the least
+    /// that they have in common, which is what their bounds have, except for the parts of them that
+    /// each one leaves empty.
+    fn beyond(&self, other: &Self) -> f32 {
+        let empty = |piece: &Self| (area_of(piece.bounds) - piece.cover).max(0.0);
+        let ([ax0, ay0, ax1, ay1], [bx0, by0, bx1, by1]) = (self.bounds, other.bounds);
+        let common = area_of([ax0.max(bx0), ay0.max(by0), ax1.min(bx1), ay1.min(by1)]);
+        self.cover - (common - empty(self) - empty(other)).clamp(0.0, self.cover)
     }
 }
 
@@ -55,9 +75,6 @@ struct Cell {
     points: Points,
     /// Those that are not a guess.
     known: Points,
-    /// Coverage and number of points of each shape, added up even if they overlap.
-    total: f32,
-    count: u16,
     /// Whether all the shapes are opaque dots of the colour `rgb`.
     is_crowd: bool,
     rgb: [f32; 3],
@@ -89,6 +106,9 @@ pub(crate) struct Mosaic {
     blocks: Vec<Block>,
     /// Colour of the last dot.
     last: [f32; 3],
+    /// Last dot painted in one of the even columns and in one of the odd ones, and which. If a pixel
+    /// has a crowd and its column is here, this is the last dot of the crowd.
+    previous: [Option<(usize, Piece)>; 2],
 }
 
 impl Default for Mosaic {
@@ -98,6 +118,7 @@ impl Default for Mosaic {
             blocks: Vec::new(),
             // It is not equal to any other.
             last: [f32::NAN; 3],
+            previous: [None; 2],
         }
     }
 }
@@ -123,15 +144,28 @@ const SLIVER: f32 = 0.25;
 /// Excess of the sum of coverages that is only rounding.
 const SLACK: f32 = 1.0 / 64.0;
 
-/// Area of some shapes that overlap, given the points that they take together and the area that
-/// each point of them stands for on average.
+/// Area that a dot adds to the union of its crowd.
 ///
-/// The points are few to measure something small, and that average corrects them. But all of them
-/// make the whole pixel, whatever their shapes are, so it matters less and less.
-fn union_area(points: Points, area_of_one: f32) -> f32 {
-    let share = points.count_ones() as f32 / Points::BITS as f32;
-    let correction = area_of_one * Points::BITS as f32 - 1.0;
-    share * (1.0 + correction * (1.0 - share.powi(4)))
+/// `points` are those of the crowd and `sum` its area, which is spread over the part of the pixel
+/// that these stand for. The dot has the fraction `cover` of the pixel, shared equally among the
+/// points `dot`. What falls on points that nobody had is new. The rest lies anywhere in the part of
+/// the crowd, so it hides what is already there in proportion to how full that part is, as any
+/// shape is composited over another one.
+///
+/// It is never more than `cover`, so the union never has more area than all its dots together, and
+/// it does not go on growing beyond the part of the pixel where the dots fall.
+fn added_area(points: Points, sum: f32, dot: Points, cover: f32) -> f32 {
+    let part = points.count_ones() as f32 / Points::BITS as f32;
+    let fullness = if part > 0.0 {
+        (sum / part).min(1.0)
+    } else {
+        sum
+    };
+    let shared = match dot.count_ones() {
+        0 => 1.0,
+        count => (points & dot).count_ones() as f32 / count as f32,
+    };
+    cover * (1.0 - shared * fullness)
 }
 
 impl Mosaic {
@@ -251,6 +285,10 @@ impl Mosaic {
             let least = || a.count_ones().min(b.count_ones());
             a & b == 0 || (a & b).count_ones() * MAX_OVERLAP <= least()
         };
+        let previous = match piece.is_dot {
+            true => self.previous[column % 2].replace((column, piece)),
+            false => None,
+        };
         let is_apart = is_valid
             && match is_same {
                 // It does not matter which ones overlap, only how much.
@@ -262,15 +300,12 @@ impl Mosaic {
                         && are_apart(cell.known, known)
                 }
             };
-        let taken = points.count_ones() as u16;
         if !is_apart && !is_same {
             let a = px[3];
             *cell = Cell {
                 sum: cover,
                 points,
                 known,
-                total: cover,
-                count: taken,
                 is_crowd: is_opaque_dot,
                 rgb,
                 below: [
@@ -283,24 +318,17 @@ impl Mosaic {
             };
             return false;
         }
+        let added = match is_same {
+            false => cover,
+            true => {
+                let previous = previous.filter(|p| p.0 == column);
+                let most = previous.map_or(cover, |(_, other)| piece.beyond(&other));
+                added_area(cell.points, cell.sum, points, cover).min(most)
+            }
+        };
         cell.points |= points;
         cell.known |= known;
-        // After thousands of points, more of them would not change their average.
-        if points != 0
-            && let Some(count) = cell.count.checked_add(taken)
-        {
-            cell.total += cover;
-            cell.count = count;
-        }
-        let sum = if is_apart {
-            cell.sum + cover
-        } else if points == 0 {
-            // There is no telling where they are, so they could be anywhere.
-            cell.sum + cover * (1.0 - cell.sum)
-        } else {
-            union_area(cell.points, cell.total / f32::from(cell.count))
-        };
-        let cover = (sum.min(1.0) - cell.sum).max(0.0);
+        let cover = added.min(1.0 - cell.sum).max(0.0);
         let share = cover * alpha;
         cell.sum += cover;
         cell.is_crowd = is_same;
@@ -379,9 +407,14 @@ mod tests {
             assert!(mosaic.paint(0, &mut px, None, dot(0.25, points(i)), RED, 1.0));
         }
         assert!(near(&px, &[0.5, 0.0, 0.5, 1.0]), "{px:?}");
-        // Until there is nothing left, even if their areas do not say so.
-        for i in 0..15 {
-            let points = 0x0003_0003_0003_0003 << i;
+        // All over the pixel, but with less area than what was left.
+        for i in 0..4 {
+            assert!(mosaic.paint(0, &mut px, None, dot(0.1, 0xf << (16 * i + 12)), RED, 1.0));
+        }
+        assert!(px[0] > 0.8 && px[0] < 0.901, "{px:?}");
+        // Until there is nothing left.
+        for i in 0..400 {
+            let points = 0x0003_0003_0003_0003 << (i % 15);
             assert!(mosaic.paint(0, &mut px, None, dot(0.1, points), RED, 1.0));
         }
         assert!(near(&px, &[1.0, 0.0, 0.0, 1.0]), "{px:?}");
@@ -392,6 +425,87 @@ mod tests {
         // Something larger is not one of them.
         assert!(mosaic.paint(0, &mut px, None, dot(0.25, points(0)), RED, 1.0));
         assert!(!mosaic.paint(0, &mut px, None, Piece::new(0.25, points(0)), RED, 1.0));
+    }
+
+    /// Squares or circles of a colour inside of a pixel, `size` wide. Returns what is painted, the
+    /// area of their union, and the sum of their areas.
+    fn crowd(size: f32, is_round: bool, places: impl Iterator<Item = [f32; 2]>) -> [f32; 3] {
+        const GRID: usize = 512;
+        let mut taken = vec![false; GRID * GRID];
+        let mut mosaic = Mosaic::default();
+        let mut px = [0.0f32, 0.0, 0.0, 1.0];
+        let area = match is_round {
+            true => size * size * std::f32::consts::FRAC_PI_4,
+            false => size * size,
+        };
+        let mut sum = 0.0;
+        for [x, y] in places {
+            let bounds = [x, y, x + size, y + size];
+            let [x0, y0, x1, y1] = bounds.map(f64::from);
+            let piece = Piece {
+                cover: area,
+                points: crate::scan::box_points(nova_core::Rect::new(x0, y0, x1, y1), 0, 0),
+                is_guess: true,
+                is_dot: true,
+                bounds,
+            };
+            if !mosaic.paint(0, &mut px, None, piece, RED, 1.0) {
+                px[0] += (1.0 - px[0]) * area;
+            }
+            sum += area;
+            assert!(px[0] <= sum * 1.001, "{px:?} {sum}");
+            let cells = |from: f32| {
+                let place = |v: f32| (v * GRID as f32 - 0.5).ceil() as usize;
+                place(from)..place(from + size).min(GRID)
+            };
+            for row in cells(y) {
+                for column in cells(x) {
+                    let from = |cell: usize, start: f32| {
+                        (cell as f32 + 0.5) / GRID as f32 - start - size * 0.5
+                    };
+                    let far = from(column, x).hypot(from(row, y));
+                    taken[row * GRID + column] |= !is_round || far <= size * 0.5;
+                }
+            }
+        }
+        let union = taken.iter().filter(|t| **t).count() as f32 / (GRID * GRID) as f32;
+        [px[0], union, sum]
+    }
+
+    #[test]
+    fn crowds_never_have_more_area_than_their_dots() {
+        let mut seed = 5u64;
+        let mut random = move || {
+            seed = seed.wrapping_mul(0x5851_F42D_4C95_7F2D).wrapping_add(1);
+            (seed >> 40) as f32 / (1u64 << 24) as f32
+        };
+        for (size, is_round) in [(0.05f32, false), (0.1, true), (0.02, false), (0.06, true)] {
+            for density in [0.02, 0.1, 0.3, 0.6, 1.0, 2.0, 6.0] {
+                let count = (density / (size * size)).ceil() as usize;
+                let (mut error, mut bias) = (0.0f32, 0.0);
+                const PIXELS: usize = 24;
+                for _ in 0..PIXELS {
+                    let places = (0..count).map(|_| [(); 2].map(|()| random() * (1.0 - size)));
+                    let [painted, union, _] = crowd(size, is_round, places);
+                    error = error.max((painted - union).abs());
+                    bias += (painted - union) / PIXELS as f32;
+                }
+                let case = format!("{size} {is_round} {density}: {error} {bias}");
+                assert!(error < 0.1 && bias.abs() < 0.07, "{case}");
+            }
+        }
+    }
+
+    #[test]
+    fn trails_of_dots_do_not_fill_what_is_beside_them() {
+        // Each square almost over the previous one, along lines with several slopes.
+        for slope in [0.0, 0.3, 0.8] {
+            let places = (0..2000).map(|i| i as f32 / 2000.0 * 0.95);
+            let places = places.map(|x| [x, 0.1 + x * slope]);
+            let [painted, union, _] = crowd(0.05, false, places);
+            assert!(painted > union * 0.9, "{slope}: {painted} {union}");
+            assert!(painted < union * 1.5, "{slope}: {painted} {union}");
+        }
     }
 
     #[test]
@@ -423,10 +537,8 @@ mod tests {
         px = [0.5, 0.5, 0.0, 1.0];
         // With points of the others, or without any.
         let sliver = |points| Piece {
-            cover: 0.125,
-            points,
             is_guess: true,
-            is_dot: false,
+            ..Piece::new(0.125, points)
         };
         for points in [1, 0, 3, 0] {
             assert!(mosaic.paint(0, &mut px, None, sliver(points), BLUE, 1.0));

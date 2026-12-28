@@ -1,7 +1,8 @@
 //! Copies of textures whose sides are parallel to those of the pixels.
 //!
-//! What a pixel takes of each texel is then the product of what it takes along each axis. So the
-//! average of its whole area takes less time than looking for the texels of some of its points.
+//! What a pixel takes of each texel is then the product of what it takes along each axis. So its
+//! colour is the exact average of the texels under its whole area, each one weighted by the area
+//! that they share, and not that of the texels at some of its points. It takes less time too.
 
 use crate::raster::{Canvas, CoverageMask, IRect, threads_for};
 use crate::texture::{Level, Placement, settle};

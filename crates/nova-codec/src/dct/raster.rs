@@ -313,8 +313,8 @@ impl Frame {
             (1, _) => false,
             (3, Some(t)) => t == 1,
             (4, Some(t)) => t == 2,
-            // Without an explicit PDF transform, respect the common SOF
-            // convention for literal RGB. Numeric IDs still default to YCbCr.
+            // With neither APP14 nor /ColorTransform, follow the IJG
+            // convention for literal R,G,B IDs and JFIF YCbCr for numeric IDs.
             (3, None) if params.color_transform.is_none() => {
                 !self.planes.iter().map(|p| p.id).eq(*b"RGB")
             }

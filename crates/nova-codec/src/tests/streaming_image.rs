@@ -178,7 +178,7 @@ fn truncated_extra_rows_and_bad_predictor_metadata() {
 }
 
 #[test]
-fn checked_gigapixel_layout_and_memory_caps() {
+fn checked_large_image_layout_and_memory_caps() {
     let mut s = StreamingImageSpec {
         src_width: 46_341,
         src_height: 46_341,
@@ -329,7 +329,9 @@ fn png_sub_spans_inflate_windows() {
 }
 
 #[test]
-#[ignore = "release gigapixel streaming measurement"]
-fn gigapixel_png_sub() {
+// A large source crosses the signed 32-bit pixel threshold while only a narrow
+// window of decoded rows and the reduced output need to be resident.
+#[ignore = "release large streaming image measurement"]
+fn large_streaming_png_sub() {
     verify_ramp(46_341, 900);
 }

@@ -221,6 +221,38 @@ pub struct Polyline {
 
 const MAX_BEZIER_DEPTH: u32 = 12;
 
+/// Shared by flattening, dashing, stroke scratch space and emitted polygons.
+/// Charge capacity growth before asking the allocator, including spare slots.
+struct GeometryBudget(usize);
+
+impl GeometryBudget {
+    fn exceeded() -> NovaError {
+        NovaError::LimitExceeded("path geometry exceeds memory budget".into())
+    }
+
+    fn reserve<T>(&mut self, vec: &mut Vec<T>, count: usize) -> NovaResult<()> {
+        let needed = vec.len().checked_add(count).ok_or_else(Self::exceeded)?;
+        let cap = vec.capacity();
+        if needed <= cap {
+            return Ok(());
+        }
+        let available = self.0 / size_of::<T>();
+        if needed - cap > available {
+            return Err(Self::exceeded());
+        }
+        let growth = cap.max(needed - cap).min(available);
+        self.0 -= growth * size_of::<T>();
+        vec.try_reserve_exact(cap - vec.len() + growth)
+            .map_err(|_| Self::exceeded())
+    }
+
+    fn push<T>(&mut self, vec: &mut Vec<T>, value: T) -> NovaResult<()> {
+        self.reserve(vec, 1)?;
+        vec.push(value);
+        Ok(())
+    }
+}
+
 /// Flatten a cubic Bézier curve into `out` (appending endpoints, excluding `p0`).
 pub fn flatten_cubic(
     p0: Point,
@@ -230,6 +262,20 @@ pub fn flatten_cubic(
     tolerance: f64,
     out: &mut Vec<Point>,
 ) {
+    let Ok(()) = visit_cubic(p0, p1, p2, p3, tolerance, &mut |p| {
+        out.push(p);
+        Ok::<_, std::convert::Infallible>(())
+    });
+}
+
+fn visit_cubic<E>(
+    p0: Point,
+    p1: Point,
+    p2: Point,
+    p3: Point,
+    tolerance: f64,
+    emit: &mut impl FnMut(Point) -> Result<(), E>,
+) -> Result<(), E> {
     if !p0.x.is_finite()
         || !p0.y.is_finite()
         || !p1.x.is_finite()
@@ -239,22 +285,22 @@ pub fn flatten_cubic(
         || !p3.x.is_finite()
         || !p3.y.is_finite()
     {
-        return;
+        return Ok(());
     }
     let tol = tolerance.max(1e-6);
     let tol2 = tol * tol * 16.0;
-    flatten_cubic_rec(p0, p1, p2, p3, tol2, 0, out);
+    flatten_cubic_rec(p0, p1, p2, p3, tol2, 0, emit)
 }
 
-fn flatten_cubic_rec(
+fn flatten_cubic_rec<E>(
     p0: Point,
     p1: Point,
     p2: Point,
     p3: Point,
     tol2_16: f64,
     depth: u32,
-    out: &mut Vec<Point>,
-) {
+    emit: &mut impl FnMut(Point) -> Result<(), E>,
+) -> Result<(), E> {
     // Exact upper bound on deviation of cubic Bézier from chord p0->p3:
     // max_t |B(t) - L(t)| <= (3/4) * max(|p1 - (2p0+p3)/3|, |p2 - (p0+2p3)/3|)
     // Using 16 * d^2 <= tol2_16 avoids sqrt.
@@ -265,8 +311,7 @@ fn flatten_cubic_rec(
     let err = (ux * ux + uy * uy).max(vx * vx + vy * vy);
 
     if err <= tol2_16 || depth >= MAX_BEZIER_DEPTH {
-        out.push(p3);
-        return;
+        return emit(p3);
     }
 
     let p01 = midpoint(p0, p1);
@@ -276,8 +321,8 @@ fn flatten_cubic_rec(
     let p123 = midpoint(p12, p23);
     let p0123 = midpoint(p012, p123);
 
-    flatten_cubic_rec(p0, p01, p012, p0123, tol2_16, depth + 1, out);
-    flatten_cubic_rec(p0123, p123, p23, p3, tol2_16, depth + 1, out);
+    flatten_cubic_rec(p0, p01, p012, p0123, tol2_16, depth + 1, emit)?;
+    flatten_cubic_rec(p0123, p123, p23, p3, tol2_16, depth + 1, emit)
 }
 
 #[inline]
@@ -287,58 +332,54 @@ fn midpoint(a: Point, b: Point) -> Point {
 
 /// Flattens a `Path` into polylines with the given flatness `tolerance` (in path coordinates).
 pub fn flatten_path(path: &Path, tolerance: f64, budget: &Budget) -> NovaResult<Vec<Polyline>> {
-    let mut subpaths = Vec::with_capacity(4);
-    let mut cur_pts: Vec<Point> = Vec::with_capacity(16);
-    let mut total_pts: usize = 0;
-    let max_pts = (budget.max_memory_bytes / 64).max(100_000);
+    flatten_with_budget(
+        path,
+        tolerance,
+        &mut GeometryBudget(budget.max_memory_bytes),
+    )
+}
 
+fn flatten_with_budget(
+    path: &Path,
+    tolerance: f64,
+    memory: &mut GeometryBudget,
+) -> NovaResult<Vec<Polyline>> {
+    let mut subpaths = Vec::new();
+    let mut points = Vec::<Point>::new();
     for &verb in &path.verbs {
+        if matches!(verb, PathVerb::MoveTo(_) | PathVerb::Close) && !points.is_empty() {
+            memory.push(
+                &mut subpaths,
+                Polyline {
+                    points: std::mem::take(&mut points),
+                    closed: matches!(verb, PathVerb::Close),
+                },
+            )?;
+        }
         match verb {
-            PathVerb::MoveTo(p) => {
-                if !cur_pts.is_empty() {
-                    subpaths.push(Polyline {
-                        points: std::mem::replace(&mut cur_pts, Vec::with_capacity(16)),
-                        closed: false,
-                    });
-                }
+            PathVerb::MoveTo(p) | PathVerb::LineTo(p) => {
                 if p.x.is_finite() && p.y.is_finite() {
-                    cur_pts.push(p);
-                    total_pts += 1;
-                }
-            }
-            PathVerb::LineTo(p) => {
-                if p.x.is_finite() && p.y.is_finite() {
-                    cur_pts.push(p);
-                    total_pts += 1;
+                    memory.push(&mut points, p)?;
                 }
             }
             PathVerb::CubicTo(p1, p2, p3) => {
-                if let Some(&p0) = cur_pts.last() {
-                    let before = cur_pts.len();
-                    flatten_cubic(p0, p1, p2, p3, tolerance, &mut cur_pts);
-                    total_pts += cur_pts.len() - before;
+                if let Some(&p0) = points.last() {
+                    visit_cubic(p0, p1, p2, p3, tolerance, &mut |p| {
+                        memory.push(&mut points, p)
+                    })?;
                 }
             }
-            PathVerb::Close => {
-                if !cur_pts.is_empty() {
-                    subpaths.push(Polyline {
-                        points: std::mem::replace(&mut cur_pts, Vec::with_capacity(16)),
-                        closed: true,
-                    });
-                }
-            }
-        }
-        if total_pts > max_pts {
-            return Err(NovaError::LimitExceeded(
-                "flattened path exceeds point budget".into(),
-            ));
+            PathVerb::Close => {}
         }
     }
-    if !cur_pts.is_empty() {
-        subpaths.push(Polyline {
-            points: cur_pts,
-            closed: false,
-        });
+    if !points.is_empty() {
+        memory.push(
+            &mut subpaths,
+            Polyline {
+                points,
+                closed: false,
+            },
+        )?;
     }
     Ok(subpaths)
 }
@@ -352,11 +393,39 @@ pub fn apply_dashes(
     dash_phase: f64,
     max_segments: usize,
 ) -> NovaResult<Option<Vec<Polyline>>> {
+    dash_with_budget(
+        subpaths,
+        dash_array,
+        dash_phase,
+        max_segments,
+        &mut GeometryBudget(usize::MAX),
+    )
+}
+
+fn dash_with_budget(
+    subpaths: &[Polyline],
+    dash_array: &[f64],
+    dash_phase: f64,
+    max_segments: usize,
+    memory: &mut GeometryBudget,
+) -> NovaResult<Option<Vec<Polyline>>> {
     if dash_array.is_empty() {
         return Ok(None);
     }
     // Validate finite non-negative entries and positive period.
-    let mut pattern: Vec<f64> = Vec::with_capacity(dash_array.len() * 2);
+    let mut pattern = Vec::new();
+    let copies = if dash_array.len().is_multiple_of(2) {
+        1
+    } else {
+        2
+    };
+    memory.reserve(
+        &mut pattern,
+        dash_array
+            .len()
+            .checked_mul(copies)
+            .ok_or_else(GeometryBudget::exceeded)?,
+    )?;
     for &d in dash_array {
         if !d.is_finite() || d < 0.0 {
             return Ok(None);
@@ -386,7 +455,14 @@ pub fn apply_dashes(
     let start_rem = (pattern[start_idx] - phase).max(0.0);
 
     let mut out = Vec::new();
-    let mut seg_count = 0usize;
+    let mut emit = |memory: &mut GeometryBudget, points: Vec<Point>, closed: bool| {
+        if out.len() >= max_segments {
+            return Err(NovaError::LimitExceeded(
+                "dash expansion exceeded segment budget".into(),
+            ));
+        }
+        memory.push(&mut out, Polyline { points, closed })
+    };
 
     for sp in subpaths {
         if sp.points.is_empty() {
@@ -395,10 +471,9 @@ pub fn apply_dashes(
         if sp.points.len() == 1 {
             // Degenerate single point subpath: stays visible if dash starts ON.
             if start_idx.is_multiple_of(2) {
-                out.push(Polyline {
-                    points: vec![sp.points[0]],
-                    closed: sp.closed,
-                });
+                let mut dot = Vec::new();
+                memory.push(&mut dot, sp.points[0])?;
+                emit(memory, dot, sp.closed)?;
             }
             continue;
         }
@@ -408,7 +483,7 @@ pub fn apply_dashes(
         let mut on = idx.is_multiple_of(2);
         let mut active: Vec<Point> = Vec::new();
         if on {
-            active.push(sp.points[0]);
+            memory.push(&mut active, sp.points[0])?;
         }
 
         let edge_count = if sp.closed {
@@ -435,25 +510,16 @@ pub fn apply_dashes(
                 if on {
                     if active.is_empty() {
                         let t0 = (walked / seg_len).min(1.0);
-                        active.push(Point::new(a.x + dx * t0, a.y + dy * t0));
+                        memory.push(&mut active, Point::new(a.x + dx * t0, a.y + dy * t0))?;
                     }
-                    active.push(pt);
+                    memory.push(&mut active, pt)?;
                 }
                 walked = next_walked;
                 rem -= step;
 
                 if rem <= 1e-12 {
                     if on && !active.is_empty() {
-                        out.push(Polyline {
-                            points: std::mem::take(&mut active),
-                            closed: false,
-                        });
-                        seg_count += 1;
-                        if seg_count > max_segments {
-                            return Err(NovaError::LimitExceeded(
-                                "dash expansion exceeded segment budget".into(),
-                            ));
-                        }
+                        emit(memory, std::mem::take(&mut active), false)?;
                     }
                     // Advance pattern index (skip zero-length gaps/dashes safely, guarding full cycle).
                     let mut spins = 0;
@@ -466,33 +532,24 @@ pub fn apply_dashes(
                             break;
                         }
                         if on {
-                            // Zero-length ON dash emits a single-point subpath (draws dot if round cap!).
-                            out.push(Polyline {
-                                points: vec![pt, pt],
-                                closed: false,
-                            });
-                            seg_count += 1;
-                            if seg_count > max_segments {
-                                return Err(NovaError::LimitExceeded(
-                                    "dash expansion exceeded segment budget".into(),
-                                ));
-                            }
+                            // A zero-length ON dash paints a round-cap dot.
+                            let mut dot = Vec::new();
+                            memory.reserve(&mut dot, 2)?;
+                            dot.extend([pt, pt]);
+                            emit(memory, dot, false)?;
                         }
                         if spins >= pattern.len() {
                             break;
                         }
                     }
                     if on && walked < seg_len {
-                        active.push(pt);
+                        memory.push(&mut active, pt)?;
                     }
                 }
             }
         }
         if on && !active.is_empty() {
-            out.push(Polyline {
-                points: active,
-                closed: false,
-            });
+            emit(memory, active, false)?;
         }
     }
 
@@ -531,19 +588,41 @@ pub fn expand_stroke(
     };
     let half_w = 0.5 * effective_width;
 
-    let flattened = flatten_path(path, user_tol, budget)?;
+    let mut memory = GeometryBudget(budget.max_memory_bytes);
+    let flattened = flatten_with_budget(path, user_tol, &mut memory)?;
     let max_dashes = 2_000_000;
-    let polylines = match apply_dashes(&flattened, &style.dash_array, style.dash_phase, max_dashes)?
-    {
+    let polylines = match dash_with_budget(
+        &flattened,
+        &style.dash_array,
+        style.dash_phase,
+        max_dashes,
+        &mut memory,
+    )? {
         Some(dashed) => dashed,
         None => flattened,
     };
 
+    let mut outline = Outline {
+        path: &mut out,
+        memory,
+    };
     for sp in &polylines {
-        expand_polyline_stroke(sp, half_w, style, user_tol, &mut out);
+        expand_polyline_stroke(sp, half_w, style, user_tol, &mut outline)?;
     }
 
     Ok(out)
+}
+
+struct Outline<'a> {
+    path: &'a mut Path,
+    memory: GeometryBudget,
+}
+
+impl Outline<'_> {
+    fn piece(&mut self, verbs: usize) -> NovaResult<&mut Path> {
+        self.memory.reserve(&mut self.path.verbs, verbs)?;
+        Ok(self.path)
+    }
 }
 
 fn expand_polyline_stroke(
@@ -551,14 +630,15 @@ fn expand_polyline_stroke(
     half_w: f64,
     style: &StrokeStyle,
     tol: f64,
-    out: &mut Path,
-) {
+    out: &mut Outline<'_>,
+) -> NovaResult<()> {
     if sp.points.is_empty() {
-        return;
+        return Ok(());
     }
 
     // Deduplicate consecutive identical points while detecting degenerate zero-length subpaths.
-    let mut pts: Vec<Point> = Vec::with_capacity(sp.points.len());
+    let mut pts: Vec<Point> = Vec::new();
+    out.memory.reserve(&mut pts, sp.points.len())?;
     for &p in &sp.points {
         if pts
             .last()
@@ -578,17 +658,19 @@ fn expand_polyline_stroke(
     if pts.len() < 2 {
         if style.line_cap == LineCap::Round {
             let c = pts[0];
-            push_circle(out, c, half_w, tol);
+            push_circle(out, c, half_w, tol)?;
         }
-        return;
+        return Ok(());
     }
 
     let n = pts.len();
     let seg_count = if sp.closed { n } else { n - 1 };
 
     // Unit direction and left-hand unit normal for each segment.
-    let mut dirs: Vec<Point> = Vec::with_capacity(seg_count);
-    let mut norms: Vec<Point> = Vec::with_capacity(seg_count);
+    let mut dirs: Vec<Point> = Vec::new();
+    out.memory.reserve(&mut dirs, seg_count)?;
+    let mut norms: Vec<Point> = Vec::new();
+    out.memory.reserve(&mut norms, seg_count)?;
     for i in 0..seg_count {
         let a = pts[i];
         let b = pts[(i + 1) % n];
@@ -609,11 +691,13 @@ fn expand_polyline_stroke(
         let b = pts[(i + 1) % n];
         let nx = norms[i].x * half_w;
         let ny = norms[i].y * half_w;
-        out.move_to(a.x + nx, a.y + ny);
-        out.line_to(b.x + nx, b.y + ny);
-        out.line_to(b.x - nx, b.y - ny);
-        out.line_to(a.x - nx, a.y - ny);
-        out.close();
+        // Traverse the right edge forward and the left edge backward.
+        let piece = out.piece(5)?;
+        piece.move_to(a.x - nx, a.y - ny);
+        piece.line_to(b.x - nx, b.y - ny);
+        piece.line_to(b.x + nx, b.y + ny);
+        piece.line_to(a.x + nx, a.y + ny);
+        piece.close();
     }
 
     // Joins
@@ -633,7 +717,7 @@ fn expand_polyline_stroke(
             style.line_join,
             style.miter_limit,
             tol,
-        );
+        )?;
     }
 
     // Caps on open subpaths
@@ -648,7 +732,7 @@ fn expand_polyline_stroke(
             half_w,
             style.line_cap,
             tol,
-        );
+        )?;
         push_cap(
             out,
             end,
@@ -657,13 +741,14 @@ fn expand_polyline_stroke(
             half_w,
             style.line_cap,
             tol,
-        );
+        )?;
     }
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
 fn push_join(
-    out: &mut Path,
+    out: &mut Outline<'_>,
     v: Point,
     d0: Point,
     n0: Point,
@@ -673,12 +758,12 @@ fn push_join(
     join: LineJoin,
     miter_limit: f64,
     tol: f64,
-) {
+) -> NovaResult<()> {
     // Cross product of d0 x d1 determines turn direction.
     let cross = d0.x * d1.y - d0.y * d1.x;
     let dot = (d0.x * d1.x + d0.y * d1.y).clamp(-1.0, 1.0);
     if cross.abs() < 1e-10 && dot > 0.0 {
-        return; // Collinear forward
+        return Ok(()); // Collinear forward
     }
 
     // Outer side normals: if turning left (cross > 0), outer side is -n; if right (cross < 0), +n.
@@ -690,10 +775,10 @@ fn push_join(
 
     match join {
         LineJoin::Bevel => {
-            push_triangle(out, v, p0, p1);
+            push_triangle(out, v, p0, p1)?;
         }
         LineJoin::Round => {
-            push_arc_wedge(out, v, on0, on1, half_w, cross > 0.0, tol);
+            push_arc_wedge(out, v, on0, on1, half_w, cross > 0.0, tol)?;
         }
         LineJoin::Miter => {
             // ISO 32000-1 §8.4.3.5: miter_length / line_width = 1 / sin(phi / 2),
@@ -707,25 +792,26 @@ fn push_join(
                     let t = ((p1.x - p0.x) * d1.y - (p1.y - p0.y) * d1.x) / cross;
                     let miter = Point::new(p0.x + t * d0.x, p0.y + t * d0.y);
                     if miter.x.is_finite() && miter.y.is_finite() {
-                        push_quad_ccw(out, v, p0, miter, p1);
-                        return;
+                        push_quad_ccw(out, v, p0, miter, p1)?;
+                        return Ok(());
                     }
                 }
             }
-            push_triangle(out, v, p0, p1);
+            push_triangle(out, v, p0, p1)?;
         }
     }
+    Ok(())
 }
 
 fn push_cap(
-    out: &mut Path,
+    out: &mut Outline<'_>,
     p: Point,
     dir: Point,
     norm: Point,
     half_w: f64,
     cap: LineCap,
     tol: f64,
-) {
+) -> NovaResult<()> {
     match cap {
         LineCap::Butt => {}
         LineCap::Square => {
@@ -733,23 +819,25 @@ fn push_cap(
             let ny = norm.y * half_w;
             let dx = dir.x * half_w;
             let dy = dir.y * half_w;
-            out.move_to(p.x + nx, p.y + ny);
-            out.line_to(p.x + nx + dx, p.y + ny + dy);
-            out.line_to(p.x - nx + dx, p.y - ny + dy);
-            out.line_to(p.x - nx, p.y - ny);
-            out.close();
+            let piece = out.piece(5)?;
+            piece.move_to(p.x - nx, p.y - ny);
+            piece.line_to(p.x - nx + dx, p.y - ny + dy);
+            piece.line_to(p.x + nx + dx, p.y + ny + dy);
+            piece.line_to(p.x + nx, p.y + ny);
+            piece.close();
         }
         LineCap::Round => {
             let n_pos = norm;
             let n_neg = Point::new(-norm.x, -norm.y);
-            // Sweep from +norm through +dir to -norm (clockwise in standard coords since dir x norm = -1? Wait:
-            // norm = (-uy, ux), so cross(norm, dir) = -uy*uy - ux*ux = -1 -> clockwise!)
-            push_arc_wedge(out, p, n_pos, n_neg, half_w, false, tol);
+            // The outward semicircle runs clockwise from +norm to -norm.
+            push_arc_wedge(out, p, n_pos, n_neg, half_w, false, tol)?;
         }
     }
+    Ok(())
 }
 
-fn push_triangle(out: &mut Path, a: Point, b: Point, c: Point) {
+fn push_triangle(out: &mut Outline<'_>, a: Point, b: Point, c: Point) -> NovaResult<()> {
+    let out = out.piece(4)?;
     let area2 = (b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x);
     out.move_to(a.x, a.y);
     if area2 >= 0.0 {
@@ -760,9 +848,11 @@ fn push_triangle(out: &mut Path, a: Point, b: Point, c: Point) {
         out.line_to(b.x, b.y);
     }
     out.close();
+    Ok(())
 }
 
-fn push_quad_ccw(out: &mut Path, a: Point, b: Point, c: Point, d: Point) {
+fn push_quad_ccw(out: &mut Outline<'_>, a: Point, b: Point, c: Point, d: Point) -> NovaResult<()> {
+    let out = out.piece(5)?;
     let area2 = (b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x);
     out.move_to(a.x, a.y);
     if area2 >= 0.0 {
@@ -775,17 +865,18 @@ fn push_quad_ccw(out: &mut Path, a: Point, b: Point, c: Point, d: Point) {
         out.line_to(b.x, b.y);
     }
     out.close();
+    Ok(())
 }
 
 fn push_arc_wedge(
-    out: &mut Path,
+    out: &mut Outline<'_>,
     center: Point,
     n0: Point,
     n1: Point,
     radius: f64,
     ccw: bool,
     tol: f64,
-) {
+) -> NovaResult<()> {
     let a0 = n0.y.atan2(n0.x);
     let a1 = n1.y.atan2(n1.x);
     let mut sweep = a1 - a0;
@@ -798,6 +889,7 @@ fn push_arc_wedge(
     }
 
     let steps = arc_steps(radius, sweep.abs(), tol);
+    let out = out.piece(steps + 3)?;
     out.move_to(center.x, center.y);
     if ccw {
         for i in 0..=steps {
@@ -812,10 +904,12 @@ fn push_arc_wedge(
         }
     }
     out.close();
+    Ok(())
 }
 
-fn push_circle(out: &mut Path, center: Point, radius: f64, tol: f64) {
+fn push_circle(out: &mut Outline<'_>, center: Point, radius: f64, tol: f64) -> NovaResult<()> {
     let steps = arc_steps(radius, 2.0 * PI, tol).max(8);
+    let out = out.piece(steps + 1)?;
     for i in 0..steps {
         let ang = 2.0 * PI * (i as f64 / steps as f64);
         let x = center.x + radius * ang.cos();
@@ -827,6 +921,7 @@ fn push_circle(out: &mut Path, center: Point, radius: f64, tol: f64) {
         }
     }
     out.close();
+    Ok(())
 }
 
 fn arc_steps(radius: f64, abs_sweep: f64, tol: f64) -> usize {
@@ -841,6 +936,139 @@ fn arc_steps(radius: f64, abs_sweep: f64, tol: f64) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // Check each polygon's orientation and independently count signed
+    // crossings at a probe in the overlap.
+    fn winding(out: &Path, probe: Point, sign: f64) -> i32 {
+        let polygons = flatten_path(out, 0.1, &Budget::default()).unwrap();
+        let mut count = 0;
+        for poly in polygons {
+            assert!(poly.closed);
+            let mut area = 0.;
+            for (a, b) in poly.points.iter().zip(poly.points.iter().cycle().skip(1)) {
+                area += a.x * b.y - a.y * b.x;
+                let side = (b.x - a.x) * (probe.y - a.y) - (b.y - a.y) * (probe.x - a.x);
+                if a.y <= probe.y && b.y > probe.y && side > 0. {
+                    count += 1;
+                }
+                if a.y > probe.y && b.y <= probe.y && side < 0. {
+                    count -= 1;
+                }
+            }
+            assert!(area * sign > 0., "{poly:?}");
+        }
+        count
+    }
+
+    #[test]
+    fn overlapping_round_caps_and_dot_preserve_coverage() {
+        let mut path = Path::new();
+        path.move_to(0., 0.);
+        path.line_to(4., 0.);
+        path.move_to(5., 0.);
+        path.line_to(9., 0.);
+        path.move_to(4.5, 0.);
+        path.line_to(4.5, 0.);
+        let style = StrokeStyle {
+            line_width: 4.,
+            line_cap: LineCap::Round,
+            ..Default::default()
+        };
+        let out = expand_stroke(&path, &style, Matrix::IDENTITY, &Budget::default()).unwrap();
+        assert_eq!(winding(&out, Point::new(4.5, 0.1), 1.), 3);
+        assert_eq!(winding(&out, Point::new(3.75, 0.1), 1.), 3);
+    }
+
+    #[test]
+    fn joins_and_reflected_self_crossings_have_consistent_winding() {
+        let mut path = Path::new();
+        path.move_to(-4., -4.);
+        path.line_to(4., 4.);
+        path.line_to(-4., 4.);
+        path.line_to(4., -4.);
+        path.line_to(4., -8.);
+        let mirror = Matrix::new(-2., 0., 0., 1., 3., 1.);
+        for line_join in [LineJoin::Miter, LineJoin::Bevel, LineJoin::Round] {
+            for line_cap in [LineCap::Square, LineCap::Round] {
+                let style = StrokeStyle {
+                    line_width: 2.,
+                    line_join,
+                    line_cap,
+                    ..Default::default()
+                };
+                let out = expand_stroke(&path, &style, mirror, &Budget::default()).unwrap();
+                let probe = Point::new(0.1, 0.2);
+                assert_eq!(winding(&out, probe, 1.), 2);
+                assert_eq!(
+                    winding(&out.transform(mirror), mirror.transform_point(probe), -1.),
+                    -2
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn geometry_allocations_share_the_callers_byte_limit() {
+        let mut path = Path::new();
+        path.move_to(0., 0.);
+        path.line_to(100., 0.);
+        let small = Budget {
+            max_memory_bytes: 512,
+            ..Budget::default()
+        };
+        assert!(flatten_path(&path, 0.1, &small).is_ok());
+        let mut style = StrokeStyle {
+            line_width: 10.,
+            line_cap: LineCap::Round,
+            ..Default::default()
+        };
+        assert!(matches!(
+            expand_stroke(&path, &style, Matrix::IDENTITY, &small),
+            Err(NovaError::LimitExceeded(_))
+        ));
+        style.dash_array = vec![0.01, 0.01];
+        assert!(matches!(
+            expand_stroke(&path, &style, Matrix::IDENTITY, &small),
+            Err(NovaError::LimitExceeded(_))
+        ));
+        path.verbs.push(PathVerb::CubicTo(
+            Point::new(0., 100.),
+            Point::new(100., 100.),
+            Point::new(0., 0.),
+        ));
+        assert!(matches!(
+            flatten_path(&path, 1e-6, &small),
+            Err(NovaError::LimitExceeded(_))
+        ));
+        let mut dot = Path::new();
+        dot.move_to(0., 0.);
+        let cap = Budget {
+            max_memory_bytes: 64,
+            ..Budget::default()
+        };
+        style.dash_array.clear();
+        assert!(matches!(
+            expand_stroke(&dot, &style, Matrix::IDENTITY, &cap),
+            Err(NovaError::LimitExceeded(_))
+        ));
+    }
+
+    #[test]
+    fn dash_limit_includes_dots_and_partial_final_runs() {
+        for points in [
+            vec![Point::new(0., 0.)],
+            vec![Point::new(0., 0.), Point::new(0.5, 0.)],
+        ] {
+            let sp = Polyline {
+                points,
+                closed: false,
+            };
+            assert!(matches!(
+                apply_dashes(&[sp], &[1., 2.], 0., 0),
+                Err(NovaError::LimitExceeded(_))
+            ));
+        }
+    }
 
     #[test]
     fn zero_length_subpath_paints_only_with_round_cap() {

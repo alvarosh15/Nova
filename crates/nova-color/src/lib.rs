@@ -12,8 +12,8 @@ pub use blend::{
 };
 pub use nova_core::{Budget, NovaError, NovaResult};
 pub use space::{
-    ColorSpace, D50_WHITE_POINT, D65_WHITE_POINT, cmyk_to_srgb_swop, linear_to_srgb,
-    srgb_to_linear, swop_ink_coverage, swop_inks_to_linear, xyz_to_srgb,
+    ColorSpace, D50_WHITE_POINT, D65_WHITE_POINT, cmyk_to_srgb, ink_coverage, inks_to_linear,
+    linear_to_srgb, solid_inks_linear, srgb_to_linear, xyz_to_srgb,
 };
 
 /// Non-premultiplied sRGB color with channels in `[0.0, 1.0]`.
@@ -152,14 +152,13 @@ mod tests {
             ColorSpace::DeviceCMYK.default_color(),
             vec![0.0, 0.0, 0.0, 1.0]
         );
-        approx_rgb(
-            ColorSpace::DeviceCMYK
-                .to_rgb(&ColorSpace::DeviceCMYK.default_color(), &budget)
-                .unwrap(),
-            // Black ink on paper reflects some light.
-            [35.0 / 255.0, 31.0 / 255.0, 32.0 / 255.0],
-            1e-9,
-        );
+        // Black ink on paper reflects some light: what L* 16 has over the L* 8.71 of the four inks,
+        // relative to what the paper, L* 95, has over them.
+        let y = |l_star: f64| ((l_star + 16.0) / 116.0).powi(3);
+        let four_inks = 8.71 * 27.0 / 24389.0;
+        let light = linear_to_srgb((y(16.0) - four_inks) / (y(95.0) - four_inks));
+        let black = ColorSpace::DeviceCMYK.to_rgb(&ColorSpace::DeviceCMYK.default_color(), &budget);
+        approx_rgb(black.unwrap(), [light; 3], 0.01);
         approx_rgb(
             ColorSpace::DeviceCMYK
                 .to_rgb(&[0.0, 0.0, 0.0, 0.0], &budget)
@@ -349,10 +348,10 @@ mod tests {
         assert!(!dn.is_none_separation());
         let left = rgb_to_u8(dn.to_rgb(&[0.5, 0.0, 0.0], &budget).unwrap());
         let right = rgb_to_u8(dn.to_rgb(&[0.0, 0.0, 1.0], &budget).unwrap());
-        let cmyk = |c: [f64; 4]| rgb_to_u8(cmyk_to_srgb_swop(c[0], c[1], c[2], c[3]));
+        let cmyk = |c: [f64; 4]| rgb_to_u8(cmyk_to_srgb(c[0], c[1], c[2], c[3]));
         // Half of the samples ff, 33, b8 and 00.
         assert_eq!(left, cmyk([0.5, 0.1, 184.0 / 510.0, 0.0]));
-        assert_eq!(right, [35, 31, 32]);
+        assert_eq!(right, cmyk([0.0, 0.0, 0.0, 1.0]));
         // Non-zero tint on the `/None` channel with zero-width domain [0, 0] clamps cleanly.
         assert_eq!(
             rgb_to_u8(dn.to_rgb(&[0.5, 0.9, 0.0], &budget).unwrap()),
@@ -360,53 +359,130 @@ mod tests {
         );
     }
 
-    #[test]
-    fn cmyk_to_srgb_swop_primaries_and_ramps() {
-        assert_eq!(
-            rgb_to_u8(cmyk_to_srgb_swop(0.0, 0.0, 0.0, 0.0)),
-            [255, 255, 255]
-        );
-        assert_eq!(
-            rgb_to_u8(cmyk_to_srgb_swop(0.0, 0.0, 0.0, 1.0)),
-            [35, 31, 32]
-        );
-        assert_eq!(
-            rgb_to_u8(cmyk_to_srgb_swop(1.0, 0.0, 0.0, 0.0)),
-            [0, 174, 239]
-        );
-        assert_eq!(rgb_to_u8(cmyk_to_srgb_swop(1.0, 1.0, 1.0, 1.0)), [0, 0, 0]);
-        // Smooth monotonic cyan ramp from white to process cyan
-        let c_lo = cmyk_to_srgb_swop(0.2, 0.0, 0.0, 0.0);
-        let c_hi = cmyk_to_srgb_swop(0.8, 0.0, 0.0, 0.0);
-        assert!(c_lo[0] > c_hi[0] && c_lo[1] > c_hi[1] && c_lo[2] > c_hi[2]);
+    /// CIELAB (D50) of paper with some percentages of ink, relative to nothing but the perfect
+    /// white, as instruments measure it.
+    fn printed_lab(inks: [u32; 4]) -> [f64; 3] {
+        // The paper and the black that `solid_inks_linear` takes as white and black.
+        let g = |x: f64| x.powi(3);
+        let paper = [g(111.0 / 116.0), g(111.0 / 116.0), g(111.0 / 116.0 + 0.01)];
+        let f = 24.71 / 116.0;
+        let black = [
+            g(f - 0.07 / 500.0),
+            g(f),
+            (f - 2.06 / 200.0 - 4.0 / 29.0) * 108.0 / 841.0,
+        ];
+        let coverage: [f64; 4] =
+            std::array::from_fn(|i| ink_coverage(i, f64::from(inks[i]) / 100.0));
+        let areas = |i: usize| -> f64 {
+            let area = |ink: usize| match i >> ink & 1 {
+                0 => 1.0 - coverage[ink],
+                _ => coverage[ink],
+            };
+            (0..4).map(area).product()
+        };
+        let mut rgb = [0.0; 3];
+        for (i, solid) in solid_inks_linear().iter().enumerate() {
+            for (sum, v) in rgb.iter_mut().zip(solid) {
+                *sum += v * areas(i);
+            }
+        }
+        // Linear sRGB to XYZ, already adapted to D50 (Bradford), as in the sRGB profile of the ICC.
+        let to_xyz = [
+            [0.4360747, 0.3850649, 0.1430804],
+            [0.2225045, 0.7168786, 0.0606169],
+            [0.0139322, 0.0971045, 0.7141733],
+        ];
+        let f: [f64; 3] = std::array::from_fn(|i| {
+            let v: f64 = to_xyz[i].iter().zip(rgb).map(|(m, v)| m * v).sum();
+            let t = v / D50_WHITE_POINT[i] * (paper[i] - black[i]) + black[i];
+            if t > (6.0f64 / 29.0).powi(3) {
+                t.cbrt()
+            } else {
+                t * 841.0 / 108.0 + 4.0 / 29.0
+            }
+        });
+        [
+            116.0 * f[1] - 16.0,
+            500.0 * (f[0] - f[1]),
+            200.0 * (f[1] - f[2]),
+        ]
+    }
+
+    fn difference(a: [f64; 3], b: [f64; 3]) -> f64 {
+        let squares = a.iter().zip(b).map(|(a, b)| (a - b).powi(2));
+        squares.sum::<f64>().sqrt()
     }
 
     #[test]
-    fn swop_tints_match_the_usual_swatches() {
-        // Percentages of ink and the sRGB values that design software gives them with this profile.
-        for (inks, expected) in [
-            ([0, 0, 0, 50], [147, 149, 152]),
-            ([0, 0, 0, 20], [209, 211, 212]),
-            ([75, 0, 100, 0], [57, 181, 74]),
-            ([0, 50, 100, 0], [247, 148, 29]),
-            ([50, 0, 100, 0], [141, 198, 63]),
-            ([100, 100, 0, 0], [46, 49, 146]),
-            ([0, 100, 100, 0], [237, 28, 36]),
+    fn solid_inks_have_the_colours_of_iso_12647_2() {
+        // Aims for coated paper, white backing, of ISO 12647-2:2004/Amd 1:2007, and overprints with
+        // black of the characterization data FOGRA39L.
+        for (inks, lab) in [
+            ([0, 0, 0, 0], [95.0, 0.0, -2.0]),
+            ([100, 0, 0, 0], [55.0, -37.0, -50.0]),
+            ([0, 100, 0, 0], [48.0, 74.0, -3.0]),
+            ([0, 0, 100, 0], [89.0, -5.0, 93.0]),
+            ([0, 0, 0, 100], [16.0, 0.0, 0.0]),
+            ([0, 100, 100, 0], [47.0, 68.0, 48.0]),
+            ([100, 0, 100, 0], [50.0, -65.0, 27.0]),
+            ([100, 100, 0, 0], [24.0, 22.0, -46.0]),
+            ([100, 100, 100, 0], [23.0, 0.0, 0.0]),
+            ([0, 100, 0, 100], [10.42, 13.93, 1.35]),
+            ([100, 100, 100, 100], [8.71, -0.07, 2.06]),
         ] {
-            let [c, m, y, k] = inks.map(|v| f64::from(v) / 100.0);
-            let found = rgb_to_u8(cmyk_to_srgb_swop(c, m, y, k));
-            let far = found.iter().zip(expected).any(|(a, b)| a.abs_diff(b) > 12);
-            assert!(!far, "{inks:?}: {found:?} instead of {expected:?}");
+            let found = printed_lab(inks);
+            assert!(difference(found, lab) < 0.05, "{inks:?}: {found:?} {lab:?}");
         }
     }
 
     #[test]
-    fn swop_accepts_any_number() {
+    fn tints_are_near_the_measured_ones() {
+        // Patches of FOGRA39L. Over the 1617 of them, the mean difference is 2.7 and the largest 6.5.
+        for (inks, lab) in [
+            ([40, 0, 0, 0], [79.72, -12.53, -21.75]),
+            ([80, 0, 0, 0], [62.55, -29.07, -42.07]),
+            ([0, 40, 0, 0], [76.42, 25.78, -6.91]),
+            ([0, 80, 0, 0], [55.80, 59.52, -5.94]),
+            ([0, 0, 40, 0], [92.19, -3.47, 31.15]),
+            ([0, 0, 0, 40], [69.28, 0.00, -1.35]),
+            ([0, 0, 0, 80], [36.62, 0.00, -0.52]),
+            ([20, 40, 0, 0], [70.28, 18.36, -14.99]),
+            ([30, 30, 0, 0], [71.61, 7.76, -18.70]),
+            ([20, 100, 0, 0], [43.06, 65.24, -11.94]),
+        ] {
+            let found = printed_lab(inks);
+            assert!(difference(found, lab) < 6.5, "{inks:?}: {found:?} {lab:?}");
+        }
+        // The increase at 40 % that the registry gives too.
+        for (ink, more) in [0.140, 0.123, 0.131, 0.160].into_iter().enumerate() {
+            assert!((ink_coverage(ink, 0.4) - 0.4 - more).abs() < 0.01);
+            assert_eq!([0.0, 1.0].map(|t| ink_coverage(ink, t)), [0.0, 1.0]);
+        }
+    }
+
+    #[test]
+    fn paper_is_white_and_all_the_inks_are_black() {
+        let rgb = |c: [f64; 4]| rgb_to_u8(cmyk_to_srgb(c[0], c[1], c[2], c[3]));
+        assert_eq!(rgb([0.0; 4]), [255; 3]);
+        assert_eq!(rgb([1.0; 4]), [0; 3]);
+        // Solid cyan is out of sRGB, but not its tints.
+        assert_eq!(rgb([1.0, 0.0, 0.0, 0.0])[0], 0);
+        let ramp = [0.0, 0.2, 0.4].map(|c| cmyk_to_srgb(c, 0.0, 0.0, 0.0));
+        assert!(ramp.windows(2).all(|c| (0..3).all(|i| c[0][i] > c[1][i])));
+        // Black ink is neutral.
+        for k in 0..=10 {
+            let [r, g, b] = rgb([0.0, 0.0, 0.0, f64::from(k) / 10.0]);
+            assert!(r.abs_diff(g) <= 2 && g.abs_diff(b) <= 2, "{k}: {r} {g} {b}");
+        }
+    }
+
+    #[test]
+    fn inks_accept_any_number() {
         for v in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, -3.0, 7.0] {
             for i in 0..4 {
                 let mut inks = [0.3; 4];
                 inks[i] = v;
-                let rgb = cmyk_to_srgb_swop(inks[0], inks[1], inks[2], inks[3]);
+                let rgb = cmyk_to_srgb(inks[0], inks[1], inks[2], inks[3]);
                 assert!(
                     rgb.iter().all(|c| (0.0..=1.0).contains(c)),
                     "{inks:?} {rgb:?}"
@@ -418,7 +494,7 @@ mod tests {
             let sum = |t: u32| {
                 let mut inks = [0.2; 4];
                 inks[i] = f64::from(t) / 100.0;
-                cmyk_to_srgb_swop(inks[0], inks[1], inks[2], inks[3])
+                cmyk_to_srgb(inks[0], inks[1], inks[2], inks[3])
                     .iter()
                     .sum::<f64>()
             };

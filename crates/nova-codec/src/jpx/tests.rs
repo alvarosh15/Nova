@@ -1,20 +1,52 @@
 use super::*;
 
-// T.800 Annex J.11. Two packets, including a run-coded stripe, one level
-// of reversible lifting and an unsigned level shift.
-const ANNEX_J: &[u8] = &[
-    0xff, 0x4f, 0xff, 0x51, 0, 41, 0, 0, 0, 0, 0, 1, 0, 0, 0, 9, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-    1, 0, 0, 0, 9, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 7, 1, 1, 0xff, 0x5c, 0, 7, 0x40, 0x40, 0x48, 0x48,
-    0x50, 0xff, 0x52, 0, 12, 0, 0, 0, 1, 0, 1, 4, 4, 0, 1, 0xff, 0x90, 0, 10, 0, 0, 0, 0, 0, 30, 0,
-    1, 0xff, 0x93, 0xc7, 0xd4, 0x0c, 1, 0x8f, 0x0d, 0xc8, 0x75, 0x5d, 0xc0, 0x7c, 0x21, 0x80, 0x0f,
-    0xb1, 0x76, 0xff, 0xd9,
-];
+// Five independently coded horizontal pairs. Each has an empty LL
+// packet and a signed high-pass MQ coefficient of magnitude 12.
+fn alternating_tiles(reversible: u8) -> Vec<u8> {
+    let mut s = size([10, 1, 0, 0, 2, 1, 0, 0], &[[7, 1, 1]]);
+    let mut cod = LOSSLESS.to_vec();
+    cod[5] = 1;
+    cod[9] = reversible;
+    let qcd: &[u8] = if reversible == 1 {
+        &[0x20, 64, 64, 64, 64]
+    } else {
+        &[0x21, 64, 0]
+    };
+    headers(&mut s, &cod, qcd);
+    for tile in 0..5 {
+        let mut packets = vec![0];
+        packets.extend(sample(4, tile % 2 == 1));
+        part(&mut s, tile, 0, 1, &[], &packets);
+    }
+    s.extend([255, 0xd9]);
+    s
+}
+
 #[test]
-fn annex_j11() {
-    assert_eq!(
-        decode_jpx(ANNEX_J, 9).unwrap(),
-        [101, 103, 104, 105, 96, 97, 96, 102, 109]
-    );
+fn mq_cleanup_stripe_with_three_leading_zeros() {
+    // At the initial run and uniform contexts, 0x03 with FF fill
+    // selects a nonempty stripe, row 3 (11) and a positive sign.
+    let mut packet = bits("11 00001 0 0 001");
+    packet.push(3);
+    let stream = complete(grid(1, 4, 1), LOSSLESS, Q8, &packet);
+    assert_eq!(decode_jpx(&stream, 4).unwrap(), [128, 128, 128, 140]);
+}
+
+#[test]
+fn signed_detail_across_tile_boundaries() {
+    for (filter, delta) in [(1, 6), (0, 12)] {
+        let expected: [u8; 10] = std::array::from_fn(|i| {
+            if matches!(i % 4, 0 | 3) {
+                128 - delta
+            } else {
+                128 + delta
+            }
+        });
+        assert_eq!(
+            decode_jpx(&alternating_tiles(filter), 10).unwrap(),
+            expected
+        );
+    }
 }
 
 use crate::{Budget, FilterSpec, NovaError, decode_filter};
@@ -460,6 +492,7 @@ fn jpx_teselas() {
 }
 #[test]
 fn filter_limits_and_mutated_inputs() {
+    let stream = alternating_tiles(1);
     for budget in [
         Budget {
             max_image_pixels: 8,
@@ -475,14 +508,14 @@ fn filter_limits_and_mutated_inputs() {
         },
     ] {
         assert!(matches!(
-            decode_filter(ANNEX_J, &FilterSpec::Jpx, &budget),
+            decode_filter(&stream, &FilterSpec::Jpx, &budget),
             Err(NovaError::LimitExceeded(_))
         ));
     }
-    for i in 0..ANNEX_J.len() {
-        assert!(decode_jpx(&ANNEX_J[..i], 4096).is_err());
+    for i in 0..stream.len() {
+        assert!(decode_jpx(&stream[..i], 4096).is_err());
         for bit in 0..8 {
-            let mut s = ANNEX_J.to_vec();
+            let mut s = stream.to_vec();
             s[i] ^= 1 << bit;
             if let Ok(bytes) = decode_jpx(&s, 4096) {
                 assert!(bytes.len() <= 4096);

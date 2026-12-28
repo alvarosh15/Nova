@@ -1,4 +1,4 @@
-NovaPDF / nova-codec — normative parameters and test data
+Nova / nova-codec — normative parameters and test data
 
 The implementations are original Rust. The following publications define the
 interoperability values used in the code and tests. No third-party decoder or
@@ -61,8 +61,7 @@ technology — Lossy/lossless coding of bi-level images. © ITU 2002.
 https://www.itu.int/rec/T-REC-T.88-200002-S/en
 The JBIG2 implementation uses the numerical prefix and range parameters from
 Tables B.1–B.15, probability states from Table E.1, and template positions and
-prediction contexts from Figures 3–6 and 8–16. Interoperability tests use the
-encoded examples and expected results from Annex H (H.1 and H.2).
+prediction contexts from Figures 3–6 and 8–16.
 
 International Telecommunication Union, Telecommunication Standardization Sector
 (ITU-T), Recommendation T.800 (08/2002) | ISO/IEC 15444-1:2002, Information
@@ -70,4 +69,4 @@ technology — JPEG 2000 image coding system: Core coding system. © ITU 2003.
 https://www.itu.int/rec/T-REC-T.800-200208-S/en
 The JPX decoder uses the MQ probability parameters of Table C.2 (shared with
 T.88 Table E.1), context definitions in Annex D and lifting coefficients in
-Table F.4. The interoperability vector and expected samples are from Annex J.11.
+Table F.4.

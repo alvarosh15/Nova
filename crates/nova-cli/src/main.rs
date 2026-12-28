@@ -1,9 +1,9 @@
-//! NovaPDF command line: renders pages to image files and reports each step as a line of JSON, for
+//! Nova command line: renders pages to image files and reports each step as a line of JSON, for
 //! other programs to drive it (docs/ARCHITECTURE.md §3).
 //!
 //! ```text
-//! novapdf FILE.pdf SIDE_PX PREFIX PAGE [PAGE...]
-//! novapdf --serve FILE.pdf
+//! nova FILE.pdf SIDE_PX PREFIX PAGE [PAGE...]
+//! nova --serve FILE.pdf
 //! ```
 //!
 //! Emits one flushed JSON line per step on standard output and writes `<PREFIX>_p<N>.ppm` (binary
@@ -16,13 +16,14 @@ use nova_core::{Budget, NovaResult};
 use nova_parse::PdfDoc;
 use nova_render::{CodecStreamDecoder, RenderSession, RenderedPage};
 use std::ffi::{OsStr, OsString};
-use std::io::{self, BufRead, BufReader, Write};
+use std::io::{self, BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::Instant;
 
-const ENGINE_NAME: &str = "NovaPDF";
+const MAX_REQUEST_BYTES: usize = 65_536;
+const ENGINE_NAME: &str = "Nova";
 const ENGINE_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 fn json_escape(s: &str) -> String {
@@ -89,7 +90,7 @@ fn render_to(
     let (page, warnings) = session.render_page(n - 1, side)?;
     let seconds = start.elapsed().as_secs_f64();
     for warning in warnings {
-        eprintln!("page {n}: {warning}");
+        let _ = writeln!(io::stderr(), "page {n}: {warning}");
     }
     page.pixmap.write_ppm(output)?;
     Ok(page_line(n, seconds, &page))
@@ -156,7 +157,7 @@ fn parse_request(line: &[u8]) -> Option<(Option<usize>, Option<u32>, &Path)> {
     Some((number(page), number(side), output))
 }
 
-/// Interactive session mode (`novapdf --serve FILE.pdf`): keeps one `RenderSession` alive across
+/// Interactive session mode (`nova --serve FILE.pdf`): keeps one `RenderSession` alive across
 /// requests read from `input` (`<page>\t<side_px>\t<output.ppm>`), emitting one JSON line per step.
 fn serve(
     file: &OsStr,
@@ -172,9 +173,18 @@ fn serve(
         let mut buffer = Vec::new();
         loop {
             buffer.clear();
-            // Requests that cannot be read are the end of them.
-            if !matches!(input.read_until(b'\n', &mut buffer), Ok(1..)) {
+            // Read one extra byte to distinguish an exact-size request from a
+            // truncated prefix. Never interpret the tail as another request.
+            let n = input
+                .by_ref()
+                .take(MAX_REQUEST_BYTES as u64 + 1)
+                .read_until(b'\n', &mut buffer)?;
+            if n == 0 {
                 return Ok(true);
+            }
+            if n > MAX_REQUEST_BYTES {
+                emit(out, &page_error_line(0, "request too long"))?;
+                return Ok(false);
             }
             let line = buffer.strip_suffix(b"\n").unwrap_or(&buffer);
             let line = line.strip_suffix(b"\r").unwrap_or(line);
@@ -242,8 +252,11 @@ fn main() -> ExitCode {
             render_pages((file, side, prefix, pages), out)
         }
         _ => {
-            eprintln!("Usage: novapdf <file.pdf> <side_px> <prefix> <page> [page...]");
-            eprintln!("       novapdf --serve <file.pdf>");
+            let _ = writeln!(
+                io::stderr(),
+                "Usage: nova <file.pdf> <side_px> <prefix> <page> [page...]"
+            );
+            let _ = writeln!(io::stderr(), "       nova --serve <file.pdf>");
             return ExitCode::from(2);
         }
     };
@@ -251,8 +264,8 @@ fn main() -> ExitCode {
         Ok(true) => ExitCode::SUCCESS,
         Ok(false) => ExitCode::FAILURE,
         Err(e) => {
-            // Without `eprintln!`, which panics if standard error is closed too.
-            let _ = writeln!(io::stderr(), "cannot write the results: {e}");
+            // Standard error can also be closed.
+            let _ = writeln!(io::stderr(), "I/O error: {e}");
             ExitCode::FAILURE
         }
     }
@@ -267,9 +280,7 @@ mod tests {
     fn lines_follow_the_protocol() {
         assert_eq!(
             engine_line(),
-            format!(
-                "{{\"paso\":\"motor\",\"nombre\":\"NovaPDF\",\"version\":\"{ENGINE_VERSION}\"}}"
-            )
+            format!("{{\"paso\":\"motor\",\"nombre\":\"Nova\",\"version\":\"{ENGINE_VERSION}\"}}")
         );
         assert_eq!(
             open_line(0.002, 100),
@@ -295,7 +306,7 @@ mod tests {
 
     impl Folder {
         fn new(name: &str) -> Self {
-            let path = std::env::temp_dir().join(format!("novapdf-{}-{name}", std::process::id()));
+            let path = std::env::temp_dir().join(format!("nova-{}-{name}", std::process::id()));
             std::fs::create_dir_all(&path).unwrap();
             std::fs::write(path.join("a.pdf"), document()).unwrap();
             Self(path)
@@ -417,6 +428,25 @@ mod tests {
     }
 
     #[test]
+    fn serve_caps_unterminated_lines() {
+        let folder = Folder::new("cap");
+        for extra in [0, 1, MAX_REQUEST_BYTES] {
+            let bytes = vec![b' '; MAX_REQUEST_BYTES + extra];
+            let mut input = io::Cursor::new(bytes);
+            let mut out = Vec::new();
+            assert_eq!(
+                serve(&folder.file("a.pdf"), &mut input, &mut out).unwrap(),
+                extra == 0
+            );
+            assert_eq!(input.position() as usize, MAX_REQUEST_BYTES + extra.min(1));
+            assert_eq!(
+                String::from_utf8(out).unwrap().contains("request too long"),
+                extra != 0
+            );
+        }
+    }
+
+    #[test]
     fn requests_are_answered_one_by_one() {
         let folder = Folder::new("serve");
         let output = folder.file("with a space ");
@@ -441,11 +471,11 @@ mod tests {
     #[test]
     fn paths_do_not_have_to_be_text() {
         use std::os::unix::ffi::{OsStrExt, OsStringExt};
-        let prefix = OsString::from_vec(b"/tmp/a\xFF\xFEb".to_vec());
+        let prefix = OsString::from_vec(b"relative/a\xFF\xFEb".to_vec());
         let path = output_path(&prefix, 12);
-        assert_eq!(path.as_os_str().as_bytes(), b"/tmp/a\xFF\xFEb_p12.ppm");
-        let (page, side, path) = parse_request(b"3\t100\t/tmp/\xFF\t.ppm").unwrap();
+        assert_eq!(path.as_os_str().as_bytes(), b"relative/a\xFF\xFEb_p12.ppm");
+        let (page, side, path) = parse_request(b"3\t100\trelative/\xFF\t.ppm").unwrap();
         assert_eq!((page, side), (Some(3), Some(100)));
-        assert_eq!(path.as_os_str().as_bytes(), b"/tmp/\xFF\t.ppm");
+        assert_eq!(path.as_os_str().as_bytes(), b"relative/\xFF\t.ppm");
     }
 }

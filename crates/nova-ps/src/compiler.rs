@@ -1,6 +1,6 @@
-//! General, exact optimizing compiler for ISO 32000-1 §7.10.5 Type 4 PostScript functions.
+//! Optimizing compiler for ISO 32000-1 §7.10.5 Type 4 PostScript functions.
 //!
-//! Architecture (4 passes, 100% pure Rust `std`, `#![forbid(unsafe_code)]`, bit-for-bit exact):
+//! Five passes preserve interpreter semantics, including its degree-trig approximations:
 //! - **Pass 1**: Symbolic stack-to-register lowering into a typed SSA register IR (`RegOp`/`Stmt`),
 //!   with exact constant folding, exact boolean comparison inversion, exact IEEE-754 unary/additive
 //!   canonicalization, and dead code elimination. Dynamic stack depth (`copy`/`index`/`roll` with
@@ -16,6 +16,7 @@
 //! - **Pass 4**: Static interval/range analysis and exact integer-lane specialization (`FastIntKernel`)
 //!   with precomputed Granlund-Montgomery / Barrett constant-modulus reduction (zero hardware
 //!   division) and 8-wide batched evaluation (`[i64; 8]` / `[f64; 8]`) for LLVM NEON auto-vectorization.
+//! - **Pass 5**: Allocate physical registers, reusing slots after their last use.
 
 use std::collections::HashMap;
 
@@ -913,7 +914,7 @@ pub(crate) enum CompiledProgram {
 }
 
 impl CompiledProgram {
-    /// Compiles a parsed `PsProgram` through all 4 optimization passes.
+    /// Compiles a parsed `PsProgram` through all five optimization passes.
     pub(crate) fn compile(
         program: &PsProgram,
         domain: &[(f64, f64)],
@@ -4672,8 +4673,7 @@ fn compact_to_compiled_fn(p1: Pass1Output) -> CompiledFn {
     for m in p1.stmts {
         if matches!(m.stmt, Stmt::Op { .. } | Stmt::IfElse { .. }) {
             base_ps_ops = base_ps_ops.saturating_add(m.ps_ops);
-        }
-        if matches!(m.stmt, Stmt::Op { .. }) {
+            // IfElse carries the pending stack peak of its parent block too.
             base_peak_stack = base_peak_stack.max(m.peak_stack);
         }
         body.push(m.stmt);
@@ -9731,7 +9731,7 @@ mod tests {
     }
 
     /// Generates an unrolled `iters`-step Mandelbrot escape-time Type 4 PostScript function using
-    /// `Pluma`-style obfuscations (`gt not`, `sub neg`, `-1.0 sub`) AND an optional interior trap!
+    /// equivalent expressions (`gt not`, `sub neg`, `-1.0 sub`) and an optional interior trap.
     fn build_escape_time_ps(iters: usize, with_interior_trap: bool) -> String {
         // Stack layout throughout loop: [cx, cy, zr, zi, iter] (or [cx, cy, zr, zi, trap, iter])
         let mut s = String::with_capacity(iters * 140 + 256);
@@ -9740,9 +9740,9 @@ mod tests {
             // Stack: [cx, cy, zr, zi, iter]  (indices: 4=cx, 3=cy, 2=zr, 1=zi, 0=iter)
             let step = concat!(
                 "2 index dup mul 2 index dup mul add 4.0 gt not { ",
-                // zr_new = -(zi^2 - zr^2) + cx   (Pluma-style `sub neg`)
+                // zr_new = -(zi^2 - zr^2) + cx
                 // zi_new = 2 * zr * zi + cy
-                // iter_new = iter - (-1.0)       (Pluma-style `-1.0 sub`)
+                // iter_new = iter - (-1.0)
                 "2 index dup mul 2 index dup mul exch sub neg 5 index add ",
                 "3 index 3 index mul 2.0 mul 5 index add ",
                 "2 index -1.0 sub ",
@@ -9791,7 +9791,7 @@ mod tests {
             ..Budget::default()
         };
 
-        // Part A: 10,000-iteration Pluma-style escape-time loop
+        // Part A: 10,000-iteration algebraically rewritten escape-time loop
         let code = build_escape_time_ps(10_000, false);
         let t_parse = Instant::now();
         let f = PostScriptFunction::parse(
@@ -9813,7 +9813,7 @@ mod tests {
         );
         assert!(
             stats.num_linear_counters >= 1,
-            "Pass 3 must identify Pluma `-1.0 sub` iter counter"
+            "Pass 3 must identify the `-1.0 sub` iter counter"
         );
         assert!(
             stats.num_regs <= 64,
@@ -10027,6 +10027,27 @@ mod tests {
     }
 
     #[test]
+    fn parent_stack_peak_before_ifelse_is_charged() {
+        let f = PostScriptFunction::parse(
+            vec![(-1., 1.)],
+            vec![(0., 1.)],
+            b"{ 0 gt 1 2 pop pop { 1 } { 0 } ifelse }",
+        )
+        .unwrap();
+        let budget = Budget {
+            max_ps_stack: 2,
+            ..Budget::default()
+        };
+        assert!(f.compile_stats().is_compiled);
+        for x in [-1., 1.] {
+            assert!(matches!(
+                f.eval(&[x], &mut [0.], &budget),
+                Err(NovaError::LimitExceeded(_))
+            ));
+        }
+    }
+
+    #[test]
     fn hostile_inputs_and_budget_enforcement() {
         let mut out = [0.0];
         let default_budget = Budget::default();
@@ -10121,7 +10142,7 @@ mod tests {
     }
 
     #[test]
-    fn fast_degree_trig_within_1_ulp_and_cardinal_exact() {
+    fn fast_degree_trig_within_2_ulp_and_cardinal_exact() {
         use crate::ps::{ps_cos, ps_cos_x8, ps_sin, ps_sin_x8};
 
         // Cardinal angles must be bit-exact (including +0.0 sign!)
@@ -10143,7 +10164,7 @@ mod tests {
             assert_eq!(ps_cos(deg).to_bits(), ec.to_bits(), "cos({deg})");
         }
 
-        // Verify scalar vs x8 bit-equality and < 1.5 ULP accuracy vs libm across 20,000 angles!
+        // Verify scalar vs x8 bit equality and reduced-angle accuracy across 20,000 angles.
         let mut s: u64 = 0x517C_C1B7_2722_0A95;
         let mut next_f64 = || -> f64 {
             s = s
@@ -10152,8 +10173,15 @@ mod tests {
             let u = (s >> 11) as f64 / ((1u64 << 53) as f64);
             (u - 0.5) * 200_000.0
         };
-        let mut max_err_sin = 0.0f64;
-        let mut max_err_cos = 0.0f64;
+        let check_ulps = |actual: f64, expected: f64| {
+            if actual != expected {
+                assert_eq!(actual.is_sign_negative(), expected.is_sign_negative());
+                assert!(
+                    actual.to_bits().abs_diff(expected.to_bits()) <= 2,
+                    "{actual} differs from {expected} by more than two ULP"
+                );
+            }
+        };
         for _ in 0..2500 {
             let degs: [f64; 8] = std::array::from_fn(|_| next_f64());
             let sx = ps_sin_x8(degs);
@@ -10180,12 +10208,10 @@ mod tests {
                     2 => -r.cos(),
                     _ => r.sin(),
                 };
-                max_err_sin = max_err_sin.max((sx[l] - ref_s).abs());
-                max_err_cos = max_err_cos.max((cx[l] - ref_c).abs());
+                check_ulps(sx[l], ref_s);
+                check_ulps(cx[l], ref_c);
             }
         }
-        assert!(max_err_sin < 5e-16, "max_err_sin={max_err_sin:e}");
-        assert!(max_err_cos < 5e-16, "max_err_cos={max_err_cos:e}");
     }
 
     /// Builds a two-phase trigonometric trap Type 4 PostScript function:
@@ -10465,7 +10491,7 @@ mod tests {
             "[BENCH 1M px / 8T] mandelbrot_escape_10k (10k escape):  {dt_mandelbrot_escape_10k:.3} s (checksum={checksum_o:.3})"
         );
 
-        // 3. 387 + 9,613 escape-time + `sin*sin > 0.85` trap!
+        // Partitioned loop regression with a trigonometric trap in the second phase.
         let f_two_phase_trig_trap = Arc::new(
             PostScriptFunction::parse(
                 vec![(-2.5, 2.5), (-2.5, 2.5)],
@@ -10504,7 +10530,7 @@ mod tests {
         let checksum_f: f64 = handles.into_iter().map(|h| h.join().unwrap()).sum();
         let dt_two_phase_trig_trap = t2.elapsed().as_secs_f64();
         eprintln!(
-            "[BENCH 1M px / 8T] two_phase_trig_trap (387+9613 trig trap): {dt_two_phase_trig_trap:.3} s (checksum={checksum_f:.3})"
+            "[BENCH 1M px / 8T] two_phase_trig_trap (partitioned loop regression): {dt_two_phase_trig_trap:.3} s (checksum={checksum_f:.3})"
         );
     }
 
@@ -10685,36 +10711,146 @@ mod tests {
         assert_batch_bit_identical(&f, &pts, &budget);
     }
 
+    // Stack [u, v, x, y, n]. Start off the origin, alternate equivalent
+    // guards and increments, then add a cosine/sine trap on the updated pair.
+    fn synthetic_orbit(color: bool) -> String {
+        let mut code = String::from("{ 0.125 -0.25 0 ");
+        for i in 0..53 {
+            let (guard, increment) = if i % 2 == 0 {
+                ("9.0 le", "2 index 2 add")
+            } else {
+                ("9.0 gt not", "2 index -2 sub")
+            };
+            let diff = if color { "sub abs" } else { "sub" };
+            code.push_str(&format!(
+                "2 index dup mul 2 index dup mul add {guard} {{ \
+                 2 index dup mul 2 index dup mul {diff} 5 index add \
+                 3 index 3 index mul 1.375 mul 5 index add \
+                 {increment} 6 3 roll pop pop pop }} if "
+            ));
+            if i >= 19 {
+                code.push_str("2 index 72 mul cos 2 index 135 mul sin mul abs 0.625 gt { exch pop -5.0 exch } if ");
+            }
+        }
+        // Keep only n, then exercise range clipping in the color case.
+        code.push_str("5 1 roll pop pop pop pop ");
+        code.push_str(if color {
+            "dup 106 eq { pop 0.25 0.5 0.75 } { sqrt dup 33 mul cos exch dup 0.2 mul exch 47 mul sin } ifelse }"
+        } else { "106 div }" });
+        code
+    }
+
+    #[test]
+    fn escape_update_must_leave_the_next_radius_finite() {
+        // The first guard passes. The product is finite, but its square
+        // overflows when the next iteration computes the radius.
+        let step = "2 index dup mul 2 index dup mul add 1e90 lt { \
+                  2 index dup mul 2 index dup mul sub 5 index add \
+                  3 index 3 index mul 1e90 mul 5 index add \
+                  2 index 1 add 6 3 roll pop pop pop } if ";
+        let code = format!(
+            "{{ 1e40 1e40 0 {} 5 1 roll pop pop pop pop }}",
+            step.repeat(24)
+        );
+        let f = PostScriptFunction::parse(vec![(-1., 1.); 2], vec![(0., 24.)], code.as_bytes())
+            .unwrap();
+        let budget = Budget::default();
+        assert!(f.compile_stats().is_compiled);
+        let reference = f.eval_reference(&[0., 0.], &mut [0.], &budget).unwrap_err();
+        let scalar = f.eval(&[0., 0.], &mut [0.], &budget).unwrap_err();
+        let batch = f
+            .eval_batch(&[[0., 0.]; 8], &mut [[0.; 4]; 8], 1, &budget)
+            .unwrap_err();
+        assert_eq!(scalar.to_string(), reference.to_string());
+        assert_eq!(batch.to_string(), reference.to_string());
+    }
+
+    #[test]
+    fn discarded_arithmetic_preserves_errors_across_escape_execution_modes() {
+        let budget = Budget::default();
+        for (extra, bad) in [
+            ("", 0.0),
+            ("2 index sqrt pop", -0.5),
+            ("2 index 1.0 exch div pop", -0.015625),
+            ("2 index ln pop", -0.5),
+            ("2 index log pop", -0.5),
+            ("2 index 0.5 exp pop", -0.5),
+            ("2 index 1e10 mul cvi cvr pop", -0.5),
+            ("1 3 index 10 mul cvi idiv pop", 0.0),
+            ("1 3 index 10 mul cvi mod pop", 0.0),
+        ] {
+            // All lanes start at x=1/8. The first update makes x=1/64+u,
+            // so the failing lane reaches the error inside the recurrence.
+            let step = format!(
+                "2 index dup mul 2 index dup mul add 9 lt {{ {extra} \
+                 2 index dup mul 2 index dup mul sub 5 index add \
+                 3 index 3 index mul 1.5 mul 5 index add \
+                 2 index 1 add 6 3 roll pop pop pop }} if "
+            );
+            let code = format!(
+                "{{ 0.125 0.0 0 {} 5 1 roll pop pop pop pop }}",
+                step.repeat(24)
+            );
+            let f = PostScriptFunction::parse(vec![(-1., 1.); 2], vec![(0., 24.)], code.as_bytes())
+                .unwrap();
+            let super::CompiledProgram::Compiled(cf) = f.get_compiled_for_test() else {
+                panic!("{extra}")
+            };
+            assert!(
+                cf.body
+                    .iter()
+                    .any(|stmt| matches!(stmt, super::Stmt::RepeatLoop(_))),
+                "{extra}"
+            );
+            if extra.is_empty() {
+                assert!(
+                    cf.body
+                        .iter()
+                        .any(|stmt| matches!(stmt,super::Stmt::RepeatLoop(lp)
+                    if lp.flat_kernel.as_ref().is_some_and(|k|k.escape2d_plan.is_some())))
+                );
+                continue;
+            }
+            for stmt in &cf.body {
+                if let super::Stmt::RepeatLoop(lp) = stmt {
+                    if extra.contains("sqrt") {
+                        assert!(lp.flat_kernel.is_some());
+                    }
+                    assert!(
+                        lp.flat_kernel
+                            .as_ref()
+                            .is_none_or(|k| k.escape2d_plan.is_none()),
+                        "{extra}"
+                    );
+                }
+            }
+            let good = if extra.contains("1e10") { 0.125 } else { 0.25 };
+            let mut points = [[good, 0.]; 8];
+            assert_bit_identical(&f, &points[0], &budget);
+            assert_batch_bit_identical(&f, &points, &budget);
+            points[6][0] = bad;
+            let reference = f
+                .eval_reference(&points[6], &mut [0.], &budget)
+                .unwrap_err();
+            let scalar = f.eval(&points[6], &mut [0.], &budget).unwrap_err();
+            let batch = f
+                .eval_batch(&points, &mut [[0.; 4]; 8], 1, &budget)
+                .unwrap_err();
+            assert_eq!(scalar.to_string(), reference.to_string(), "{extra}");
+            assert_eq!(batch.to_string(), reference.to_string(), "{extra}");
+        }
+    }
+
     #[test]
     fn two_phase_heterogeneous_trig_trap_folds_with_int_counter() {
         let budget = Budget {
             max_ps_ops: 10_000_000,
             ..Budget::default()
         };
-        let p1_vars = [
-            "2 copy dup mul exch dup mul add 4 exch gt { 2 copy mul 1.9 mul abs 3 1 roll dup mul 2 1 roll dup mul exch sub 4 index add exch 3 index add 3 -1 roll 1 add 3 1 roll } if ",
-            "2 copy dup mul exch dup mul add 4 lt { 2 copy mul 1.9 exch mul abs 3 -2 roll dup mul exch dup mul exch sub 4 index add exch 3 index add 3 2 roll -1 sub 3 -2 roll } if ",
-            "2 copy 1 copy mul exch dup mul add 4 ge not { 2 copy mul +1.90 mul abs 3 1 roll dup mul exch dup mul sub neg 4 index add exch 3 index add 3 2 roll 1 exch add 3 -2 roll } if ",
-        ];
-        let p2_vars = [
-            "2 copy dup mul exch dup mul add 4 lt { 2 copy mul 1.90 mul abs 3 1 roll dup mul exch 0 index mul exch sub 4 index add exch 3 index add 3 -1 roll 1 add 3 -2 roll } if 2 copy 33554 mul sin exch 33554 mul sin mul .8440 gt { exch pop 100 exch } if ",
-            "2 copy dup mul exch 0 index mul add 4 lt { 2 copy mul 1.9 exch mul abs 3 -2 roll 0 index mul exch 0 index mul sub neg 4 index add exch 3 index add 3 -1 roll -1 sub 3 1 roll } if 2 copy 33554 exch mul sin exch 33554 mul sin mul 0.844 le not { exch pop 100 2 -1 roll } if ",
-        ];
-        let mut code = String::from("{ 0 0 0 ");
-        for i in 0..80 {
-            code.push_str(p1_vars[i % p1_vars.len()]);
-        }
-        for i in 0..320 {
-            code.push_str(p2_vars[i % p2_vars.len()]);
-        }
-        code.push_str("pop pop 3 1 roll pop pop 400.0 div }");
-
-        let f = PostScriptFunction::parse(
-            vec![(-0.6, 0.2), (-0.4, 0.4)],
-            vec![(0.0, 1.0)],
-            code.as_bytes(),
-        )
-        .unwrap();
+        let code = synthetic_orbit(false);
+        let f =
+            PostScriptFunction::parse(vec![(-1.25, 1.25); 2], vec![(0.0, 1.0)], code.as_bytes())
+                .unwrap();
         let stats = f.compile_stats();
         assert!(stats.is_compiled);
         assert_eq!(
@@ -10749,7 +10885,7 @@ mod tests {
             .map(|i| {
                 let fx = (i % 4) as f64 / 3.0;
                 let fy = (i / 4) as f64 / 3.0;
-                [-0.55 + fx * 0.7, -0.35 + fy * 0.7]
+                [-1.125 + fx * 2.25, -0.75 + fy * 1.5]
             })
             .collect();
         for pt in &pts {
@@ -11027,26 +11163,9 @@ mod tests {
             max_ps_ops: 10_000_000,
             ..Budget::default()
         };
-        let p1_vars = [
-            "2 copy dup mul exch dup mul add +4 ge not { 2 copy mul +1.90 mul 3 1 roll dup mul exch dup mul sub neg abs 4 index add exch 3 index add 3 2 roll +1 add 3 -2 roll } if ",
-            "2 copy dup mul exch 0 index mul add +4 exch gt { 2 copy mul +1.9 mul 3 1 roll dup mul exch dup mul exch sub abs 4 index add exch 3 index add 3 -1 roll +1 add 3 -2 roll } if ",
-            "2 copy 1 copy mul exch dup mul add +4 lt { 2 copy mul +1.9 exch mul 3 -2 roll dup mul exch dup mul exch sub abs 4 index add exch 3 index add 3 2 roll -1 sub 3 1 roll } if ",
-        ];
-        let p2_vars = [
-            "2 copy dup mul exch dup mul add +4 lt { 2 copy mul +1.9 mul 3 -2 roll dup mul exch dup mul exch sub abs 4 index add exch 3 index add 3 -1 roll +1 add 3 -2 roll } if 2 copy +33554 mul sin exch +33554 mul sin mul +.8440 gt { exch pop +100 exch } if ",
-            "2 copy dup mul exch 0 index mul add +4 ge not { 2 copy mul +1.90 mul 3 1 roll dup mul exch dup mul sub neg abs 4 index add exch 3 index add 3 2 roll -1 sub 3 1 roll } if 2 copy +33554 exch mul sin exch +33554 mul sin mul +0.844 le not { 2 1 roll pop +100 exch } if ",
-        ];
-        let mut code = String::from("{ 0 0 0 ");
-        for i in 0..80 {
-            code.push_str(p1_vars[i % p1_vars.len()]);
-        }
-        for i in 0..320 {
-            code.push_str(p2_vars[i % p2_vars.len()]);
-        }
-        code.push_str("pop pop 3 -2 roll pop pop dup +400 ge { pop 0 0 0 } { sqrt +46.30 mul dup +140 add sin +1 add +2 div exch dup +198 add sin +1 exch add +2 div exch +239 add sin +1 add +2 div } ifelse }");
-
+        let code = synthetic_orbit(true);
         let f = PostScriptFunction::parse(
-            vec![(-0.3353, 0.3313), (-0.3386, 0.328)],
+            vec![(-1.25, 1.25); 2],
             vec![(0.0, 1.0), (0.0, 1.0), (0.0, 1.0)],
             code.as_bytes(),
         )
@@ -11096,7 +11215,7 @@ mod tests {
             .map(|i| {
                 let fx = (i % 4) as f64 / 3.0;
                 let fy = (i / 4) as f64 / 3.0;
-                [-0.3353 + fx * 0.6666, -0.3386 + fy * 0.6666]
+                [-1.125 + fx * 2.25, -0.75 + fy * 1.5]
             })
             .collect();
         for pt in &pts {

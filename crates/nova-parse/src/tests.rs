@@ -1203,6 +1203,32 @@ fn strict_dict_start_rejects_damaged_opening() {
 }
 
 #[test]
+fn omitted_v2_length_decrypts_as_forty_bits() {
+    // Generated with nova-codec's legacy fixture helper for R=3, a 40-bit
+    // file key, empty user password, owner password "owner" and P=-44.
+    for length in ["", "/Length 40"] {
+        let mut pdf = minimal();
+        pdf.obj(5, "<916c7fd2>").obj(
+            6,
+            format!(
+                "<< /Filter /Standard /V 2 /R 3 /P -44 {length} \
+             /O <61840a4e66456bd408feb9a45fc05fce6d8f57574f1350bf0362c1836240898c> \
+             /U <60e45879ce5f73eeff9e6d8e220df6d32a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a> >>"
+            ),
+        );
+        let at = pdf
+            .xref("/Size 7 /Root 1 0 R /Encrypt 6 0 R /ID [(0123456789abcdef)(0123456789abcdef)]");
+        pdf.startxref(at);
+        let doc = open(pdf.buf);
+        assert!(doc.is_encrypted());
+        assert_eq!(
+            doc.get_object(ObjRef::new(5, 0)).unwrap().as_str_bytes(),
+            Some(&b"nova"[..])
+        );
+    }
+}
+
+#[test]
 fn damaged_or_non_dict_encrypt_opens_without_decryption() {
     let build_with_encrypt = |enc_obj: Option<&str>, trailer_enc: &str| {
         let mut pdf = minimal();

@@ -3,22 +3,22 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
-APP_DIR="$SCRIPT_DIR/NovaPDF.app"
+APP_DIR="$SCRIPT_DIR/Nova.app"
 CONTENTS="$APP_DIR/Contents"
 MACOS_DIR="$CONTENTS/MacOS"
 RES_DIR="$CONTENTS/Resources"
 BUILD_TMP="$SCRIPT_DIR/build"
 
 if [[ "${1:-}" != "--skip-cargo" ]]; then
-  echo "==> Building NovaPDF release binary (Rust std, 0 external crates)..."
+  echo "==> Building Nova release binary (Rust std, 0 external crates)..."
   (cd "$REPO_ROOT" && cargo build --release --locked)
 fi
 
-echo "==> Packaging NovaPDF.app..."
+echo "==> Packaging Nova.app..."
 rm -rf "$APP_DIR" "$BUILD_TMP"
 mkdir -p "$MACOS_DIR" "$RES_DIR" "$BUILD_TMP"
 
-cp "$REPO_ROOT/target/release/novapdf" "$MACOS_DIR/novapdf"
+cp "$REPO_ROOT/target/release/nova" "$MACOS_DIR/nova"
 
 echo "==> Compiling native Swift AppKit viewer..."
 swiftc -O \
@@ -26,7 +26,7 @@ swiftc -O \
   -framework CoreGraphics \
   -framework UniformTypeIdentifiers \
   "$SCRIPT_DIR/Sources/main.swift" \
-  -o "$MACOS_DIR/NovaPDFViewer"
+  -o "$MACOS_DIR/NovaViewer"
 
 echo "==> Generating app icon..."
 cat > "$BUILD_TMP/gen_icon.swift" <<'EOF'
@@ -98,17 +98,17 @@ cat > "$CONTENTS/Info.plist" <<'EOF'
 <plist version="1.0">
 <dict>
     <key>CFBundleName</key>
-    <string>NovaPDF</string>
+    <string>Nova</string>
     <key>CFBundleDisplayName</key>
-    <string>NovaPDF Viewer</string>
+    <string>Nova</string>
     <key>CFBundleIdentifier</key>
-    <string>dev.novapdf.viewer</string>
+    <string>dev.alvarosh15.nova</string>
     <key>CFBundleVersion</key>
     <string>0.1.0</string>
     <key>CFBundleShortVersionString</key>
     <string>0.1.0</string>
     <key>CFBundleExecutable</key>
-    <string>NovaPDFViewer</string>
+    <string>NovaViewer</string>
     <key>CFBundleIconFile</key>
     <string>AppIcon</string>
     <key>CFBundlePackageType</key>
@@ -138,12 +138,12 @@ cat > "$CONTENTS/Info.plist" <<'EOF'
             <key>NSMenuItem</key>
             <dict>
                 <key>default</key>
-                <string>Previsualizar con NovaPDF</string>
+                <string>Preview with Nova</string>
             </dict>
             <key>NSMessage</key>
             <string>quickLookFromService</string>
             <key>NSPortName</key>
-            <string>NovaPDF</string>
+            <string>Nova</string>
             <key>NSSendFileTypes</key>
             <array>
                 <string>com.adobe.pdf</string>

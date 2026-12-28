@@ -101,7 +101,7 @@ func rotateImage(_ image: NSImage, degrees: Int) -> NSImage {
     return NSImage(cgImage: outCG, size: NSSize(width: dstW, height: dstH))
 }
 
-// MARK: - NovaPDF Persistent Engine Session
+// MARK: - Nova Persistent Engine Session
 
 struct OpenResult {
     let engineName: String
@@ -161,7 +161,7 @@ final class NovaSession {
     private let closeLock = NSLock()
 
     private(set) var info = OpenResult(
-        engineName: "NovaPDF",
+        engineName: "Nova",
         engineVersion: "0.1.0",
         pageCount: 0,
         openSeconds: 0
@@ -169,22 +169,22 @@ final class NovaSession {
 
     static func locateBinary() -> URL? {
         if let execURL = Bundle.main.executableURL {
-            let bundled = execURL.deletingLastPathComponent().appendingPathComponent("novapdf")
+            let bundled = execURL.deletingLastPathComponent().appendingPathComponent("nova")
             if FileManager.default.isExecutableFile(atPath: bundled.path) {
                 return bundled
             }
         }
         var candidates: [String] = []
-        if let envPath = ProcessInfo.processInfo.environment["NOVAPDF_BIN"], !envPath.isEmpty {
+        if let envPath = ProcessInfo.processInfo.environment["NOVA_BIN"], !envPath.isEmpty {
             candidates.append(envPath)
         }
-        candidates.append(FileManager.default.currentDirectoryPath + "/target/release/novapdf")
+        candidates.append(FileManager.default.currentDirectoryPath + "/target/release/nova")
         let bundleParent = Bundle.main.bundleURL
             .deletingLastPathComponent()
             .deletingLastPathComponent()
             .deletingLastPathComponent().path
         if !bundleParent.isEmpty {
-            candidates.append(bundleParent + "/target/release/novapdf")
+            candidates.append(bundleParent + "/target/release/nova")
         }
         for path in candidates where FileManager.default.isExecutableFile(atPath: path) {
             return URL(fileURLWithPath: path)
@@ -194,13 +194,13 @@ final class NovaSession {
 
     init(pdfURL: URL) throws {
         guard let binURL = Self.locateBinary() else {
-            throw NSError(domain: "NovaPDF", code: 1, userInfo: [
-                NSLocalizedDescriptionKey: "No se encontró el binario 'novapdf'. Ejecuta apps/macos/build.sh."
+            throw NSError(domain: "Nova", code: 1, userInfo: [
+                NSLocalizedDescriptionKey: "No se encontró el binario 'nova'. Ejecuta apps/macos/build.sh."
             ])
         }
 
         let td = FileManager.default.temporaryDirectory
-            .appendingPathComponent("novapdf-viewer-\(UUID().uuidString)", isDirectory: true)
+            .appendingPathComponent("nova-viewer-\(UUID().uuidString)", isDirectory: true)
         try FileManager.default.createDirectory(at: td, withIntermediateDirectories: true)
         self.tempDir = td
 
@@ -233,23 +233,23 @@ final class NovaSession {
         guard let motorLine = stdoutReader.readLine(),
               let motorObj = Self.parseJSON(motorLine) else {
             self.close()
-            throw NSError(domain: "NovaPDF", code: 2, userInfo: [
-                NSLocalizedDescriptionKey: "El motor NovaPDF cerró inesperadamente al iniciar."
+            throw NSError(domain: "Nova", code: 2, userInfo: [
+                NSLocalizedDescriptionKey: "El motor Nova cerró inesperadamente al iniciar."
             ])
         }
-        let engineName = motorObj["nombre"] as? String ?? "NovaPDF"
+        let engineName = motorObj["nombre"] as? String ?? "Nova"
         let engineVersion = motorObj["version"] as? String ?? "0.1.0"
 
         guard let openLine = stdoutReader.readLine(),
               let openObj = Self.parseJSON(openLine) else {
             self.close()
-            throw NSError(domain: "NovaPDF", code: 3, userInfo: [
+            throw NSError(domain: "Nova", code: 3, userInfo: [
                 NSLocalizedDescriptionKey: "No se recibió respuesta al abrir el PDF."
             ])
         }
         if let err = openObj["error"] as? String {
             self.close()
-            throw NSError(domain: "NovaPDF", code: 4, userInfo: [
+            throw NSError(domain: "Nova", code: 4, userInfo: [
                 NSLocalizedDescriptionKey: err
             ])
         }
@@ -268,7 +268,7 @@ final class NovaSession {
         let isClosed = closed
         closeLock.unlock()
         if isClosed {
-            throw NSError(domain: "NovaPDF", code: 9, userInfo: [NSLocalizedDescriptionKey: "Sesión cerrada."])
+            throw NSError(domain: "Nova", code: 9, userInfo: [NSLocalizedDescriptionKey: "Sesión cerrada."])
         }
 
         stderrLock.lock()
@@ -279,18 +279,18 @@ final class NovaSession {
         let outURL = tempDir.appendingPathComponent("frame_\(renderCounter % 2).ppm")
         let req = "\(page)\t\(sidePx)\t\(outURL.path)\n"
         guard let reqData = req.data(using: .utf8) else {
-            throw NSError(domain: "NovaPDF", code: 5, userInfo: [NSLocalizedDescriptionKey: "Error de codificación."])
+            throw NSError(domain: "Nova", code: 5, userInfo: [NSLocalizedDescriptionKey: "Error de codificación."])
         }
         try stdinHandle.write(contentsOf: reqData)
 
         guard let line = stdoutReader.readLine(),
               let obj = Self.parseJSON(line) else {
-            throw NSError(domain: "NovaPDF", code: 6, userInfo: [
-                NSLocalizedDescriptionKey: "El proceso NovaPDF se detuvo al renderizar la página \(page)."
+            throw NSError(domain: "Nova", code: 6, userInfo: [
+                NSLocalizedDescriptionKey: "El proceso Nova se detuvo al renderizar la página \(page)."
             ])
         }
         if let err = obj["error"] as? String {
-            throw NSError(domain: "NovaPDF", code: 7, userInfo: [NSLocalizedDescriptionKey: err])
+            throw NSError(domain: "Nova", code: 7, userInfo: [NSLocalizedDescriptionKey: err])
         }
 
         let seconds = obj["s"] as? Double ?? 0
@@ -298,7 +298,7 @@ final class NovaSession {
         let px = obj["px"] as? [Int] ?? [0, 0]
 
         guard let img = loadPPMImage(at: outURL) else {
-            throw NSError(domain: "NovaPDF", code: 8, userInfo: [
+            throw NSError(domain: "Nova", code: 8, userInfo: [
                 NSLocalizedDescriptionKey: "No se pudo leer la imagen PPM generada."
             ])
         }
@@ -681,7 +681,7 @@ final class WelcomeView: NSView {
         card.layer?.shadowOpacity = 0.35
         card.layer?.shadowRadius = 20
 
-        let title = NSTextField(labelWithString: "NovaPDF")
+        let title = NSTextField(labelWithString: "Nova")
         title.font = .systemFont(ofSize: 32, weight: .bold)
         title.textColor = .white
         title.alignment = .center
@@ -776,8 +776,8 @@ enum ZoomMode {
 
 final class ViewerWindowController: NSWindowController, NSWindowDelegate, NSTextFieldDelegate,
                                     NSTableViewDataSource, NSTableViewDelegate {
-    private let workerQueue = DispatchQueue(label: "dev.novapdf.worker", qos: .userInitiated)
-    private let thumbQueue = DispatchQueue(label: "dev.novapdf.thumbs", qos: .utility)
+    private let workerQueue = DispatchQueue(label: "dev.alvarosh15.nova.worker", qos: .userInitiated)
+    private let thumbQueue = DispatchQueue(label: "dev.alvarosh15.nova.thumbs", qos: .utility)
     private let requestLock = NSLock()
     private var latestRequestID: UInt64 = 0
     private var sessionEpoch: UInt64 = 0
@@ -839,7 +839,7 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, NSText
             : NSRect(x: 0, y: 0, width: 1160, height: 840)
         let style: NSWindow.StyleMask = [.titled, .closable, .miniaturizable, .resizable]
         let win = NSWindow(contentRect: rect, styleMask: style, backing: .buffered, defer: false)
-        win.title = quickLookMode ? "NovaPDF — Vista Rápida (Espacio/Esc para cerrar)" : "NovaPDF"
+        win.title = quickLookMode ? "Nova — Vista Rápida (Espacio/Esc para cerrar)" : "Nova"
         win.minSize = NSSize(width: 680, height: 480)
         win.center()
         win.appearance = NSAppearance(named: .darkAqua)
@@ -1170,8 +1170,8 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, NSText
                     self.zoomScale = 1.0
                     self.welcomeView.isHidden = true
                     self.window?.title = self.quickLookMode
-                        ? "\(url.lastPathComponent) — NovaPDF Vista Rápida (Espacio/Esc)"
-                        : "\(url.lastPathComponent) — NovaPDF"
+                        ? "\(url.lastPathComponent) — Nova Vista Rápida (Espacio/Esc)"
+                        : "\(url.lastPathComponent) — Nova"
                     self.window?.representedURL = url
                     self.thumbTableView.reloadData()
                     // Automatically show thumbnail sidebar for multi-page docs in normal mode
@@ -1663,7 +1663,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         true
     }
 
-    // Finder Service: "Previsualizar con NovaPDF" (bindable to any keyboard shortcut in macOS Settings)
+    // Finder Service: "Preview with Nova" (bindable to any keyboard shortcut in macOS Settings)
     @objc func quickLookFromService(_ pboard: NSPasteboard, userData: String?, error: AutoreleasingUnsafeMutablePointer<NSString?>) {
         let urls = (pboard.readObjects(forClasses: [NSURL.self], options: [
             .urlReadingFileURLsOnly: true
@@ -1719,11 +1719,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         // App menu
         let appItem = NSMenuItem()
         let appMenu = NSMenu()
-        appMenu.addItem(withTitle: "Acerca de NovaPDF", action: #selector(NSApplication.orderFrontStandardAboutPanel(_:)), keyEquivalent: "")
+        appMenu.addItem(withTitle: "Acerca de Nova", action: #selector(NSApplication.orderFrontStandardAboutPanel(_:)), keyEquivalent: "")
         appMenu.addItem(.separator())
-        appMenu.addItem(withTitle: "Ocultar NovaPDF", action: #selector(NSApplication.hide(_:)), keyEquivalent: "h")
+        appMenu.addItem(withTitle: "Ocultar Nova", action: #selector(NSApplication.hide(_:)), keyEquivalent: "h")
         appMenu.addItem(.separator())
-        appMenu.addItem(withTitle: "Salir de NovaPDF", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
+        appMenu.addItem(withTitle: "Salir de Nova", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
         appItem.submenu = appMenu
         mainMenu.addItem(appItem)
 

@@ -2138,8 +2138,17 @@ pub(crate) fn try_build_flat_repeat_kernel(
     Some(kernel)
 }
 
-fn find_flat_rdef(ops: &[FlatOp], r: u16) -> Option<FlatOp> {
-    for &op in ops.iter().rev() {
+// Flat locals have one definition. Starting from the guard and state
+// outputs, mark each definition reached while matching the recurrence.
+// Prefix and body share the same operation indices.
+#[derive(Clone, Copy)]
+struct EscapeOps<'a> {
+    ops: &'a [FlatOp],
+    consumed: &'a [std::cell::Cell<bool>],
+}
+
+fn find_flat_rdef(ops: EscapeOps<'_>, r: u16) -> Option<FlatOp> {
+    for (index, &op) in ops.ops.iter().enumerate().rev() {
         let dst = match op {
             FlatOp::ConstR { dst, .. }
             | FlatOp::IntToReal { dst, .. }
@@ -2174,14 +2183,15 @@ fn find_flat_rdef(ops: &[FlatOp], r: u16) -> Option<FlatOp> {
             _ => None,
         };
         if dst == Some(r) {
+            ops.consumed[index].set(true);
             return Some(op);
         }
     }
     None
 }
 
-fn find_flat_idef(ops: &[FlatOp], r: u16) -> Option<FlatOp> {
-    for &op in ops.iter().rev() {
+fn find_flat_idef(ops: EscapeOps<'_>, r: u16) -> Option<FlatOp> {
+    for (index, &op) in ops.ops.iter().enumerate().rev() {
         let dst = match op {
             FlatOp::ConstI { dst, .. }
             | FlatOp::AddIGuard { dst, .. }
@@ -2200,14 +2210,15 @@ fn find_flat_idef(ops: &[FlatOp], r: u16) -> Option<FlatOp> {
             _ => None,
         };
         if dst == Some(r) {
+            ops.consumed[index].set(true);
             return Some(op);
         }
     }
     None
 }
 
-fn find_flat_bdef(ops: &[FlatOp], r: u16) -> Option<FlatOp> {
-    for &op in ops.iter().rev() {
+fn find_flat_bdef(ops: EscapeOps<'_>, r: u16) -> Option<FlatOp> {
+    for (index, &op) in ops.ops.iter().enumerate().rev() {
         let dst = match op {
             FlatOp::ConstB { dst, .. }
             | FlatOp::EqR { dst, .. }
@@ -2236,17 +2247,18 @@ fn find_flat_bdef(ops: &[FlatOp], r: u16) -> Option<FlatOp> {
             _ => None,
         };
         if dst == Some(r) {
+            ops.consumed[index].set(true);
             return Some(op);
         }
     }
     None
 }
 
-fn is_square_of(ops: &[FlatOp], r: u16, x: u16) -> bool {
+fn is_square_of(ops: EscapeOps<'_>, r: u16, x: u16) -> bool {
     matches!(find_flat_rdef(ops, r), Some(FlatOp::MulR { a, b, .. }) if a == x && b == x)
 }
 
-fn match_opt_abs(ops: &[FlatOp], r: u16, target: u16) -> Option<bool> {
+fn match_opt_abs(ops: EscapeOps<'_>, r: u16, target: u16) -> Option<bool> {
     if r == target {
         return Some(false);
     }
@@ -2278,7 +2290,11 @@ fn try_build_escape2d_plan(lp: &RepeatLoop, kernel: &FlatRepeatKernel) -> Option
         return None;
     }
 
-    let prefix = &kernel.ops[..g.guard_prefix_end];
+    let consumed = vec![std::cell::Cell::new(false); kernel.ops.len()];
+    let prefix = EscapeOps {
+        ops: &kernel.ops[..g.guard_prefix_end],
+        consumed: &consumed,
+    };
     let (sum_r, limit, inclusive) = match find_flat_bdef(prefix, g.cond_breg)? {
         FlatOp::LtConstR { a, c, .. } if g.exit_on_false => (a, c, false),
         FlatOp::LeConstR { a, c, .. } if g.exit_on_false => (a, c, true),
@@ -2314,7 +2330,10 @@ fn try_build_escape2d_plan(lp: &RepeatLoop, kernel: &FlatRepeatKernel) -> Option
     };
 
     // Try both assignments of `(zr, zi)` to `(s0, s1)`.
-    let all_ops = &kernel.ops;
+    let all_ops = EscapeOps {
+        ops: &kernel.ops,
+        consumed: &consumed,
+    };
     let mut matched_pair = None;
     for (zr_slot, zr_in, zr_out, zi_slot, zi_in, zi_out) in [
         (
@@ -2477,7 +2496,10 @@ fn try_build_escape2d_plan(lp: &RepeatLoop, kernel: &FlatRepeatKernel) -> Option
         let Some((cy_local, k, abs_zr, abs_zi, abs_out)) = zi_match else {
             continue;
         };
-        if !k.is_finite() || k.abs() >= 1e100 {
+        // Only the first radius check tests for infinity at runtime.
+        // On every passing iteration |zr * zi| <= limit/2. Leave headroom
+        // for the translation (<1e100) and squaring in the next guard.
+        if !k.is_finite() || k.abs() >= 1e100 || limit * k.abs() > 1e150 {
             continue;
         }
         matched_pair = Some((
@@ -2538,6 +2560,18 @@ fn try_build_escape2d_plan(lp: &RepeatLoop, kernel: &FlatRepeatKernel) -> Option
             }
             RegType::Bool => return None,
         }
+    }
+
+    // A discarded result can still signal a domain error or overflow.
+    // Fail closed on every unmatched operation except literal loads.
+    if kernel.ops.iter().zip(&consumed).any(|(op, used)| {
+        !used.get()
+            && !matches!(
+                op,
+                FlatOp::ConstR { .. } | FlatOp::ConstI { .. } | FlatOp::ConstB { .. }
+            )
+    }) {
+        return None;
     }
 
     Some(Escape2DPlan {

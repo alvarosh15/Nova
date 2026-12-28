@@ -2,8 +2,12 @@
 //! painted.
 //!
 //! Their colour depends on a single variable, so it is evaluated beforehand twice for each pixel
-//! that the axis crosses. Taking the colour of a pixel from there is as good as evaluating the
-//! functions at its centre, and much faster.
+//! that the axis crosses. The colour of a pixel is interpolated linearly at its centre between the
+//! two nearest values, which is much faster than evaluating the functions there.
+//!
+//! That assumes that the functions are smooth at the scale of half a pixel. The jump of one that is
+//! not continuous becomes a ramp half a pixel long, and one that oscillates faster than the table
+//! is aliased, although not in the same way as when it is evaluated at the centres.
 
 use crate::raster::IRect;
 use crate::shading::{Shading, ShadingKind, eval_shading_color, evaluation_cost, solve_radial_s};

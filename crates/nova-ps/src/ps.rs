@@ -131,12 +131,31 @@ pub struct PsProgram {
     pub body: Vec<PsInstr>,
 }
 
-/// A PDF Type 4 (PostScript Calculator) function.
-pub struct PostScriptFunction {
+/// A PDF Type 4 function. Clones share an immutable definition and its plan.
+/// Field reads go through Deref. Replacing the definition requires parsing a
+/// new function, so no change can leave a cached plan stale.
+///
+/// ```compile_fail
+/// fn change(f: &mut nova_ps::PostScriptFunction) {
+///     f.program.body.clear();
+/// }
+/// ```
+#[derive(Clone)]
+pub struct PostScriptFunction(Arc<PostScriptDefinition>);
+
+/// Read-only view of the inputs to Type 4 compilation.
+pub struct PostScriptDefinition {
     pub domain: Vec<(f64, f64)>,
     pub range: Vec<(f64, f64)>,
     pub program: PsProgram,
-    compiled: Arc<OnceLock<CompiledProgram>>,
+    compiled: OnceLock<CompiledProgram>,
+}
+
+impl std::ops::Deref for PostScriptFunction {
+    type Target = PostScriptDefinition;
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
 }
 
 impl fmt::Debug for PostScriptFunction {
@@ -146,17 +165,6 @@ impl fmt::Debug for PostScriptFunction {
             .field("range", &self.range)
             .field("program", &self.program)
             .finish()
-    }
-}
-
-impl Clone for PostScriptFunction {
-    fn clone(&self) -> Self {
-        Self {
-            domain: self.domain.clone(),
-            range: self.range.clone(),
-            program: self.program.clone(),
-            compiled: Arc::clone(&self.compiled),
-        }
     }
 }
 
@@ -197,12 +205,12 @@ impl PostScriptFunction {
         validate_pairs(&range, "Range")?;
 
         let program = parse_program(source, max_depth)?;
-        Ok(Self {
+        Ok(Self(Arc::new(PostScriptDefinition {
             domain,
             range,
             program,
-            compiled: Arc::new(OnceLock::new()),
-        })
+            compiled: OnceLock::new(),
+        })))
     }
 
     pub fn num_inputs(&self) -> usize {
@@ -229,7 +237,7 @@ impl PostScriptFunction {
         self.get_compiled().stats()
     }
 
-    /// Evaluates the PostScript calculator function within `budget`, using the exact optimizing
+    /// Evaluates the PostScript calculator function within `budget`, using the optimizing
     /// register compiler with automatic transparent fallback to the reference stack interpreter.
     pub fn eval(&self, inputs: &[f64], outputs: &mut [f64], budget: &Budget) -> NovaResult<()> {
         let m = self.domain.len();
@@ -1206,7 +1214,7 @@ const PI_OVER_180_LO: f64 = 2.948_652_270_870_168_7e-19;
 /// Fast degree range reduction bound (`|deg| <= 1e12` guarantees `k * 90.0` is exact in `f64`).
 const FAST_TRIG_MAX_DEG: f64 = 1e12;
 
-/// Fast, branchless, `< 1 ULP` degree trig core (`q_off = 0` for sin, `q_off = 1` for cos).
+/// Degree trig core (tested within 2 ULP of reduced-angle libm) (`q_off = 0` for sin, `q_off = 1` for cos).
 /// Precondition: `deg.abs() <= FAST_TRIG_MAX_DEG` (so `k * 90.0` and `deg - k * 90.0` are exact).
 #[inline(always)]
 fn ps_trig_deg_fast_core(deg: f64, q_off: i64) -> f64 {

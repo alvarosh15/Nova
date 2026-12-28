@@ -3,7 +3,7 @@
 //! - Type 2: Axial (linear) shading
 //! - Type 3: Radial shading
 //! - Type 4: Free-form Gouraud-shaded triangle mesh
-//! - Type 5: Lattice-form Gouraud-shaded triangle mesh (streaming row-ring!)
+//! - Type 5: Lattice-form Gouraud-shaded triangle mesh, which only keeps two rows of vertices
 //! - Type 6: Coons patch mesh
 //! - Type 7: Tensor-product patch mesh
 

@@ -1,6 +1,6 @@
 //! Bytes of DeviceCMYK converted to sRGB, several pixels at a time.
 
-use nova_color::{swop_ink_coverage, swop_inks_to_linear};
+use nova_color::{ink_coverage, solid_inks_linear};
 
 /// Pixels that are computed at a time.
 const LANES: usize = 16;
@@ -20,25 +20,21 @@ pub(crate) struct Press {
 impl Press {
     /// `steps` has the minimum of each component and what each unit of its samples adds to it.
     pub(crate) fn new(steps: &[(f64, f64)], light: Vec<u8>) -> Self {
-        let table = |&(lo, step): &(f64, f64)| {
-            std::array::from_fn(|v| swop_ink_coverage(lo + v as f64 * step) as f32)
+        let table = |(ink, &(lo, step)): (usize, &(f64, f64))| {
+            std::array::from_fn(|v| ink_coverage(ink, lo + v as f64 * step) as f32)
         };
-        // Solid inks are out of the range of sRGB, but not half of them.
-        let mut terms: [[f64; 3]; 16] = std::array::from_fn(|i| {
-            let area = |ink: usize| if i >> ink & 1 == 1 { 0.5 } else { 0.0 };
-            swop_inks_to_linear(std::array::from_fn(area))
-        });
+        let mut terms = *solid_inks_linear();
         let levels = (light.len() - 1) as f64;
         for ink in 0..4 {
             for i in (0..16).filter(|i| i >> ink & 1 == 1) {
                 let without = terms[i ^ (1 << ink)];
                 for (term, without) in terms[i].iter_mut().zip(without) {
-                    *term = (*term - without) * 2.0;
+                    *term -= without;
                 }
             }
         }
         Self {
-            areas: steps.iter().map(table).collect(),
+            areas: steps.iter().take(4).enumerate().map(table).collect(),
             terms: terms.map(|t| t.map(|v| (v * levels) as f32)),
             light,
         }
@@ -94,7 +90,7 @@ fn add_terms(terms: &[f32; 16], [c, m, y, k]: &[[f32; LANES]; 4]) -> [u16; LANES
 #[cfg(test)]
 mod tests {
     use super::*;
-    use nova_color::{cmyk_to_srgb_swop, linear_to_srgb};
+    use nova_color::{cmyk_to_srgb, linear_to_srgb};
 
     #[test]
     fn bytes_are_the_same_as_converting_each_colour() {
@@ -117,7 +113,7 @@ mod tests {
             press.convert(&samples, &mut out);
             for (px, s) in out.iter().zip(samples.chunks_exact(4)) {
                 let ink = |i: usize| step.0 + f64::from(s[i]) * step.1;
-                let expected = cmyk_to_srgb_swop(ink(0), ink(1), ink(2), ink(3)).map(byte);
+                let expected = cmyk_to_srgb(ink(0), ink(1), ink(2), ink(3)).map(byte);
                 assert_eq!(px[3], 255);
                 for (a, b) in px.iter().zip(expected) {
                     assert!(a.abs_diff(b) <= 1, "{s:?}: {px:?} {expected:?}");

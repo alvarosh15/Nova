@@ -137,10 +137,12 @@ impl Encoding {
     }
 }
 
-/// Parses glyph index names such as `g123`, `gid123`, `glyph123`, `index123`, or `C123`.
+/// Parses standard PDF GID-indexed glyph-name fallback heuristics: `g<N>`, `gid<N>`,
+/// `glyph<N>`, `index<N>`, and `C<N>` (ignoring any `.suffix` variant).
 ///
-/// Many PDF producers emit `/Differences` entries like `/g36` to refer directly to glyph ID 36
-/// in an embedded font rather than a Unicode codepoint.
+/// Many PDF producers and font subsetters emit `/Differences` entries or `post` glyph names
+/// such as `/g36`, `/gid42`, `/glyph12`, `/index5`, or `/C10` to reference glyph IDs directly
+/// in an embedded font rather than using standard Adobe Glyph List names.
 pub fn parse_gid_glyph_name(name: &str) -> Option<u16> {
     let base = name.split('.').next().unwrap_or(name);
     let digits = base
@@ -255,8 +257,10 @@ fn resolve_single_glyph_component(part: &str) -> Option<String> {
         }
     }
 
-    // `gXXXX` with 4 hex digits occasionally used as Unicode alias when not purely GID;
-    // keep `parse_gid_glyph_name` as primary for GID resolution.
+    // Standard legacy PDF glyph-name fallback heuristic: `G<XX>` (prefix `'G'` followed by
+    // 2 hex digits) is emitted by legacy producers to encode single-byte character codes
+    // directly when AGL lookup does not match. Decimal GID-indexed names (`g`, `gid`,
+    // `glyph`, `index`, `C`) are handled separately by `parse_gid_glyph_name`.
     if let Some(hex) = part.strip_prefix('G')
         && hex.len() == 2
         && hex.bytes().all(|b| b.is_ascii_hexdigit())

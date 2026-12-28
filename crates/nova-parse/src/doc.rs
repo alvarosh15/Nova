@@ -166,8 +166,9 @@ impl PdfDoc {
         &self.catalog
     }
 
-    /// Whether the trailer has an `/Encrypt` entry (§7.6). This crate does not decrypt: strings
-    /// and stream data of such documents are returned as stored.
+    /// Reports the presence of the trailer `/Encrypt` key (§7.6). Authenticated
+    /// documents decrypt strings and streams on access. A malformed entry can
+    /// still be present when the document was recovered without decryption.
     pub fn is_encrypted(&self) -> bool {
         self.trailer().contains_key(b"Encrypt")
     }

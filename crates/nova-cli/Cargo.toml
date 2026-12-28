@@ -5,7 +5,7 @@ edition.workspace = true
 license.workspace = true
 
 [[bin]]
-name = "novapdf"
+name = "nova"
 path = "src/main.rs"
 
 [dependencies]

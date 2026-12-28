@@ -30,7 +30,8 @@ const MAX_EXACT_CUTS: usize = 16;
 /// Lines that integrate a pixel times the pieces it has, and limits of the former.
 const LINE_BUDGET: usize = 8192;
 const LINES: (usize, usize) = (8, 64);
-/// Crossings that a pixel is cut at.
+/// Crossings that a pixel is cut at. From then on, the order of its pieces between two cuts is the
+/// one that they have in the middle, even if they cross there, so its coverage is approximate.
 const MAX_CROSSINGS: usize = 128;
 /// Average number of pieces per pixel from which a whole row is integrated along lines.
 const DENSE_ROW: usize = 48;

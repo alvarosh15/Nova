@@ -21,8 +21,9 @@ pub(crate) enum SecurityState {
     None,
     /// Authenticated security handler ready to decrypt strings and streams.
     Active(Arc<DocSecurity>),
-    /// Trailer specifies a non-null `/Encrypt` entry, but its object is syntactically damaged or
-    /// not a dictionary, so streams may contain undecryptable ciphertext.
+    /// Recover from a syntactically invalid or non-dictionary `/Encrypt` object
+    /// by opening without decryption. Undecodable streams can be empty in this
+    /// state. Authentication failures for valid dictionaries still propagate.
     Damaged,
 }
 
@@ -125,9 +126,9 @@ impl DocSecurity {
 
         let v = get_i32(b"V", Some(0), &mut steps)?;
         let r = get_i32(b"R", None, &mut steps)?;
+        // ISO 32000-1 Table 20 specifies 40 bits for V=2 without /Length.
         let default_len = match v {
-            1 => 40,
-            2 | 4 => 128,
+            4 => 128,
             5 => 256,
             _ => 40,
         };

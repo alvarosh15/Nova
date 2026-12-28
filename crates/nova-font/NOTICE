@@ -3,17 +3,22 @@
 `nova-font` is a pure-Rust (`std`-only, `#![forbid(unsafe_code)]`) font engine written
 from scratch under the MIT License (see repository root `LICENSE`).
 
-This file documents the provenance and licenses of all standard static data tables bundled
-in `crates/nova-font/`.
+This file documents the provenance, modifications, and licenses of all static data tables
+and public specification constants used in `crates/nova-font/`.
 
 ---
 
-## 1. Adobe Glyph List (`src/encoding.rs` — `AGL_TABLE`)
+## 1. Adobe Glyph List & ITC Zapf Dingbats Glyph List (`src/encoding.rs` — `AGL_TABLE`)
 
-The glyph-name-to-Unicode table (`AGL_TABLE`) in `src/encoding.rs` is derived from the
-official Adobe Glyph List / Adobe Glyph List for New Fonts (`adobe-type-tools/agl-aglfn`),
-used alongside the standard 8-bit encoding tables defined in ISO 32000-1 Annex D
-(`WIN_ANSI`, `MAC_ROMAN`, `STANDARD`, `MAC_EXPERT`, `SYMBOL`, `ZAPF_DINGBATS`).
+The glyph-name-to-Unicode table (`AGL_TABLE`) in `src/encoding.rs` is derived from both
+`glyphlist.txt` (Adobe Glyph List) and `zapfdingbats.txt` (ITC Zapf Dingbats `aXX` glyph
+names) in `adobe-type-tools/agl-aglfn`, used alongside the standard 8-bit encoding tables
+defined in ISO 32000-1 Annex D (`WIN_ANSI`, `MAC_ROMAN`, `STANDARD`, `MAC_EXPERT`,
+`SYMBOL`, `ZAPF_DINGBATS`).
+
+Modifications vs. upstream: `AGL_TABLE` incorporates 151 PDF-compatibility modifications
+relative to upstream `glyphlist.txt` (for example, legacy PDF glyph-name aliases and
+single-scalar canonical mappings expected by PDF text extraction and font encoding).
 
 Upstream repository: <https://github.com/adobe-type-tools/agl-aglfn>
 
@@ -24,21 +29,21 @@ Redistribution and use in source and binary forms, with or without
 modification, are permitted provided that the following conditions are
 met:
 
-1. Redistributions of source code must retain the above copyright
-   notice, this list of conditions and the following disclaimer.
+Redistributions of source code must retain the above copyright notice,
+this list of conditions and the following disclaimer.
 
-2. Redistributions in binary form must reproduce the above copyright
-   notice, this list of conditions and the following disclaimer in the
-   documentation and/or other materials provided with the distribution.
+Redistributions in binary form must reproduce the above copyright
+notice, this list of conditions and the following disclaimer in the
+documentation and/or other materials provided with the distribution.
 
-3. Neither the name of the copyright holder nor the names of its
-   contributors may be used to endorse or promote products derived from
-   this software without specific prior written permission.
+Neither the name of Adobe nor the names of its contributors may be
+used to endorse or promote products derived from this software without
+specific prior written permission.
 
-THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS
-IS" AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED
-TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A
-PARTICULAR PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT
+THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS
+"AS IS" AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT
+LIMITED TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR
+A PARTICULAR PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT
 HOLDER OR CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL,
 SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT
 LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE,
@@ -50,45 +55,91 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 ---
 
-## 2. Adobe CJK CID-to-Unicode & Predefined CMap Tables (`src/cid.rs`, `src/cmap_tables.rs`)
+## 2. Adobe CJK CID-to-Unicode Tables (`src/cid.rs`)
 
 The run-length-encoded CID-to-Unicode tables in `src/cid.rs`:
-- **Adobe-Japan1-6** (`AJ1_BMP_RUNS` and `AJ1_SUP_ENTRIES`, covering 13,772 mapped CIDs across
-  the BMP and supplementary planes; Adobe Technical Note #5078), and
-- **Adobe-GB1-5** (`GB1_BMP_RUNS` and `GB1_SUP_ENTRIES`, covering 30,279 mapped CIDs across
-  the BMP and supplementary planes; Adobe Technical Note #5079 / `Adobe-GB1-UCS2`),
+- **Adobe-GB1-5 / `Adobe-GB1-UCS2`** (`GB1_BMP_RUNS` and `GB1_SUP_ENTRIES`, covering
+  30,279 mapped CIDs across the BMP and supplementary planes; Adobe Technical Note #5079),
+  and
+- **Adobe-Japan1-6 / `Adobe-Japan1-UCS2`** (`AJ1_BMP_RUNS` and `AJ1_SUP_ENTRIES`, covering
+  13,772 mapped CIDs across the BMP and supplementary planes; Adobe Technical Note #5078)
 
-and the predefined legacy CJK CID CMap range tables in `src/cmap_tables.rs`
-(`EUC-H/V`, `H/V`, `90ms-RKSJ-H/V`, `90msp-RKSJ-H/V`, `83pv-RKSJ-H`, `90pv-RKSJ-H/V`,
-`Add-RKSJ-H/V`, `Ext-RKSJ-H/V`, `RKSJ-H/V`, `78-EUC-H/V`, `78-RKSJ-H/V`, `78ms-RKSJ-H/V`,
-`GB-EUC-H/V`, `GBpc-EUC-H/V`, `GBK-EUC-H/V`, `GBKp-EUC-H/V`, and `GBK2K-H/V`)
+are derived from Adobe's Mapping Resources for PDF
+(`adobe-type-tools/mapping-resources-pdf`).
+
+Modifications vs. upstream: the `Adobe-Japan1` table includes 7 PDF-compatibility
+adjustments relative to upstream `Adobe-Japan1-UCS2` (e.g., mapping the yen sign /
+legacy Shift-JIS compatibility code points expected in PDF CJK rendering).
+
+Upstream repository: <https://github.com/adobe-type-tools/mapping-resources-pdf>
+
+```text
+Copyright 1990-2019 Adobe. All rights reserved.
+
+Redistribution and use in source and binary forms, with or without
+modification, are permitted provided that the following conditions are
+met:
+
+Redistributions of source code must retain the above copyright notice,
+this list of conditions and the following disclaimer.
+
+Redistributions in binary form must reproduce the above copyright
+notice, this list of conditions and the following disclaimer in the
+documentation and/or other materials provided with the distribution.
+
+Neither the name of Adobe nor the names of its contributors may be
+used to endorse or promote products derived from this software without
+specific prior written permission.
+
+THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS
+"AS IS" AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT
+LIMITED TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR
+A PARTICULAR PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT
+HOLDER OR CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL,
+SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT
+LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE,
+DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY
+THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
+(INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
+OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+```
+
+---
+
+## 3. Adobe Predefined CJK CMap Tables (`src/cmap_tables.rs`)
+
+The 33 predefined legacy CJK CID CMap range tables in `src/cmap_tables.rs`
+(23 Adobe-Japan1 CMaps: `EUC-H/V`, `H/V`, `90ms-RKSJ-H/V`, `90msp-RKSJ-H/V`,
+`83pv-RKSJ-H`, `90pv-RKSJ-H/V`, `Add-RKSJ-H/V`, `Ext-RKSJ-H/V`, `RKSJ-H/V`,
+`78-EUC-H/V`, `78-RKSJ-H/V`, `78ms-RKSJ-H/V`; and 10 Adobe-GB1 CMaps: `GB-EUC-H/V`,
+`GBpc-EUC-H/V`, `GBK-EUC-H/V`, `GBKp-EUC-H/V`, `GBK2K-H/V`)
 
 are derived from the official Adobe CMap Resources (`adobe-type-tools/cmap-resources`).
 
 Upstream repository: <https://github.com/adobe-type-tools/cmap-resources>
 
 ```text
-Copyright 1990-2020 Adobe (http://www.adobe.com/).
+Copyright 1990-2023 Adobe. All rights reserved.
 
 Redistribution and use in source and binary forms, with or without
 modification, are permitted provided that the following conditions are
 met:
 
-1. Redistributions of source code must retain the above copyright
-   notice, this list of conditions and the following disclaimer.
+Redistributions of source code must retain the above copyright notice,
+this list of conditions and the following disclaimer.
 
-2. Redistributions in binary form must reproduce the above copyright
-   notice, this list of conditions and the following disclaimer in the
-   documentation and/or other materials provided with the distribution.
+Redistributions in binary form must reproduce the above copyright
+notice, this list of conditions and the following disclaimer in the
+documentation and/or other materials provided with the distribution.
 
-3. Neither the name of the copyright holder nor the names of its
-   contributors may be used to endorse or promote products derived from
-   this software without specific prior written permission.
+Neither the name of Adobe nor the names of its contributors may be
+used to endorse or promote products derived from this software without
+specific prior written permission.
 
-THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS
-IS" AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED
-TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A
-PARTICULAR PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT
+THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS
+"AS IS" AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT
+LIMITED TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR
+A PARTICULAR PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT
 HOLDER OR CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL,
 SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT
 LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE,
@@ -100,7 +151,7 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 ---
 
-## 3. CFF Standard Strings & Predefined Charsets (`src/cff.rs`)
+## 4. CFF Standard Strings & Predefined Charsets (`src/cff.rs`)
 
 `CFF_STANDARD_STRINGS` (391 standard SIDs), `EXPERT_CHARSET`, and `EXPERT_SUBSET_CHARSET`
 in `src/cff.rs` are transcribed from the public specification tables in Adobe Technical
@@ -108,8 +159,25 @@ Note #5176 (*The Compact Font Format Specification*, Appendices A and C).
 
 ---
 
-## 4. TrueType Macintosh Standard Glyph Names (`src/truetype.rs`)
+## 5. TrueType Macintosh Standard Glyph Names (`src/truetype.rs`)
 
 `MAC_STANDARD_NAMES` (258 standard Macintosh glyph names) in `src/truetype.rs` is
 transcribed from the public specification table in the Apple TrueType Reference Manual and
 the OpenType `post` Table (Format 2.0) Specification.
+
+---
+
+## 6. Type 1 `eexec` Encryption Constants (`src/type1.rs`)
+
+The Type 1 `eexec` and CharString decryption constants (`EEXEC_KEY = 55665`, `C1 = 52845`,
+`C2 = 22719`) in `src/type1.rs` are the public algorithm parameters defined in *Adobe Type 1
+Font Format* (Version 1.1), Section 7.2 ("Encryption").
+
+---
+
+## 7. System Font Resolution Disclosure (`src/system.rs`)
+
+`nova-font` does **not** bundle, embed, or redistribute any third-party font files. For PDF
+documents that reference unembedded fonts (such as the PDF Standard 14 fonts or named
+desktop/CJK fonts), `src/system.rs` resolves and reads matching fonts directly from the
+host operating system's installed font directories at runtime.

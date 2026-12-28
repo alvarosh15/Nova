@@ -21,9 +21,16 @@ use std::ops::Range;
 const TOLERANCE: f64 = 1.0 / 30.0;
 /// Dashes of one stroke.
 const MAX_DASHES: usize = 4_000_000;
-/// Dash patterns with a shorter period, in pixels, are painted as their average. A period cut by
-/// the edge of a pixel changes its coverage by less than half a level out of 255.
+/// Nobody sees the dashes of patterns with a shorter period, in pixels, but only their average. A
+/// period cut by the edge of a pixel changes its coverage by less than half a level out of 255.
 const BLURRED_PERIOD: f64 = 1.0 / 512.0;
+/// Period of the dashes that replace shorter ones where the average is not enough. A pixel has a
+/// whole number of them, so what it cuts from one side it has on the other. With more of them, the
+/// pixels where lines cross would have too many edges to compute their area exactly.
+const COARSE_PERIOD: f64 = 1.0 / 10.0;
+/// Bands of rows that all of those dashes may cross, one after another. The time that it takes to
+/// paint them depends on it.
+const MAX_COARSE_BANDS: f64 = 1e6;
 /// Longer periods are too, where that is proved to change the coverage of any pixel by less than this.
 const UNNOTICED: f64 = 0.5 / 255.0;
 /// Lines of a path that are compared with each other to prove it.
@@ -63,17 +70,25 @@ enum Dashing {
     /// Dashes so short that the line is painted whole, with this fraction of its opacity.
     Average(f64),
     Split(Dashes),
+    /// Dashes that can neither be averaged nor painted one by one.
+    TooMany,
 }
 
 impl Dashing {
     /// Lines are measured in a user space that `to_device` takes to pixels, `scale` times larger
-    /// than the one of `verbs` and `style`. `width` is that of the line there.
+    /// than the one of `verbs` and `style`. `width` is that of the line there, and dashes are only
+    /// needed in `visible`, in device space.
+    ///
+    /// The average is right where each point is reached by one line at most. Where two of them
+    /// cross, their dashes leave uncovered the product of what each one leaves, and not what one of
+    /// them does.
     fn new(
         verbs: &[PathVerb],
         style: &StrokeStyle,
         scale: f64,
         width: f64,
         to_device: Matrix,
+        visible: Rect,
     ) -> Self {
         let array: Vec<f64> = style.dash_array.iter().map(|d| d * scale).collect();
         let Some(pattern) = Dashes::new(&array, style.dash_phase * scale) else {
@@ -89,8 +104,28 @@ impl Dashing {
         // may see without the rest, and those of the ends of the line may belong to no dash.
         let is_even = style.line_cap == LineCap::Butt && pattern.unevenness() * across <= UNNOTICED;
         let half = width * 0.5;
-        if pattern.period() <= BLURRED_PERIOD || is_even && are_lines_apart(verbs, scale, half) {
-            return Self::Average(pattern.painted_fraction(style.line_cap, half));
+        let is_blurred = pattern.period() <= BLURRED_PERIOD;
+        let average = pattern.painted_fraction(style.line_cap, half);
+        // Lines may overlap if they are solid. With caps they are, or almost: what is left between
+        // two dashes is narrower than a period, so all of it, or all of the line, is too thin.
+        let is_solid = style.line_cap != LineCap::Butt || average <= 0.0 || average >= 1.0;
+        if is_blurred && is_solid || (is_blurred || is_even) && are_lines_apart(verbs, scale, half)
+        {
+            return Self::Average(average);
+        }
+        if style.line_cap == LineCap::Butt && pattern.period() < COARSE_PERIOD {
+            // Hardly more than the fraction that they paint can be seen, so others with the same
+            // one do.
+            let length = reached(visible, to_device, style, width)
+                .map_or(0.0, |seen| seen_length(verbs, scale, seen));
+            let height = (width * stretch).min(visible.height());
+            let bands = length / COARSE_PERIOD * (1.0 + height / f64::from(BAND_ROWS));
+            if bands <= MAX_COARSE_BANDS {
+                return Self::Split(pattern.stretched(COARSE_PERIOD));
+            }
+            if is_blurred {
+                return Self::TooMany;
+            }
         }
         Self::Split(pattern)
     }
@@ -175,27 +210,8 @@ fn reached(visible: Rect, to_device: Matrix, style: &StrokeStyle, width: f64) ->
     })
 }
 
-/// How many segments of a path without dashes take as much memory, once there are outlines, as the
-/// dashes that [`stroke`] makes, or fewer.
-pub(crate) fn dash_load(
-    verbs: &[PathVerb],
-    style: &StrokeStyle,
-    ctm: Matrix,
-    visible: Rect,
-) -> usize {
-    if style.dash_array.is_empty() {
-        return 0;
-    }
-    let Some((scale, to_device)) = measured(ctm) else {
-        return 0;
-    };
-    let width = measured_width(style, scale);
-    let Dashing::Split(dashes) = Dashing::new(verbs, style, scale, width, to_device) else {
-        return 0;
-    };
-    let Some(seen) = reached(visible, to_device, style, width) else {
-        return 0;
-    };
+/// At least the length of the part of a path that is inside `seen`, `scale` times larger.
+fn seen_length(verbs: &[PathVerb], scale: f64, seen: Rect) -> f64 {
     // No segment has more than this inside.
     let most = seen.width().hypot(seen.height());
     let mut length = 0.0;
@@ -213,6 +229,32 @@ pub(crate) fn dash_load(
             PathVerb::Close => go(&mut last, start),
         }
     }
+    length
+}
+
+/// How many segments of a path without dashes take as much memory, once there are outlines, as the
+/// dashes that [`stroke`] makes, or fewer.
+pub(crate) fn dash_load(
+    verbs: &[PathVerb],
+    style: &StrokeStyle,
+    ctm: Matrix,
+    visible: Rect,
+) -> usize {
+    if style.dash_array.is_empty() {
+        return 0;
+    }
+    let Some((scale, to_device)) = measured(ctm) else {
+        return 0;
+    };
+    let width = measured_width(style, scale);
+    let dashing = Dashing::new(verbs, style, scale, width, to_device, visible);
+    let Dashing::Split(dashes) = dashing else {
+        return 0;
+    };
+    let Some(seen) = reached(visible, to_device, style, width) else {
+        return 0;
+    };
+    let length = seen_length(verbs, scale, seen);
     let sides = match style.line_cap {
         LineCap::Round => 2 + 2 * arc_steps(width * 0.5, PI),
         _ => 4,
@@ -254,10 +296,15 @@ pub(crate) fn stroke(
     let mut seen = extent(&corners(visible));
     let mut blurred = false;
     if !style.dash_array.is_empty() {
-        match Dashing::new(verbs, style, scale, width, to_device) {
+        match Dashing::new(verbs, style, scale, width, to_device, visible) {
             Dashing::Solid => {}
             Dashing::Average(part) => (painted, blurred) = (part, true),
             Dashing::Split(pattern) => dashes = Some(pattern),
+            Dashing::TooMany => {
+                return Err(NovaError::LimitExceeded(
+                    "stroke with too many dashes that may overlap".into(),
+                ));
+            }
         }
         if blurred || dashes.is_some() {
             let Some(reached) = reached(visible, to_device, style, width) else {
@@ -2036,12 +2083,19 @@ mod tests {
         assert!((total(1.0 / 500.0) - total(1.0 / 520.0)).abs() < 0.5);
     }
 
+    const RECT: Rect = Rect {
+        x0: 0.0,
+        y0: 0.0,
+        x1: 64.0,
+        y1: 64.0,
+    };
+
     /// Whether the dashes of a path are replaced by their average.
     fn is_averaged(path: &Path, style: &StrokeStyle, ctm: Matrix) -> bool {
         let (scale, to_device) = measured(ctm).unwrap();
         let width = measured_width(style, scale);
         matches!(
-            Dashing::new(&path.verbs, style, scale, width, to_device),
+            Dashing::new(&path.verbs, style, scale, width, to_device, RECT),
             Dashing::Average(_)
         )
     }
@@ -2166,12 +2220,6 @@ mod tests {
             let load = dash_load(&path.verbs, &style, Matrix::IDENTITY, RECT);
             assert_eq!(load == 0, expected);
         };
-        const RECT: Rect = Rect {
-            x0: 0.0,
-            y0: 0.0,
-            x1: 64.0,
-            y1: 64.0,
-        };
         check(&lines(&[[5.0, 5.0, 50.0, 9.0]]), true);
         check(
             &lines(&[[5.0, 5.0, 50.0, 9.0], [5.0, 20.0, 50.0, 30.0]]),
@@ -2209,6 +2257,160 @@ mod tests {
                 ..style.clone()
             };
             assert!(!is_averaged(&line, &style, Matrix::IDENTITY));
+        }
+    }
+
+    #[test]
+    fn fine_dashes_that_cross_paint_the_same_in_any_direction() {
+        for [dash, gap] in [[1.0, 1.0], [1.0, 3.0], [3.0, 7.0], [9.0, 1.0]] {
+            let part = dash / (dash + gap);
+            let both = 1.0 - (1.0 - part) * (1.0 - part);
+            let style = StrokeStyle {
+                line_width: 12.0,
+                dash_array: vec![dash * 1e-6, gap * 1e-6],
+                ..StrokeStyle::default()
+            };
+            let (mut max, mut squares, mut count) = (0.0f64, 0.0, 0.0);
+            for case in 0..48 {
+                let (sin, cos) = (f64::from(case % 24) * PI / 48.0).sin_cos();
+                let turned = Matrix::new(cos, sin, -sin, cos, 0.0, 0.0);
+                // The dashes are not as fine in one direction as in the other.
+                let squeeze = [1.0, 0.6][case as usize / 24];
+                let ctm = Matrix::new(squeeze, 0.0, 0.0, 1.0, 32.3, 31.6);
+                let mut path = Path::new();
+                for (a, b) in [((-60.0, 0.0), (60.0, 0.0)), ((0.0, -60.0), (0.0, 60.0))] {
+                    let place = |(x, y)| turned.transform_point(Point::new(x, y));
+                    let (a, b) = (place(a), place(b));
+                    path.move_to(a.x, a.y);
+                    path.line_to(b.x, b.y);
+                }
+                let (whole, painted) = outline(&path, &style, ctm);
+                assert_eq!(painted, 1.0);
+                let mask = mask(&whole);
+                for i in 0..98 {
+                    let across = f64::from(i % 7) * 0.6 - 2.0;
+                    let along = f64::from(i / 7 % 7) * 0.6 - 2.0;
+                    let is_crossing = i < 49;
+                    let along = if is_crossing { along } else { along + 16.0 };
+                    let at = turned.transform_point(Point::new(along, across));
+                    let at = ctm.transform_point(at);
+                    let found = f64::from(mask.get(at.x as i32, at.y as i32));
+                    let far = (found - if is_crossing { both } else { part }).abs() * 255.0;
+                    max = max.max(far);
+                    squares += far * far;
+                    count += 1.0;
+                }
+            }
+            let usual = f64::sqrt(squares / count);
+            assert!(max < 5.0 && usual < 0.6, "{part}: {max} {usual}");
+        }
+    }
+
+    #[test]
+    fn fine_dashes_that_overlap_are_not_averaged() {
+        let style = |dash_array: Vec<f64>| StrokeStyle {
+            line_width: 16.0,
+            dash_array,
+            ..StrokeStyle::default()
+        };
+        let mut cross = Path::new();
+        for (a, b) in [((0.0, 32.0), (64.0, 32.0)), ((32.0, 0.0), (32.0, 64.0))] {
+            cross.move_to(a.0, a.1);
+            cross.line_to(b.0, b.1);
+        }
+        let mut twice = Path::new();
+        for _ in 0..2 {
+            twice.move_to(0.0, 32.0);
+            twice.line_to(64.0, 32.0);
+        }
+        let mut corner = Path::new();
+        corner.move_to(8.0, 32.0);
+        corner.line_to(32.0, 32.0);
+        corner.line_to(32.0, 64.0);
+        for (dashes, part) in [
+            (vec![1e-3, 1e-3], 0.5),
+            (vec![1e-9, 3e-9], 0.25),
+            (vec![1e-4], 0.5),
+            // What is dashed is measured along all the period.
+            (vec![1e-6, 2e-6, 5e-6, 2e-6], 0.6),
+        ] {
+            let style = style(dashes);
+            let at = |path: &Path, x: i32, y: i32| {
+                let (whole, painted) = outline(path, &style, Matrix::IDENTITY);
+                // The average of some pixels, which a dash may cut.
+                let mask = mask(&whole);
+                let near = (0..4).map(|i| f64::from(mask.get(x + i % 2, y + i / 2)));
+                near.sum::<f64>() / 4.0 * painted
+            };
+            let check = |path: &Path, x, y, expected: f64| {
+                let found = at(path, x, y);
+                assert!(
+                    (found - expected).abs() < 0.01,
+                    "{part} at {x} {y}: {found} {expected}"
+                );
+            };
+            let both = 1.0 - (1.0 - part) * (1.0 - part);
+            check(&cross, 31, 31, both);
+            check(&cross, 26, 37, both);
+            check(&cross, 10, 31, part);
+            check(&cross, 31, 50, part);
+            // Dashes over themselves hide nothing else.
+            check(&twice, 31, 31, part);
+            // Both lines reach the inside of the corner, and only a dash the outside.
+            check(&corner, 28, 36, both);
+            check(&corner, 36, 27, 0.0);
+            check(&corner, 12, 31, part);
+        }
+        // Solid lines can be over others.
+        let mut solid = style(vec![1e-3, 0.0]);
+        assert!(is_averaged(&cross, &solid, Matrix::IDENTITY));
+        solid.dash_array = vec![5e-4, 5e-4];
+        assert!(!is_averaged(&cross, &solid, Matrix::IDENTITY));
+        for line_cap in [LineCap::Round, LineCap::Square] {
+            solid.line_cap = line_cap;
+            assert!(is_averaged(&cross, &solid, Matrix::IDENTITY));
+        }
+    }
+
+    #[test]
+    fn dashes_that_replace_fine_ones_are_limited() {
+        let style = StrokeStyle {
+            line_width: 0.5,
+            dash_array: vec![1e-7, 1e-7],
+            ..StrokeStyle::default()
+        };
+        let zigzag = |count: u32, far: f64| {
+            let mut path = Path::new();
+            path.move_to(2.0, 2.0);
+            for i in 0..count {
+                let y = 2.0 + 60.0 * f64::from(i) / f64::from(count);
+                path.line_to(if i % 2 == 0 { far } else { 2.0 }, y);
+            }
+            path
+        };
+        // Much longer than what is seen.
+        let (whole, _) = outline(&zigzag(10, 1e12), &style, Matrix::IDENTITY);
+        let made = whole.verbs.iter();
+        let made = made.filter(|v| matches!(v, PathVerb::MoveTo(_))).count();
+        assert!((1000..20_000).contains(&made), "{made}");
+        // With too much to be seen, or in lines so wide that each dash takes long.
+        for (path, line_width) in [(zigzag(9000, 60.0), 0.5), (zigzag(2000, 60.0), 90.0)] {
+            let style = StrokeStyle {
+                line_width,
+                ..style.clone()
+            };
+            let result = stroke(
+                &path.verbs,
+                &style,
+                Matrix::IDENTITY,
+                RECT,
+                &Budget::default(),
+                &mut Scratch::default(),
+                &mut Path::new(),
+                None,
+            );
+            assert!(matches!(result, Err(NovaError::LimitExceeded(_))));
+            assert_eq!(dash_load(&path.verbs, &style, Matrix::IDENTITY, RECT), 0);
         }
     }
 

@@ -2,73 +2,78 @@ use super::*;
 use crate::{Budget, FilterSpec, decode_filter};
 use huffman::{Bits, Table};
 
-// The three pages of T.88 H.1 use different coding paths for the same
-// shapes. Byte offsets are the segment boundaries given in that annex.
-const H: &[u8] = include_bytes!("annex_h.jb2");
+fn dot_dictionary(retain: bool, at_x: u8) -> Vec<u8> {
+    // Arithmetic template 2 with one exported 1x1 black glyph.
+    // DH=1, DW=1, pixel=1, DW=OOB, export runs 0 and 1. The MQ code
+    // selects the midpoint of the resulting interval before termination.
+    let mut dict = vec![
+        8 | (u8::from(retain) << 1),
+        0,
+        at_x,
+        255,
+        0,
+        0,
+        0,
+        1,
+        0,
+        0,
+        0,
+        1,
+    ];
+    dict.extend([0x93, 0xfc, 0x81, 0x80, 0x3f, 0xff, 0xac]);
+    segment(16, 0, 0, &[], &dict)
+}
+
+fn dot_page(refine: bool) -> Vec<u8> {
+    let mut stream = segment(17, 48, 1, &[], &info(8, 3, 0));
+    // Huffman text at the top left, optionally refined with zero size
+    // and position deltas and a single black MQ-coded pixel.
+    let mut text = one_symbol_text(if refine { 0x8013 } else { 0x11 }, 1);
+    if refine {
+        text.extend(pack("0 0 00 0000000 0 1 0 0 0 0 00011"));
+        text.extend([0xac, 255, 172]);
+        text.extend(pack("01"));
+    } else {
+        text.extend(pack("0 0 00 0000000 0 01"));
+    }
+    stream.extend(segment(18, 6, 1, &[16], &text));
+    let mut line = region(8, 1, 0, 2, 0);
+    line.push(1);
+    line.extend(mmr_black());
+    stream.extend(segment(19, 38, 1, &[], &line));
+    stream
+}
 
 #[test]
-fn annex_h1_huffman_mmr_and_arithmetic_match_figure() {
-    let first = decode_jbig2(H, None, 448).unwrap();
-    let globals = &H[13..0x30];
-    let second = decode_jbig2(&H[0x190..0x2aa], Some(globals), 448).unwrap();
-    assert_eq!(first, second);
-    assert_eq!(first.len(), 448);
-    // Independent rows from Figure H.1, in internal foreground polarity.
-    for (row, ink) in [
-        (0, 0u64),
-        (1, 0x07878f0f0f000000),
-        (6, 0x0787c80f8f000000),
-        (11, 0x0fffffffffffffc0),
-        (13, 0x0c000000000000c0),
-        (16, 0x0c00026666ee00c0),
-        (24, 0x0c006666eeee00c0),
-        (39, 0x0c00222666ef00c0),
-        (50, 0x0c004466667f00c0),
-        (54, 0x0fffffffffffffc0),
-        (55, 0),
-    ] {
+fn arithmetic_glyph_huffman_text_and_mmr_rule() {
+    let globals = dot_dictionary(false, 2);
+    for refine in [false, true] {
+        let page = dot_page(refine);
+        let combined = [globals.as_slice(), &page].concat();
+        assert_eq!(decode_jbig2(&combined, None, 3).unwrap(), [0x7f, 0xff, 0]);
         assert_eq!(
-            &first[row * 8..row * 8 + 8],
-            &(!ink).to_be_bytes(),
-            "row {row}"
+            decode_jbig2(&page, Some(&globals), 3).unwrap(),
+            [0x7f, 0xff, 0]
         );
     }
 }
 
 #[test]
-fn annex_h1_aggregate_and_refined_text() {
-    let first = decode_jbig2(&H[13..0x190], None, 448).unwrap();
-    let third = decode_jbig2(&H[0x2aa..], None, 40).unwrap();
-    assert_eq!(third.len(), 40);
-    for y in 0..8 {
-        for x in 0..37 {
-            let idx = (y + 1) * 8 + (x + 4) / 8;
-            assert_eq!(
-                first[idx] >> (7 - (x + 4) % 8) & 1,
-                third[y * 5 + x / 8] >> (7 - x % 8) & 1,
-                "{x},{y}"
-            );
-        }
-        assert_eq!(third[y * 5 + 4] & 7, 7);
-    }
-}
-
-#[test]
 fn pdf_filter_global_dictionary_and_budgets() {
-    let stream = &H[0x30..0x190];
+    let stream = &dot_page(true);
     let spec = FilterSpec::Jbig2(Jbig2Params {
-        globals: Some(H[13..0x30].to_vec()),
+        globals: Some(dot_dictionary(false, 2)),
     });
     let mut budget = Budget {
-        max_stream_output_bytes: 448,
-        max_image_pixels: 64 * 56,
+        max_stream_output_bytes: 3,
+        max_image_pixels: 24,
         ..Default::default()
     };
     assert_eq!(
         decode_filter(stream, &spec, &budget).unwrap(),
-        decode_jbig2(H, None, 448).unwrap()
+        [0x7f, 0xff, 0]
     );
-    assert!(decode_jbig2(stream, None, 448).is_err());
+    assert!(decode_jbig2(stream, None, 3).is_err());
     budget.max_image_pixels -= 1;
     assert_limit(decode_filter(stream, &spec, &budget));
     budget.max_image_pixels += 1;
@@ -523,16 +528,17 @@ fn malformed_huffman_tables() {
 }
 
 #[test]
-fn bounded_mutations_of_annex_h() {
+fn bounded_mutations_of_refined_glyph() {
     // Exercise bad prefix lengths, segment counts and coordinates while
     // retaining enough of a valid stream to reach the entropy decoders.
-    let mut bytes = H.to_vec();
-    for i in 0..H.len() {
+    let original = [dot_dictionary(false, 2), dot_page(true)].concat();
+    let mut bytes = original.clone();
+    for i in 0..original.len() {
         bytes[i] ^= 0xff;
         if let Ok(out) = decode_jbig2(&bytes, None, 448) {
             assert!(out.len() <= 448);
         }
-        bytes[i] = H[i];
+        bytes[i] = original[i];
     }
 }
 
@@ -636,9 +642,7 @@ fn segment_and_export_loop_limits() {
 
 #[test]
 fn retained_dictionary_contexts_must_match() {
-    // H.1 segment 16 uses arithmetic coding with direct template 2.
-    let mut globals = H[0x2c8..0x2e9].to_vec();
-    globals[11] |= 2;
+    let globals = dot_dictionary(true, 2);
     let mut stream = segment(17, 48, 1, &[], &info(8, 8, 0));
     // Keep the template and import the saved GB statistics, re-export
     // the only input symbol without defining any more symbols.
@@ -646,11 +650,8 @@ fn retained_dictionary_contexts_must_match() {
     dict.extend([0xa3, 255, 172]); // IAEX runs 0 and 1
     stream.extend(segment(18, 0, 1, &[16], &dict));
     assert_eq!(decode_jbig2(&stream, Some(&globals), 8).unwrap(), [255; 8]);
-    globals[11] &= !2;
-    assert!(decode_jbig2(&stream, Some(&globals), 8).is_err());
-    globals[11] |= 2;
-    globals[13] = 3;
-    assert!(decode_jbig2(&stream, Some(&globals), 8).is_err());
+    assert!(decode_jbig2(&stream, Some(&dot_dictionary(false, 2)), 8).is_err());
+    assert!(decode_jbig2(&stream, Some(&dot_dictionary(true, 3)), 8).is_err());
 }
 
 #[test]

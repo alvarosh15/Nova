@@ -1,53 +1,72 @@
 # Third-Party Data & Attribution Notice
 
-NovaPDF is written from scratch in pure Rust (MIT License) with zero external code crates and `#![forbid(unsafe_code)]` across all workspace crates.
+Nova is written from scratch in pure Rust (MIT License) with zero external code crates and `#![forbid(unsafe_code)]` across all workspace crates.
 
 Per-crate notices:
-- `crates/nova-codec/NOTICE` — specification tables for DEFLATE, CCITT T.4/T.6, JPEG T.81, JBIG2 T.88, JPEG 2000 T.800, and FIPS 197 / RFC 1321 / FIPS 180-4.
-- `crates/nova-font/NOTICE` — Adobe Glyph List, Adobe-Japan1/Adobe-GB1 CID-to-Unicode tables, predefined CJK CMaps, CFF Standard Strings, and TrueType Macintosh glyph names.
+- `crates/nova-codec/NOTICE` — normative specification tables for DEFLATE, PNG predictors, CCITT T.4/T.6, JPEG T.81, JBIG2 T.88, JPEG 2000 T.800, and cryptographic standards (RFC 1321, RFC 6229, FIPS 180-4, FIPS 197, NIST SP 800-38A).
+- `crates/nova-font/NOTICE` — Adobe Glyph List / Zapf Dingbats tables, Adobe CJK CID-to-Unicode and predefined CMap tables, CFF Standard Strings, TrueType Macintosh glyph names, Adobe Type 1 `eexec` cipher parameters, and runtime system-font substitution disclosure.
 
-## Bundled Standard Tables & Public Data
+## Bundled Third-Party Mapping Tables
 
-### 1. Adobe Glyph List (AGL / AGLFN)
-- **Used in:** `crates/nova-font/src/encoding.rs`
-- **Source:** Adobe Type Tools `agl-aglfn` (Adobe Glyph List Specification)
-- **License:** BSD-3-Clause
+### 1. Adobe Glyph List & ITC Zapf Dingbats Glyph List (`agl-aglfn`: `glyphlist.txt` and `zapfdingbats.txt`)
+- **Used in:** `crates/nova-font/src/encoding.rs` (`AGL_TABLE`)
+- **Source:** Adobe Type Tools `agl-aglfn` (https://github.com/adobe-type-tools/agl-aglfn)
+- **Modifications:** Encoded as sorted Rust lookup slices covering `glyphlist.txt` and `zapfdingbats.txt` (`aXX` glyph names), incorporating 151 PDF-compatibility modifications (legacy glyph-name aliases and canonical single-scalar mappings).
+- **License:** BSD-3-Clause (verbatim text below)
 
 ```text
-Copyright 2002-2019 Adobe (http://www.adobe.com/). All rights reserved.
+Copyright 2002-2019 Adobe (http://www.adobe.com/).
 
-Redistribution and use in source and binary forms, with or without modification,
-are permitted provided that the following conditions are met:
+Redistribution and use in source and binary forms, with or without
+modification, are permitted provided that the following conditions are
+met:
 
-1. Redistributions of source code must retain the above copyright notice, this
-   list of conditions and the following disclaimer.
-2. Redistributions in binary form must reproduce the above copyright notice,
-   this list of conditions and the following disclaimer in the documentation
-   and/or other materials provided with the distribution.
-3. Neither the name of the copyright holder nor the names of its contributors
-   may be used to endorse or promote products derived from this software
-   without specific prior written permission.
+Redistributions of source code must retain the above copyright notice,
+this list of conditions and the following disclaimer.
 
-THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS" AND
-ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE IMPLIED
-WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE
-DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDER OR CONTRIBUTORS BE LIABLE FOR
-ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES
-(INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES;
-LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON
-ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
-(INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF THIS
-SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+Redistributions in binary form must reproduce the above copyright
+notice, this list of conditions and the following disclaimer in the
+documentation and/or other materials provided with the distribution.
+
+Neither the name of Adobe nor the names of its contributors may be used
+to endorse or promote products derived from this software without
+specific prior written permission.
+
+THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS
+IS" AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED
+TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A
+PARTICULAR PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT
+HOLDER OR CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL,
+SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT
+LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE,
+DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY
+THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
+(INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
+OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 ```
 
-### 2. Adobe CJK CID-to-Unicode & Predefined CMap Tables
-- **Used in:** `crates/nova-font/src/cid.rs` (`Adobe-Japan1-6`, `Adobe-GB1-5`) and `crates/nova-font/src/cmap_tables.rs` (33 predefined legacy Japanese/Simplified-Chinese CID CMaps)
-- **Source:** Adobe Type Tools `cmap-resources` (Adobe Tech Notes #5078, #5079)
-- **License:** BSD-3-Clause (`Copyright 1990-2020 Adobe`, same BSD-3-Clause terms as above; see `crates/nova-font/NOTICE`).
+### 2. Adobe CJK Predefined CMap Resources (`cmap-resources`)
+- **Used in:** `crates/nova-font/src/cmap_tables.rs` (33 predefined Japanese and Simplified Chinese CID CMaps)
+- **Source:** Adobe Type Tools `cmap-resources` (https://github.com/adobe-type-tools/cmap-resources; Adobe Tech Notes #5078, #5079)
+- **Modifications:** Pre-compiled into compact Rust range/delta lookup tables for `O(log n)` binary-search lookup.
+- **License:** BSD-3-Clause (`Copyright 1990-2023 Adobe. All rights reserved.`, same BSD-3-Clause terms as above; full verbatim block in `crates/nova-font/NOTICE`).
 
-### 3. Open Specification Tables
-- **ISO 32000-1 (PDF 1.7)** Annex D encodings (`WinAnsiEncoding`, `MacRomanEncoding`, `MacExpertEncoding`, `StandardEncoding`, `Symbol`, `ZapfDingbats`), §7.6 encryption padding, §11.3 blend modes.
-- **Adobe Technical Note #5176** Appendix A CFF Standard Strings and Appendix C predefined charsets (`crates/nova-font/src/cff.rs`).
-- **Apple TrueType Reference Manual / OpenType `post` Format 2.0** 258 standard Macintosh glyph names (`crates/nova-font/src/truetype.rs`).
-- **ITU-T T.4, T.6, T.81, T.88, T.800 & RFC 1950 / RFC 1951 / RFC 2083** coding tables (`crates/nova-codec/NOTICE`).
-- **US Web Coated (SWOP) v2** 16-corner Neugebauer linear-light colorimetric primaries (`crates/nova-color/src/space.rs`) for unprofiled `DeviceCMYK` conversion.
+### 3. Adobe PDF Mapping Resources (`mapping-resources-pdf`: `Adobe-Japan1-UCS2` and `Adobe-GB1-UCS2`)
+- **Used in:** `crates/nova-font/src/cid.rs` (`Adobe-Japan1` and `Adobe-GB1` CID-to-Unicode lookup tables)
+- **Source:** Adobe Type Tools `mapping-resources-pdf` (https://github.com/adobe-type-tools/mapping-resources-pdf)
+- **Modifications:** Extracted into compact run-length-encoded CID-to-Unicode arrays; `Adobe-Japan1` includes 7 PDF-compatibility adjustments.
+- **License:** BSD-3-Clause (`Copyright 1990-2019 Adobe. All rights reserved.`, same BSD-3-Clause terms as above; full verbatim block in `crates/nova-font/NOTICE`).
+
+## Open Specifications, Mathematical Constants & Runtime Data
+
+- **ISO 32000-1:2008 (PDF 1.7) & ISO 32000-2:2020 (PDF 2.0):** Annex D predefined encodings (`WinAnsiEncoding`, `MacRomanEncoding`, `MacExpertEncoding`, `StandardEncoding`, `Symbol`, `ZapfDingbats`), §7.6 encryption padding and Algorithms 2 / 2.A / 2.B, §8.6 color spaces, and §11.3 blend modes.
+- **Adobe Type 1 Font Format (1990):** Chapter 7 `eexec` and charstring encryption constants (`R = 55665` / `4330`, `C1 = 52845`, `C2 = 22719`) implemented in `crates/nova-font/src/type1.rs`.
+- **Adobe Technical Note #5176 (CFF):** Appendix A Standard Strings and Appendix C predefined charsets (`crates/nova-font/src/cff.rs`).
+- **Apple TrueType Reference Manual / OpenType `post` Format 2.0:** 258 standard Macintosh glyph names (`crates/nova-font/src/truetype.rs`).
+- **Colorimetry & ICC (`crates/nova-color`):**
+  - IEC 61966-2-1:1999 sRGB transfer function and D65 CIE XYZ ↔ linear sRGB matrices.
+  - Bradford chromatic adaptation cone-response matrix (`M_BFD`, Lindbloom / ICC.1:2010 Annex E.3) for PCS D50 ↔ D65 white-point adaptation.
+  - ICC.1:2010 (ISO 15076-1) tag parsing (`curv`, `para`, `mft1`, `mft2`, `mAB `, `mBA `, `XYZ `).
+  - FOGRA39L (Fogra, 2006, ICC CMYK Registry `https://registry.color.org/cmyk-registry/fogra39`, ISO 12647-2:2004/Amd 1:2007) 16-patch CIELAB solid/overprint targets and 50% tone value increase, converted with media-relative colorimetry, black-point compensation (ISO 18619), Bradford D50→D65 adaptation, and IEC 61966-2-1 matrices for unprofiled `DeviceCMYK` Neugebauer interpolation (`crates/nova-color/src/space.rs`).
+- **ITU-T & RFC Codec Standards:** RFC 1950, RFC 1951, RFC 2083, ITU-T T.4, T.6, T.81, T.88, T.800, RFC 1321, RFC 6229, FIPS 180-4, FIPS 197, NIST SP 800-38A (see `crates/nova-codec/NOTICE`).
+- **Runtime System Font Substitution (`crates/nova-font/src/system.rs`):** For non-embedded PDF fonts (including the Standard 14 base fonts and unembedded CJK fonts), Nova searches standard OS font directories at runtime (e.g. `/System/Library/Fonts`, `/Library/Fonts`, `/usr/share/fonts`) and falls back to a built-in geometric glyph outline if no matching system font is installed. No system font files are bundled in this repository.

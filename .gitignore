@@ -6,5 +6,5 @@
 *.webp
 /.arena-local/
 /*.noindex/
-/apps/macos/NovaPDF.app/
+/apps/macos/Nova.app/
 /apps/macos/build/

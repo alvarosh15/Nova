@@ -29,7 +29,8 @@ const MAX_PIXELS_IN_MEMORY: usize = 16_000_000;
 /// Samples of an image, or of an image and its mask, that are processed at once while decoding.
 const BLOCK_BYTES: usize = 1 << 20;
 /// Most times that the resolution of a JPEG image may be halved while it is decoded, if it is drawn
-/// small, and the samples that have to be left for each pixel. It takes the decoder up to three.
+/// small, and the samples that have to be left for each pixel along each axis: at least one. The
+/// decoder can do it up to three times.
 const MAX_HALVINGS: u8 = 3;
 const MIN_SAMPLES_PER_PIXEL: f64 = 1.0;
 
@@ -385,7 +386,7 @@ impl Image {
     }
 
     /// How many times the resolution of an image can be halved while it is decoded, because `ctm`
-    /// draws it so small that each pixel would have several samples anyway.
+    /// draws it so small that at least one sample per pixel is left along each axis.
     pub(crate) fn halvings(loader: &ResourceLoader<'_>, dict: &PdfDict, ctm: Matrix) -> u8 {
         let side = |key: &str| loader.number(dict, key).unwrap_or(0.0);
         let across = side("Width") / ctm.a.hypot(ctm.b);

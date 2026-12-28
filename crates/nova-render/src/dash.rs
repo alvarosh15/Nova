@@ -80,6 +80,17 @@ impl Dashes {
         self.marks.len()
     }
 
+    /// Another pattern with this period that paints the same fraction of a line without caps, with a
+    /// single dash.
+    pub(crate) fn stretched(&self, period: f64) -> Self {
+        let dashes: f64 = self.marks.iter().map(|m| m.1 - m.0).sum();
+        Self {
+            marks: vec![(0.0, dashes / self.period * period)],
+            period,
+            phase: self.phase / self.period * period,
+        }
+    }
+
     /// Most that any piece of a line, wherever it starts and ends, can be painted more or less than
     /// the average, as a length, if dashes have no caps. The difference grows by `1 - f` along
     /// dashes and falls by `f` along gaps, where `f` is the part of the period that dashes take, so

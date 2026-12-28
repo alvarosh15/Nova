@@ -212,10 +212,19 @@ impl Dot {
     /// of its bounds, which is enough to tell apart the dots of a crowd.
     #[inline]
     fn piece(&self, x: i32, y: i32) -> Piece {
-        let [x0, y0, x1, y1] = self.bounds.map(f64::from);
+        let (column, row) = (x - self.x, y - self.y);
+        let [x0, y0, x1, y1] = self.bounds;
+        let inside = |v: f32, pixel: i32| (v - pixel as f32).clamp(0.0, 1.0);
+        let [left, top, right, bottom] = [x0, y0, x1, y1].map(f64::from);
         Piece {
             cover: self.cover(x, y),
-            points: box_points(Rect::new(x0, y0, x1, y1), x - self.x, y - self.y),
+            points: box_points(Rect::new(left, top, right, bottom), column, row),
+            bounds: [
+                inside(x0, column),
+                inside(y0, row),
+                inside(x1, column),
+                inside(y1, row),
+            ],
             is_guess: true,
             is_dot: true,
         }
