@@ -121,6 +121,56 @@ fn objects_that_contain_themselves() {
 }
 
 #[test]
+fn soft_masks_that_contain_themselves_through_a_form() {
+    // The page draws the form, whose content needs the mask, whose group draws the form.
+    let group = format!("{FORM} /Group << /S /Transparency >>");
+    let doc = Doc::new()
+        .resources("/XObject << /F 10 0 R /T 13 0 R >> /ExtGState << /M 12 0 R >>")
+        .stream(
+            10,
+            &format!("{group} /Resources << /ExtGState << /M 12 0 R >> >>"),
+            "1 0 0 rg 0 0 20 20 re f /M gs 0 0 1 rg 20 0 60 60 re f",
+        )
+        .stream(
+            11,
+            &format!("{group} /Resources << /XObject << /F 10 0 R >> >>"),
+            "/F Do",
+        )
+        .object(12, "<< /SMask << /S /Alpha /G 11 0 R >> >>")
+        .stream(13, FORM, "0 0 1 rg 0 0 100 100 re f");
+    let picture = damaged(&doc, "q /F Do Q");
+    picture.check((10, 10), RED, 0);
+    // In whatever order they are found, and as many times as they are used.
+    let picture = damaged(&doc, "q /M gs /T Do Q q /F Do Q");
+    picture.check((10, 10), RED, 0);
+    picture.check((90, 50), WHITE, 0);
+
+    // Two masks that need each other.
+    let mask = |other: u32| format!("{group} /Resources << /ExtGState << /M {other} 0 R >> >>");
+    let doc = Doc::new()
+        .resources("/ExtGState << /A 12 0 R /B 13 0 R >>")
+        .stream(10, &mask(13), "/M gs 0 0 50 50 re f")
+        .stream(11, &mask(12), "/M gs 0 0 50 50 re f")
+        .object(12, "<< /SMask << /S /Alpha /G 10 0 R >> >>")
+        .object(13, "<< /SMask << /S /Luminosity /G 11 0 R >> >>");
+    damaged(&doc, "q /A gs 0 0 50 50 re f Q q /B gs 0 0 50 50 re f Q");
+}
+
+#[test]
+fn endless_dashes() {
+    let doc = Doc::new();
+    let start = Instant::now();
+    // Thin lines, so that the average is the same as the dashes.
+    let content = "[0.003 0.003] 0 d 0.02 w 0 50 m 100 50 l S ".repeat(2000);
+    doc.render(&content);
+    // Wide ones, with corners.
+    let content = "[0.02 0.02] 0 d 9 w 10 10 m 90 10 l 90 90 l S ".repeat(60);
+    let picture = doc.render(&content);
+    picture.check((50, 50), WHITE, 0);
+    assert!(start.elapsed() < Duration::from_secs(60));
+}
+
+#[test]
 fn absurd_images() {
     let image = |entries: &str| {
         Doc::new().resources("/XObject << /I 10 0 R >>").stream(

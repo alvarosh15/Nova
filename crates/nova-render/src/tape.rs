@@ -668,6 +668,7 @@ impl Tape {
         wanted.clear();
         segments(self, &mut found);
         if let Some(scene) = scene {
+            runner.start();
             for segment in &mut found {
                 let steps = segment.steps.clone();
                 segment.done = runner.run(&scene, self, steps, budget, &mut wanted);

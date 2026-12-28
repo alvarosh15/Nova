@@ -168,7 +168,7 @@ fn predictor_dimensions_and_hostile_rows() {
     assert!(unfilter_png_row(0, &mut [0; 2], &[0], 1).is_err());
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct Writer {
     bytes: Vec<u8>,
     used: u8,
@@ -225,6 +225,65 @@ fn lzw_phrases_clear_and_unknown_next_code() {
         assert!(decode_lzw(&short_lzw(codes), true, 100).is_err());
     }
     assert!(LzwParams::default().early_change);
+}
+
+#[test]
+fn lzw_terminal_width_changes() {
+    for early in [true, false] {
+        for width in 9..=11 {
+            // Vary the leading clear codes to exercise all eight pad lengths.
+            for clears in 1..=8 {
+                let mut w = Writer::default();
+                for _ in 0..clears {
+                    w.lzw(256, 9);
+                }
+                let count = (1 << width) - usize::from(early) - 257;
+                let plain: Vec<_> = (0..count).map(|i| i as u8).collect();
+                for (i, &b) in plain.iter().enumerate() {
+                    let bits = match i + usize::from(early) {
+                        0..=254 => 9,
+                        255..=766 => 10,
+                        _ => 11,
+                    };
+                    w.lzw(b.into(), bits);
+                }
+                assert!(decode_lzw(&w.bytes, early, count + 32).is_err());
+                if early && width >= 10 {
+                    // A real wider dictionary code can begin with the old
+                    // EOD bits. Its following code must still be decoded.
+                    let mut longer = w.clone();
+                    longer.lzw(514, width + 1);
+                    longer.lzw(257, width + 1);
+                    let mut expected = plain.clone();
+                    expected.extend([0, 1]);
+                    assert_eq!(
+                        decode_lzw(&longer.bytes, true, count + 2).unwrap(),
+                        expected
+                    );
+                }
+                let mut short = w.clone();
+                short.lzw(257, width);
+                if early {
+                    assert_eq!(decode_lzw(&short.bytes, true, count).unwrap(), plain);
+                    if short.used != 0 {
+                        *short.bytes.last_mut().unwrap() |= 1;
+                        assert!(decode_lzw(&short.bytes, true, count + 32).is_err());
+                    }
+                } else {
+                    assert!(decode_lzw(&short.bytes, false, count + 32).is_err());
+                }
+                short.bytes.pop();
+                assert!(decode_lzw(&short.bytes, early, count + 32).is_err());
+
+                w.lzw(257, width + 1);
+                assert_eq!(decode_lzw(&w.bytes, early, count).unwrap(), plain);
+                let last = w.bytes.pop().unwrap();
+                assert!(decode_lzw(&w.bytes, early, count + 32).is_err());
+                w.bytes.extend([last, 0, 0]);
+                assert_eq!(decode_lzw(&w.bytes, early, count).unwrap(), plain);
+            }
+        }
+    }
 }
 
 #[test]

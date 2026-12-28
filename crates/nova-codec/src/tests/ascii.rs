@@ -176,3 +176,18 @@ fn ascii85_refill_at_tilde_and_interrupted_source() {
     let reader = Ascii85Reader::new(Interrupted(&raw, false), expected.len());
     assert_eq!(chunks(reader, 3019).unwrap(), expected);
 }
+
+#[test]
+fn ascii85_packed_digit_validation_matches_scalar() {
+    // All byte values in each lane, including carries, borrows, whitespace,
+    // non-ASCII and overflow. Surround with valid groups to check alignment.
+    for lane in 0..5 {
+        for byte in 0..=255 {
+            let mut input = *b"87cUR!u!u!87cUR~>";
+            input[5 + lane] = byte;
+            let expected = decode_ascii85(&input, 32);
+            let actual = chunks(Ascii85Reader::new(&input[..], 32), 32);
+            assert_eq!(actual.ok(), expected.ok(), "lane {lane}, byte {byte}");
+        }
+    }
+}

@@ -31,6 +31,11 @@ use std::sync::Arc;
 const MIN_PAINTED: usize = 32;
 /// Segments of the longest path painted in one of them.
 const MAX_VERBS: usize = 1 << 12;
+/// Dashes that wait to be painted, as counted by [`crate::stroke::dash_load`], in a segment or in
+/// all those of a tape that have run ahead. More of them have to be painted as they come.
+pub(crate) const MAX_DASHES: usize = 1 << 18;
+/// Work units of each one.
+pub(crate) const DASH_COST: u64 = 64;
 /// Sizes and orientations of the fonts that a thread remembers.
 const GLYPH_SETS: usize = 8;
 
@@ -352,6 +357,8 @@ pub(crate) fn segments(tape: &Tape, out: &mut Vec<Segment>) {
 pub(crate) struct Runner {
     /// The last glyphs shown, with their fonts. The most recent ones are the last.
     sets: Vec<(Arc<SharedFont>, PlacedGlyphs)>,
+    /// Dashes of the last tape.
+    dashes: usize,
 }
 
 /// A segment that is running.
@@ -370,6 +377,11 @@ struct Run<'a> {
 }
 
 impl Runner {
+    /// Gets ready for the segments of another tape.
+    pub(crate) fn start(&mut self) {
+        self.dashes = 0;
+    }
+
     /// Runs a segment that starts with the state of `scene`. `None` if there is something that only
     /// the interpreter can do. The names of the fonts that `scene` lacks are added to `wanted`.
     pub(crate) fn run(
@@ -514,8 +526,14 @@ impl Run<'_> {
                 None => {
                     self.used.style = true;
                     let style = &self.look.style;
-                    self.batch
+                    let dashes = self
+                        .batch
                         .stroke(verbs, ctm, style, clip, self.window, paint);
+                    self.work += dashes as u64 * DASH_COST;
+                    self.runner.dashes += dashes;
+                    if self.runner.dashes > MAX_DASHES {
+                        return None;
+                    }
                 }
             }
         }

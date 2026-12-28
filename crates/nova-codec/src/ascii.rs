@@ -254,11 +254,19 @@ fn groups(src: &[u8], dst: &mut [u8]) -> usize {
         .iter()
         .zip(dst.as_chunks_mut::<4>().0)
     {
-        let digits = group.map(|b| b.wrapping_sub(b'!'));
-        if digits.iter().any(|&d| d >= 85) {
+        // Validate four ASCII lanes together. Non-ASCII sets the high
+        // bit directly. Otherwise adding 10 flags bytes above 'u', and
+        // the first byte below '!' sets its high bit on subtraction.
+        let [a, b, c, d, e] = *group;
+        let word = u32::from_le_bytes([a, b, c, d]);
+        let digits = word.wrapping_sub(0x21212121);
+        if (word | digits | word.wrapping_add(0x0a0a0a0a)) & 0x80808080 != 0
+            || !(b'!'..=b'u').contains(&e)
+        {
             break;
         }
-        let [a, b, c, d, e] = digits.map(u64::from);
+        let [a, b, c, d] = digits.to_le_bytes().map(u64::from);
+        let e = u64::from(e - b'!');
         let value = (a * 85 + b) * (85 * 85 * 85) + (c * 85 + d) * 85 + e;
         let Ok(value) = u32::try_from(value) else {
             break;

@@ -246,7 +246,16 @@ impl Tree {
 
         let root = depth.min(ROOT_BITS);
         let size = 1 << root;
-        let mut table = vec![Entry::default(); size];
+        // In a complete tree every unused primary prefix needs exactly
+        // one secondary table. Reserve them together before filling leaves.
+        let mut table = if depth > root {
+            let used = usize::from(next[root as usize] + count[root as usize]);
+            let mut table = Vec::with_capacity(size + ((size - used) << (depth - root)));
+            table.resize(size, Entry::default());
+            table
+        } else {
+            vec![Entry::default(); size]
+        };
         for (symbol, &len) in lengths.iter().enumerate() {
             if len == 0 {
                 continue;
@@ -420,7 +429,7 @@ impl Trees {
         let mut pos = *written;
         let lmask = (1usize << self.literal.root) - 1;
         let dmask = (1usize << self.distance.root) - 1;
-        while buf.len() - pos >= 258 {
+        while pos <= buf.len() - 258 {
             if count < 48 {
                 let Some(word) = input.first_chunk::<8>() else {
                     break;
@@ -459,16 +468,24 @@ impl Trees {
                     };
                     let at = pos + ((pair >> 8) & 1) as usize;
                     let dist = d.value(next);
-                    // A zero distance also fails this test. Commit neither
-                    // symbol until the entire source prefix is available.
+                    // Commit neither symbol until the full source prefix is
+                    // available. A zero distance needs the checked decoder.
                     if dist >= len && dist <= at {
                         buf[pos] = T::from((pair >> 16) as u8);
                         buf.copy_within(at - dist..at - dist + 32, at);
-                        pos = at + len;
-                        bits = next >> d.width();
-                        count -= pair as u8 + d.width();
-                        continue;
+                    } else {
+                        let need = dist.saturating_sub(at).saturating_sub(produced);
+                        if dist == 0 || need > seeded {
+                            break;
+                        }
+                        required = required.max(need);
+                        buf[pos] = T::from((pair >> 16) as u8);
+                        copy_match(buf, at, len, dist, history, produced);
                     }
+                    pos = at + len;
+                    bits = next >> d.width();
+                    count -= pair as u8 + d.width();
+                    continue;
                 } else if pair != 0 {
                     buf[pos] = T::from((pair >> 16) as u8);
                     pos += 1;
@@ -720,7 +737,7 @@ impl<R: Read> Deflate<R> {
         }
     }
 
-    fn begin_block(&mut self) -> NovaResult<()> {
+    pub(crate) fn begin_block(&mut self) -> NovaResult<()> {
         if self.last || (self.stop_bit != usize::MAX && self.bits.position() >= self.stop_bit) {
             self.block = if self.last {
                 Block::Done

@@ -60,13 +60,11 @@ struct Chunk {
 }
 
 fn expand<T: crate::flate::Sample>(
-    input: &[u8],
+    mut machine: Deflate<&[u8]>,
     symbols: &mut Vec<T>,
-    start: usize,
     cap: usize,
     seed: &[T],
 ) -> Option<(usize, usize, usize)> {
-    let mut machine = Deflate::segment(input, start, STRIDE * 8, WINDOW).ok()?;
     if symbols.capacity() < cap {
         symbols.try_reserve_exact(cap - symbols.len()).ok()?;
     }
@@ -80,7 +78,9 @@ fn expand<T: crate::flate::Sample>(
         if machine.done() || size == cap {
             break;
         }
-        size = (size * 2).min(cap);
+        // Keep the initialized portion of each reusable window close to
+        // its high-water mark, even for an occasional long segment.
+        size = (size + (256 << 10)).min(cap);
     }
     let (end, last, required) = machine.boundary();
 
@@ -120,14 +120,20 @@ impl Job {
             Err(mpsc::TryRecvError::Disconnected) => return None,
         };
         let input = &self.buffers.compressed;
-        // Stored runs can be read straight into bytes once verified.
-        // A mispredicted split also has real history on its second try.
-        let guess = known
-            .as_ref()
-            .map(|b| b.bit)
-            .or_else(|| super::predict(input))
-            .filter(|&bit| bit % 8 != 0 || input[bit / 8] & 6 != 0);
-        let result = guess.and_then(|start| expand(input, symbols, start, self.cap, seed));
+        // Once the starting boundary is known we can decode straight to
+        // bytes. Otherwise reuse the first tree parsed by the predictor.
+        let candidate = if known.is_none() {
+            super::predict(input, STRIDE * 8)
+        } else {
+            None
+        };
+        let (guess, result) = match candidate {
+            Some(super::Prediction {
+                bit,
+                decoder: Some(machine),
+            }) => (Some(bit), expand(machine, symbols, self.cap, seed)),
+            _ => (None, None),
+        };
         let prior = known.or_else(|| self.previous.recv().ok())?;
         if cancel.load(Ordering::Relaxed) {
             return None;
@@ -135,9 +141,8 @@ impl Job {
         let direct = guess != Some(prior.bit);
         let (end, len, required) = if direct {
             let result = expand(
-                input,
+                Deflate::segment(input, prior.bit, STRIDE * 8, WINDOW).ok()?,
                 &mut self.buffers.bytes,
-                prior.bit,
                 self.cap,
                 &prior.lookup[256..256 + WINDOW],
             )?;

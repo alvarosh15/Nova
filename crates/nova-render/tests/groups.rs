@@ -427,3 +427,39 @@ fn deep_groups_follow_the_formulas() {
         check(&format!("scene {seed}"), &[random.element(0), inner]);
     }
 }
+
+#[test]
+fn a_mask_may_draw_the_form_that_it_masks() {
+    // The group of a mask is evaluated on its own (§11.5), so the form that is being painted when
+    // the mask is needed is not inside of itself.
+    let form = "/Type /XObject /Subtype /Form /BBox [0 0 100 100]";
+    let doc = |form_entries: &str, kind: &str| {
+        Doc::new()
+            .resources("/XObject << /F 10 0 R >> /ExtGState << /M 12 0 R >>")
+            .stream(
+                10,
+                &format!("{form} {form_entries}"),
+                "1 g 10 10 80 80 re f",
+            )
+            .stream(
+                11,
+                &format!(
+                    "{form} /Group << /S /Transparency /CS /DeviceGray >> /Resources << \
+                     /XObject << /F 10 0 R >> /ExtGState << /H << /ca 0.5 >> >> >>"
+                ),
+                "/H gs /F Do",
+            )
+            .object(12, &format!("<< /SMask << /S /{kind} /G 11 0 R >> >>"))
+    };
+    for form_entries in ["", "/Group << /S /Transparency >>"] {
+        for kind in ["Alpha", "Luminosity"] {
+            let doc = doc(form_entries, kind);
+            // More than once: the mask is remembered.
+            for content in ["/M gs /F Do", "q /M gs 0 0 1 1 re f /F Do Q"] {
+                let picture = doc.render(format!("1 0 0 rg 0 0 100 100 re f {content}"));
+                picture.check((50, 50), [255, 128, 128], 1);
+                picture.check((5, 50), [255, 0, 0], 0);
+            }
+        }
+    }
+}

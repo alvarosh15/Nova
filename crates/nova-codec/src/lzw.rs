@@ -65,6 +65,19 @@ pub fn decode_lzw(input: &[u8], early_change: bool, max_output: usize) -> NovaRe
             };
             next += 1;
             if width < 12 && next + usize::from(early_change) == 1 << width {
+                // A final phrase creates no new entry at the encoder.
+                // Some EarlyChange encoders therefore write EOD at the
+                // previous width. Accept only an exact terminal code and
+                // zero fill to the byte boundary, never a prefix in data.
+                if early_change && bytes.len() <= 2 {
+                    let remaining = available + 8 * bytes.len();
+                    if (width..width + 8).contains(&remaining) {
+                        let tail = bytes.clone().fold(bits, |v, &b| (v << 8) | u32::from(b));
+                        if tail & ((1 << remaining) - 1) == (EOD as u32) << (remaining - width) {
+                            return Ok(out);
+                        }
+                    }
+                }
                 width += 1;
             }
         }

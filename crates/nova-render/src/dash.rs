@@ -75,6 +75,20 @@ impl Dashes {
         self.period
     }
 
+    /// Dashes in a period.
+    pub(crate) fn count(&self) -> usize {
+        self.marks.len()
+    }
+
+    /// Most that any piece of a line, wherever it starts and ends, can be painted more or less than
+    /// the average, as a length, if dashes have no caps. The difference grows by `1 - f` along
+    /// dashes and falls by `f` along gaps, where `f` is the part of the period that dashes take, so
+    /// it stays between two values that are no more than `f (1 - f)` periods apart.
+    pub(crate) fn unevenness(&self) -> f64 {
+        let dashes: f64 = self.marks.iter().map(|m| m.1 - m.0).sum();
+        dashes * (1.0 - dashes / self.period).max(0.0)
+    }
+
     /// Fraction of a long line that is painted, averaged across its width, when half of it is
     /// `half` and each dash ends in the given caps.
     pub(crate) fn painted_fraction(&self, cap: LineCap, half: f64) -> f64 {
@@ -267,6 +281,31 @@ mod tests {
         let round = |v: f64| (v * 100.0).round() / 100.0;
         let span = |d: &Polyline| (round(d.points[0].x), round(d.points[d.points.len() - 1].x));
         dashes.iter().map(span).collect()
+    }
+
+    #[test]
+    fn unevenness_bounds_any_piece_of_a_line() {
+        for array in [vec![1.0, 3.0], vec![0.2, 0.1, 2.0, 0.7], vec![5.0, 0.01]] {
+            let dashes = Dashes::new(&array, 0.0).unwrap();
+            let period: f64 = array.iter().sum();
+            let part = array.iter().step_by(2).sum::<f64>() / period;
+            // Paint from the start of the pattern up to each point, minus the average.
+            let excess = |x: f64| {
+                let (mut from, mut paint) = (0.0, 0.0);
+                for pair in array.chunks(2) {
+                    paint += (x - from).clamp(0.0, pair[0]);
+                    from += pair[0] + pair[1];
+                }
+                paint - part * x
+            };
+            let values: Vec<f64> = (0..=1000)
+                .map(|i| excess(f64::from(i) * period / 1000.0))
+                .collect();
+            let max = values.iter().copied().fold(f64::MIN, f64::max);
+            let min = values.iter().copied().fold(f64::MAX, f64::min);
+            let bound = dashes.unevenness();
+            assert!(max - min <= bound + 1e-9, "{array:?}: {max} {min} {bound}");
+        }
     }
 
     #[test]

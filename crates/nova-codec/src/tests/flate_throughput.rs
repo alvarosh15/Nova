@@ -548,7 +548,10 @@ fn predicted_headers_and_full_distance_history() {
             bytes[at] |= bits as u8;
             bytes[at + 1] |= (bits >> 8) as u8;
         }
-        assert_eq!(crate::flate_par::predict(&bytes), Some(phase));
+        assert_eq!(
+            crate::flate_par::predict(&bytes, usize::MAX).map(|p| p.bit),
+            Some(phase)
+        );
     }
     let mut reader =
         crate::ParallelFlateReader::new(&wrapped[..], wrapped.len() as u64, plain.len());
@@ -730,7 +733,10 @@ fn stored_header_before_dynamic_at_each_byte_alignment() {
         let mut stream = vec![0x42; offset];
         stream.extend(super::stored(b"plain", false));
         stream.extend(&wrapped[2..]);
-        assert_eq!(crate::flate_par::predict(&stream), Some(8 * offset));
+        assert_eq!(
+            crate::flate_par::predict(&stream, usize::MAX).map(|p| p.bit),
+            Some(8 * offset)
+        );
     }
 }
 

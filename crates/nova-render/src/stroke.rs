@@ -8,12 +8,13 @@ use crate::curve::flatten;
 use crate::dash::{Dashes, Kind, Vertex};
 use crate::pattern::{corners, extent};
 use crate::raster::FLATNESS;
+use crate::scan::BAND_ROWS;
 use crate::shape::Polygons;
 use crate::tally::Slope;
 use crate::tally::Strips;
 use nova_core::path::{LineCap, LineJoin, PathVerb, StrokeStyle};
 use nova_core::{Budget, Matrix, NovaError, NovaResult, Point, Rect};
-use std::f64::consts::{FRAC_PI_4, PI, TAU};
+use std::f64::consts::{FRAC_PI_4, PI, SQRT_2, TAU};
 use std::ops::Range;
 
 /// Largest distance in pixels between an arc and the segments that replace it.
@@ -23,6 +24,10 @@ const MAX_DASHES: usize = 4_000_000;
 /// Dash patterns with a shorter period, in pixels, are painted as their average. A period cut by
 /// the edge of a pixel changes its coverage by less than half a level out of 255.
 const BLURRED_PERIOD: f64 = 1.0 / 512.0;
+/// Longer periods are too, where that is proved to change the coverage of any pixel by less than this.
+const UNNOTICED: f64 = 0.5 / 255.0;
+/// Lines of a path that are compared with each other to prove it.
+const MAX_LINES: usize = 16;
 /// Segments of a ribbon. Short ribbons are easier to discard when they are out of sight.
 const MAX_RIBBON: usize = 64;
 /// The same for closed lines that are painted as a whole.
@@ -51,6 +56,175 @@ pub(crate) struct Scratch {
     ring: Ring,
 }
 
+/// What the dash pattern of a stroke makes of its lines.
+enum Dashing {
+    /// Lines without dashes.
+    Solid,
+    /// Dashes so short that the line is painted whole, with this fraction of its opacity.
+    Average(f64),
+    Split(Dashes),
+}
+
+impl Dashing {
+    /// Lines are measured in a user space that `to_device` takes to pixels, `scale` times larger
+    /// than the one of `verbs` and `style`. `width` is that of the line there.
+    fn new(
+        verbs: &[PathVerb],
+        style: &StrokeStyle,
+        scale: f64,
+        width: f64,
+        to_device: Matrix,
+    ) -> Self {
+        let array: Vec<f64> = style.dash_array.iter().map(|d| d * scale).collect();
+        let Some(pattern) = Dashes::new(&array, style.dash_phase * scale) else {
+            return Self::Solid;
+        };
+        // A pixel sees a strip of the line between two cuts across it. Each line along the strip has
+        // `unevenness` more or less paint than the average, and they are side by side in at most
+        // the diagonal of the pixel, or in the width of the line. `stretch` is the most that the
+        // matrix lengthens something, and it does not make any area larger.
+        let stretch = stretch(to_device);
+        let across = (SQRT_2 * stretch).min(width * stretch.max(1.0));
+        // With caps it would not be so: round ones leave less paint near the sides, which a pixel
+        // may see without the rest, and those of the ends of the line may belong to no dash.
+        let is_even = style.line_cap == LineCap::Butt && pattern.unevenness() * across <= UNNOTICED;
+        let half = width * 0.5;
+        if pattern.period() <= BLURRED_PERIOD || is_even && are_lines_apart(verbs, scale, half) {
+            return Self::Average(pattern.painted_fraction(style.line_cap, half));
+        }
+        Self::Split(pattern)
+    }
+}
+
+/// Length of the longest image of a unit vector.
+fn stretch(m: Matrix) -> f64 {
+    let squares = m.a * m.a + m.b * m.b + m.c * m.c + m.d * m.d;
+    let det = m.a * m.d - m.b * m.c;
+    let root = (squares * squares - 4.0 * det * det).max(0.0).sqrt();
+    ((squares + root) * 0.5).sqrt()
+}
+
+/// Whether a path is made of a few straight lines without joins that do not touch each other, not
+/// even when they are `half` wide at each side and at the ends, `scale` times larger. In that case
+/// no point is painted by dashes of different segments.
+fn are_lines_apart(verbs: &[PathVerb], scale: f64, half: f64) -> bool {
+    let mut boxes: [Rect; MAX_LINES] = [Rect::new(0.0, 0.0, 0.0, 0.0); MAX_LINES];
+    let mut count = 0;
+    let mut verbs = verbs.iter().peekable();
+    while let Some(verb) = verbs.next() {
+        let PathVerb::MoveTo(a) = *verb else {
+            return false;
+        };
+        let Some(PathVerb::LineTo(b)) = verbs.peek() else {
+            continue; // the last `m` of several, or an error found above
+        };
+        verbs.next();
+        let far = half * SQRT_2;
+        let r = Rect {
+            x0: a.x.min(b.x) * scale - far,
+            y0: a.y.min(b.y) * scale - far,
+            x1: a.x.max(b.x) * scale + far,
+            y1: a.y.max(b.y) * scale + far,
+        };
+        let is_apart = |o: &Rect| r.x1 < o.x0 || o.x1 < r.x0 || r.y1 < o.y0 || o.y1 < r.y0;
+        if count == MAX_LINES || !boxes[..count].iter().all(is_apart) {
+            return false;
+        }
+        boxes[count] = r;
+        count += 1;
+    }
+    true
+}
+
+/// Matrix from the space where lines are measured, a uniformly scaled user space where one unit is
+/// about one pixel, to device space, and that scale. The precision of curves and joins does not
+/// depend on the magnitude of the coordinates there. `None` if nothing can be painted.
+fn measured(ctm: Matrix) -> Option<(f64, Matrix)> {
+    let scale = ctm.a.hypot(ctm.b).max(ctm.c.hypot(ctm.d));
+    let to_device = Matrix {
+        a: ctm.a / scale,
+        b: ctm.b / scale,
+        c: ctm.c / scale,
+        d: ctm.d / scale,
+        ..ctm
+    };
+    (scale > 0.0 && scale.is_finite()).then_some((scale, to_device))
+}
+
+/// Width of a line in that space. Zero stands for the thinnest line of the device: one pixel
+/// (§8.4.3.2).
+fn measured_width(style: &StrokeStyle, scale: f64) -> f64 {
+    match style.line_width <= 0.0 {
+        true => 1.0,
+        false => style.line_width * scale,
+    }
+}
+
+/// Part of the space where lines are measured whose dashes may reach `visible`. `None` if the
+/// matrix has no inverse.
+fn reached(visible: Rect, to_device: Matrix, style: &StrokeStyle, width: f64) -> Option<Rect> {
+    let from_device = to_device.invert()?;
+    // Joins stick out up to the miter limit, caps and round joins half the width.
+    let margin = width * style.miter_limit.max(2.0) + 2.0;
+    let seen = extent(&corners(visible).map(|p| from_device.transform_point(p)));
+    Some(Rect {
+        x0: seen.x0 - margin,
+        y0: seen.y0 - margin,
+        x1: seen.x1 + margin,
+        y1: seen.y1 + margin,
+    })
+}
+
+/// How many segments of a path without dashes take as much memory, once there are outlines, as the
+/// dashes that [`stroke`] makes, or fewer.
+pub(crate) fn dash_load(
+    verbs: &[PathVerb],
+    style: &StrokeStyle,
+    ctm: Matrix,
+    visible: Rect,
+) -> usize {
+    if style.dash_array.is_empty() {
+        return 0;
+    }
+    let Some((scale, to_device)) = measured(ctm) else {
+        return 0;
+    };
+    let width = measured_width(style, scale);
+    let Dashing::Split(dashes) = Dashing::new(verbs, style, scale, width, to_device) else {
+        return 0;
+    };
+    let Some(seen) = reached(visible, to_device, style, width) else {
+        return 0;
+    };
+    // No segment has more than this inside.
+    let most = seen.width().hypot(seen.height());
+    let mut length = 0.0;
+    let (mut start, mut last) = (Point::new(0.0, 0.0), Point::new(0.0, 0.0));
+    let mut go = |last: &mut Point, to: Point| {
+        length += ((to.x - last.x).hypot(to.y - last.y) * scale).min(most);
+        *last = to;
+    };
+    for verb in verbs {
+        match *verb {
+            PathVerb::MoveTo(p) => (start, last) = (p, p),
+            PathVerb::LineTo(p) => go(&mut last, p),
+            // A curve is not longer than its control polygon.
+            PathVerb::CubicTo(b, c, d) => [b, c, d].into_iter().for_each(|p| go(&mut last, p)),
+            PathVerb::Close => go(&mut last, start),
+        }
+    }
+    let sides = match style.line_cap {
+        LineCap::Round => 2 + 2 * arc_steps(width * 0.5, PI),
+        _ => 4,
+    };
+    // Outlines are indexed by bands of rows, and each side is in all of those that it crosses.
+    let height = (width * stretch(to_device)).min(visible.height());
+    let weight = sides as f64 * 0.5 * (1.0 + height / f64::from(10 * BAND_ROWS));
+    // More dashes are an error.
+    let count = (length / dashes.period() * dashes.count() as f64).min(MAX_DASHES as f64);
+    (count * weight) as usize
+}
+
 /// Adds to `out` the device-space polygons of a stroke, all with the same orientation. Returns the
 /// fraction of that area that is painted, which is 1 except for extremely fine dash patterns.
 ///
@@ -67,52 +241,31 @@ pub(crate) fn stroke(
     out: &mut impl Polygons,
     apart: Option<&mut Strips>,
 ) -> NovaResult<f64> {
-    let scale = ctm.a.hypot(ctm.b).max(ctm.c.hypot(ctm.d));
-    if scale <= 0.0 || !scale.is_finite() {
+    let Some((scale, to_device)) = measured(ctm) else {
         return Ok(1.0);
-    }
-    // Lengths are measured in a uniformly scaled user space where one unit is about one pixel, so
-    // the precision of curves and joins does not depend on the magnitude of the coordinates.
-    let to_device = Matrix {
-        a: ctm.a / scale,
-        b: ctm.b / scale,
-        c: ctm.c / scale,
-        d: ctm.d / scale,
-        ..ctm
     };
-    // Zero stands for the thinnest line of the device: one pixel (§8.4.3.2).
     let hairline = style.line_width <= 0.0;
-    let width = if hairline {
-        1.0
-    } else {
-        style.line_width * scale
-    };
+    let width = measured_width(style, scale);
     if !width.is_finite() {
         return Ok(1.0);
     }
-    let array: Vec<f64> = style.dash_array.iter().map(|d| d * scale).collect();
-    let mut dashes = Dashes::new(&array, style.dash_phase * scale);
+    let mut dashes = None;
     let mut painted = 1.0;
     let mut seen = extent(&corners(visible));
-    if let Some(pattern) = &dashes {
-        let Some(from_device) = to_device.invert() else {
-            return Ok(1.0);
-        };
-        // Joins stick out up to the miter limit, caps and round joins half the width.
-        let margin = width * style.miter_limit.max(2.0) + 2.0;
-        seen = extent(&corners(visible).map(|p| from_device.transform_point(p)));
-        seen = Rect {
-            x0: seen.x0 - margin,
-            y0: seen.y0 - margin,
-            x1: seen.x1 + margin,
-            y1: seen.y1 + margin,
-        };
-        if pattern.period() <= BLURRED_PERIOD {
-            painted = pattern.painted_fraction(style.line_cap, width * 0.5);
-            dashes = None;
+    let mut blurred = false;
+    if !style.dash_array.is_empty() {
+        match Dashing::new(verbs, style, scale, width, to_device) {
+            Dashing::Solid => {}
+            Dashing::Average(part) => (painted, blurred) = (part, true),
+            Dashing::Split(pattern) => dashes = Some(pattern),
+        }
+        if blurred || dashes.is_some() {
+            let Some(reached) = reached(visible, to_device, style, width) else {
+                return Ok(1.0);
+            };
+            seen = reached;
         }
     }
-    let blurred = painted < 1.0 || (dashes.is_none() && !array.is_empty());
     let Scratch {
         line,
         curve,
@@ -1881,6 +2034,244 @@ mod tests {
             sum * painted
         };
         assert!((total(1.0 / 500.0) - total(1.0 / 520.0)).abs() < 0.5);
+    }
+
+    /// Whether the dashes of a path are replaced by their average.
+    fn is_averaged(path: &Path, style: &StrokeStyle, ctm: Matrix) -> bool {
+        let (scale, to_device) = measured(ctm).unwrap();
+        let width = measured_width(style, scale);
+        matches!(
+            Dashing::new(&path.verbs, style, scale, width, to_device),
+            Dashing::Average(_)
+        )
+    }
+
+    /// Adds the area of a convex polygon inside of each pixel.
+    fn add_areas(polygon: &[Point], pixels: &mut [f64]) {
+        /// Part of a polygon where `inside`, which is linear, is not negative.
+        fn cut(polygon: &[Point], inside: impl Fn(Point) -> f64) -> Vec<Point> {
+            let mut out = Vec::new();
+            for (i, &p) in polygon.iter().enumerate() {
+                let q = polygon[(i + 1) % polygon.len()];
+                let (a, b) = (inside(p), inside(q));
+                if a >= 0.0 {
+                    out.push(p);
+                }
+                if (a < 0.0) != (b < 0.0) {
+                    let t = a / (a - b);
+                    out.push(Point::new(p.x + (q.x - p.x) * t, p.y + (q.y - p.y) * t));
+                }
+            }
+            out
+        }
+        let bounds = extent(polygon);
+        let range = |from: f64, to: f64| from.floor().max(0.0) as i32..(to.ceil() as i32).min(SIZE);
+        for y in range(bounds.y0, bounds.y1) {
+            let row = cut(polygon, |p| p.y - f64::from(y));
+            let row = cut(&row, |p| f64::from(y + 1) - p.y);
+            for x in range(bounds.x0, bounds.x1) {
+                let piece = cut(&row, |p| p.x - f64::from(x));
+                let piece = cut(&piece, |p| f64::from(x + 1) - p.x);
+                let mut twice = 0.0;
+                for (i, p) in piece.iter().enumerate() {
+                    // From a near point, not to lose digits.
+                    let (o, q) = (piece[0], piece[(i + 1) % piece.len()]);
+                    twice += (p.x - o.x) * (q.y - o.y) - (q.x - o.x) * (p.y - o.y);
+                }
+                pixels[(y * SIZE + x) as usize] += twice.abs() * 0.5;
+            }
+        }
+    }
+
+    #[test]
+    fn averages_are_not_noticed_in_any_pixel() {
+        let mut seed = 77;
+        let mut longest = 0.0f64;
+        for case in 0..150 {
+            let mut at = || 32.0 + (noise(&mut seed) - 0.5) * 50.0;
+            let (a, b) = (Point::new(at(), at()), Point::new(at(), at()));
+            let width = 0.02 * 1.6f64.powi(case % 14);
+            let part = [0.05, 0.3, 0.5, 0.85][case as usize % 4];
+            let ctm = match case % 3 {
+                0 => Matrix::IDENTITY,
+                1 => Matrix::new(0.8, 0.6, -0.6, 0.8, 12.0, -10.0),
+                _ => Matrix::new(1.0, 0.1, 0.4, 0.3, -3.0, 9.0),
+            };
+            let mut style = StrokeStyle {
+                line_width: width,
+                ..StrokeStyle::default()
+            };
+            let mut path = Path::new();
+            path.move_to(a.x, a.y);
+            path.line_to(b.x, b.y);
+            // About the longest period that is averaged.
+            let mut period = 1.0;
+            loop {
+                style.dash_array = vec![period * part, period * (1.0 - part)];
+                if is_averaged(&path, &style, ctm) {
+                    break;
+                }
+                period *= 0.93;
+            }
+            longest = longest.max(period);
+            let (whole, painted) = outline(&path, &style, ctm);
+            // The exact area of each dash in each pixel. No two dashes overlap.
+            let length = (b.x - a.x).hypot(b.y - a.y);
+            let along = Point::new((b.x - a.x) / length, (b.y - a.y) / length);
+            let corner = |d: f64, side: f64| {
+                let (x, y) = (a.x + along.x * d, a.y + along.y * d);
+                let far = width * 0.5 * side;
+                ctm.transform_point(Point::new(x - along.y * far, y + along.x * far))
+            };
+            let mut exact = vec![0.0; (SIZE * SIZE) as usize];
+            for i in 0..(length / period).ceil() as usize {
+                let from = i as f64 * period;
+                let to = (from + period * part).min(length);
+                let dash = [(from, -1.0), (to, -1.0), (to, 1.0), (from, 1.0)];
+                add_areas(&dash.map(|(d, side)| corner(d, side)), &mut exact);
+            }
+            let whole = mask(&whole);
+            let mut max = 0.0f64;
+            for (i, exact) in exact.iter().enumerate() {
+                let i = i as i32;
+                let ours = f64::from(whole.get(i % SIZE, i / SIZE)) * painted;
+                max = max.max((ours - exact).abs());
+            }
+            assert!(
+                max <= UNNOTICED + 1e-5,
+                "case {case}: {max}, period {period}, {style:?}"
+            );
+        }
+        assert!(longest > 100.0 * BLURRED_PERIOD, "{longest}");
+    }
+
+    #[test]
+    fn only_lines_apart_are_averaged_beyond_the_usual_limit() {
+        // Of a line so thin that a period of a twentieth of a pixel is not noticed.
+        let style = StrokeStyle {
+            line_width: 0.05,
+            dash_array: vec![0.02, 0.03],
+            ..StrokeStyle::default()
+        };
+        let lines = |points: &[[f64; 4]]| {
+            let mut path = Path::new();
+            for [x0, y0, x1, y1] in points {
+                path.move_to(*x0, *y0);
+                path.line_to(*x1, *y1);
+            }
+            path
+        };
+        let check = |path: &Path, expected| {
+            assert_eq!(is_averaged(path, &style, Matrix::IDENTITY), expected);
+            let load = dash_load(&path.verbs, &style, Matrix::IDENTITY, RECT);
+            assert_eq!(load == 0, expected);
+        };
+        const RECT: Rect = Rect {
+            x0: 0.0,
+            y0: 0.0,
+            x1: 64.0,
+            y1: 64.0,
+        };
+        check(&lines(&[[5.0, 5.0, 50.0, 9.0]]), true);
+        check(
+            &lines(&[[5.0, 5.0, 50.0, 9.0], [5.0, 20.0, 50.0, 30.0]]),
+            true,
+        );
+        // Crossed, and one over the other: what is painted twice depends on the phase.
+        check(
+            &lines(&[[5.0, 5.0, 50.0, 50.0], [5.0, 50.0, 50.0, 5.0]]),
+            false,
+        );
+        check(
+            &lines(&[[5.0, 5.0, 50.0, 5.0], [6.0, 5.02, 40.0, 5.02]]),
+            false,
+        );
+        // Joins are not painted as the rest of the line.
+        let mut corner = lines(&[[5.0, 5.0, 50.0, 5.0]]);
+        corner.line_to(50.0, 50.0);
+        check(&corner, false);
+        let mut closed = lines(&[[5.0, 5.0, 50.0, 5.0]]);
+        closed.close();
+        check(&closed, false);
+        let mut curve = Path::new();
+        curve.move_to(5.0, 5.0);
+        curve.cubic_to(20.0, 5.0, 40.0, 20.0, 50.0, 50.0);
+        check(&curve, false);
+        // Too many to compare them.
+        let row = |i: usize| [5.0, 3.0 * i as f64, 50.0, 3.0 * i as f64];
+        check(&lines(&(0..MAX_LINES).map(row).collect::<Vec<_>>()), true);
+        check(&lines(&(0..=MAX_LINES).map(row).collect::<Vec<_>>()), false);
+        // Caps are not as even as the dashes.
+        let line = lines(&[[5.0, 5.0, 50.0, 9.0]]);
+        for line_cap in [LineCap::Round, LineCap::Square] {
+            let style = StrokeStyle {
+                line_cap,
+                ..style.clone()
+            };
+            assert!(!is_averaged(&line, &style, Matrix::IDENTITY));
+        }
+    }
+
+    #[test]
+    fn a_dash_array_of_zeros_is_a_solid_line() {
+        let mut path = Path::new();
+        path.move_to(10.0, 10.0);
+        path.line_to(50.0, 10.0);
+        path.line_to(50.0, 50.0);
+        path.close();
+        let solid = StrokeStyle {
+            line_width: 6.0,
+            ..StrokeStyle::default()
+        };
+        let zeros = StrokeStyle {
+            dash_array: vec![0.0, 0.0],
+            ..solid.clone()
+        };
+        let expected = outline(&path, &solid, Matrix::IDENTITY);
+        let found = outline(&path, &zeros, Matrix::IDENTITY);
+        assert_eq!(found.0.verbs, expected.0.verbs);
+        assert_eq!(found.1, 1.0);
+        let visible = Rect::new(0.0, 0.0, 64.0, 64.0);
+        assert_eq!(dash_load(&path.verbs, &zeros, Matrix::IDENTITY, visible), 0);
+    }
+
+    #[test]
+    fn dashes_are_counted_before_they_are_made() {
+        let visible = Rect::new(0.0, 0.0, 64.0, 64.0);
+        let style = StrokeStyle {
+            line_width: 2.0,
+            dash_array: vec![0.05, 0.05],
+            ..StrokeStyle::default()
+        };
+        let mut path = Path::new();
+        path.move_to(2.0, 32.0);
+        path.line_to(62.0, 32.0);
+        let load = |path: &Path, ctm| dash_load(&path.verbs, &style, ctm, visible);
+        let count = |path: &Path| {
+            let made = outline(path, &style, Matrix::IDENTITY).0.verbs;
+            made.iter()
+                .filter(|v| matches!(v, PathVerb::MoveTo(_)))
+                .count()
+        };
+        let (made, counted) = (count(&path), load(&path, Matrix::IDENTITY));
+        assert!((500..=700).contains(&made), "{made}");
+        assert!((made..=4 * made).contains(&counted), "{counted} for {made}");
+        // What is out of sight is not made, and moving without painting makes nothing.
+        let mut long = Path::new();
+        long.move_to(-1e12, 32.0);
+        long.move_to(1e12, 32.0);
+        long.line_to(-1e12, 32.0);
+        assert!(load(&long, Matrix::IDENTITY) < 10 * counted);
+        // Whatever the numbers are, there is a limit.
+        for ctm in [
+            Matrix::new(1e300, 0.0, 0.0, 1e300, 0.0, 0.0),
+            Matrix::new(1e-300, 0.0, 0.0, 1e300, 0.0, 0.0),
+            Matrix::new(f64::NAN, 0.0, 0.0, 1.0, 0.0, 0.0),
+            Matrix::new(f64::INFINITY, 0.0, 0.0, 1.0, 0.0, 0.0),
+            Matrix::new(0.0, 0.0, 0.0, 0.0, 0.0, 0.0),
+        ] {
+            assert!(load(&long, ctm) <= 100 * MAX_DASHES, "{ctm:?}");
+        }
     }
 
     #[test]

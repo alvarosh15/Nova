@@ -3,7 +3,7 @@
 //! Errors in one object of the page skip that object and leave a warning. Exceeding a limit of the
 //! [`Budget`] or failing to read the file abort the page: its result would not be reliable.
 
-use crate::ahead::{Done, Look, Scene, Segment, Tint};
+use crate::ahead::{DASH_COST, Done, Look, MAX_DASHES, Scene, Segment, Tint};
 use crate::batch::{Chunk, Paint};
 use crate::content::{Operand, Scanned, ShownText, name, numbers, parse_operand, scan, string};
 use crate::dots::{Line, Spacing, bounds_on, dot_rect, is_small, share_dot};
@@ -313,8 +313,9 @@ struct Invocation {
     color_locked: bool,
     /// Resources of the invoking stream, if the form has none of its own.
     resources: Option<Rc<Resources>>,
-    /// Streams being run, which it cannot invoke, and how many more can be nested.
+    /// Streams and soft masks being run, which it cannot invoke, and how many more can be nested.
     active: Vec<ObjRef>,
+    active_masks: Vec<ObjRef>,
     depth: usize,
 }
 
@@ -327,6 +328,7 @@ impl Invocation {
             color_locked,
             resources,
             active,
+            active_masks,
             depth,
         } = self;
         let same_resources = match (resources, &other.resources) {
@@ -338,6 +340,7 @@ impl Invocation {
             && *detail == other.detail
             && *color_locked == other.color_locked
             && *active == other.active
+            && *active_masks == other.active_masks
             && *depth == other.depth
             && same_resources
             && (Rc::ptr_eq(gs, &other.gs) && gs.soft_mask.is_none() || gs.is_same(&other.gs))
@@ -393,8 +396,12 @@ pub(crate) struct Renderer<'a> {
     layer_bytes: usize,
     /// Layers that enclose the current one, from the outermost one.
     below: Vec<Layer>,
-    /// Streams being run, from the outermost one, to detect recursion.
+    /// Streams being run, from the outermost one, to detect recursion. Those outside of the soft
+    /// mask being rendered are not here, because the mask does not depend on where it is used.
     active: Vec<ObjRef>,
+    /// Groups of the soft masks being rendered, from the outermost one, for the same reason.
+    active_masks: Vec<ObjRef>,
+    /// Of both.
     depth: usize,
     /// How many of them are being read by other threads.
     contents_ahead: usize,
@@ -418,6 +425,9 @@ pub(crate) struct Renderer<'a> {
     glyphs: Vec<Glyph>,
     /// Whether the batch is not going to be painted until the end of the segment that is running.
     is_in_segment: bool,
+    /// Dashes painted since it started. If they are too many it does not wait that long. A segment
+    /// like that never runs ahead, so it always gives the same result.
+    dashes: usize,
 }
 
 fn translated(m: Matrix, by: Point) -> Matrix {
@@ -450,6 +460,7 @@ impl<'a> Renderer<'a> {
             layer_bytes: 0,
             below: Vec::new(),
             active: Vec::new(),
+            active_masks: Vec::new(),
             depth: 0,
             contents_ahead: 0,
             forms: WeightedCache::new(FORM_CACHE_BYTES),
@@ -465,6 +476,7 @@ impl<'a> Renderer<'a> {
             page_resources: None,
             glyphs: Vec::new(),
             is_in_segment: false,
+            dashes: 0,
             budget,
         })
     }
@@ -485,6 +497,7 @@ impl<'a> Renderer<'a> {
         self.problems = 0;
         self.layer_bytes = 0;
         self.active.clear();
+        self.active_masks.clear();
         self.depth = 0;
         self.contents_ahead = 0;
         // Rendering them is part of the work of each page.
@@ -1034,6 +1047,7 @@ impl<'a> Renderer<'a> {
                 None => {
                     missed = true;
                     self.is_in_segment = true;
+                    self.dashes = 0;
                     let result = self.run_steps(ctx, tape, steps, &mut args, &mut work);
                     self.is_in_segment = false;
                     result?;
@@ -1454,8 +1468,24 @@ impl<'a> Renderer<'a> {
                 values
             }
             None => {
+                let group = mask.dict.group_ref;
+                if group.is_some_and(|group| self.active_masks.contains(&group)) {
+                    // It is only missing from what it is made of, so this is not to be remembered.
+                    self.refused += 1;
+                    self.warn("soft mask: it contains itself");
+                    return Err(failed());
+                }
                 let hairlines = self.hairlines;
-                let rendered = match self.render_soft_mask(mask) {
+                self.active_masks.extend(group);
+                // The group is painted apart from the object that it masks, even if they have
+                // something in common (§11.5).
+                let active = std::mem::take(&mut self.active);
+                let result = self.render_soft_mask(mask);
+                self.active = active;
+                if group.is_some() {
+                    self.active_masks.pop();
+                }
+                let rendered = match result {
                     Ok(values) => Some(Arc::new(values)),
                     Err(e) if is_fatal(&e) => return Err(e),
                     Err(e) => {
@@ -1899,7 +1929,11 @@ impl<'a> Renderer<'a> {
         stroke: bool,
     ) -> NovaResult<()> {
         if !ctx.rope.is_empty() {
-            let is_only_stroke = fill.is_none() && stroke && ctx.pending_clip.is_none();
+            // Dashes have to be counted first.
+            let is_only_stroke = fill.is_none()
+                && stroke
+                && ctx.pending_clip.is_none()
+                && ctx.gs.stroke_style.dash_array.is_empty();
             if is_only_stroke && ctx.hidden == 0 && self.can_wait(ctx, &ctx.gs.stroke) {
                 let (mut rope, last) =
                     (std::mem::take(&mut ctx.rope), std::mem::take(&mut ctx.path));
@@ -2156,10 +2190,15 @@ impl<'a> Renderer<'a> {
         self.work.charge(verbs.len() as u64 * 16)?;
         let style = self.line_style(&ctx.gs);
         if let Some(batch) = self.layer.batch() {
-            match fill {
-                Some(rule) => batch.fill(verbs, matrix, rule, clip, window, paint),
+            let dashes = match fill {
+                Some(rule) => {
+                    batch.fill(verbs, matrix, rule, clip, window, paint);
+                    0
+                }
                 None => batch.stroke(verbs, matrix, &style, clip, window, paint),
-            }
+            };
+            self.dashes = self.dashes.saturating_add(dashes);
+            self.work.charge(dashes as u64 * DASH_COST)?;
         }
         self.paint_if_full()
     }
@@ -2182,7 +2221,7 @@ impl<'a> Renderer<'a> {
     }
 
     fn paint_if_full(&mut self) -> NovaResult<()> {
-        if self.is_in_segment {
+        if self.is_in_segment && self.dashes <= MAX_DASHES {
             return Ok(());
         }
         match self.layer.batch() {
@@ -2565,6 +2604,7 @@ impl<'a> Renderer<'a> {
             color_locked: ctx.color_locked,
             resources: form.resources.is_none().then(|| Rc::clone(&ctx.resources)),
             active: self.active.clone(),
+            active_masks: self.active_masks.clone(),
             depth: self.depth,
         };
         let m = ctx.gs.ctm;
@@ -3342,6 +3382,31 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn many_dashes_are_painted_as_they_come() {
+        // Each line has nearly 500 dashes, and all of them many more than can wait.
+        let line = "0 0 1 RG [0.01 0.02] 0 d 1 w 0 0 m 10 10 l S 1 0 0 RG 0 10 m 10 0 l S ";
+        let content = line.repeat(200);
+        let content = content.as_bytes();
+        let whole = picture(content, Way::Whole);
+        assert!(whole.0.iter().any(|v| *v != 255));
+        assert!(whole.2 > MAX_DASHES as u64 * DASH_COST, "{}", whole.2);
+        for way in [Way::Long(100), Way::Tapes(100), Way::Tapes(5000)] {
+            let cut = picture(content, way);
+            assert_eq!(cut.1, whole.1, "{way:?}");
+            assert!(cut.0 == whole.0, "{way:?}");
+        }
+        // They are work, as anything else.
+        let doc = document("", &chain(1, 1));
+        let mut renderer = Renderer::new(&doc, IRect::new(0, 0, 10, 10)).unwrap();
+        renderer.work = Arc::new(WorkMeter::new(1 << 20));
+        let gs = GraphicsState::new(Matrix::IDENTITY, Clip::rect(renderer.device));
+        let mut ctx = Ctx::new(gs, Rc::new(Resources::default()), Tiles::single());
+        let content = b"[0.01 0.02] 0 d 1 w 0 0 m 10 10 l S ".repeat(100);
+        let result = renderer.run(&mut ctx, &content, &mut Vec::new(), false);
+        assert!(matches!(result, Err(NovaError::LimitExceeded(_))));
     }
 
     #[test]

@@ -38,7 +38,7 @@ use crate::scan::{
 use crate::shape::{EdgeSink, covers};
 use crate::stamp::{Cells, Stamp};
 use crate::state::Clip;
-use crate::stroke::{Scratch, stroke};
+use crate::stroke::{Scratch, dash_load, stroke};
 use crate::tally::{Speck, Specks, stroke_apart};
 use crate::transparency::SoftMaskKind;
 use crate::work::WorkMeter;
@@ -1052,7 +1052,7 @@ impl Batch {
         );
     }
 
-    /// Strokes a path given in the user space of `matrix`.
+    /// Strokes a path given in the user space of `matrix`. Returns its [`dash_load`].
     pub(crate) fn stroke(
         &mut self,
         verbs: Cow<'_, [PathVerb]>,
@@ -1061,13 +1061,17 @@ impl Batch {
         clip: &Clip,
         window: IRect,
         paint: Paint,
-    ) {
-        let cost = verbs.len() * 256;
+    ) -> usize {
+        let dashes = dash_load(&verbs, style, matrix, window.to_rect());
+        let cost = (verbs.len() + dashes) * 256;
         let hull = match paint.mode {
             BlendMode::Normal => hull(&verbs, style, matrix),
             _ => None,
         };
         let verbs = self.copy(verbs);
+        // Dashes take room once there are outlines, however short the path is.
+        self.size.verbs += dashes;
+        self.segments += dashes;
         if self.draft.styles.last() != Some(style) {
             self.draft.styles.push(style.clone());
         }
@@ -1092,6 +1096,7 @@ impl Batch {
             }
         }
         self.push(outline, clip, window, paint, cost);
+        dashes
     }
 
     /// The same as [`Batch::stroke`] for a very long path.
@@ -1956,9 +1961,7 @@ impl Rows<'_> {
         let to = start + (x1 - self.area.x0) as usize;
         let colors = &mut self.colors[from * 4..to * 4];
         if paint.mode == BlendMode::Normal {
-            colors
-                .chunks_exact_mut(4)
-                .for_each(|px| blend_pixel(px, paint.rgb, a));
+            blend_pixels(colors, paint.rgb, a);
         } else {
             mix::composite(colors, paint.mode, |_| (paint.rgb, a));
         }
@@ -3259,6 +3262,33 @@ fn blend_pixel(px: &mut [f32], rgb: [f32; 3], a: f32) {
     px[3] = alpha;
 }
 
+/// The same as [`blend_pixel`] for each of some pixels.
+fn blend_pixels(colors: &mut [f32], rgb: [f32; 3], a: f32) {
+    // What it gives over opaque pixels, which are nearly all of those of a page.
+    let alpha = a + (1.0 - a);
+    let share = a / alpha;
+    let [r, g, b] = rgb;
+    let to = [r, g, b, 1.0, r, g, b, 1.0, r, g, b, 1.0, r, g, b, 1.0];
+    let mut blocks = colors.chunks_exact_mut(16);
+    for block in &mut blocks {
+        if a < 1.0 && [block[3], block[7], block[11], block[15]] == [1.0; 4] {
+            for (out, c) in block.iter_mut().zip(to) {
+                *out += (c - *out) * share;
+            }
+            for px in block.chunks_exact_mut(4) {
+                px[3] = alpha;
+            }
+        } else {
+            for px in block.chunks_exact_mut(4) {
+                blend_pixel(px, rgb, a);
+            }
+        }
+    }
+    for px in blocks.into_remainder().chunks_exact_mut(4) {
+        blend_pixel(px, rgb, a);
+    }
+}
+
 /// Turns a pixel accumulated by a non-isolated group into the result of the group: `alpha` and the
 /// colour without the backdrop `from` (§11.4.3).
 fn take_out_backdrop(px: &mut [f32], alpha: f32, from: &[f32]) {
@@ -3515,6 +3545,34 @@ mod tests {
                 (a - b).abs() < 2e-5 || except.get(i / 4) == Some(&true),
                 "scene {scene}, value {i}: {a} now and {b} later"
             );
+        }
+    }
+
+    #[test]
+    fn runs_of_pixels_are_blended_like_each_of_them() {
+        let mut random = Random(9);
+        for count in 0..40 {
+            for a in [0.0, 1e-7, 0.3, 0.999_999_9, 1.0] {
+                let mut together: Vec<f32> = Vec::new();
+                for _ in 0..count {
+                    // Most are opaque, and there are some empty ones.
+                    let alpha = match random.below(12) {
+                        0 => 0.0,
+                        1 => random.unit() as f32,
+                        _ => 1.0,
+                    };
+                    together.extend([(); 3].map(|()| random.unit() as f32));
+                    together.push(alpha);
+                }
+                let mut apart = together.clone();
+                let rgb = [0.1, 0.77, 1.0];
+                blend_pixels(&mut together, rgb, a);
+                for px in apart.chunks_exact_mut(4) {
+                    blend_pixel(px, rgb, a);
+                }
+                let bits = |v: &[f32]| v.iter().map(|v| v.to_bits()).collect::<Vec<_>>();
+                assert_eq!(bits(&together), bits(&apart), "{count} pixels, {a}");
+            }
         }
     }
 

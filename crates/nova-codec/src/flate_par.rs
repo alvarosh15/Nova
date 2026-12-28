@@ -52,11 +52,17 @@ fn possible_alphabet(header: u128) -> bool {
     part(0) + part(12) + part(24) + part(36) + part(48) == 128
 }
 
+pub(crate) struct Prediction<'a> {
+    pub(crate) bit: usize,
+    // Stored blocks wait for verified history and decode directly.
+    decoder: Option<Deflate<&'a [u8]>>,
+}
+
 // Guess a boundary for streaming speculation. Check 32 alignments at
 // once for the common cases of full-window and run-length compression
 // (25+ or 1–2 distance codes respectively). Other headers use the
 // reader's verified retry, without an expensive second scan.
-pub(crate) fn predict(input: &[u8]) -> Option<usize> {
+pub(crate) fn predict(input: &[u8], stop: usize) -> Option<Prediction<'_>> {
     let mut attempts = 0;
     for i in (0..SEARCH_BYTES).step_by(4) {
         let bytes = input.get(i..i + 16)?;
@@ -71,7 +77,8 @@ pub(crate) fn predict(input: &[u8]) -> Option<usize> {
         let check = ((mismatch >> 8) | (mismatch >> 16) | bits) as u32;
         let stored = check.wrapping_sub(0x01010101) & !check & 0x80808080;
         if stored != 0 {
-            return Some(i * 8 + (stored.trailing_zeros() as usize & !7));
+            let bit = i * 8 + (stored.trailing_zeros() as usize & !7);
+            return Some(Prediction { bit, decoder: None });
         }
         let full = (bits >> 12) & (bits >> 11);
         let short = !((bits >> 9) | (bits >> 10) | (bits >> 11) | (bits >> 12));
@@ -86,8 +93,13 @@ pub(crate) fn predict(input: &[u8]) -> Option<usize> {
                 if attempts > 512 {
                     return None;
                 }
-                if Deflate::valid_dynamic_header(input, i * 8 + shift) {
-                    return Some(i * 8 + shift);
+                let bit = i * 8 + shift;
+                let mut machine = Deflate::segment(input, bit, stop, WINDOW).ok()?;
+                if machine.begin_block().is_ok() {
+                    return Some(Prediction {
+                        bit,
+                        decoder: Some(machine),
+                    });
                 }
             }
         }
