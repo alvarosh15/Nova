@@ -104,9 +104,9 @@ cat > "$CONTENTS/Info.plist" <<'EOF'
     <key>CFBundleIdentifier</key>
     <string>dev.alvarosh15.nova</string>
     <key>CFBundleVersion</key>
-    <string>0.1.0</string>
+    <string>0.2.0</string>
     <key>CFBundleShortVersionString</key>
-    <string>0.1.0</string>
+    <string>0.2.0</string>
     <key>CFBundleExecutable</key>
     <string>NovaViewer</string>
     <key>CFBundleIconFile</key>

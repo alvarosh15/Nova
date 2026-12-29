@@ -15,7 +15,8 @@ use crate::press::Press;
 use crate::resources::{ResourceLoader, Resources};
 use crate::stream::{RowBlock, RowReader, StreamedRows, blocks_at_once, in_order};
 use nova_codec::{
-    FilterSpec, JpxColorSpace, decode_dct_image_scaled, decode_jpx_image, decode_jpx_indexed,
+    FilterSpec, JpxColorSpace, decode_dct_image_scaled, decode_jpx_image, decode_jpx_image_scaled,
+    decode_jpx_indexed,
 };
 use nova_color::{ColorSpace, linear_to_srgb};
 use nova_core::pool::default_threads;
@@ -161,7 +162,7 @@ struct Samples {
 
 impl Samples {
     /// Decodes formats whose data tell their own dimensions, which prevail over the dictionary.
-    /// JPEG images can have their resolution halved some times meanwhile.
+    /// JPEG and JPEG 2000 images can have their resolution halved some times meanwhile.
     fn self_described(
         codec: ImageFilter,
         encoded: &[u8],
@@ -169,6 +170,7 @@ impl Samples {
         (color_channels, indexed): (Option<usize>, bool),
         budget: &Budget,
         halvings: u8,
+        min_dims: Option<(usize, usize)>,
     ) -> NovaResult<Self> {
         // Covers the coefficients and the samples of images that are large once decoded.
         let max = budget.max_memory_bytes / 2;
@@ -188,6 +190,8 @@ impl Samples {
         }
         let jpx = if indexed {
             decode_jpx_indexed(encoded, max)?
+        } else if let Some((min_w, min_h)) = min_dims.filter(|_| halvings > 0) {
+            decode_jpx_image_scaled(encoded, max, min_w, min_h)?
         } else {
             decode_jpx_image(encoded, max)?
         };
@@ -228,13 +232,22 @@ fn extent_of_halved(
     dict: &PdfDict,
     layout: &Layout,
     halvings: u8,
+    exact_halvings: bool,
 ) -> Option<(f64, f64)> {
-    let side = |key: &str, size: usize| {
-        let whole = usize::try_from(loader.integer(dict, key)?).ok()?;
-        let extent = whole as f64 / f64::from(1u32 << halvings);
-        (extent.ceil() as usize == size).then_some(extent)
+    let whole_w = usize::try_from(loader.integer(dict, "Width")?).ok()?;
+    let whole_h = usize::try_from(loader.integer(dict, "Height")?).ok()?;
+    let match_level = |r: u8| {
+        let scale = f64::from(1u32 << r);
+        let ew = whole_w as f64 / scale;
+        let eh = whole_h as f64 / scale;
+        (ew.ceil() as usize == layout.width && eh.ceil() as usize == layout.height)
+            .then_some((ew, eh))
     };
-    Some((side("Width", layout.width)?, side("Height", layout.height)?))
+    if exact_halvings {
+        match_level(halvings)
+    } else {
+        (0..=halvings).rev().find_map(match_level)
+    }
 }
 
 fn device_space_of(components: usize) -> Option<ColorSpace> {
@@ -399,13 +412,18 @@ impl Image {
         }
         let filters = Filters::read(loader, dict).ok();
         let last = filters.as_ref().and_then(|f| f.names.last());
-        let is_jpeg = last.is_some_and(|n| ImageFilter::from_name(n) == Some(ImageFilter::Dct));
+        let is_scalable = last.is_some_and(|n| {
+            matches!(
+                ImageFilter::from_name(n),
+                Some(ImageFilter::Dct | ImageFilter::Jpx)
+            )
+        });
         // Masks (color-key, explicit image mask, or soft mask) require sample-accurate alignment
         // with the unreduced color plane so transparent and opaque samples are never mixed.
         let get = |key: &str| loader.doc.dict_get(dict, key).unwrap_or(PdfObj::Null);
         let has_mask =
             !matches!(get("Mask"), PdfObj::Null) || !matches!(get("SMask"), PdfObj::Null);
-        match is_jpeg && !has_mask {
+        match is_scalable && !has_mask {
             true => times,
             false => 0,
         }
@@ -469,12 +487,33 @@ impl Image {
                 let color_channels = space.as_ref().map(ColorSpace::num_components);
                 let indexed = matches!(space, Some(ColorSpace::Indexed { .. }));
                 let channels = (color_channels, indexed);
+                let min_dims = if codec == ImageFilter::Jpx && halvings > 0 {
+                    let w = loader
+                        .integer(dict, "Width")
+                        .and_then(|v| usize::try_from(v).ok());
+                    let h = loader
+                        .integer(dict, "Height")
+                        .and_then(|v| usize::try_from(v).ok());
+                    w.zip(h)
+                        .map(|(w, h)| (w.div_ceil(1 << halvings), h.div_ceil(1 << halvings)))
+                } else {
+                    None
+                };
                 let decode = |halvings| {
-                    Samples::self_described(codec, &encoded, parms, channels, budget, halvings)
+                    let dims = min_dims.filter(|_| halvings > 0);
+                    Samples::self_described(
+                        codec, &encoded, parms, channels, budget, halvings, dims,
+                    )
                 };
                 let samples = decode(halvings)?;
                 if halvings > 0 {
-                    extent = extent_of_halved(loader, dict, &samples.layout, halvings);
+                    extent = extent_of_halved(
+                        loader,
+                        dict,
+                        &samples.layout,
+                        halvings,
+                        codec == ImageFilter::Dct,
+                    );
                 }
                 match extent {
                     // The dictionary was wrong about its size.
@@ -1220,6 +1259,7 @@ pub(crate) mod tests {
         let place = Place {
             ctm,
             bounds,
+            tiled: false,
             doc,
             budget: doc.budget(),
             work: &WorkMeter::default(),

@@ -22,7 +22,10 @@ pub use dct::{DctParams, DecodedJpeg, decode_dct, decode_dct_image, decode_dct_i
 pub use flate::{FlateDecoder, decode_flate};
 pub use flate_par::{ParallelFlateReader, decode_flate_parallel};
 pub use jbig2::{Jbig2Params, decode_jbig2};
-pub use jpx::{DecodedJpx, JpxColorSpace, decode_jpx, decode_jpx_image, decode_jpx_indexed};
+pub use jpx::{
+    DecodedJpx, JpxColorSpace, decode_jpx, decode_jpx_image, decode_jpx_image_scaled,
+    decode_jpx_indexed,
+};
 pub use lzw::decode_lzw;
 pub use nova_core::{Budget, NovaError, NovaResult};
 pub use predictor::{apply_predictor, unfilter_png_row};

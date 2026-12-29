@@ -720,3 +720,40 @@ fn striped_color_matches_general_scan_and_respects_late_markers() {
         assert!(decode(&j.finish()).is_err());
     }
 }
+
+#[test]
+fn multirow_restart_pipeline_matches_plane_decode() {
+    // Eight complete intervals and a short final one, including an RST
+    // wrap, nonzero predictors across rows, and AC pairs in each block.
+    for sampling in [&[0x22, 0x11, 0x11][..], &[0x11; 4]] {
+        let edge = if sampling.len() == 4 { 8 } else { 16 };
+        let blocks = if sampling.len() == 4 { 4 } else { 6 };
+        let mut j = Jpeg::new(0xc0, 65 * edge - 5, 33 * edge - 3, sampling);
+        j.tables();
+        j.segment(0xdd, &(65u16 * 4).to_be_bytes());
+        let ids = (1..=sampling.len() as u8).collect::<Vec<_>>();
+        let row = format!(
+            "0001 1 001 0 101 10 000 {}",
+            "0000 000 ".repeat(65 * blocks - 1)
+        );
+        j.scan(&ids, [0, 63, 0], &row.repeat(4));
+        for i in 0..8 {
+            j.0.extend([255, 0xd0 + i]);
+            j.bits(&row.repeat(if i == 7 { 1 } else { 4 }));
+        }
+        let mut reference = Jpeg(j.0.clone());
+        // A trailing comment forces replay through the general path.
+        reference.segment(0xfe, b"replay");
+        for shift in 0..=3 {
+            for color_transform in [Some(1), None] {
+                let params = DctParams { color_transform };
+                let decode = |s: &Jpeg| {
+                    decode_dct_image_scaled(&s.finish(), &params, 8 << 20, shift).unwrap()
+                };
+                assert_eq!(decode(&j), decode(&reference));
+            }
+        }
+        j.0.extend([255, 0xd0]);
+        assert!(decode_dct_image(&j.finish(), &DctParams::default(), 8 << 20).is_err());
+    }
+}

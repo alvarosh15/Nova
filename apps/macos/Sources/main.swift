@@ -162,7 +162,7 @@ final class NovaSession {
 
     private(set) var info = OpenResult(
         engineName: "Nova",
-        engineVersion: "0.1.0",
+        engineVersion: "0.2.0",
         pageCount: 0,
         openSeconds: 0
     )
@@ -238,7 +238,7 @@ final class NovaSession {
             ])
         }
         let engineName = motorObj["nombre"] as? String ?? "Nova"
-        let engineVersion = motorObj["version"] as? String ?? "0.1.0"
+        let engineVersion = motorObj["version"] as? String ?? "0.2.0"
 
         guard let openLine = stdoutReader.readLine(),
               let openObj = Self.parseJSON(openLine) else {

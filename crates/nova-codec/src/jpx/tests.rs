@@ -780,3 +780,147 @@ fn four_channel_tile_batches_match_serial_budget_and_reject_bad_packets() {
     stream.extend([255, 217]);
     assert!(decode_jpx(&stream, n).is_err());
 }
+
+#[test]
+fn scaled_signed_detail_matches_box_average_and_full_budget() {
+    for filter in [0, 1] {
+        let s = alternating_tiles(filter);
+        let full = decode_jpx_image(&s, 10).unwrap();
+        let half = decode_jpx_image_scaled(&s, 10, 5, 1).unwrap();
+        assert_eq!((half.width, half.height), (5, 1));
+        for (pair, &v) in full.data.chunks_exact(2).zip(&half.data) {
+            assert_eq!(u16::from(pair[0]) + u16::from(pair[1]), 2 * u16::from(v));
+        }
+        for (w, h) in [(0, 1), (1, 0), (6, 1), (1, 2), (usize::MAX, usize::MAX)] {
+            assert_eq!(decode_jpx_image_scaled(&s, 10, w, h).unwrap(), full);
+        }
+        assert!(matches!(
+            decode_jpx_image_scaled(&s, 9, 1, 1),
+            Err(NovaError::LimitExceeded(_))
+        ));
+    }
+}
+
+#[test]
+fn scaled_color_and_late_ll_packets() {
+    for filter in [0, 1] {
+        let mut cod = LOSSLESS.to_vec();
+        cod[4] = 1;
+        cod[5] = 1;
+        cod[9] = filter;
+        let qcd: &[u8] = if filter == 1 {
+            &[32, 64, 72, 72, 80]
+        } else {
+            &[33, 64, 0]
+        };
+        let ll = [sample(4, false), sample(5, true), sample(3, false)];
+        for order in 0..5 {
+            cod[1] = order;
+            let packets = if order >= 3 {
+                ll.iter()
+                    .flat_map(|p| p.iter().copied().chain([0]))
+                    .collect()
+            } else {
+                [ll.concat(), vec![0; 3]].concat()
+            };
+            let s = complete(grid(2, 2, 3), &cod, qcd, &packets);
+            let half = decode_jpx_image_scaled(&s, 12, 1, 1).unwrap();
+            assert_eq!((half.width, half.height, half.components), (1, 1, 3));
+            assert_eq!(half.data.repeat(4), decode_jpx(&s, 12).unwrap());
+            assert_ne!(half.data, [128; 3]);
+        }
+        // LRCP, two layers. A high-band packet with a body precedes
+        // the first inclusion of LL in the second layer.
+        cod[1] = 0;
+        cod[3] = 2;
+        cod[4] = 0;
+        let packets = [vec![0], sample(4, true), sample(4, false), vec![0]].concat();
+        let s = complete(grid(2, 1, 1), &cod, qcd, &packets);
+        assert_eq!(decode_jpx_image_scaled(&s, 2, 1, 1).unwrap().data, [140]);
+    }
+}
+
+#[test]
+fn scaled_odd_tiles_and_retained_detail() {
+    let mut cod = LOSSLESS.to_vec();
+    cod[5] = 2;
+    let q = &[32, 64, 64, 64, 64, 64, 64, 64];
+    let mut s = size([513, 257, 0, 0, 257, 255, 0, 0], &[[7, 1, 1]]);
+    headers(&mut s, &cod, q);
+    for tile in 0..4 {
+        part(&mut s, tile, 0, 1, &[], &[]);
+    }
+    s.extend([255, 217]);
+    for (w, h, expected) in [
+        (1, 1, (129, 65)),
+        (130, 1, (257, 129)),
+        (1, 66, (257, 129)),
+        (258, 1, (513, 257)),
+    ] {
+        let result = decode_jpx_image_scaled(&s, 513 * 257, w, h).unwrap();
+        assert_eq!((result.width, result.height), expected);
+        assert_eq!(result.data, vec![128; (expected.0 * expected.1) as usize]);
+    }
+    let packets = [vec![0], sample(4, false), vec![0]].concat();
+    let s = complete(grid(4, 1, 1), &cod, q, &packets);
+    assert_eq!(
+        decode_jpx_image_scaled(&s, 4, 2, 1).unwrap().data,
+        [122, 134]
+    );
+    assert_eq!(decode_jpx_image_scaled(&s, 4, 1, 1).unwrap().data, [128]);
+}
+
+#[test]
+fn scaled_fallback_for_palette_subsampling_and_unequal_levels() {
+    let mut cod = LOSSLESS.to_vec();
+    cod[5] = 1;
+    let q = &[32, 64, 72, 72, 80];
+    let check = |s: &[u8]| {
+        let full = decode_jpx_image(s, 64).unwrap();
+        assert_eq!(full.width, 4);
+        assert_eq!(decode_jpx_image_scaled(s, 64, 1, 1).unwrap(), full);
+    };
+    let mut extra = jpbox(b"pclr", &[0, 2, 1, 7, 10, 20]);
+    extra.extend(jpbox(b"cmap", &[0, 0, 1, 0]));
+    let mut jp2 = wrap(1, 7, &extra, &complete(grid(4, 1, 1), &cod, q, &[]));
+    let i = jp2.windows(4).position(|s| s == b"ihdr").unwrap();
+    jp2[i + 11] = 4;
+    check(&jp2);
+    let s = size([4, 1, 0, 0, 4, 1, 0, 0], &[[7, 1, 1], [7, 2, 1]]);
+    check(&complete(s, &cod, q, &[]));
+    let mut s = grid(4, 1, 2);
+    headers(&mut s, &cod, q);
+    marker(&mut s, 0x53, &[1, 0, 0, 4, 4, 0, 1]);
+    part(&mut s, 0, 0, 1, &[], &[]);
+    s.extend([255, 217]);
+    check(&s);
+}
+
+#[test]
+fn scaled_empty_edge_tiles_and_missing_detail_body() {
+    // At half scale only even reference-grid coordinates survive. Odd
+    // tiles are empty, but their packet lengths must still be consumed.
+    let mut cod = LOSSLESS.to_vec();
+    cod[5] = 1;
+    let q = &[32, 64, 64, 64, 64];
+    let stream = |truncate: bool| {
+        let mut s = size([4, 1, 0, 0, 1, 1, 0, 0], &[[7, 1, 1]]);
+        headers(&mut s, &cod, q);
+        for tile in 0..4 {
+            let mut packet = sample(4, tile >= 2);
+            if truncate && tile == 3 {
+                packet.pop();
+            }
+            part(&mut s, tile, 0, 1, &[], &packet);
+        }
+        s.extend([255, 217]);
+        s
+    };
+    assert_eq!(
+        decode_jpx_image_scaled(&stream(false), 4, 2, 1)
+            .unwrap()
+            .data,
+        [140, 116]
+    );
+    assert!(decode_jpx_image_scaled(&stream(true), 4, 2, 1).is_err());
+}

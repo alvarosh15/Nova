@@ -18,7 +18,7 @@ const TEXELS: f64 = 16.0;
 /// Points examined at most in each pixel of the page, per side. What a pixel takes of a texel is
 /// anything, so they have to be more than the texels. Inside of a texture there is no need for so
 /// many: whatever is there is averaged again.
-const POINTS: usize = 24;
+const POINTS: usize = 32;
 /// Work units of each pixel of a copy, at most. There are more points, but looking at one takes a
 /// small fraction of what a unit does.
 const MOST_WORK: usize = 64;
@@ -105,7 +105,7 @@ impl Resolution {
         let texels = (columns as f64 / size.0).max(rows as f64 / size.1);
         let grid = match detail <= 1.0 {
             true => (POINTS as f64).min(4.0 * texels),
-            false => (TEXELS / detail).min(2.0 * texels),
+            false => (TEXELS / detail).max(2.0 * texels),
         };
         Self {
             columns,

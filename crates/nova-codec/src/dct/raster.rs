@@ -70,11 +70,18 @@ fn transform(block: &mut Block, q: &Quant, basis: &Matrix, precision: u8) {
     transform_prefix(block, q, basis, precision, end);
 }
 
+#[inline]
+fn dc_sample(coefficient: i16, quantizer: u16, precision: u8) -> i16 {
+    let shift = precision - 5;
+    let dc = i32::from(coefficient) * i32::from(quantizer);
+    (128 + ((dc + (1 << (shift - 1))) >> shift)).clamp(0, 255) as i16
+}
+
 fn transform_prefix(block: &mut Block, q: &Quant, basis: &Matrix, precision: u8, end: usize) {
     let shift = precision - 5;
     if end == 1 {
-        let dc = i32::from(block[0]) * i32::from(q[0]);
-        block.fill((128 + ((dc + (1 << (shift - 1))) >> shift)).clamp(0, 255) as i16);
+        let sample = dc_sample(block[0], q[0], precision);
+        block.fill(sample);
         return;
     }
     let mut freq = [[0i32; 8]; 8];
@@ -158,19 +165,108 @@ impl Frame {
         blocks: &mut [(Block, usize)],
         out: &mut [u8],
         basis: &Matrix,
-        tables: &[Quant; 3],
+        tables: &[Quant],
+        convert: bool,
     ) {
-        if self.shift == 0 {
-            self.color_stripe::<H, 8>(blocks, out, |block, end, plane| {
-                transform_prefix(block, &tables[plane], basis, self.precision, end);
-            });
+        match self.shift {
+            0 => self.stripe::<H, 8>(blocks, out, basis, tables, convert),
+            1 => self.stripe::<H, 4>(blocks, out, basis, tables, convert),
+            2 => self.stripe::<H, 2>(blocks, out, basis, tables, convert),
+            _ => self.stripe::<H, 1>(blocks, out, basis, tables, convert),
+        }
+    }
+
+    fn stripe<const H: usize, const N: usize>(
+        &self,
+        blocks: &mut [(Block, usize)],
+        out: &mut [u8],
+        basis: &Matrix,
+        tables: &[Quant],
+        convert: bool,
+    ) {
+        let (small, quant) = if N == 8 {
+            ([[0; N]; N], [[0; 16]; 4])
         } else {
-            let (small, quant) = reduced_tables::<4>(basis, tables, 1);
-            self.color_stripe::<H, 4>(blocks, out, |block, _, plane| {
-                let mut square = std::array::from_fn::<_, 16, _>(|i| block[indices(1)[i]]);
-                reduced_idct::<4>(&mut square, &quant[plane], &small, self.precision);
-                block[..16].copy_from_slice(&square);
-            });
+            reduced_tables::<N>(basis, tables, self.shift)
+        };
+        let indices = indices(self.shift);
+        let idct = |block: &mut Block, end: usize, plane: usize| {
+            if N == 8 {
+                transform_prefix(block, &tables[plane], basis, self.precision, end);
+            } else if end == 1 || N == 1 {
+                let dc = dc_sample(block[0], tables[plane][0], self.precision);
+                block[..N * N].fill(dc);
+            } else {
+                let square = &mut [0; 16][..N * N];
+                for (v, &i) in square.iter_mut().zip(indices) {
+                    *v = block[i];
+                }
+                reduced_idct::<N>(square, &quant[plane], &small, self.precision);
+                block[..N * N].copy_from_slice(square);
+            }
+        };
+        if tables.len() == 4 {
+            self.write_four::<N>(blocks, out, tables, convert, idct);
+        } else {
+            self.color_stripe::<H, N>(blocks, out, tables, idct);
+        }
+    }
+
+    fn write_four<const N: usize>(
+        &self,
+        blocks: &mut [(Block, usize)],
+        out: &mut [u8],
+        tables: &[Quant],
+        convert: bool,
+        idct: impl Fn(&mut Block, usize, usize),
+    ) {
+        let width = self.width.div_ceil(8 / N);
+        for (rows, group) in out
+            .chunks_mut(width * 4 * N)
+            .zip(blocks.chunks_exact_mut(self.mcus_x * 4))
+        {
+            for (mx, mcu) in group.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+                if mcu.iter().all(|(_, end)| *end == 1) {
+                    let [a, b, c, k] = std::array::from_fn(|i| {
+                        dc_sample(mcu[i].0[0], tables[i][0], self.precision)
+                    });
+                    let [a, b, c] = if convert {
+                        rgb(a, b, c).map(|v| 255 - v)
+                    } else {
+                        [a, b, c].map(|v| v as u8)
+                    };
+                    let x = mx * N;
+                    for row in rows.chunks_exact_mut(width * 4) {
+                        row[4 * x..4 * (x + N).min(width)]
+                            .as_chunks_mut::<4>()
+                            .0
+                            .fill([a, b, c, k as u8]);
+                    }
+                    continue;
+                }
+                for (i, (block, end)) in mcu.iter_mut().enumerate() {
+                    idct(block, *end, i);
+                }
+                let x = mx * N;
+                let end = (x + N).min(width);
+                for (j, row) in rows.chunks_exact_mut(width * 4).enumerate() {
+                    for (i, pixel) in row[4 * x..4 * end]
+                        .as_chunks_mut::<4>()
+                        .0
+                        .iter_mut()
+                        .enumerate()
+                    {
+                        let t = j * N + i;
+                        let [a, b, c, k] = mcu.each_ref().map(|(block, _)| block[t]);
+                        let [a, b, c] = if convert {
+                            rgb(a, b, c).map(|v| 255 - v)
+                        } else {
+                            [a, b, c].map(|v| v as u8)
+                        };
+                        *pixel = [a, b, c, k as u8];
+                    }
+                }
+            }
         }
     }
 
@@ -179,6 +275,7 @@ impl Frame {
         &self,
         blocks: &mut [(Block, usize)],
         out: &mut [u8],
+        tables: &[Quant],
         idct: impl Fn(&mut Block, usize, usize),
     ) {
         let width = self.width.div_ceil(8 / N);
@@ -189,6 +286,29 @@ impl Frame {
             .zip(blocks.chunks_exact_mut(self.mcus_x * (lumas + 2)))
         {
             for (mx, mcu) in group.chunks_exact_mut(lumas + 2).enumerate() {
+                // No AC terms: each luma block and both chroma blocks
+                // are constant. Convert once per visible luma block.
+                if N >= 4 && mcu.iter().all(|(_, end)| *end == 1) {
+                    let cb = dc_sample(mcu[lumas].0[0], tables[1][0], self.precision);
+                    let cr = dc_sample(mcu[lumas + 1].0[0], tables[2][0], self.precision);
+                    for (dy, rows) in row.chunks_mut(N * row_bytes).enumerate() {
+                        for dx in 0..H {
+                            let x = (mx * H + dx) * N;
+                            if x >= width {
+                                break;
+                            }
+                            let y = dc_sample(mcu[dy * H + dx].0[0], tables[0][0], self.precision);
+                            let color = rgb(y, cb, cr);
+                            for line in rows.chunks_exact_mut(row_bytes) {
+                                line[3 * x..3 * (x + N).min(width)]
+                                    .as_chunks_mut::<3>()
+                                    .0
+                                    .fill(color);
+                            }
+                        }
+                    }
+                    continue;
+                }
                 let (y, chroma) = mcu.split_at_mut(lumas);
                 for (i, (block, end)) in chroma.iter_mut().enumerate() {
                     idct(block, *end, i + 1);

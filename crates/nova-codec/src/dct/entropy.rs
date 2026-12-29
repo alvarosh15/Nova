@@ -98,7 +98,15 @@ impl<'b> Bits<'_, 'b> {
                 return;
             }
         }
-        while self.left < 16 {
+        self.refill_stuffed();
+    }
+
+    // Keep the byte-at-a-time path out of every inlined Huffman
+    // lookup. When a word contains FF, fill the reservoir through any
+    // stuffed bytes so that we don't keep rescanning the same word.
+    #[inline(never)]
+    fn refill_stuffed(&mut self) {
+        while self.left <= 56 {
             let Some((&byte, tail)) = self.reader.0.split_first() else {
                 break;
             };
@@ -225,43 +233,66 @@ impl Frame {
         r: &mut Reader<'_>,
         channels: &mut [Channel<'_>],
         band: &Band,
-        restart: bool,
+        interval_rows: usize,
+        convert: bool,
     ) -> NovaResult<Option<super::DecodedJpeg>> {
         use std::sync::{Mutex, mpsc};
-        let workers = nova_core::pool::default_threads().min(8).saturating_sub(1);
+        let workers = nova_core::pool::default_threads()
+            .min(8)
+            .saturating_sub(1)
+            .min(2 + self.width * self.height / 150_000);
         if workers == 0 {
             return Ok(None);
         }
         let rows = (self.mcus_y / 32).clamp(1, 4);
-        let blocks = self.mcus_x * (self.max_h * self.max_v + 2);
+        let count = channels.len();
+        let blocks = self.mcus_x * (self.max_h * self.max_v + count - 1);
         let stripe = blocks * rows;
         let factor = 1 << self.shift;
         let width = self.width.div_ceil(factor);
         let height = self.height.div_ceil(factor);
-        let bytes = (24 / factor) * width * self.max_v;
+        let bytes = (8 * count / factor) * width * self.max_v;
         // Keep at most half the block count in flight. This leaves room
         // for the prefix lengths within the original coefficient budget.
         let slots = (self.mcus_y / (2 * rows)).min(workers + 2);
         let mut data = Vec::new();
-        data.try_reserve_exact(width * height * 3)
+        data.try_reserve_exact(width * height * count)
             .map_err(|_| limit())?;
-        data.resize(width * height * 3, 0);
+        data.resize(width * height * count, 0);
         let input = r.0;
 
         let basis = super::raster::basis();
-        let mut tables = [[0; 64]; 3];
+        let mut tables = [[0; 64]; 4];
         for (q, p) in tables.iter_mut().zip(&self.planes) {
             *q = p
                 .quant
                 .ok_or_else(|| invalid("missing JPEG quantization table"))?;
         }
         let reconstruct = |batch: &mut [(Block, usize)], out: &mut [u8]| {
+            let tables = &tables[..count];
             if self.max_h == 1 {
-                self.reconstruct::<1>(batch, out, &basis, &tables);
+                self.reconstruct::<1>(batch, out, &basis, tables, convert);
             } else {
-                self.reconstruct::<2>(batch, out, &basis, &tables);
+                self.reconstruct::<2>(batch, out, &basis, tables, convert);
             }
         };
+        // A flat MCU often consists entirely of zero DC differences
+        // followed by EOBs. Concatenate its actual Huffman codes once.
+        let mut prefix = 0u64;
+        let mut width_bits = 0u8;
+        for c in channels.iter() {
+            let (code, _, len) = c.repeat;
+            let plane = &self.planes[c.index];
+            for _ in 0..plane.h * plane.v {
+                if width_bits + len > 56 {
+                    width_bits = 65;
+                    break;
+                }
+                prefix |= code >> width_bits;
+                width_bits += len;
+            }
+        }
+        let mask = u64::MAX << 64u8.saturating_sub(width_bits);
         let decode = |channels: &mut [Channel<'_>],
                       bits: &mut Bits<'_, '_>,
                       batch: &mut Vec<(Block, usize)>,
@@ -270,7 +301,15 @@ impl Frame {
             batch.clear();
             batch.resize(blocks * n, ([0; 64], 0));
             let lumas = self.max_h * self.max_v;
-            for mcu in batch.chunks_exact_mut(lumas + 2) {
+            for mcu in batch.chunks_exact_mut(lumas + count - 1) {
+                if bits.left >= width_bits && bits.buffer & mask == prefix {
+                    bits.drop_bits(width_bits);
+                    for (i, (block, end)) in mcu.iter_mut().enumerate() {
+                        block[0] = channels[(i + 1).saturating_sub(lumas)].predictor as i16;
+                        *end = 1;
+                    }
+                    continue;
+                }
                 let (y, chroma) = mcu.split_at_mut(lumas);
                 for (block, end) in y {
                     *end = band.sequential(bits, &mut channels[0], block)?;
@@ -281,21 +320,28 @@ impl Frame {
             }
             Ok(())
         };
-        if restart {
+        if interval_rows != 0 {
             // Each interval starts a fresh set of predictors. Locate
             // boundaries once, then verify them against actual consumption.
-            let mut jobs = Vec::with_capacity(self.mcus_y);
+            let intervals = self.mcus_y.div_ceil(interval_rows);
+            let mut jobs = Vec::with_capacity(intervals);
             let mut tail = input;
-            for (y, out) in data.chunks_mut(bytes).enumerate() {
-                jobs.push((tail, out, None));
-                if y + 1 < self.mcus_y {
-                    let end = restart_end(tail, 0xd0 + (y % 8) as u8)
+            for (i, out) in data
+                .chunks_mut(bytes * interval_rows.min(self.mcus_y))
+                .enumerate()
+            {
+                jobs.push(Mutex::new((tail, out, None)));
+                if i + 1 < intervals {
+                    let end = restart_end(tail, 0xd0 + (i % 8) as u8)
                         .ok_or_else(|| invalid("bad JPEG restart interval"))?;
                     tail = &tail[end..];
                 }
             }
-            nova_core::pool::par_chunks_mut(&mut jobs, 1, workers + 1, |y, job| {
-                let (input, out, result) = &mut job[0];
+            // Entropy density varies by interval. Schedule dynamically,
+            // retaining just one MCU row of coefficients per worker.
+            nova_core::pool::par_for_range(intervals, workers + 1, |i| {
+                let mut job = jobs[i].lock().unwrap_or_else(|e| e.into_inner());
+                let (input, out, result) = &mut *job;
                 *result = Some((|| -> NovaResult<usize> {
                     let mut batch = Vec::new();
                     batch.try_reserve_exact(blocks).map_err(|_| limit())?;
@@ -305,23 +351,32 @@ impl Frame {
                         buffer: 0,
                         left: 0,
                     };
-                    decode(&mut channels.to_vec(), &mut bits, &mut batch, 1)?;
+                    let mut channels = channels.to_vec();
+                    for row in out.chunks_mut(bytes) {
+                        decode(&mut channels, &mut bits, &mut batch, 1)?;
+                        reconstruct(&mut batch, row);
+                    }
                     bits.finish(input);
-                    let rst = 0xd0 + (y % 8) as u8;
-                    if y + 1 < self.mcus_y {
+                    let rst = 0xd0 + (i % 8) as u8;
+                    if i + 1 < intervals {
                         if reader.marker()? != rst {
                             return Err(invalid("bad JPEG restart interval"));
                         }
-                    } else if reader.0.starts_with(&[255, rst]) {
+                    } else if self.mcus_y.is_multiple_of(interval_rows)
+                        && reader.0.starts_with(&[255, rst])
+                    {
                         reader.take(2)?;
                     }
-                    reconstruct(&mut batch, out);
                     Ok(reader.0.len())
                 })());
             });
             let mut left = input.len();
-            for (_, _, result) in jobs {
-                left = result.ok_or_else(limit)??;
+            for job in jobs {
+                left = job
+                    .into_inner()
+                    .map_err(|_| limit())?
+                    .2
+                    .ok_or_else(limit)??;
             }
             r.0 = &input[input.len() - left..];
         } else {
@@ -381,7 +436,7 @@ impl Frame {
         Ok(Some(super::DecodedJpeg {
             width: width as u32,
             height: height as u32,
-            components: 3,
+            components: count as u8,
             data,
         }))
     }
@@ -501,16 +556,16 @@ impl Frame {
             }
         }
         if !self.progressive
-            && self.shift <= 1
-            && (tables.restart == 0 || tables.restart == nx)
-            && convert
-            && count == 3
-            && self.common_sampling()
-            && channels.iter().map(|c| c.index).eq(0..3)
+            && tables.restart.is_multiple_of(nx)
+            && ((convert && count == 3 && self.common_sampling())
+                || (count == 4 && self.max_h == 1 && self.max_v == 1))
+            && channels.iter().map(|c| c.index).eq(0..count)
             && ny >= 16
-            && total_mcus >= 2048
-            && r.0.len() >= (total_mcus * (self.max_h * self.max_v + 2)).div_ceil(4)
-            && let Some(image) = self.pipeline(r, &mut channels, &band, tables.restart != 0)?
+            && total_mcus >= 512
+            && (tables.restart != 0 || self.shift <= 1 || total_mcus >= 8192)
+            && r.0.len() >= (total_mcus * (self.max_h * self.max_v + count - 1)).div_ceil(4)
+            && let Some(image) =
+                self.pipeline(r, &mut channels, &band, tables.restart / nx, convert)?
         {
             return Ok(Some(image));
         }

@@ -269,8 +269,17 @@ impl Mapping {
         Ok(())
     }
 
-    pub(super) fn write(&self, grid: &Grid, tile: &Tile<'_>, planes: &[Vec<f64>], out: &mut [u8]) {
-        let image = grid.image;
+    pub(super) fn write(
+        &self,
+        image: super::Rect,
+        tile: &Tile<'_>,
+        planes: &[Vec<f64>],
+        out: &mut [u8],
+    ) {
+        if tile.bounds.area() == 0 {
+            return;
+        }
+
         // With full-resolution 8-bit components, one source sample maps
         // to exactly one pixel. Preserve signed rounding before the bias.
         if let [ch] = self.channels.as_slice() {

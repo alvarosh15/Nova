@@ -81,7 +81,7 @@ nova <file.pdf> <side_px> <prefix> <page> [page...]
 ```
 
 Stdout emits one flushed JSON line per event (PPM file I/O is excluded from `s`):
-- `{"paso":"motor","nombre":"Nova","version":"0.1.0"}`
+- `{"paso":"motor","nombre":"Nova","version":"0.2.0"}`
 - `{"paso":"abrir","s":0.002,"paginas":100}`
 - `{"paso":"pagina","n":1,"s":0.015,"pt":[612.000,792.000],"px":[773,1000]}`
 - On error: `{"paso":"abrir"|"pagina","n":<optional>,"error":"..."}`

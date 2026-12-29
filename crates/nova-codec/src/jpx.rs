@@ -39,12 +39,31 @@ pub fn decode_jpx_image(input: &[u8], max_output: usize) -> NovaResult<DecodedJp
     decode(input, max_output, u64::MAX, usize::MAX)
 }
 
+/// Decode at the coarsest JPEG 2000 resolution meeting both minima.
+/// A zero minimum requests full resolution. The output budget always
+/// applies to the full image, including any JP2 palette expansion.
+pub fn decode_jpx_image_scaled(
+    data: &[u8],
+    max_output: usize,
+    min_width: usize,
+    min_height: usize,
+) -> NovaResult<DecodedJpx> {
+    decode_with_mapping(
+        data,
+        max_output,
+        u64::MAX,
+        usize::MAX,
+        false,
+        (min_width, min_height),
+    )
+}
+
 /// Decode a JPX image for a PDF /Indexed colour space (ISO 32000-1 §7.4.9).
 /// Return one byte per index, without scaling sub-byte samples or applying
 /// the JP2 palette. The PDF lookup table supplies the actual colours.
 /// Use [`decode_jpx_image`] when the PDF does not specify /Indexed.
 pub fn decode_jpx_indexed(input: &[u8], max_output: usize) -> NovaResult<DecodedJpx> {
-    decode_with_mapping(input, max_output, u64::MAX, usize::MAX, true)
+    decode_with_mapping(input, max_output, u64::MAX, usize::MAX, true, (0, 0))
 }
 
 /// Return the interleaved samples from [`decode_jpx_image`].
@@ -121,7 +140,7 @@ pub(crate) fn decode(
     pixels: u64,
     memory: usize,
 ) -> NovaResult<DecodedJpx> {
-    decode_with_mapping(input, max, pixels, memory, false)
+    decode_with_mapping(input, max, pixels, memory, false, (0, 0))
 }
 
 fn decode_with_mapping(
@@ -130,6 +149,7 @@ fn decode_with_mapping(
     pixels: u64,
     memory: usize,
     indexed: bool,
+    minimum: (usize, usize),
 ) -> NovaResult<DecodedJpx> {
     let mut limits = Limits {
         memory: memory.min(MAX_MEMORY),
@@ -140,7 +160,8 @@ fn decode_with_mapping(
     };
     let (stream, mut mapping) = boxes::parse(input, &mut limits)?;
     let mut stream = Reader(stream);
-    let grid = markers::size(&mut stream)?;
+    let mut grid = markers::size(&mut stream)?;
+    let explicit_mapping = !mapping.channels.is_empty();
     if indexed {
         mapping.use_pdf_palette(&grid)?;
     } else {
@@ -154,30 +175,46 @@ fn decode_with_mapping(
         return Err(limit());
     }
     limits.charge(size as usize)?;
-    let tiles = markers::headers(stream, &grid, &mut limits)?;
+    let mut tiles = markers::headers(stream, &grid, &mut limits)?;
     // Count aligned partitions across *all* tiles before materializing any
     // precincts, code-blocks, wavelet planes or output samples.
     for tile in &tiles {
         packet::preflight(tile, &mut limits)?;
     }
-    let mut data = filled(size as usize, 0u8)?;
+    let reduce = if explicit_mapping {
+        0
+    } else {
+        reduction(grid.image, &tiles, minimum)
+    };
+    let factor = 1u64 << reduce;
+    grid.image = grid.image.scale(factor, factor);
+    let mut data = filled(grid.image.area() as usize * channels, 0u8)?;
     let threads = if tiles.len() > 1 && area >= 131072 {
         nova_core::pool::default_threads().min(8)
     } else {
         1
     };
-    let mut remaining = tiles.as_slice();
-    while let Some((tile, rest)) = remaining.split_first() {
+    let mut remaining = tiles.as_mut_slice();
+    while !remaining.is_empty() {
         let available = limits.memory;
-        if threads > 1 && !rest.is_empty() {
-            let count = lift_tiles(remaining, threads, &mut limits, &mapping, &grid, &mut data)?;
+        if threads > 1 && remaining.len() > 1 {
+            let count = lift_tiles(
+                remaining,
+                reduce,
+                threads,
+                &mut limits,
+                &mapping,
+                &grid,
+                &mut data,
+            )?;
             if count > 0 {
-                remaining = &remaining[count..];
+                remaining = &mut remaining[count..];
                 continue;
             }
         }
+        let (tile, rest) = remaining.split_first_mut().ok_or_else(limit)?;
         remaining = rest;
-        let prepared = packet::prepare(tile, &mut limits)?;
+        let prepared = packet::prepare(tile, reduce, &mut limits)?;
         let mut planes = packet::reconstruct(tile, prepared, Some(&mut limits))?;
         // Each component needs one lifting row or column. Packet
         // scratch has been released, and independent planes can run
@@ -209,7 +246,7 @@ fn decode_with_mapping(
         if tile.mct {
             wavelet::inverse_color(&mut planes, tile.components[0].coding.reversible);
         }
-        mapping.write(&grid, tile, &planes, &mut data);
+        mapping.write(grid.image, tile, &planes, &mut data);
         limits.memory = available;
     }
     let color_space = mapping.finish(&mut data);
@@ -223,11 +260,39 @@ fn decode_with_mapping(
     })
 }
 
+fn reduction(image: Rect, tiles: &[Tile<'_>], (w, h): (usize, usize)) -> u8 {
+    if w == 0 || h == 0 {
+        return 0;
+    }
+    let levels = tiles[0].components[0].coding.levels;
+    if tiles
+        .iter()
+        .flat_map(|t| &t.components)
+        .any(|c| c.source.dx != 1 || c.source.dy != 1 || c.coding.levels != levels)
+    {
+        return 0;
+    }
+    // Annex B rounds absolute endpoints separately. At an unaligned
+    // image origin only use levels that still cover the requested grid.
+    (1..=levels)
+        .rev()
+        .find(|&r| {
+            let factor = 1u64 << r;
+            let rect = image.scale(factor, factor);
+            rect.width() >= w
+                && rect.height() >= h
+                && rect.width() as u64 == (image.width() as u64).div_ceil(factor)
+                && rect.height() as u64 == (image.height() as u64).div_ceil(factor)
+        })
+        .unwrap_or(0)
+}
+
 // Charge packets and all Tier-1 work in order, then reconstruct whole
 // tiles concurrently without nested thread pools or block result copies.
 // Preserve the original write order for subsampled grids.
 fn lift_tiles(
-    tiles: &[Tile<'_>],
+    tiles: &mut [Tile<'_>],
+    reduce: u8,
     threads: usize,
     limits: &mut Limits,
     mapping: &boxes::Mapping,
@@ -236,16 +301,22 @@ fn lift_tiles(
 ) -> NovaResult<usize> {
     let available = limits.memory;
     let mut space = available;
-    let mut allowances = [0; 8];
+    // Include clipped edge tiles in the same queue. A few rows of
+    // tiles let workers balance sparse and densely coded regions.
+    let mut allowances = [0; 64];
+    let packed = grid.components.iter().all(|c| c.dx == 1 && c.dy == 1);
+    let channels = mapping.channels.len();
     let mut batch = 0;
-    for (slot, tile) in allowances.iter_mut().zip(tiles).take(threads) {
-        if tile.bounds.area() < 16384 {
-            break;
-        }
+    for (slot, tile) in allowances.iter_mut().zip(tiles.iter()).take(threads * 8) {
         let Some(bytes) = packet::batch_bytes(tile) else {
             break;
         };
-        let Some(left) = space.checked_sub(bytes) else {
+        let pixels = if packed {
+            tile.bounds.area() as usize * channels
+        } else {
+            0
+        };
+        let Some(left) = space.checked_sub(bytes).and_then(|n| n.checked_sub(pixels)) else {
             break;
         };
         *slot = bytes;
@@ -255,22 +326,27 @@ fn lift_tiles(
     if batch < 2 {
         return Ok(0);
     }
-    let group = &tiles[..batch];
+    let group = &mut tiles[..batch];
     let mut jobs = Vec::with_capacity(batch);
-    for (i, tile) in group.iter().enumerate() {
+    for (i, tile) in group.iter_mut().enumerate() {
         limits.memory = allowances[i];
-        let prepared = packet::prepare(tile, limits);
+        let prepared = packet::prepare(tile, reduce, limits);
         let failed = prepared.is_err();
-        jobs.push((Some(prepared), None));
+        jobs.push(std::sync::Mutex::new((Some(prepared), None)));
         // Preserve the first error in tile order, including a Tier-1
         // failure preceding a malformed packet in a later tile.
         if failed {
             break;
         }
     }
-    nova_core::pool::par_chunks_mut(&mut jobs, 1, threads, |i, p| {
+    enum Output {
+        Pixels(Vec<u8>),
+        Planes(Vec<Vec<f64>>),
+    }
+    nova_core::pool::par_for_range(jobs.len(), threads, |i| {
         let tile = &group[i];
-        let (prepared, result) = &mut p[0];
+        let mut job = jobs[i].lock().unwrap_or_else(|e| e.into_inner());
+        let (prepared, result) = &mut *job;
         *result = Some((|| -> NovaResult<_> {
             let mut planes = packet::reconstruct(tile, prepared.take().ok_or_else(limit)??, None)?;
             for (plane, component) in planes.iter_mut().zip(&tile.components) {
@@ -279,11 +355,34 @@ fn lift_tiles(
             if tile.mct {
                 wavelet::inverse_color(&mut planes, tile.components[0].coding.reversible);
             }
-            Ok(planes)
+            if packed {
+                let mut pixels = filled(tile.bounds.area() as usize * channels, 0)?;
+                mapping.write(tile.bounds, tile, &planes, &mut pixels);
+                Ok(Output::Pixels(pixels))
+            } else {
+                Ok(Output::Planes(planes))
+            }
         })());
     });
-    for (tile, (_, result)) in group.iter().zip(jobs) {
-        mapping.write(grid, tile, &result.ok_or_else(limit)??, data);
+    for (tile, job) in group.iter().zip(jobs) {
+        match job
+            .into_inner()
+            .map_err(|_| limit())?
+            .1
+            .ok_or_else(limit)??
+        {
+            Output::Planes(planes) => mapping.write(grid.image, tile, &planes, data),
+            Output::Pixels(pixels) if !pixels.is_empty() => {
+                let row = tile.bounds.width() * channels;
+                let x = (tile.bounds.x0 - grid.image.x0) as usize;
+                let y = (tile.bounds.y0 - grid.image.y0) as usize;
+                for (i, src) in pixels.chunks_exact(row).enumerate() {
+                    let at = ((y + i) * grid.image.width() + x) * channels;
+                    data[at..at + row].copy_from_slice(src);
+                }
+            }
+            Output::Pixels(_) => {}
+        }
     }
     limits.memory = available;
     Ok(batch)

@@ -27,9 +27,9 @@ const MAX_EXACT_PIECES: usize = 32;
 const MAX_CHAIN: usize = 16;
 /// Heights that a pixel is cut at, however many pieces it has.
 const MAX_EXACT_CUTS: usize = 16;
-/// Lines that integrate a pixel times the pieces it has, and limits of the former.
-const LINE_BUDGET: usize = 8192;
-const LINES: (usize, usize) = (8, 64);
+/// Lines that integrate a pixel times the average crossings per line, and limits of the former.
+const LINE_BUDGET: usize = 65536;
+const LINES: (usize, usize) = (16, 128);
 /// Crossings that a pixel is cut at. From then on, the order of its pieces between two cuts is the
 /// one that they have in the middle, even if they cross there, so its coverage is approximate.
 const MAX_CROSSINGS: usize = 128;
@@ -345,7 +345,8 @@ pub(crate) struct Scanner {
     /// `(x at the top, x at the bottom, direction)` of the pieces that cross a slab.
     items: Vec<(f64, f64, i32)>,
     pending: Vec<(f64, f64)>,
-    crossings: Vec<u64>,
+    line_crossings: Vec<Vec<u32>>,
+    pixel_order: Vec<u64>,
     runs: Vec<Run>,
     /// Room to separate some of them.
     split: Vec<Run>,
@@ -1061,7 +1062,24 @@ impl Scanner {
 
     /// Pixel with many pieces: average of its coverage along some horizontal lines.
     fn sampled(&mut self, from: usize, to: usize, rule: FillRule) -> f64 {
-        let lines = (LINE_BUDGET / (to - from)).clamp(LINES.0, LINES.1);
+        let (mut height_sum, mut dx10, mut dx25, mut dx50) = (0.0, 0.0, 0.0, 0.0);
+        for k in &self.keys[from..to] {
+            let p = &self.pieces[*k as u32 as usize];
+            let dy = p.y1 - p.y0;
+            let dx = (p.x1 - p.x0).abs();
+            height_sum += dy;
+            if dx > 10.0 * dy {
+                dx10 += dx;
+                if dx > 25.0 * dy {
+                    dx25 += dx;
+                    if dx > 50.0 * dy {
+                        dx50 += dx;
+                    }
+                }
+            }
+        }
+        let lines = scan_lines(to - from, height_sum, dx10, dx25, dx50, 1.0);
+        self.bucket_lines(from, to, lines);
         let mut cover = 0.0;
         let mut step = 0;
         for line in 0..lines {
@@ -1070,58 +1088,209 @@ impl Scanner {
                 step += 1;
             }
             let mut winding = self.front.steps[step].1;
-            cover += self.line(from, to, rule, y, &mut winding);
+            cover += sweep_line(&mut self.line_crossings[line], rule, &mut winding);
         }
         cover / lines as f64
     }
 
-    /// Fraction inside of the line at height `y` of a pixel. `winding` is the winding number at its
-    /// start, and becomes the one at its end.
-    fn line(&mut self, from: usize, to: usize, rule: FillRule, y: f64, winding: &mut i32) -> f64 {
-        const ONE: f64 = (1u64 << 40) as f64;
-        self.crossings.clear();
-        for k in &self.keys[from..to] {
-            let p = &self.pieces[*k as u32 as usize];
-            if p.y0 <= y && y < p.y1 {
-                // Abscissa in fixed point, with the direction in the lowest bit.
-                let x = (p.x_at(y) * ONE) as u64;
-                self.crossings.push(x << 1 | u64::from(p.dir > 0));
+    /// Scatters pieces `from..to` into per-scanline crossing buckets for `lines` horizontal lines.
+    fn bucket_lines(&mut self, from: usize, to: usize, lines: usize) {
+        const FP_SHIFT: u32 = 40;
+        const FP_ONE: f64 = (1u64 << FP_SHIFT) as f64;
+        const FP_MAX: i64 = 1i64 << FP_SHIFT;
+        if self.line_crossings.len() < lines {
+            self.line_crossings.resize_with(lines, Vec::new);
+        }
+        for bucket in &mut self.line_crossings[..lines] {
+            bucket.clear();
+        }
+        // Pre-sort the pixel's pieces once by midpoint x so every scanline bucket is nearly sorted
+        // and `sort_unstable` (driftsort) finishes in near-linear time.
+        self.pixel_order.clear();
+        for &k in &self.keys[from..to] {
+            let idx = k as u32;
+            let p = &self.pieces[idx as usize];
+            let xmid = (((p.x0 + p.x1) * 0.5).clamp(0.0, 1.0) * 16_777_216.0) as u32;
+            self.pixel_order
+                .push((u64::from(xmid) << 32) | u64::from(idx));
+        }
+        self.pixel_order.sort_unstable();
+        let lf = lines as f64;
+        let inv_l = 1.0 / lf;
+        let mut total = 0u64;
+        for &entry in &self.pixel_order {
+            let p = &self.pieces[entry as u32 as usize];
+            let dir_bit = u32::from(p.dir > 0);
+            if p.y0 == 0.0 && p.y1 == 1.0 {
+                total += lines as u64;
+                let slope = p.x1 - p.x0;
+                let mut x_fp = ((p.x0 + 0.5 * inv_l * slope).clamp(0.0, 1.0) * FP_ONE) as i64;
+                let step_fp = (slope * inv_l * FP_ONE) as i64;
+                for bucket in &mut self.line_crossings[..lines] {
+                    let q = (x_fp.clamp(0, FP_MAX) >> 16) as u32;
+                    bucket.push(q << 1 | dir_bit);
+                    x_fp += step_fp;
+                }
+                continue;
+            }
+            let mut l0 = (p.y0 * lf - 0.5).ceil().clamp(0.0, lf) as usize;
+            let mut l1 = (p.y1 * lf - 0.5).ceil().clamp(0.0, lf) as usize;
+            while l0 < l1 && (l0 as f64 + 0.5) * inv_l < p.y0 {
+                l0 += 1;
+            }
+            while l0 > 0 && ((l0 - 1) as f64 + 0.5) * inv_l >= p.y0 {
+                l0 -= 1;
+            }
+            while l1 > l0 && ((l1 - 1) as f64 + 0.5) * inv_l >= p.y1 {
+                l1 -= 1;
+            }
+            while l1 < lines && (l1 as f64 + 0.5) * inv_l < p.y1 {
+                l1 += 1;
+            }
+            if l0 >= l1 {
+                continue;
+            }
+            total += (l1 - l0) as u64;
+            let inv_h = 1.0 / (p.y1 - p.y0);
+            let slope = (p.x1 - p.x0) * inv_h;
+            let y0 = (l0 as f64 + 0.5) * inv_l;
+            let mut x_fp = ((p.x0 + (y0 - p.y0) * slope).clamp(0.0, 1.0) * FP_ONE) as i64;
+            let step_fp = (slope * inv_l * FP_ONE) as i64;
+            for bucket in &mut self.line_crossings[l0..l1] {
+                let q = (x_fp.clamp(0, FP_MAX) >> 16) as u32;
+                bucket.push(q << 1 | dir_bit);
+                x_fp += step_fp;
             }
         }
-        self.crossings.sort_unstable();
-        self.work += self.crossings.len() as u64;
-        let (mut cover, mut at) = (0.0, 0.0);
-        for c in &self.crossings {
-            let x = (c >> 1) as f64 / ONE;
-            cover += weight(rule, *winding) * (x - at);
-            at = x;
-            *winding += if c & 1 == 1 { 1 } else { -1 };
-        }
-        cover + weight(rule, *winding) * (1.0 - at)
+        self.work += total / 8;
     }
 
     /// Row in which nearly every pixel has many pieces.
     fn dense_row(&mut self, rule: FillRule, area: IRect) {
-        let per_pixel = self.pieces.len() / area.width();
-        let lines = (LINE_BUDGET / per_pixel).clamp(LINES.0, LINES.1);
+        let (mut height_sum, mut dx10, mut dx25, mut dx50) = (0.0, 0.0, 0.0, 0.0);
+        for p in &self.pieces {
+            let dy = p.y1 - p.y0;
+            let dx = (p.x1 - p.x0).abs();
+            height_sum += dy;
+            if dx > 10.0 * dy {
+                dx10 += dx;
+                if dx > 25.0 * dy {
+                    dx25 += dx;
+                    if dx > 50.0 * dy {
+                        dx50 += dx;
+                    }
+                }
+            }
+        }
+        let lines = scan_lines(
+            self.pieces.len(),
+            height_sum,
+            dx10,
+            dx25,
+            dx50,
+            area.width() as f64,
+        );
         let mut fronts = [0i32; LINES.1];
         let fronts = &mut fronts[..lines];
+        let mut x = area.x0;
         let mut i = 0;
-        for column in 0..area.width() {
-            let mut j = i;
-            while self.keys.get(j).is_some_and(|k| k >> 32 == column as u64) {
+        let inv_l = 1.0 / lines as f64;
+        while i < self.keys.len() {
+            let column = (self.keys[i] >> 32) as u32;
+            let mut j = i + 1;
+            while self.keys.get(j).is_some_and(|k| (k >> 32) as u32 == column) {
                 j += 1;
             }
+            let at = area.x0 + column as i32;
+            if at > x {
+                let inside_lines = fronts.iter().filter(|&&w| inside(rule, w)).count();
+                push_run(&mut self.runs, x, at, inside_lines as f64 * inv_l);
+            }
+            self.bucket_lines(i, j, lines);
             let mut cover = 0.0;
             for (line, front) in fronts.iter_mut().enumerate() {
-                let y = (line as f64 + 0.5) / lines as f64;
-                cover += self.line(i, j, rule, y, front);
+                cover += sweep_line(&mut self.line_crossings[line], rule, front);
             }
-            let x = area.x0 + column as i32;
-            push_run(&mut self.runs, x, x + 1, cover / lines as f64);
+            push_run(&mut self.runs, at, at + 1, cover * inv_l);
+            x = at + 1;
             i = j;
         }
+        if x < area.x1 {
+            let inside_lines = fronts.iter().filter(|&&w| inside(rule, w)).count();
+            push_run(&mut self.runs, x, area.x1, inside_lines as f64 * inv_l);
+        }
     }
+}
+
+/// Number of horizontal scanlines for `pieces` whose vertical and shallow-horizontal spans are
+/// `(height_sum, dx10, dx25, dx50)`. Shallow pieces (`|dx/dy| >> 1`) have narrow vertical extent
+/// relative to their horizontal span and require finer vertical sampling to avoid aliasing.
+fn scan_lines(
+    pieces: usize,
+    height_sum: f64,
+    dx10: f64,
+    dx25: f64,
+    dx50: f64,
+    width: f64,
+) -> usize {
+    let base = height_sum.max(1.0);
+    let per_pixel = (pieces as f64 / width).ceil().max(1.0) as usize;
+    let standard = (8192 / per_pixel).clamp(20, 64);
+    let shallow = if dx50 > 0.06 * base {
+        128
+    } else if dx25 > 0.06 * base {
+        48
+    } else if dx10 > 0.06 * base {
+        32
+    } else {
+        20
+    };
+    let avg_per_line = (height_sum / width).ceil().max(1.0) as usize;
+    let cap = (LINE_BUDGET / avg_per_line).clamp(LINES.0, LINES.1);
+    standard.max(shallow).min(cap).max(LINES.0)
+}
+
+/// Fraction inside of a horizontal scanline from its fixed-point crossings. `winding` is the
+/// winding number at its start, and becomes the one at its end.
+fn sweep_line(crossings: &mut [u32], rule: FillRule, winding: &mut i32) -> f64 {
+    const ONE: u32 = 1u32 << 24;
+    if crossings.is_empty() {
+        return weight(rule, *winding);
+    }
+    crossings.sort_unstable();
+    let mut covered = 0u32;
+    let mut at = 0u32;
+    let mut w = *winding;
+    match rule {
+        FillRule::NonZero => {
+            for &c in crossings.iter() {
+                let x = c >> 1;
+                if w != 0 {
+                    covered += x - at;
+                }
+                at = x;
+                w += ((c & 1) as i32) * 2 - 1;
+            }
+            if w != 0 {
+                covered += ONE - at;
+            }
+        }
+        FillRule::EvenOdd => {
+            for &c in crossings.iter() {
+                let x = c >> 1;
+                if w & 1 != 0 {
+                    covered += x - at;
+                }
+                at = x;
+                w += ((c & 1) as i32) * 2 - 1;
+            }
+            if w & 1 != 0 {
+                covered += ONE - at;
+            }
+        }
+    }
+    *winding = w;
+    f64::from(covered) * (1.0 / ONE as f64)
 }
 
 /// Mean coverage of a slab crossed by `items`, which do not cross each other.

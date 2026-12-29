@@ -104,12 +104,13 @@ impl Placement {
         ctm.invert().map(|inv| Self::Free(inv, extent))
     }
 
-    /// Pixels to paint. Images aligned with the device paint whole pixels, those whose centre is
-    /// inside (§10.6.5), and at least one: strips of a divided image leave no seams between them.
-    /// Stencils and rotated images have fractional coverage at their edges.
-    fn pixels(&self, whole: bool) -> IRect {
+    /// Pixels to paint. Thin aligned strips and tiled image copies snap to whole pixels whose
+    /// centre lies inside (§10.6.5), so abutting tiles or strips leave no seams between them.
+    /// Standalone aligned images, stencils, and rotated images include every touched pixel with
+    /// fractional edge coverage.
+    fn pixels(&self, snap: bool) -> IRect {
         match self {
-            Self::Aligned { extent, .. } if whole => {
+            Self::Aligned { extent, .. } if snap => {
                 let span = |lo: f64, hi: f64| {
                     let (a, b) = ((lo - 0.5).ceil(), (hi - 0.5).ceil());
                     if a < b {
@@ -925,6 +926,8 @@ pub(crate) struct Place<'a> {
     pub(crate) ctm: Matrix,
     /// Pixels that matter.
     pub(crate) bounds: IRect,
+    /// Whether this image is one of several repeated tiles of a tiling pattern.
+    pub(crate) tiled: bool,
     pub(crate) doc: &'a PdfDoc,
     pub(crate) budget: &'a Budget,
     pub(crate) work: &'a WorkMeter,
@@ -936,7 +939,14 @@ impl Picture {
         let Some(placement) = Placement::new(at.ctm) else {
             return Ok(None);
         };
-        let rect = placement.pixels(!image.stencil).intersect(at.bounds);
+        let snap = !image.stencil
+            && match placement {
+                Placement::Aligned { extent, .. } => {
+                    at.tiled || extent.width() < 4.0 || extent.height() < 4.0
+                }
+                Placement::Free(..) => false,
+            };
+        let rect = placement.pixels(snap).intersect(at.bounds);
         if rect.is_empty() {
             return Ok(None);
         }
@@ -956,7 +966,19 @@ impl Picture {
                 (colors, Some(job.plane(image, Part::Mask)?))
             }
         };
-        let outline = matches!(placement, Placement::Free(..)).then(|| {
+        let needs_outline = !image.stencil
+            && !snap
+            && match placement {
+                Placement::Free(..) => true,
+                Placement::Aligned { extent, .. } => {
+                    let is_int = |v: f64| (v - v.round()).abs() <= 1e-6;
+                    !(is_int(extent.x0)
+                        && is_int(extent.y0)
+                        && is_int(extent.x1)
+                        && is_int(extent.y1))
+                }
+            };
+        let outline = needs_outline.then(|| {
             let mut outline = Path::new();
             let [a, b, c, d] = unit_corners(at.ctm);
             outline.move_to(a.x, a.y);
@@ -1563,11 +1585,18 @@ mod tests {
                 (Matrix::new(30.0, 11.0, -9.0, 25.0, 14.0, 6.0), 8.0),
             ] {
                 let [a, b] = [load(&doc), load(&doc).halved()]
-                    .map(|image| draw(image, ctm, BOUNDS, &doc).unwrap().colors.data);
-                assert_eq!(a.len(), b.len());
-                let pixels = a.chunks_exact(4).zip(b.chunks_exact(4));
-                let pixels = pixels.filter(|(a, b)| a[3].min(b[3]) > 0.0);
-                let errors: Vec<f32> = pixels.map(|(a, b)| (a[0] - b[0]) * 255.0).collect();
+                    .map(|image| draw(image, ctm, BOUNDS, &doc).unwrap());
+                assert_eq!(a.colors.data.len(), b.colors.data.len());
+                let pixels = a
+                    .colors
+                    .data
+                    .chunks_exact(4)
+                    .zip(b.colors.data.chunks_exact(4))
+                    .zip(&a.coverage.alpha);
+                let pixels = pixels.filter(|((a, b), c)| a[3].min(b[3]) * **c > 0.0);
+                let errors: Vec<f32> = pixels
+                    .map(|((a, b), c)| (a[0] - b[0]) * *c * 255.0)
+                    .collect();
                 let mean = errors.iter().sum::<f32>() / errors.len() as f32;
                 let worst = errors.iter().fold(0.0, |m: f32, e| m.max(e.abs()));
                 assert!(errors.len() > 100 && mean.abs() < 0.25, "{w} {h}: {mean}");
@@ -1601,8 +1630,9 @@ mod tests {
     #[test]
     fn parts_of_a_picture_add_up_to_it() {
         let matrices = [
+            Matrix::new(31.0, 0.0, 0.0, -28.0, 3.0, 40.0),
+            Matrix::new(0.0, 33.0, 37.0, 0.0, 2.0, 3.0),
             Matrix::new(31.0, 0.0, 0.0, -28.4, 3.2, 40.0),
-            Matrix::new(0.0, 33.0, 37.0, 0.0, 2.5, 3.1),
             Matrix::new(30.0, 11.0, -9.0, 25.0, 14.0, 6.0),
             // Many samples for each pixel.
             Matrix::new(9.0, 0.0, 0.0, 11.0, 4.0, 8.0),
@@ -1614,6 +1644,7 @@ mod tests {
                 let place = Place {
                     ctm,
                     bounds: BOUNDS,
+                    tiled: false,
                     doc,
                     budget: doc.budget(),
                     work: &WorkMeter::default(),
@@ -1652,8 +1683,24 @@ mod tests {
                 }
             }
         }
-        // Those without alpha, unless they are turned.
+        // Those without alpha and with integer-aligned bounds.
         assert_eq!(opaque, 4 * 3 * 4);
+    }
+
+    #[test]
+    fn aligned_fractional_edges_have_exact_coverage() {
+        let dict =
+            "/Subtype /Image /Width 10 /Height 10 /ColorSpace /DeviceGray /BitsPerComponent 8";
+        let doc = document(&[(dict.into(), vec![128; 100])]);
+        let ctm = Matrix::new(9.8, 0.0, 0.0, 9.8, 4.6, 4.6); // [4.6, 14.4] x [4.6, 14.4]
+        let Drawn { colors, coverage } = draw(load(&doc), ctm, BOUNDS, &doc).unwrap();
+        assert_eq!(colors.rect, IRect::new(4, 4, 15, 15));
+        assert!((coverage.get(4, 9) - 0.4).abs() < 1e-5);
+        assert!((coverage.get(14, 9) - 0.4).abs() < 1e-5);
+        assert!((coverage.get(9, 4) - 0.4).abs() < 1e-5);
+        assert!((coverage.get(9, 14) - 0.4).abs() < 1e-5);
+        assert!((coverage.get(4, 4) - 0.16).abs() < 1e-5);
+        assert!((coverage.get(9, 9) - 1.0).abs() < 1e-5);
     }
 
     #[test]

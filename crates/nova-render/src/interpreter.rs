@@ -2711,6 +2711,7 @@ impl<'a> Renderer<'a> {
                 let place = Place {
                     ctm: translated(gs.ctm, *offset),
                     bounds,
+                    tiled: !ctx.tiles.is_single(),
                     doc: r.loader.doc,
                     budget: &r.budget,
                     work: &r.work,

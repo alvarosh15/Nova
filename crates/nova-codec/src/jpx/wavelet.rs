@@ -34,44 +34,32 @@ pub(super) fn inverse(plane: &mut [f64], c: &Component<'_>) -> NovaResult<()> {
         // still contiguous. At a reduced resolution each row contains
         // other subbands to the right, so process only the active width.
         let low = (h + 1 - odd_y) / 2;
-        if stride == w {
-            synthesize(&mut plane[..h * w], w, odd_y, c.coding.reversible)?;
-            // Interleave with row swaps following the permutation
-            // cycles. Reuse the column workspace as a visited set.
-            let visited = &mut scratch[..h];
-            visited.fill(0.);
-            for start in 0..h {
-                if visited[start] != 0. {
-                    continue;
-                }
-                let mut dst = start;
-                loop {
-                    visited[dst] = 1.;
-                    let src = dst / 2 + if dst % 2 == odd_y { 0 } else { low };
-                    if src == start {
-                        break;
-                    }
-                    let (left, right) = plane.split_at_mut(src.max(dst) * w);
-                    let at = src.min(dst) * w;
-                    left[at..at + w].swap_with_slice(&mut right[..w]);
-                    dst = src;
-                }
+        synthesize_rows(
+            &mut plane[..h * stride],
+            stride,
+            w,
+            odd_y,
+            c.coding.reversible,
+        )?;
+        // Interleave with row swaps following the permutation
+        // cycles. Reuse the column workspace as a visited set.
+        let visited = &mut scratch[..h];
+        visited.fill(0.);
+        for start in 0..h {
+            if visited[start] != 0. {
+                continue;
             }
-        } else {
-            // Reduced levels can fit multiple columns in the already
-            // budgeted scratch line. Gather adjacent samples together.
-            let span = scratch.len() / h;
-            for x in (0..w).step_by(span) {
-                let lanes = span.min(w - x);
-                let band = &mut scratch[..h * lanes];
-                for (row, dst) in plane.chunks_exact(stride).zip(band.chunks_exact_mut(lanes)) {
-                    dst.copy_from_slice(&row[x..x + lanes]);
+            let mut dst = start;
+            loop {
+                visited[dst] = 1.;
+                let src = dst / 2 + if dst % 2 == odd_y { 0 } else { low };
+                if src == start {
+                    break;
                 }
-                synthesize(band, lanes, odd_y, c.coding.reversible)?;
-                for (i, row) in plane.chunks_exact_mut(stride).take(h).enumerate() {
-                    let at = (i / 2 + if i % 2 == odd_y { 0 } else { low }) * lanes;
-                    row[x..x + lanes].copy_from_slice(&band[at..at + lanes]);
-                }
+                let (left, right) = plane.split_at_mut(src.max(dst) * stride);
+                let at = src.min(dst) * stride;
+                left[at..at + w].swap_with_slice(&mut right[..w]);
+                dst = src;
             }
         }
     }
@@ -86,9 +74,24 @@ fn lift(
     dst: &mut [f64],
     src: &[f64],
     lanes: usize,
+    width: usize,
     parity: usize,
     update: impl Fn(f64, f64) -> f64,
 ) {
+    if width != lanes {
+        // At intermediate resolutions, lift directly across active row
+        // prefixes. Skip the finer subbands in the rest of each row.
+        let last = src.len() - lanes;
+        for (i, row) in dst.chunks_exact_mut(lanes).enumerate() {
+            let at = (i + parity) * lanes;
+            let a = &src[at.saturating_sub(lanes)..][..width];
+            let b = &src[at.min(last)..][..width];
+            for ((d, &x), &y) in row[..width].iter_mut().zip(a).zip(b) {
+                *d += update(x, y);
+            }
+        }
+        return;
+    }
     let first = (1 - parity) * lanes;
     let mid = src.len() - lanes;
     for (d, &v) in dst[..first].iter_mut().zip(src) {
@@ -107,44 +110,65 @@ fn lift(
 }
 
 fn synthesize(data: &mut [f64], lanes: usize, odd: usize, reversible: bool) -> NovaResult<()> {
+    synthesize_rows(data, lanes, lanes, odd, reversible)
+}
+
+fn synthesize_rows(
+    data: &mut [f64],
+    lanes: usize,
+    width: usize,
+    odd: usize,
+    reversible: bool,
+) -> NovaResult<()> {
     let n = data.len() / lanes;
     if n == 1 {
         if odd != 0 {
-            for v in data {
+            for v in &mut data[..width] {
                 *v *= 0.5;
             }
         }
         return Ok(());
     }
-    if reversible && data.iter().any(|v| v.abs() > (1u64 << 50) as f64) {
+    if reversible
+        && data
+            .chunks_exact(lanes)
+            .any(|row| row[..width].iter().any(|v| v.abs() > (1u64 << 50) as f64))
+    {
         return Err(invalid("JPX lifting overflow"));
     }
     let (low, high) = data.split_at_mut(((n + 1 - odd) / 2) * lanes);
     if reversible {
-        lift(low, high, lanes, odd, |a, b| {
+        lift(low, high, lanes, width, odd, |a, b| {
             (-((a as i64 + b as i64 + 2) >> 2)) as f64
         });
-        lift(high, low, lanes, 1 - odd, |a, b| {
+        lift(high, low, lanes, width, 1 - odd, |a, b| {
             ((a as i64 + b as i64) >> 1) as f64
         });
     } else {
         const K: f64 = 1.230_174_104_914_001;
-        for v in &mut *low {
-            *v *= K;
+        for (band, factor) in [(&mut *low, K), (&mut *high, 1. / K)] {
+            if lanes == width {
+                for v in band {
+                    *v *= factor;
+                }
+            } else {
+                for row in band.chunks_exact_mut(lanes) {
+                    for v in &mut row[..width] {
+                        *v *= factor;
+                    }
+                }
+            }
         }
-        for v in &mut *high {
-            *v *= 1. / K;
-        }
-        lift(low, high, lanes, odd, |a, b| {
+        lift(low, high, lanes, width, odd, |a, b| {
             -0.443_506_852_043_971 * (a + b)
         });
-        lift(high, low, lanes, 1 - odd, |a, b| {
+        lift(high, low, lanes, width, 1 - odd, |a, b| {
             -0.882_911_075_530_934 * (a + b)
         });
-        lift(low, high, lanes, odd, |a, b| {
+        lift(low, high, lanes, width, odd, |a, b| {
             0.052_980_118_572_961 * (a + b)
         });
-        lift(high, low, lanes, 1 - odd, |a, b| {
+        lift(high, low, lanes, width, 1 - odd, |a, b| {
             1.586_134_342_059_924 * (a + b)
         });
     }
@@ -176,6 +200,11 @@ fn vertical_lifts_match_independent_columns_at_both_parities() {
                 let input: Vec<f64> = (0..h * 7).map(|i| (i * 37 % 211) as f64 - 105.).collect();
                 let mut packed = input.clone();
                 synthesize(&mut packed, 7, odd, reversible).unwrap();
+                let mut strided = input.clone();
+                synthesize_rows(&mut strided, 7, 5, odd, reversible).unwrap();
+                for i in 0..strided.len() {
+                    assert_eq!(strided[i], if i % 7 < 5 { packed[i] } else { input[i] });
+                }
                 for x in 0..7 {
                     let mut line: Vec<_> = input.iter().skip(x).step_by(7).copied().collect();
                     synthesize(&mut line, 1, odd, reversible).unwrap();

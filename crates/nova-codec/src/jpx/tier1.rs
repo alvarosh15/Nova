@@ -109,7 +109,7 @@ impl<'a> Mq<'a> {
             self.c = self.c.wrapping_add(u32::from(next) << (16 - self.ct));
         }
     }
-    #[inline]
+    #[inline(always)]
     fn bit(&mut self, state: &mut u8) -> u8 {
         let (qe, nmps, nlps) = STATES[(*state & 127) as usize];
         let mps = *state & 128;
@@ -128,12 +128,25 @@ impl<'a> Mq<'a> {
             }
         }
         *state = mps ^ if lps { nlps } else { nmps };
-        let shifts = self.a.leading_zeros() as u8 - 16;
-        if self.termination.is_none() && shifts <= self.ct {
+        let mut shifts = self.a.leading_zeros() as u8 - 16;
+        if self.termination.is_none() {
+            // Renormalize up to the next byte boundary in one shift.
+            // BYTEIN may contribute seven or eight more bits (C.3).
             self.a <<= shifts;
+            while shifts > self.ct {
+                self.c <<= self.ct;
+                shifts -= self.ct;
+                self.byte_in();
+            }
             self.c <<= shifts;
             self.ct -= shifts;
+        } else {
+            self.renormalize_predictable();
         }
+        (mps >> 7) ^ u8::from(lps)
+    }
+
+    fn renormalize_predictable(&mut self) {
         while self.a < 0x8000 {
             if self.ct == 0 {
                 self.byte_in();
@@ -145,7 +158,6 @@ impl<'a> Mq<'a> {
             self.c <<= 1;
             self.ct -= 1;
         }
-        (mps >> 7) ^ u8::from(lps)
     }
 }
 

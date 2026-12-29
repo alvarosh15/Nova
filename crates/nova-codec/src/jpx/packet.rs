@@ -462,6 +462,7 @@ fn schedule(tile: &Tile<'_>, list: &mut [Precinct]) -> NovaResult<Vec<Packet>> {
 fn read_part(
     tile: &Tile<'_>,
     part: &Part<'_>,
+    reduce: u8,
     list: &mut [Precinct],
     packets: &mut std::slice::Iter<'_, Packet>,
     limits: &mut Limits,
@@ -502,8 +503,10 @@ fn read_part(
                 if b.pending != 0 {
                     let bytes = body.take(b.pending)?;
                     limits.charge(b.pending.checked_mul(2).ok_or_else(limit)?)?;
-                    b.bytes.try_reserve(b.pending).map_err(|_| limit())?;
-                    b.bytes.extend_from_slice(bytes);
+                    if q.r <= tile.components[q.c].coding.levels - reduce {
+                        b.bytes.try_reserve(b.pending).map_err(|_| limit())?;
+                        b.bytes.extend_from_slice(bytes);
+                    }
                     b.pending = 0;
                 }
             }
@@ -520,14 +523,38 @@ pub(super) struct Prepared {
     workspace: usize,
 }
 
-pub(super) fn prepare(tile: &Tile<'_>, limits: &mut Limits) -> NovaResult<Prepared> {
+pub(super) fn prepare(
+    tile: &mut Tile<'_>,
+    reduce: u8,
+    limits: &mut Limits,
+) -> NovaResult<Prepared> {
     let layout = Layout::measure(tile)?;
     limits.charge(layout.bytes(tile.layers)?)?;
     let mut list = precincts(tile, layout.precincts as usize)?;
     let schedule = schedule(tile, &mut list)?;
     let mut packets = schedule.iter();
     for part in &tile.parts {
-        read_part(tile, part, &mut list, &mut packets, limits)?;
+        read_part(tile, part, reduce, &mut list, &mut packets, limits)?;
+    }
+    // Keep the original progression, precincts and tag trees through the
+    // last packet. Only the synthesis grid and retained block strides
+    // change. Subband positions and quantizers at a given r stay fixed.
+    if reduce != 0 {
+        let factor = 1u64 << reduce;
+        let stride = tile.bounds.width();
+        tile.bounds = tile.bounds.scale(factor, factor);
+        for c in &mut tile.components {
+            c.bounds = tile.bounds;
+            c.coding.levels -= reduce;
+        }
+        list.retain(|q| q.r <= tile.components[q.c].coding.levels);
+        for b in list
+            .iter_mut()
+            .flat_map(|q| &mut q.groups)
+            .flat_map(|g| &mut g.blocks)
+        {
+            b.offset = b.offset / stride * tile.bounds.width() + b.offset % stride;
+        }
     }
     // Precharge every pass in codestream order. Workers have no access
     // to the shared budget or destination planes. Use the serial path

@@ -28,6 +28,8 @@ use std::rc::Rc;
 const MAX_EXACT_TILES: f64 = 20_000.0;
 /// So are smaller cells than this, in pixels, when there are other patterns inside.
 const SMALL_CELL: f64 = 32.0;
+/// Rotated or skewed cells with nested patterns avoid internal antialiasing seams when copied.
+const SMALL_TURNED_CELL: f64 = 128.0;
 /// Above this number of passes, tiles that overlap are cut in pieces to need fewer.
 const MAX_WHOLE_PASSES: usize = 256;
 /// Work units for each tile when there are too many, and memory for each one and for each pass.
@@ -551,7 +553,14 @@ impl Renderer<'_> {
     /// Whether cells of `size`, in pixels of the current device, are to be copied even if there are
     /// few, when that is possible at all. It has to be done only once.
     fn copies_pay(&self, t: &Tiling<'_>, size: (f64, f64)) -> bool {
-        let small = size.0.max(size.1) < SMALL_CELL * self.detail;
+        let m = t.matrix;
+        let aligned = (m.b == 0.0 && m.c == 0.0) || (m.a == 0.0 && m.d == 0.0);
+        let limit = if aligned {
+            SMALL_CELL
+        } else {
+            SMALL_TURNED_CELL
+        };
+        let small = size.0.max(size.1) < limit * self.detail;
         let once = t.pattern.key.is_some() && t.pattern.resources.is_some();
         small
             && once

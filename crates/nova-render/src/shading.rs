@@ -436,6 +436,131 @@ fn paint_shading(
     Ok(())
 }
 
+/// Recovers an exact integer ratio `(num, den)` for `|scale| = den / num` when `offset` is the
+/// forward-scaled image `±num * scale` of an exact integer span `num` (for example, an integer
+/// page dimension mapped to an integer pixel count).
+///
+/// Both `num` and `den` are capped at `2^24` so `coord * num` is exact in IEEE-754 `f64` for
+/// every pixel coordinate, yielding a single rounding `(coord * num) / den` instead of
+/// compounding the rounding of `scale` and `1.0 / scale`.
+fn exact_scale_ratio(scale: f64, offset: f64) -> Option<(f64, f64)> {
+    const MAX_EXACT: f64 = 16_777_216.0;
+    if offset == 0.0 || !offset.is_finite() || !scale.is_finite() || scale == 0.0 {
+        return None;
+    }
+    let abs_scale = scale.abs();
+    let abs_offset = offset.abs();
+    let den = abs_offset.round();
+    let num = (abs_offset / abs_scale).round();
+    if den >= 1.0
+        && num >= 1.0
+        && den <= MAX_EXACT
+        && num <= MAX_EXACT
+        && (den / num) == abs_scale
+        && (num * abs_scale) == abs_offset
+    {
+        Some((num, den))
+    } else {
+        None
+    }
+}
+
+/// Inverse of a 2D affine matrix, avoiding double rounding when an axis-aligned or axis-swapped
+/// transform has an exact rational scale ratio `den / num`.
+#[derive(Debug, Clone, Copy)]
+enum ToShading {
+    /// Axis-aligned with exact rational scale `|a| = dx / |nx|`, `|d| = dy / |ny|`.
+    AlignedExact {
+        nx: f64,
+        dx: f64,
+        ny: f64,
+        dy: f64,
+        tx: f64,
+        ty: f64,
+    },
+    /// Axis-swapped with exact rational scale `|b| = db / |nb|`, `|c| = dc / |nc|`.
+    SwappedExact {
+        nb: f64,
+        db: f64,
+        nc: f64,
+        dc: f64,
+        tx: f64,
+        ty: f64,
+    },
+    /// General invertible matrix.
+    General(Matrix),
+}
+
+impl ToShading {
+    fn new(m: Matrix) -> Option<Self> {
+        let inverse = precise_inverse(m)?;
+        let exact_axis = |scale: f64, offset: f64, other_scale: f64, other_offset: f64| {
+            if let Some((num, den)) = exact_scale_ratio(scale, offset) {
+                Some((num, den, num.copysign(-offset / scale)))
+            } else if scale.abs() == other_scale.abs() {
+                exact_scale_ratio(other_scale, other_offset)
+                    .map(|(num, den)| (num, den, -offset / scale))
+            } else {
+                None
+            }
+        };
+        if m.b == 0.0 && m.c == 0.0 {
+            if let (Some((nx, dx, tx)), Some((ny, dy, ty))) = (
+                exact_axis(m.a, m.e, m.d, m.f),
+                exact_axis(m.d, m.f, m.a, m.e),
+            ) {
+                return Some(Self::AlignedExact {
+                    nx: nx.copysign(m.a),
+                    dx,
+                    ny: ny.copysign(m.d),
+                    dy,
+                    tx,
+                    ty,
+                });
+            }
+        } else if m.a == 0.0
+            && m.d == 0.0
+            && let (Some((nb, db, tx)), Some((nc, dc, ty))) = (
+                exact_axis(m.b, m.f, m.c, m.e),
+                exact_axis(m.c, m.e, m.b, m.f),
+            )
+        {
+            return Some(Self::SwappedExact {
+                nb: nb.copysign(m.b),
+                db,
+                nc: nc.copysign(m.c),
+                dc,
+                tx,
+                ty,
+            });
+        }
+        Some(Self::General(inverse))
+    }
+
+    #[inline(always)]
+    fn apply(&self, p: Point) -> Point {
+        match *self {
+            Self::AlignedExact {
+                nx,
+                dx,
+                ny,
+                dy,
+                tx,
+                ty,
+            } => Point::new((p.x * nx) / dx + tx, (p.y * ny) / dy + ty),
+            Self::SwappedExact {
+                nb,
+                db,
+                nc,
+                dc,
+                tx,
+                ty,
+            } => Point::new((p.y * nb) / db + tx, (p.x * nc) / dc + ty),
+            Self::General(m) => m.transform_point(p),
+        }
+    }
+}
+
 /// Takes points of the device to the domain of a function-based shading.
 ///
 /// A function may be so sensitive that the last bits of its variables decide the colour of a pixel.
@@ -444,7 +569,7 @@ fn paint_shading(
 #[derive(Debug, Clone, Copy)]
 struct FromDevice {
     /// Device space to shading space.
-    to_shading: Matrix,
+    to_shading: ToShading,
     /// Origin of the domain in shading space.
     origin: Point,
     /// Inverse of the matrix of the shading, without its translation.
@@ -461,7 +586,7 @@ impl FromDevice {
             ..matrix
         };
         Some(Self {
-            to_shading: precise_inverse(ctm)?,
+            to_shading: ToShading::new(ctm)?,
             origin: Point::new(matrix.e, matrix.f),
             to_domain: precise_inverse(linear)?,
         })
@@ -469,7 +594,7 @@ impl FromDevice {
 
     #[inline(always)]
     fn apply(&self, p: Point) -> Point {
-        let p = self.to_shading.transform_point(p);
+        let p = self.to_shading.apply(p);
         let from_origin = Point::new(p.x - self.origin.x, p.y - self.origin.y);
         self.to_domain.transform_point(from_origin)
     }
@@ -1622,6 +1747,51 @@ mod tests {
                 assert!((found.y - y).abs() <= error, "{p:?}: {found:?} {y}");
             }
         }
+    }
+
+    #[test]
+    fn rational_page_scales_avoid_double_rounding() {
+        // For rational page scales `den / num`, `FromDevice` must compute `(coord * num) / den`
+        // in a single IEEE-754 rounding rather than multiplying by the pre-rounded `1.0 / scale`.
+        for (page_h, px_h) in [(1000.0, 992.0), (842.0, 992.0), (792.0, 1000.0)] {
+            let scale = px_h / page_h;
+            let h = page_h * scale;
+            // Upright (0 deg), upside-down (180 deg), and 270 deg rotated page CTMs.
+            let upright = Matrix::new(scale, 0.0, 0.0, -scale, 0.0, h);
+            let rot180 = Matrix::new(-scale, 0.0, 0.0, scale, h, 0.0);
+            let rot270 = Matrix::new(0.0, -scale, -scale, 0.0, h, h);
+
+            let fd0 = FromDevice::new(Matrix::IDENTITY, upright).unwrap();
+            let fd180 = FromDevice::new(Matrix::IDENTITY, rot180).unwrap();
+            let fd270 = FromDevice::new(Matrix::IDENTITY, rot270).unwrap();
+            assert!(matches!(fd0.to_shading, ToShading::AlignedExact { .. }));
+            assert!(matches!(fd180.to_shading, ToShading::AlignedExact { .. }));
+            assert!(matches!(fd270.to_shading, ToShading::SwappedExact { .. }));
+
+            for i in 0..(px_h as i32) {
+                let c = f64::from(i) + 0.5;
+                let exact_pos = (c * page_h) / px_h;
+                let exact_inv = page_h - exact_pos;
+                let p = Point::new(c, c);
+
+                let q0 = fd0.apply(p);
+                assert_eq!(q0.x.to_bits(), exact_pos.to_bits(), "0deg x at {i}");
+                assert_eq!(q0.y.to_bits(), exact_inv.to_bits(), "0deg y at {i}");
+
+                let q180 = fd180.apply(p);
+                assert_eq!(q180.x.to_bits(), exact_inv.to_bits(), "180deg x at {i}");
+                assert_eq!(q180.y.to_bits(), exact_pos.to_bits(), "180deg y at {i}");
+
+                let q270 = fd270.apply(p);
+                assert_eq!(q270.x.to_bits(), exact_inv.to_bits(), "270deg x at {i}");
+                assert_eq!(q270.y.to_bits(), exact_inv.to_bits(), "270deg y at {i}");
+            }
+        }
+
+        // Non-rational or landscape-offset transforms fall back cleanly without false positives.
+        let non_rational = Matrix::new(0.992, 0.0, 0.0, -0.992, 0.0, 595.2);
+        let fd = FromDevice::new(Matrix::IDENTITY, non_rational).unwrap();
+        assert!(matches!(fd.to_shading, ToShading::General(_)));
     }
 
     #[test]
