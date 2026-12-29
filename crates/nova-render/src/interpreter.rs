@@ -1950,13 +1950,26 @@ impl<'a> Renderer<'a> {
             if is_last_use && path.verbs.len() >= HUGE_PATH {
                 return self.paint_huge(ctx, path, fill);
             }
-            result = self.paint_shape(ctx, &path.verbs, fill, stroke);
         }
-        if let Some(rule) = clip
-            && !path.is_empty()
-        {
-            let device = path.transform(ctx.gs.ctm);
-            self.clip(ctx, &device, Winding::Fill(rule))?;
+        // The clip changes after painting (§8.5.4), but what is painted may need to know it.
+        let next = match clip.filter(|_| !path.is_empty()) {
+            Some(rule) => {
+                let device = path.transform(ctx.gs.ctm);
+                Some(self.clipped(ctx, &device, Winding::Fill(rule)))
+            }
+            None => None,
+        };
+        if ctx.hidden == 0 && !path.is_empty() {
+            result = match &next {
+                Some(Ok(next)) if fill == clip && !stroke && self.can_wait(ctx, &ctx.gs.fill) => {
+                    let verbs = Cow::Borrowed(&path.verbs[..]);
+                    self.queue(ctx, verbs, ctx.gs.ctm, fill, Some(next))
+                }
+                _ => self.paint_shape(ctx, &path.verbs, fill, stroke),
+            };
+        }
+        if let Some(next) = next {
+            ctx.gs.edit().clip = next?;
         }
         if path.verbs.capacity() <= HUGE_PATH {
             // The next path will take a similar amount of memory.
@@ -1979,7 +1992,7 @@ impl<'a> Renderer<'a> {
         if fill.is_none() {
             self.note_stroke(&ctx.gs);
         }
-        self.queue(ctx, Cow::Owned(path.verbs), ctx.gs.ctm, fill)
+        self.queue(ctx, Cow::Owned(path.verbs), ctx.gs.ctm, fill, None)
     }
 
     /// Coverage of a device-space path at the given copies, inside the current clip.
@@ -2004,6 +2017,13 @@ impl<'a> Renderer<'a> {
 
     /// Intersects the clip with a device-space path.
     fn clip(&mut self, ctx: &mut Ctx, path: &Path, winding: Winding) -> NovaResult<()> {
+        let clip = self.clipped(ctx, path, winding)?;
+        ctx.gs.edit().clip = clip;
+        Ok(())
+    }
+
+    /// The clip in use reduced to the area of a device-space path.
+    fn clipped(&self, ctx: &Ctx, path: &Path, winding: Winding) -> NovaResult<Clip> {
         let bounds = ctx.gs.clip.bounds;
         self.work
             .charge((path.verbs.len() * 16) as u64 * ctx.tiles.offsets.len() as u64)?;
@@ -2011,9 +2031,7 @@ impl<'a> Renderer<'a> {
         let shape = Shape::new(&path, &ctx.tiles.offsets, winding, bounds, &self.budget)?;
         self.work
             .charge((shape.edges.len() + shape.rect.height()) as u64)?;
-        let clip = ctx.gs.clip.intersect(shape);
-        ctx.gs.edit().clip = clip;
-        Ok(())
+        Ok(ctx.gs.clip.intersect(shape))
     }
 
     fn clip_to_box(&mut self, ctx: &mut Ctx, bbox: Option<Rect>) -> NovaResult<()> {
@@ -2042,10 +2060,10 @@ impl<'a> Renderer<'a> {
             && (!with_stroke || self.can_wait(ctx, &gs.stroke))
         {
             if let Some(rule) = fill {
-                self.queue(ctx, Cow::Borrowed(verbs), gs.ctm, Some(rule))?;
+                self.queue(ctx, Cow::Borrowed(verbs), gs.ctm, Some(rule), None)?;
             }
             if with_stroke {
-                self.queue(ctx, Cow::Borrowed(verbs), gs.ctm, None)?;
+                self.queue(ctx, Cow::Borrowed(verbs), gs.ctm, None, None)?;
             }
             return Ok(());
         }
@@ -2173,16 +2191,23 @@ impl<'a> Renderer<'a> {
         }
     }
 
-    /// Adds to the batch a path transformed by `matrix`, filled with some rule or stroked.
+    /// Adds to the batch a path transformed by `matrix`, filled with some rule or stroked. `next` is
+    /// the clip in use from then on, if it is its same area what makes it smaller.
     fn queue(
         &mut self,
         ctx: &Ctx,
         verbs: Cow<'_, [PathVerb]>,
         matrix: Matrix,
         fill: Option<FillRule>,
+        next: Option<&Clip>,
     ) -> NovaResult<()> {
         let paint = Self::plain_paint(ctx, fill.is_none());
         let clip = &self.clip_of(&ctx.gs)?;
+        // With a soft mask, what is painted has less than that.
+        let twin = next
+            .filter(|_| clip.is(&ctx.gs.clip))
+            .and_then(|next| next.node.as_ref())
+            .filter(|node| clip.node.as_ref().is_none_or(|own| !Arc::ptr_eq(own, node)));
         let window = clip.bounds.intersect(self.layer.rect());
         if window.is_empty() || paint.alpha <= 0.0 {
             return Ok(());
@@ -2192,7 +2217,9 @@ impl<'a> Renderer<'a> {
         if let Some(batch) = self.layer.batch() {
             let dashes = match fill {
                 Some(rule) => {
-                    batch.fill(verbs, matrix, rule, clip, window, paint);
+                    batch.with_twin(twin, |batch| {
+                        batch.fill(verbs, matrix, rule, clip, window, paint);
+                    });
                     0
                 }
                 None => batch.stroke(verbs, matrix, &style, clip, window, paint),

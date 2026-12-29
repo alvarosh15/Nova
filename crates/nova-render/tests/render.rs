@@ -60,6 +60,132 @@ fn clip_applies_after_the_painting_operator() {
     picture.check((55, 55), WHITE, 0);
 }
 
+/// A circle and a slanted rectangle inside, whose edges cross pixels at all angles.
+const CURVED: &str = "90 50 m 90 72.1 72.1 90 50 90 c 27.9 90 10 72.1 10 50 c 10 27.9 27.9 10 50 10 c \
+                      72.1 10 90 27.9 90 50 c h 40 33 m 67 41 l 60 66 l 33 58 l h";
+
+/// Blue page with a black area, which is painted only once.
+fn black_on_blue(area: &str) -> Picture {
+    let picture = Doc::new().render(format!(
+        "0 0 1 rg 0 0 100 100 re f q {area} W* n 0 g 0 0 100 100 re f Q"
+    ));
+    let rgb = picture.0.pixmap.rgb.chunks_exact(3);
+    let edges = rgb.filter(|px| px[2] > 0 && px[2] < 255).count();
+    assert!(edges > 100, "{edges} pixels at the edges");
+    picture
+}
+
+#[track_caller]
+fn assert_same(found: &Picture, expected: &Picture, tolerance: u8) {
+    for (x, y) in (0..100 * 100).map(|i| (i % 100, i / 100)) {
+        found.check((x, y), expected.at(x, y), tolerance);
+    }
+}
+
+#[test]
+fn nothing_shows_around_what_covers_a_path_that_is_also_the_clip() {
+    let once = black_on_blue(CURVED);
+    // White has red and green, and what is painted has neither.
+    let form = Doc::new().resources("/XObject << /F 10 0 R >>").stream(
+        10,
+        "/Type /XObject /Subtype /Form /BBox [0 0 100 100] /Resources << >>",
+        "0 g 0 0 100 100 re f",
+    );
+    let page = "0 0 1 rg 0 0 100 100 re f";
+    for inside in ["q /F Do Q", "0 g 0 0 100 100 re f"] {
+        for (fill, clip) in [("f*", "W*"), ("f", "W")] {
+            // Without the hole both rules give the same.
+            let path = CURVED.split(" 40 33 m").next().unwrap();
+            let path = if fill == "f" { path } else { CURVED };
+            let expected = black_on_blue(path);
+            let picture = form.render(format!("{page} q 1 g {path} {clip} {fill} {inside} Q"));
+            assert_same(&picture, &expected, 1);
+        }
+    }
+    // Also through another clip, and if there is still another one inside.
+    let picture = form.render(format!(
+        "{page} q 0 0 50 100 re W n q 1 g {CURVED} W* f* q 0 0 100 100 re W n /F Do Q Q Q \
+         q 50 0 50 100 re W n q 1 g {CURVED} W* f* /F Do Q Q"
+    ));
+    assert_same(&picture, &once, 1);
+    // What nothing covers has the colour and the edges of always.
+    let alone = Doc::new().render(format!("1 0 0 rg {CURVED} W* f*"));
+    assert_same(
+        &alone,
+        &Doc::new().render(format!("1 0 0 rg {CURVED} f*")),
+        0,
+    );
+    // Transparency is that of the pixels that are inside.
+    let half = form
+        .clone()
+        .resources("/ExtGState << /G << /ca 0.5 >> /M << /BM /Multiply >> >>");
+    let picture = half.render(format!("{page} q /G gs 1 g {CURVED} W* f* /F Do Q"));
+    let expected = half.render(format!(
+        "{page} q {CURVED} W* n /G gs 1 g 0 0 100 100 re f /F Do Q"
+    ));
+    assert_same(&picture, &expected, 1);
+    let picture = half.render(format!("{page} q /M gs 1 0 0 rg {CURVED} W* f* Q"));
+    assert_same(&picture, &once, 1);
+}
+
+#[test]
+fn nothing_shows_around_what_covers_the_inside_of_a_clip() {
+    let once = black_on_blue(CURVED);
+    let page = "0 0 1 rg 0 0 100 100 re f";
+    let all = "0 0 100 100 re f";
+    // One after another, and with other clips between them that share its edges or not.
+    let covered = [
+        format!("q {CURVED} W* n 1 g {all} 0 g {all} Q"),
+        format!("q {CURVED} W* n 1 g {all} q 20 0 31.5 100 re W n {all} Q 0 g {all} Q"),
+        format!(
+            "q {CURVED} W* n q 0 0 80 100 re W n 1 g {all} Q q {CURVED} W* n 1 g {all} Q 0 g {all} Q"
+        ),
+        format!(
+            "q {CURVED} W* n q 0 0 80 100 re W n 1 g {all} Q \
+             q 0 0 100 60 re W n 0 g {all} Q q 0 60 100 40 re W n 0 g {all} Q Q"
+        ),
+        // So many objects that they are not painted together.
+        format!(
+            "q {CURVED} W* n 1 g {all} {} 0 g {all} Q",
+            "50 80 1 1 re f ".repeat(70_000)
+        ),
+        format!(
+            "q 1 g {CURVED} W* f* {} 0 g {all} Q",
+            "50 80 1 1 re f ".repeat(70_000)
+        ),
+    ];
+    for content in covered {
+        let picture = Doc::new().render(format!("{page} {content}"));
+        assert_same(&picture, &once, 1);
+    }
+}
+
+#[test]
+fn strokes_and_other_rules_are_not_cut_by_the_clip_that_follows() {
+    // The outer half of the line stays, whatever comes later inside.
+    for operator in ["W S", "W* S", "W B", "W* B*", "W s", "W b"] {
+        let picture = Doc::new().render(format!(
+            "0 1 0 rg 1 0 0 RG 10 w q 20 20 60 60 re {operator} 0 0 1 rg 0 0 100 100 re f Q"
+        ));
+        for outer in [(17, 50), (82, 50), (50, 17), (50, 82), (16, 16)] {
+            picture.check(outer, RED, 0);
+        }
+        picture.check((22, 50), BLUE, 0);
+        picture.check((50, 50), BLUE, 0);
+        picture.check((12, 50), WHITE, 0);
+    }
+    // The clip does not have the hole that the fill leaves, nor the other way round.
+    let squares = "10 10 80 80 re 30 30 40 40 re";
+    let hole = Doc::new().render(format!("1 0 0 rg {squares} W f* 0 0 1 rg 0 0 50 100 re f"));
+    hole.check((60, 50), WHITE, 0);
+    hole.check((40, 50), BLUE, 0);
+    hole.check((80, 50), RED, 0);
+    let whole = Doc::new().render(format!("1 0 0 rg {squares} W* f 0 0 1 rg 0 0 50 100 re f"));
+    whole.check((60, 50), RED, 0);
+    whole.check((40, 50), RED, 0);
+    whole.check((20, 50), BLUE, 0);
+}
+
 // ---- Strokes ----------------------------------------------------------------------------------
 
 #[test]

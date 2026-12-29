@@ -9,8 +9,8 @@
 //! number of edges elsewhere in the row.
 //!
 //! A pixel with dozens of edges that start and end at many different heights is integrated along a
-//! fixed number of horizontal lines with exact abscissas instead. That number depends only on how
-//! many edges there are, so the output is deterministic.
+//! fixed number of horizontal lines instead. For dense rows we accumulate winding changes on a
+//! staggered grid. Isolated crowded pixels and grid overflows use sorted crossings instead.
 //!
 //! All that is only needed in the rows that [`sweep`] does not solve.
 
@@ -347,6 +347,7 @@ pub(crate) struct Scanner {
     pending: Vec<(f64, f64)>,
     line_crossings: Vec<Vec<u32>>,
     pixel_order: Vec<u64>,
+    samples: Vec<[u64; WORDS + 1]>,
     runs: Vec<Run>,
     /// Room to separate some of them.
     split: Vec<Run>,
@@ -1083,8 +1084,9 @@ impl Scanner {
         let mut cover = 0.0;
         let mut step = 0;
         for line in 0..lines {
-            let y = (line as f64 + 0.5) / lines as f64;
-            while self.front.end(step) <= y && step + 1 < self.front.steps.len() {
+            while sample_index(self.front.end(step), lines as f64) <= line
+                && step + 1 < self.front.steps.len()
+            {
                 step += 1;
             }
             let mut winding = self.front.steps[step].1;
@@ -1133,20 +1135,8 @@ impl Scanner {
                 }
                 continue;
             }
-            let mut l0 = (p.y0 * lf - 0.5).ceil().clamp(0.0, lf) as usize;
-            let mut l1 = (p.y1 * lf - 0.5).ceil().clamp(0.0, lf) as usize;
-            while l0 < l1 && (l0 as f64 + 0.5) * inv_l < p.y0 {
-                l0 += 1;
-            }
-            while l0 > 0 && ((l0 - 1) as f64 + 0.5) * inv_l >= p.y0 {
-                l0 -= 1;
-            }
-            while l1 > l0 && ((l1 - 1) as f64 + 0.5) * inv_l >= p.y1 {
-                l1 -= 1;
-            }
-            while l1 < lines && (l1 as f64 + 0.5) * inv_l < p.y1 {
-                l1 += 1;
-            }
+            let l0 = sample_index(p.y0, lf);
+            let l1 = sample_index(p.y1, lf);
             if l0 >= l1 {
                 continue;
             }
@@ -1163,6 +1153,75 @@ impl Scanner {
             }
         }
         self.work += total / 8;
+    }
+
+    /// Integrate one crowded pixel without sorting the crossings of every line.
+    /// Each byte counts the winding change from the start of its word to one
+    /// horizontal sample. A crossing updates the remaining bytes in one add.
+    /// Bit seven is a guard: on overflow we retry with full-width crossings
+    /// before touching the fronts. The extra word carries changes at x = 1.
+    fn grid(&mut self, from: usize, to: usize, rule: FillRule, fronts: &mut [i32]) -> Option<f64> {
+        let lines = fronts.len();
+        if to - from < DENSE_ROW {
+            return None;
+        }
+        self.samples.resize(lines, [BIAS; WORDS + 1]);
+        self.samples.fill([BIAS; WORDS + 1]);
+        let lf = lines as f64;
+        let mut overflow = 0;
+        let mut total = 0;
+        for &key in &self.keys[from..to] {
+            let p = &self.pieces[key as u32 as usize];
+            let start = sample_index(p.y0, lf);
+            let end = sample_index(p.y1, lf);
+            if start >= end {
+                continue;
+            }
+            let dx = (p.x1 - p.x0) / ((p.y1 - p.y0) * lf);
+            let x = p.x0 + (start as f64 + 0.5 - p.y0 * lf) * dx;
+            const SCALE: f64 = BINS as f64 * (1u64 << 32) as f64;
+            let mut at = (x * SCALE) as i64;
+            let step = (dx * SCALE) as i64;
+            let change = (i64::from(p.dir) as u64).wrapping_mul(ONES);
+            // Rotate the sampling phase by an odd multiple of 1/256 per
+            // line, so vertical edges need not round the same way every time.
+            const PHASE: u32 = 159 << 24;
+            let mut phase = (start as u32).wrapping_mul(PHASE) | (1 << 23);
+            for row in &mut self.samples[start..end] {
+                let bin = (at.wrapping_add(i64::from(phase)) >> 32).clamp(0, BINS as i64) as usize;
+                phase = phase.wrapping_add(PHASE);
+                let word = &mut row[bin / 8];
+                *word = word.wrapping_add(change << (8 * (bin % 8)));
+                overflow |= *word;
+                at = at.wrapping_add(step);
+            }
+            total += end - start;
+        }
+        if overflow & HIGH != 0 {
+            return None;
+        }
+        self.work += total as u64 / 8;
+        let mut covered = 0;
+        for (row, front) in self.samples.iter().zip(fronts) {
+            let mut w = *front;
+            let mut hits = 0u64;
+            for &word in &row[..WORDS] {
+                hits += match rule {
+                    FillRule::NonZero => {
+                        // A byte represents zero iff it equals the bias minus the
+                        // incoming winding. 128 cannot occur in a valid word.
+                        let target = ((64 - w) as u32).min(128);
+                        let diff = word ^ (u64::from(target) * ONES);
+                        (((diff & !HIGH) + !HIGH) | diff) >> 7 & ONES
+                    }
+                    FillRule::EvenOdd => (word ^ ((w as u64 & 1) * ONES)) & ONES,
+                };
+                w += (word >> 56) as i32 - 64;
+            }
+            *front = w + (row[WORDS] >> 56) as i32 - 64;
+            covered += hits.to_le_bytes().map(u32::from).iter().sum::<u32>();
+        }
+        Some(covered as f64 / BINS as f64)
     }
 
     /// Row in which nearly every pixel has many pieces.
@@ -1182,15 +1241,22 @@ impl Scanner {
                 }
             }
         }
-        let lines = scan_lines(
-            self.pieces.len(),
-            height_sum,
-            dx10,
-            dx25,
-            dx50,
-            area.width() as f64,
-        );
-        let mut fronts = [0i32; LINES.1];
+        let width = area.width() as f64;
+        let average = (height_sum / width).ceil().max(1.0) as usize;
+        // The grid trades horizontal precision for more lines, particularly
+        // where shallow edges would otherwise fall between successive samples.
+        const MAX_LINES: usize = 160;
+        let desired = if dx50 > 0.06 * height_sum {
+            MAX_LINES
+        } else if dx25 > 0.06 * height_sum {
+            112
+        } else if dx10 > 0.06 * height_sum {
+            96
+        } else {
+            80
+        };
+        let lines = desired.min((LINE_BUDGET / average).max(LINES.0));
+        let mut fronts = [0i32; MAX_LINES];
         let fronts = &mut fronts[..lines];
         let mut x = area.x0;
         let mut i = 0;
@@ -1206,11 +1272,14 @@ impl Scanner {
                 let inside_lines = fronts.iter().filter(|&&w| inside(rule, w)).count();
                 push_run(&mut self.runs, x, at, inside_lines as f64 * inv_l);
             }
-            self.bucket_lines(i, j, lines);
-            let mut cover = 0.0;
-            for (line, front) in fronts.iter_mut().enumerate() {
-                cover += sweep_line(&mut self.line_crossings[line], rule, front);
-            }
+            let cover = self.grid(i, j, rule, fronts).unwrap_or_else(|| {
+                self.bucket_lines(i, j, lines);
+                let mut cover = 0.0;
+                for (line, front) in fronts.iter_mut().enumerate() {
+                    cover += sweep_line(&mut self.line_crossings[line], rule, front);
+                }
+                cover
+            });
             push_run(&mut self.runs, at, at + 1, cover * inv_l);
             x = at + 1;
             i = j;
@@ -1220,6 +1289,20 @@ impl Scanner {
             push_run(&mut self.runs, x, area.x1, inside_lines as f64 * inv_l);
         }
     }
+}
+
+// One byte per sample. Keep fewer than 256 words so their per-byte
+// counts can be added without carrying into the next byte.
+const ONES: u64 = 0x0101_0101_0101_0101;
+const HIGH: u64 = ONES * 128;
+const BIAS: u64 = ONES * 64;
+const WORDS: usize = 128;
+const BINS: usize = WORDS * 8;
+
+/// First midpoint at or below y, in a half-open piece. Use the same
+/// rounding at shared boundaries even if the adjacent pixel retries.
+fn sample_index(y: f64, lines: f64) -> usize {
+    (y * lines - 0.5).ceil() as usize
 }
 
 /// Number of horizontal scanlines for `pieces` whose vertical and shallow-horizontal spans are
@@ -1599,6 +1682,50 @@ mod tests {
                     );
                 }
             }
+        }
+    }
+
+    #[test]
+    fn packed_lines_agree_with_sorted_crossings_and_detect_overflow() {
+        let mut scanner = Scanner::default();
+        let mut seed = 41;
+        // All x coordinates are sample boundaries; no quantization error.
+        for i in 0..200 {
+            let x = (noise(&mut seed) * BINS as f64).round() / BINS as f64;
+            scanner.keys.push(i);
+            scanner.pieces.push(Piece {
+                x0: x,
+                x1: x,
+                y0: 0.0,
+                y1: noise(&mut seed),
+                dir: if i % 2 == 0 { 1 } else { -1 },
+            });
+        }
+        let mut initial = [-260, -65, -1, 0, 1, 62, 64, 256];
+        for rule in [FillRule::EvenOdd, FillRule::NonZero] {
+            let mut fronts = initial;
+            let grid = scanner.grid(0, 200, rule, &mut fronts).unwrap();
+            let mut expected = initial;
+            scanner.bucket_lines(0, 200, expected.len());
+            let mut sum = 0.0;
+            for (bucket, w) in scanner.line_crossings.iter_mut().zip(&mut expected) {
+                sum += sweep_line(bucket, rule, w);
+            }
+            assert_eq!(fronts, expected);
+            assert_eq!(grid, sum);
+        }
+        // Many coincident edges need the full winding range. Retry with untouched fronts.
+        for dir in [1, -1] {
+            scanner.pieces.fill(Piece {
+                x0: 0.25,
+                x1: 0.25,
+                y0: 0.0,
+                y1: 1.0,
+                dir,
+            });
+            let before = initial;
+            assert_eq!(scanner.grid(0, 200, FillRule::NonZero, &mut initial), None);
+            assert_eq!(before, initial);
         }
     }
 

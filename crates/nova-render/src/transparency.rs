@@ -6,7 +6,7 @@
 //! together.
 
 use crate::background::{Background, Surface};
-use crate::batch::{Batch, Target};
+use crate::batch::{Batch, Kept, Target};
 use crate::mosaic::Mosaic;
 use crate::paper::Paper;
 use crate::raster::{Canvas, CoverageMask, IRect, threads_for};
@@ -195,6 +195,8 @@ pub struct Layer {
     group_alpha: Vec<f32>,
     /// Where the next batch may go on, for each row.
     mosaics: Vec<Mosaic>,
+    /// Clips that the next batch may go on with. Whoever paints the batches has it too.
+    clips: Arc<Kept>,
     /// Accumulated shape, kept only when an enclosing knockout group needs it.
     shape: Option<CoverageMask>,
     knockout: bool,
@@ -219,6 +221,7 @@ impl Layer {
             lacks_backdrop: false,
             group_alpha: Vec::new(),
             mosaics: Vec::new(),
+            clips: Arc::default(),
             shape: None,
             knockout: false,
         })
@@ -239,6 +242,7 @@ impl Layer {
         debug_assert!(!self.lacks_backdrop);
         self.changes += 1;
         self.canvas.create();
+        self.batch.follow(&self.clips);
         let mut surface = self.lend();
         let result = surface.paint(&mut self.batch, budget, work);
         self.take_back(surface);
@@ -260,7 +264,8 @@ impl Layer {
             }
         }
         self.changes += 1;
-        let batch = std::mem::take(&mut self.batch);
+        let mut batch = std::mem::take(&mut self.batch);
+        batch.follow(&self.clips);
         match &self.background {
             Some(background) if background.send(batch) => Ok(()),
             _ => self.settle(),
@@ -467,6 +472,8 @@ impl Layer {
         let rows = area.height();
         let changed = self.mosaics.iter_mut().skip((area.y0 - rect.y0) as usize);
         changed.take(rows).for_each(Mosaic::close);
+        let first = (area.y0 - rect.y0) as usize;
+        self.clips.forget(first..first + rows);
         let mut colors = &mut self.canvas.data[skip * 4..(skip + rows * width) * 4];
         let mut alphas: &mut [f32] = match self.group_alpha.is_empty() {
             true => &mut [],

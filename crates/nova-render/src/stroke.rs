@@ -1489,6 +1489,20 @@ impl<P: Polygons> Stroker<'_, P> {
         tangents: &[Tangents],
         closed: bool,
     ) -> NovaResult<()> {
+        // §8.4.3.4 specifies a full disc. Past the end of a short segment a
+        // point in the disc is closer to the next vertex. On a closed line the
+        // nearest vertex's rectangles and outer sector therefore suffice. On
+        // an open line the nearest point can instead be a butt-capped end.
+        // Measure before the device transform so the disc scales with the pen.
+        if self.join == LineJoin::Round && !closed && self.cap == LineCap::Butt {
+            for triple in points.windows(3) {
+                let v = triple[1];
+                let short = |q: Point| length(q.x - v.at.x, q.y - v.at.y) < self.half;
+                if v.kind == Kind::Corner && (short(triple[0].at) || short(triple[2].at)) {
+                    self.disc(v.at)?;
+                }
+            }
+        }
         if closed && self.ring(points, tangents)? {
             return Ok(());
         }
@@ -1816,6 +1830,28 @@ mod tests {
             .wrapping_mul(6364136223846793005)
             .wrapping_add(1442695040888963407);
         (*seed >> 40) as f64 / (1u64 << 24) as f64
+    }
+
+    #[test]
+    fn a_round_join_extends_past_the_butt_cap_of_a_short_dash() {
+        let mut path = Path::new();
+        path.move_to(4.0, 16.0);
+        path.line_to(16.0, 16.0);
+        path.line_to(16.0, 28.0);
+        let style = StrokeStyle {
+            line_width: 10.0,
+            line_join: LineJoin::Round,
+            line_cap: LineCap::Butt,
+            dash_array: vec![13.0, 20.0],
+            ..StrokeStyle::default()
+        };
+        // One unit of dash after the join. The disc reaches five units.
+        for scale in [1.0, 2.0] {
+            let ctm = Matrix::new(1.0, 0.0, 0.0, scale, 0.0, 0.0);
+            let coverage = mask(&outline(&path, &style, ctm).0);
+            assert_eq!(coverage.get(17, (19.0 * scale) as i32), 1.0);
+            assert_eq!(coverage.get(17, (22.0 * scale) as i32), 0.0);
+        }
     }
 
     #[test]

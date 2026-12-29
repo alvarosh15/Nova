@@ -10,7 +10,7 @@ use nova_core::{Matrix, pool::par_chunks_mut};
 use std::ops::Range;
 
 /// Texels that a pixel may take along an axis. Any other number is left to the general way.
-const TAKEN: Range<f64> = 1e-3..64.0;
+const TAKEN: Range<f64> = 1e-3..256.0;
 /// Pixels further than this from the origin are never painted.
 const FAR: f64 = 65536.0;
 
@@ -413,7 +413,7 @@ mod tests {
         for (a, b, c, d) in [
             (0.1, 1e-4, 0.0, 0.1),
             (0.1, 0.1, -0.1, 0.1),
-            (4.5, 0.0, 0.0, 0.1),
+            (17.0, 0.0, 0.0, 0.1),
             (1e-6, 0.0, 0.0, 0.1),
             (0.0, 0.0, 0.0, 0.0),
             (1e300, 0.0, 0.0, 1e300),

@@ -39,6 +39,8 @@ pub(crate) struct ClipNode {
     bounds: IRect,
     /// Whether there are only paths in the chain, and no soft masks.
     is_hard: bool,
+    /// Nodes of the whole chain.
+    depth: u32,
     /// Coverage of the whole chain, once it has been needed at once.
     covered: OnceLock<Covered>,
     /// Points of the pixels that `covered` has in part, by their position there, if they are known.
@@ -49,6 +51,7 @@ impl ClipNode {
     pub(crate) fn new(parent: Option<Arc<Self>>, shape: Shape, bounds: IRect) -> Self {
         Self {
             is_hard: parent.as_ref().is_none_or(|p| p.is_hard),
+            depth: Self::depth_in(parent.as_ref()),
             parent,
             cover: Cover::Shape(shape),
             bounds,
@@ -64,6 +67,7 @@ impl ClipNode {
         bounds: IRect,
     ) -> Self {
         Self {
+            depth: Self::depth_in(parent.as_ref()),
             parent,
             cover: Cover::Soft(mask),
             bounds,
@@ -71,6 +75,16 @@ impl ClipNode {
             covered: OnceLock::new(),
             points: OnceLock::new(),
         }
+    }
+
+    /// Depth of a node made from `parent`.
+    fn depth_in(parent: Option<&Arc<Self>>) -> u32 {
+        parent.map_or(1, |p| p.depth.saturating_add(1))
+    }
+
+    /// Nodes that make up the clip, even if its coverage is already known.
+    pub(crate) fn depth(&self) -> u32 {
+        self.depth
     }
 
     /// Edges to follow in order to find out its coverage.

@@ -25,6 +25,12 @@ const MOST_WORK: usize = 64;
 /// Limits of the size of a texture: per side, and logarithm of the total.
 const MIN_SIDE: usize = 64;
 const MAX_BITS: u32 = 20;
+/// Tiling patterns use higher texel density and a 22-bit ceiling (2048x2048 max) so rotated nested
+/// cells preserve sharp sub-pixel detail, paired with 16x16 bilinear page sampling (256 subpixels
+/// matching 8-bit coverage precision).
+const TILING_TEXELS: f64 = 64.0;
+const TILING_POINTS: usize = 16;
+const TILING_MAX_BITS: u32 = 22;
 /// Values that the detail of a texture may take between two powers of two. Copies of similar size
 /// share the texture that way.
 const DETAIL_STEPS: f64 = 4.0;
@@ -71,28 +77,63 @@ pub(crate) struct Resolution {
     pub(crate) detail: f64,
     /// Points to examine in each pixel of the copies, per side.
     pub(crate) grid: usize,
+    /// Whether repeating non-upright copies should use bilinear texel interpolation.
+    pub(crate) bilinear: bool,
 }
 
 impl Resolution {
     /// For copies of `size` pixels on a device that has `detail` pixels for each one of the page.
     pub(crate) fn new(size: (f64, f64), detail: f64) -> Self {
+        Self::build(size, detail, TEXELS, MAX_BITS, POINTS, false, false)
+    }
+
+    /// Higher-fidelity resolution for tiling pattern cells, bounded by `max_memory_bytes`.
+    pub(crate) fn for_tiling(size: (f64, f64), detail: f64, max_memory_bytes: usize) -> Self {
+        let min_bits = (MIN_SIDE * MIN_SIDE).ilog2();
+        let budget_texels = max_memory_bytes / (8 * size_of::<[f32; 4]>());
+        let budget_bits = budget_texels.max(MIN_SIDE * MIN_SIDE).ilog2();
+        let max_bits = TILING_MAX_BITS.min(budget_bits).max(min_bits);
+        Self::build(
+            size,
+            detail,
+            TILING_TEXELS,
+            max_bits,
+            TILING_POINTS,
+            true,
+            detail <= 1.0,
+        )
+    }
+
+    fn build(
+        size: (f64, f64),
+        detail: f64,
+        texels_target: f64,
+        max_bits: u32,
+        points: usize,
+        keep_rendered_size: bool,
+        bilinear: bool,
+    ) -> Self {
         let flat = is_flat(size, detail);
         // Halving the size has to halve the number of texels, whatever the rounding errors.
         let side = |size: f64| {
-            let bits = (size / detail * TEXELS).log2() - 0.25;
-            1usize << bits.ceil().clamp(0.0, f64::from(MAX_BITS)) as u32
+            let bits = (size / detail * texels_target).log2() - 0.25;
+            1usize << bits.ceil().clamp(0.0, f64::from(max_bits)) as u32
         };
         let (mut columns, mut rows) = match flat {
             true => (1, 1),
             false => (side(size.0), side(size.1)),
         };
-        while columns.max(MIN_SIDE) * rows.max(MIN_SIDE) > 1 << MAX_BITS {
+        while columns.max(MIN_SIDE) * rows.max(MIN_SIDE) > 1 << max_bits {
             match columns >= rows {
                 true => columns /= 2,
                 false => rows /= 2,
             }
         }
         let (width, height) = (columns.max(MIN_SIDE), rows.max(MIN_SIDE));
+        if keep_rendered_size && !flat {
+            columns = width;
+            rows = height;
+        }
         let detail_inside = match flat {
             true => f64::INFINITY,
             false => {
@@ -104,8 +145,8 @@ impl Resolution {
         };
         let texels = (columns as f64 / size.0).max(rows as f64 / size.1);
         let grid = match detail <= 1.0 {
-            true => (POINTS as f64).min(4.0 * texels),
-            false => (TEXELS / detail).max(2.0 * texels),
+            true => (points as f64).min(4.0 * texels),
+            false => (texels_target / detail).max(2.0 * texels),
         };
         Self {
             columns,
@@ -113,7 +154,8 @@ impl Resolution {
             width,
             height,
             detail: detail_inside,
-            grid: grid.ceil().clamp(2.0, POINTS as f64) as usize,
+            grid: grid.ceil().clamp(2.0, points as f64) as usize,
+            bilinear,
         }
     }
 
@@ -241,6 +283,11 @@ impl Texture {
         size_of_val(&self.finest.texels[..]) * 2
     }
 
+    /// Size of the finest level alone, for textures that are always sampled at full resolution.
+    pub(crate) fn finest_byte_size(&self) -> usize {
+        size_of_val(&self.finest.texels[..])
+    }
+
     /// The level with the given number of columns and rows, powers of two, or the nearest one.
     pub(crate) fn level(&self, columns: usize, rows: usize) -> Rc<Level> {
         let finest = &self.finest;
@@ -283,11 +330,15 @@ pub(crate) fn draw(
     }
     let Level { columns, rows, .. } = *level;
     if place.repeats {
-        // A copy takes 2^64 units, so arithmetic wraps around where the next one starts.
-        let units = |v: f64| ((v - v.floor()) * 18_446_744_073_709_551_616.0) as u64;
-        let texel = |v: u64, bits: u32| (v >> 1 >> (63 - bits)) as usize;
-        let find = |u, v| Some((texel(v, rows) << columns) | texel(u, columns));
-        copy(level, place, area, through, &mut canvas, units, find);
+        if resolution.bilinear && columns >= 1 && rows >= 1 {
+            copy_bilinear_repeat(level, place, area, through, &mut canvas);
+        } else {
+            // A copy takes 2^64 units, so arithmetic wraps around where the next one starts.
+            let units = |v: f64| ((v - v.floor()) * 18_446_744_073_709_551_616.0) as u64;
+            let texel = |v: u64, bits: u32| (v >> 1 >> (63 - bits)) as usize;
+            let find = |u, v| Some((texel(v, rows) << columns) | texel(u, columns));
+            copy(level, place, area, through, &mut canvas, units, find);
+        }
     } else {
         let one = (1u64 << UNIT_BITS) as f64;
         // Negative coordinates become very large ones.
@@ -344,6 +395,77 @@ fn copy(
                         *s += c;
                     }
                 }
+            }
+            px.copy_from_slice(&settle(sum, count as f32));
+        }
+    });
+}
+
+/// Averages bilinearly interpolated texels of a repeating power-of-two texture at every pixel,
+/// using 64-bit wrapping fixed-point coordinates so period boundaries wrap without branching.
+fn copy_bilinear_repeat(
+    level: &Level,
+    place: &Placement,
+    area: IRect,
+    through: Option<&CoverageMask>,
+    canvas: &mut Canvas,
+) {
+    let m = place.from_device;
+    let grid = place.resolution.grid.max(1);
+    let count = grid * grid;
+    let col_bits = level.columns;
+    let row_bits = level.rows;
+    let col_shift_r = 64 - col_bits;
+    let row_shift_r = 64 - row_bits;
+    let col_mask = (1usize << col_bits) - 1;
+    let row_mask = (1usize << row_bits) - 1;
+    let half_u = 1u64 << (63 - col_bits);
+    let half_v = 1u64 << (63 - row_bits);
+    let units = |v: f64| ((v - v.floor()) * 18_446_744_073_709_551_616.0) as u64;
+    let at = |k: usize| (k as f64 + 0.5) / grid as f64;
+    let points: Vec<(u64, u64)> = (0..count)
+        .map(|i| {
+            let (x, y) = (at(i % grid), at(i / grid));
+            (units(x * m.a + y * m.c), units(x * m.b + y * m.d))
+        })
+        .collect();
+    let texels = &level.texels;
+    let threads = threads_for(area.area().saturating_mul(count) / 4);
+    par_chunks_mut(&mut canvas.data, area.width() * 4, threads, |row, out| {
+        let y = area.y0 + row as i32;
+        let covered = through.map(|mask| mask.row(y, area.x0, area.x1));
+        for (column, px) in out.chunks_exact_mut(4).enumerate() {
+            if covered.is_some_and(|c| c[column] <= 0.0) {
+                continue;
+            }
+            let corner = Point::new(f64::from(area.x0) + column as f64, f64::from(y));
+            let corner = m.transform_point(corner);
+            let u0 = units(corner.x).wrapping_sub(half_u);
+            let v0 = units(corner.y).wrapping_sub(half_v);
+            let mut sum = [0.0f32; 4];
+            for &(du, dv) in &points {
+                let uu = u0.wrapping_add(du);
+                let vv = v0.wrapping_add(dv);
+                let x0 = (uu >> col_shift_r) as usize;
+                let y0 = (vv >> row_shift_r) as usize;
+                let x1 = (x0 + 1) & col_mask;
+                let y1 = (y0 + 1) & row_mask;
+                let fu = ((uu << col_bits) >> 48) as f32 * (1.0 / 65536.0);
+                let fv = ((vv << row_bits) >> 48) as f32 * (1.0 / 65536.0);
+                let r0 = y0 << col_bits;
+                let r1 = y1 << col_bits;
+                let t00 = texels[r0 | x0];
+                let t10 = texels[r0 | x1];
+                let t01 = texels[r1 | x0];
+                let t11 = texels[r1 | x1];
+                let w11 = fu * fv;
+                let w10 = fu - w11;
+                let w01 = fv - w11;
+                let w00 = 1.0 - fu - w01;
+                sum[0] += t00[0] * w00 + t10[0] * w10 + t01[0] * w01 + t11[0] * w11;
+                sum[1] += t00[1] * w00 + t10[1] * w10 + t01[1] * w01 + t11[1] * w11;
+                sum[2] += t00[2] * w00 + t10[2] * w10 + t01[2] * w01 + t11[2] * w11;
+                sum[3] += t00[3] * w00 + t10[3] * w10 + t01[3] * w01 + t11[3] * w11;
             }
             px.copy_from_slice(&settle(sum, count as f32));
         }
@@ -572,6 +694,88 @@ mod tests {
                 }
                 assert!(sum.abs() < 0.1, "{n} {w} {h}: {sum}");
             }
+        }
+    }
+
+    #[test]
+    fn tiling_resolution_keeps_rendered_detail_and_respects_budget() {
+        let large_budget = 1usize << 30;
+        let r_page = Resolution::for_tiling((10.0, 10.0), 1.0, large_budget);
+        assert_eq!((r_page.columns, r_page.rows), (r_page.width, r_page.height));
+        assert!(r_page.bilinear);
+        assert!(r_page.width * r_page.height <= 1 << TILING_MAX_BITS);
+
+        // Nested tiling cell keeps its full MIN_SIDE resolution and avoids double bilinear blur.
+        let r_nested = Resolution::for_tiling((25.6, 25.6), 26.9, large_budget);
+        assert_eq!(r_nested.columns, r_nested.width);
+        assert_eq!(r_nested.rows, r_nested.height);
+        assert!(!r_nested.bilinear);
+
+        // Tight memory budgets clamp the texture ceiling down cleanly.
+        let tiny = Resolution::for_tiling((100.0, 100.0), 1.0, 1 << 16);
+        assert_eq!((tiny.width, tiny.height), (MIN_SIDE, MIN_SIDE));
+
+        // Flat cells stay 1x1 logical with infinite inner detail.
+        let flat = Resolution::for_tiling((0.2, 0.2), 1.0, large_budget);
+        assert_eq!(
+            (flat.columns, flat.rows, flat.detail),
+            (1, 1, f64::INFINITY)
+        );
+    }
+
+    #[test]
+    fn bilinear_repeat_interpolates_and_wraps_cleanly() {
+        // 2x2 repeating texture with distinct colours at each texel.
+        let mut canvas = Canvas::transparent(IRect::new(0, 0, 2, 2), 1 << 20).unwrap();
+        let colors = [
+            [1.0f32, 0.0, 0.0, 1.0],
+            [0.0, 1.0, 0.0, 1.0],
+            [0.0, 0.0, 1.0, 1.0],
+            [1.0, 1.0, 0.0, 1.0],
+        ];
+        for (px, c) in canvas.data.chunks_exact_mut(4).zip(colors) {
+            px.copy_from_slice(&c);
+        }
+        let texture = Texture::new(canvas);
+        // Slightly rotated matrix so upright::copy defers to copy_bilinear_repeat.
+        let (sin, cos) = (0.3f64).sin_cos();
+        let m = Matrix::new(cos * 0.25, sin * 0.25, -sin * 0.25, cos * 0.25, 0.0, 0.0);
+        let place = Placement {
+            from_device: m,
+            repeats: true,
+            resolution: Resolution {
+                columns: 2,
+                rows: 2,
+                width: 2,
+                height: 2,
+                grid: 8,
+                bilinear: true,
+                ..Resolution::new((4.0, 4.0), 1.0)
+            },
+        };
+        let area = IRect::new(-4, -4, 4, 4);
+        let out = draw(&texture, &place, area, None, 1 << 20, &WorkMeter::default()).unwrap();
+        assert!(out.data.iter().all(|c| (0.0..=1.0).contains(c)));
+        // Every pixel is fully opaque because all 4 texels have alpha 1.
+        for px in out.data.chunks_exact(4) {
+            assert!((px[3] - 1.0).abs() < 1e-4, "{px:?}");
+        }
+        // Extreme / NaN matrices never panic or produce out-of-range channels.
+        for scale in [0.0, 1e-300, 1e300, f64::INFINITY, f64::NAN] {
+            let bad = Placement {
+                from_device: Matrix::new(scale, 1e-3, -1e-3, scale, scale, 0.0),
+                ..place
+            };
+            let c = draw(
+                &texture,
+                &bad,
+                IRect::new(0, 0, 2, 2),
+                None,
+                1 << 20,
+                &WorkMeter::default(),
+            )
+            .unwrap();
+            assert!(c.data.iter().all(|v| (0.0..=1.0).contains(v)));
         }
     }
 }

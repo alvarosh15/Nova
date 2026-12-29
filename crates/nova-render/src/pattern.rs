@@ -463,7 +463,7 @@ impl Renderer<'_> {
         if may_copy && (many || self.copies_pay(t, size)) {
             return Ok(Tiled::Copied(Copies {
                 from_device: to_periods,
-                resolution: Resolution::new(size, self.detail),
+                resolution: Resolution::for_tiling(size, self.detail, self.budget.max_memory_bytes),
                 flat: is_flat(size, self.detail),
             }));
         }
@@ -651,7 +651,8 @@ impl Renderer<'_> {
         let texture = Rc::new(Texture::new(canvas));
         // Content that is part of a cycle depends on where the cycle starts.
         if let Some(key) = key.filter(|_| refused == self.refused) {
-            let weight = texture.byte_size();
+            // Tiling cells are sampled at full rendered resolution, so no coarser levels are built.
+            let weight = texture.finest_byte_size();
             let cell = CellTexture {
                 texture: Rc::clone(&texture),
                 has_hairlines: hairlines != self.hairlines,
