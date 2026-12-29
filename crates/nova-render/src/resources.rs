@@ -54,6 +54,8 @@ impl<T: Clone> ByName<T> {
 pub struct Resources {
     dict: PdfDict,
     color_spaces: ByName<Arc<ColorSpace>>,
+    /// What stands for `DeviceGray`, `DeviceRGB` and `DeviceCMYK`, if it is something else.
+    default_spaces: OnceCell<[Option<Arc<ColorSpace>>; 3]>,
     ext_gstates: ByName<Rc<ExtGState>>,
     shadings: ByName<Rc<Shading>>,
     patterns: ByName<Rc<Pattern>>,
@@ -379,15 +381,99 @@ impl<'a> ResourceLoader<'a> {
         obj: &PdfObj,
         resources: Option<&Resources>,
     ) -> NovaResult<Arc<ColorSpace>> {
-        if let (PdfObj::Name(name), Some(resources)) = (obj, resources)
-            && device_space(name).is_none()
-        {
-            self.names_used.set(true);
-            return resources.color_spaces.get_or(name, || {
-                Ok(Arc::new(self.space(obj, Some(resources), 0)?))
-            });
+        let Some(resources) = resources else {
+            return Ok(Arc::new(self.space(obj, None, 0)?));
+        };
+        let build = || {
+            let space = self.space(obj, Some(resources), 0)?;
+            Ok(self.with_defaults(space, resources))
+        };
+        match obj {
+            PdfObj::Name(name) if device_space(name).is_none() => {
+                self.names_used.set(true);
+                resources.color_spaces.get_or(name, build)
+            }
+            _ => build(),
         }
-        Ok(Arc::new(self.space(obj, resources, 0)?))
+    }
+
+    /// The space that `resources` give instead of a device one that is selected (§8.6.5.6). Spaces
+    /// that others are defined by stay as they are, among them those of the default ones.
+    fn with_defaults(&self, space: ColorSpace, resources: &Resources) -> Arc<ColorSpace> {
+        let selected = match &space {
+            ColorSpace::Pattern {
+                underlying: Some(base),
+            } => base,
+            space => space,
+        };
+        let Some(default) = self.default_space(selected, resources) else {
+            return Arc::new(space);
+        };
+        self.names_used.set(true);
+        match space {
+            ColorSpace::Pattern { .. } => Arc::new(ColorSpace::Pattern {
+                underlying: Some(Box::new((*default).clone())),
+            }),
+            _ => default,
+        }
+    }
+
+    /// `/DefaultGray`, `/DefaultRGB` or `/DefaultCMYK`, if `space` is the device space that one of
+    /// them replaces.
+    pub(crate) fn default_space(
+        &self,
+        space: &ColorSpace,
+        resources: &Resources,
+    ) -> Option<Arc<ColorSpace>> {
+        let place = match space {
+            ColorSpace::DeviceGray => 0,
+            ColorSpace::DeviceRGB => 1,
+            ColorSpace::DeviceCMYK => 2,
+            _ => return None,
+        };
+        self.default_spaces(resources)[place].clone()
+    }
+
+    /// Whether some device space is not used as such.
+    pub(crate) fn has_default_spaces(&self, resources: &Resources) -> bool {
+        self.default_spaces(resources).iter().any(Option::is_some)
+    }
+
+    /// Whether the resources change what `space`, the entry of an image, says by itself.
+    pub(crate) fn is_replaced(&self, space: Option<&PdfObj>, resources: &Resources) -> bool {
+        self.has_default_spaces(resources)
+            && space
+                .and_then(|space| self.space(space, None, 0).ok())
+                .is_some_and(|space| self.default_space(&space, resources).is_some())
+    }
+
+    fn default_spaces<'r>(&self, resources: &'r Resources) -> &'r [Option<Arc<ColorSpace>>; 3] {
+        use ColorSpace::{DeviceCMYK, DeviceGray, DeviceRGB};
+        resources.default_spaces.get_or_init(|| {
+            let known = self.doc.dict_get(&resources.dict, "ColorSpace").ok();
+            let known = known.as_ref().and_then(PdfObj::as_dict);
+            let find = |name: &str, device: ColorSpace| {
+                let space = self.space(known?.get(name)?, Some(resources), 0).ok()?;
+                let is_allowed = !matches!(
+                    space,
+                    ColorSpace::Lab { .. }
+                        | ColorSpace::Indexed { .. }
+                        | ColorSpace::Pattern { .. }
+                );
+                // Usually it is a profile that the device space already stands for.
+                let adds_nothing = match &space {
+                    ColorSpace::IccBased { alternate, .. } => **alternate == device,
+                    space => *space == device,
+                };
+                let fits = space.num_components() == device.num_components();
+                (is_allowed && fits && !adds_nothing).then(|| Arc::new(space))
+            };
+            [
+                find("DefaultGray", DeviceGray),
+                find("DefaultRGB", DeviceRGB),
+                find("DefaultCMYK", DeviceCMYK),
+            ]
+        })
     }
 
     fn space(

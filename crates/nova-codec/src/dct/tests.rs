@@ -757,3 +757,29 @@ fn multirow_restart_pipeline_matches_plane_decode() {
         assert!(decode_dct_image(&j.finish(), &DctParams::default(), 8 << 20).is_err());
     }
 }
+
+#[test]
+fn jpeg_prefix_ignores_nested_markers_and_stuffed_bytes() {
+    let mut jpeg = Jpeg::new(0xc0, 8, 8, &[0x11]);
+    jpeg.segment(0xe1, b"\xff\xd8 EI \xff\xd9");
+    jpeg.segment(0xfe, b"\xff\xd9 EI ");
+    jpeg.tables();
+    jpeg.scan(&[1], [0, 63, 0], "0011 001 000");
+    let mut input = jpeg.finish();
+    let len = input.len();
+    input.extend_from_slice(b" EI Q");
+    let decoded = crate::decode_filter_prefix(
+        &input,
+        &FilterSpec::Dct(Default::default()),
+        &Budget::default(),
+    )
+    .unwrap();
+    assert_eq!(decoded.consumed, len);
+    assert_eq!(decoded.data, [122; 64]);
+    jpeg.0
+        .extend_from_slice(b"\xff\0\xd9\xff\xd3 EI \xff\xff\xd0");
+    jpeg.segment(0xda, b"\xff\xd9");
+    jpeg.0.extend_from_slice(b"\xff\0\xd9");
+    assert!(prefix_len(&jpeg.0).is_err());
+    assert_eq!(prefix_len(&jpeg.finish()).unwrap(), jpeg.0.len() + 2);
+}

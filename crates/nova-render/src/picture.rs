@@ -16,7 +16,7 @@ use nova_core::{Budget, Matrix, NovaError, NovaResult, Point, Rect};
 use nova_parse::PdfDoc;
 use std::collections::VecDeque;
 use std::ops::Range;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 
 /// Rows of samples that are added up with 16 bits.
 const MAX_WHOLE_ROWS: u32 = 257;
@@ -455,6 +455,76 @@ impl Samples {
         }
     }
 
+    /// Weight of row `y` inside `span`, assuming `y in span.first..=span.last`.
+    #[inline(always)]
+    fn row_weight(span: &Span, y: usize) -> f32 {
+        if y == span.first {
+            span.first_weight
+        } else if y == span.last {
+            span.last_weight
+        } else {
+            1.0
+        }
+    }
+
+    /// Adds up in `scratch.whole` the `n` columns of samples from `x` on when every active row in
+    /// `rows` has unit weight and comes directly from `Format::Stored`. Returns `true` if handled.
+    fn add_rows_whole_u16(
+        &self,
+        block: &Block,
+        rows: &Range<usize>,
+        span: &Span,
+        x: usize,
+        n: usize,
+        scratch: &mut Scratch,
+    ) -> bool {
+        let Format::Stored(channels) = self.format else {
+            return false;
+        };
+        if rows.is_empty() || scratch.row.failure.is_some() {
+            return false;
+        }
+        let lo = span.first.max(rows.start);
+        let hi = span.last.min(rows.end - 1);
+        if lo > hi {
+            return false;
+        }
+        let count = hi - lo + 1;
+        if count > MAX_WHOLE_ROWS as usize {
+            return false;
+        }
+        if (lo == span.first && span.first_weight != 1.0)
+            || (hi == span.last && span.last_weight != 1.0)
+        {
+            return false;
+        }
+        let source = self.source();
+        let own = source.main();
+        let start = x * channels;
+        let end = (x + n) * channels;
+        let length = n * channels;
+        let Some(first_row) = source.stored(block, 0, own, lo) else {
+            return false;
+        };
+        let whole = &mut scratch.whole;
+        if whole.len() < length {
+            whole.resize(length, 0);
+        }
+        let whole_slice = &mut whole[..length];
+        for (w, &v) in whole_slice.iter_mut().zip(&first_row[start..end]) {
+            *w = u16::from(v);
+        }
+        for y in lo + 1..=hi {
+            let Some(row) = source.stored(block, 0, own, y) else {
+                return false;
+            };
+            for (w, &v) in whole_slice.iter_mut().zip(&row[start..end]) {
+                *w += u16::from(v);
+            }
+        }
+        true
+    }
+
     /// Adds up in `scratch.sums` the `n` columns of samples from `x` on, along a span of rows. Only
     /// those in `rows` count.
     fn add_rows(
@@ -474,14 +544,101 @@ impl Samples {
             sums,
             ..
         } = scratch;
-        let length = n * self.channels();
+        let channels = self.channels();
+        let length = n * channels;
+
+        // Fast zero-bzero fused path for 1..=3 active rows of directly stored bytes.
+        if let Format::Stored(ch) = self.format
+            && !rows.is_empty()
+            && buffer.failure.is_none()
+        {
+            let lo = span.first.max(rows.start);
+            let hi = span.last.min(rows.end - 1);
+            if lo <= hi && hi - lo < 3 {
+                let source = self.source();
+                let own = source.main();
+                let start = x * ch;
+                let end = (x + n) * ch;
+                match hi - lo {
+                    0 => {
+                        let w0 = Self::row_weight(span, lo);
+                        if w0 > 0.0
+                            && let Some(r0) = source.stored(block, 0, own, lo)
+                        {
+                            if sums.len() < length + 1 {
+                                sums.resize(length + 1, 0.0);
+                            }
+                            sums[length] = 0.0;
+                            let r0 = &r0[start..end];
+                            if w0 == 1.0 {
+                                for (s, &v) in sums[..length].iter_mut().zip(r0) {
+                                    *s = f32::from(v);
+                                }
+                            } else {
+                                for (s, &v) in sums[..length].iter_mut().zip(r0) {
+                                    *s = f32::from(v) * w0;
+                                }
+                            }
+                            return;
+                        }
+                    }
+                    1 => {
+                        let w0 = Self::row_weight(span, lo);
+                        let w1 = Self::row_weight(span, hi);
+                        if w0 > 0.0
+                            && w1 > 0.0
+                            && let (Some(r0), Some(r1)) = (
+                                source.stored(block, 0, own, lo),
+                                source.stored(block, 0, own, hi),
+                            )
+                        {
+                            if sums.len() < length + 1 {
+                                sums.resize(length + 1, 0.0);
+                            }
+                            sums[length] = 0.0;
+                            let (r0, r1) = (&r0[start..end], &r1[start..end]);
+                            for ((s, &a), &b) in sums[..length].iter_mut().zip(r0).zip(r1) {
+                                *s = f32::from(a) * w0 + f32::from(b) * w1;
+                            }
+                            return;
+                        }
+                    }
+                    2 => {
+                        let w0 = Self::row_weight(span, lo);
+                        let w2 = Self::row_weight(span, hi);
+                        if w0 > 0.0
+                            && w2 > 0.0
+                            && let (Some(r0), Some(r1), Some(r2)) = (
+                                source.stored(block, 0, own, lo),
+                                source.stored(block, 0, own, lo + 1),
+                                source.stored(block, 0, own, hi),
+                            )
+                        {
+                            if sums.len() < length + 1 {
+                                sums.resize(length + 1, 0.0);
+                            }
+                            sums[length] = 0.0;
+                            let (r0, r1, r2) = (&r0[start..end], &r1[start..end], &r2[start..end]);
+                            for (((s, &a), &b), &c) in
+                                sums[..length].iter_mut().zip(r0).zip(r1).zip(r2)
+                            {
+                                *s = f32::from(a) * w0 + f32::from(b) + f32::from(c) * w2;
+                            }
+                            return;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+
         sums.clear();
         // One more, because `opaque_row` reads them in groups of four.
         sums.resize(length + 1, 0.0);
         let with_whole = span.last - span.first > MIN_WHOLE_ROWS;
         let mut count = 0;
         let flush = |whole: &mut Vec<u16>, sums: &mut [f32]| {
-            for (s, w) in sums.iter_mut().zip(whole.iter_mut()) {
+            for (s, w) in sums[..length].iter_mut().zip(&mut whole[..length]) {
                 *s += f32::from(std::mem::take(w));
             }
         };
@@ -492,11 +649,16 @@ impl Samples {
             match self.row(block, y, x, n, buffer) {
                 Row::Bytes(row) if with_whole && weight == 1.0 => {
                     if count == 0 {
-                        whole.clear();
-                        whole.resize(length, 0);
-                    }
-                    for (w, v) in whole.iter_mut().zip(row) {
-                        *w += u16::from(*v);
+                        if whole.len() < length {
+                            whole.resize(length, 0);
+                        }
+                        for (w, &v) in whole[..length].iter_mut().zip(row) {
+                            *w = u16::from(v);
+                        }
+                    } else {
+                        for (w, &v) in whole[..length].iter_mut().zip(row) {
+                            *w += u16::from(v);
+                        }
                     }
                     count += 1;
                     if count == MAX_WHOLE_ROWS {
@@ -505,13 +667,13 @@ impl Samples {
                     }
                 }
                 Row::Bytes(row) => {
-                    for (s, v) in sums.iter_mut().zip(row) {
-                        *s += f32::from(*v) * weight;
+                    for (s, &v) in sums[..length].iter_mut().zip(row) {
+                        *s += f32::from(v) * weight;
                     }
                 }
                 Row::Wide(row) => {
-                    for (s, v) in sums.iter_mut().zip(row) {
-                        *s += f32::from(*v) * weight;
+                    for (s, &v) in sums[..length].iter_mut().zip(row) {
+                        *s += f32::from(v) * weight;
                     }
                 }
             }
@@ -596,38 +758,176 @@ fn means<const C: usize>(
     }
 }
 
-/// Opaque pixels from the same means, when the image covers all of them. Each sample has `C`
-/// channels, one or three, but `L` numbers are read at once, because four are computed at a time
-/// but not three. So `sums` has a number more than it needs.
-fn opaque_row<const C: usize, const L: usize>(
+/// Weighted means along a row of `u16` sums (unit-weight rows), avoiding an intermediate `f32`
+/// row buffer.
+#[inline(always)]
+fn means_u16<const C: usize>(
+    whole: &[u16],
+    left: usize,
+    columns: &[Span],
+    mut to: impl FnMut(usize, [f32; C]),
+) {
+    for (i, column) in columns.iter().enumerate() {
+        if column.coverage <= 0.0 {
+            continue;
+        }
+        let from = (column.first - left) * C;
+        let k = column.scale;
+        let mut mean = [0.0f32; C];
+        if column.first == column.last {
+            let sample = &whole[from..from + C];
+            for c in 0..C {
+                mean[c] = f32::from(sample[c]) * k;
+            }
+        } else {
+            let samples = &whole[from..(column.last + 1 - left) * C];
+            let (first, rest) = samples.split_at(C);
+            let (middle, last) = rest.split_at(rest.len() - C);
+            let mut mid = [0u32; C];
+            for sample in middle.chunks_exact(C) {
+                for c in 0..C {
+                    mid[c] += u32::from(sample[c]);
+                }
+            }
+            let (a, b) = (column.first_weight, column.last_weight);
+            for c in 0..C {
+                mean[c] = (f32::from(first[c]) * a + f32::from(last[c]) * b + mid[c] as f32) * k;
+            }
+        }
+        to(i, mean);
+    }
+}
+
+/// Opaque pixels from the same means, when the image covers all of them.
+fn opaque_row<const C: usize>(
     sums: &[f32],
     left: usize,
     columns: &[Span],
     scale: f32,
     out: &mut [f32],
 ) {
-    /// The last one is a colour multiplied by zero, plus one.
-    const COLOR: [f32; 4] = [BYTE, BYTE, BYTE, 0.0];
-    const ALPHA: [f32; 4] = [0.0, 0.0, 0.0, 1.0];
-    for (px, column) in out.chunks_exact_mut(4).zip(columns) {
-        let (from, to) = ((column.first - left) * C, (column.last - left) * C);
-        let samples = |at: usize| sums.get(at..at + L).and_then(|s| s.first_chunk::<L>());
-        let (Some(first), Some(last)) = (samples(from), samples(to)) else {
-            continue; // they always are there
-        };
-        let (a, b) = (column.first_weight, column.last_weight);
-        // If they are the same one, its second weight is zero.
-        let mut mean: [f32; L] = std::array::from_fn(|c| first[c] * a + last[c] * b);
-        let mut at = from + C;
-        while at < to {
-            if let Some(sample) = samples(at) {
-                mean = std::array::from_fn(|c| mean[c] + sample[c]);
-            }
-            at += C;
+    let scale_byte = scale * BYTE;
+    if C == 1 {
+        for (px, column) in out.chunks_exact_mut(4).zip(columns) {
+            let from = column.first - left;
+            let to = column.last - left;
+            let sum = if from == to {
+                sums[from]
+            } else if from + 1 == to {
+                sums[from] * column.first_weight + sums[to] * column.last_weight
+            } else {
+                let mut acc = sums[from] * column.first_weight + sums[to] * column.last_weight;
+                for &v in &sums[from + 1..to] {
+                    acc += v;
+                }
+                acc
+            };
+            let v = sum * (column.scale * scale_byte);
+            px.copy_from_slice(&[v, v, v, 1.0]);
         }
-        let k = column.scale * scale;
-        let color: [f32; 4] = std::array::from_fn(|c| mean[c.min(L - 1)] * k * COLOR[c] + ALPHA[c]);
-        px.copy_from_slice(&color);
+        return;
+    }
+    for (px, column) in out.chunks_exact_mut(4).zip(columns) {
+        let from = (column.first - left) * C;
+        let to = (column.last - left) * C;
+        let (mut r, mut g, mut b) = if from == to {
+            let s = &sums[from..from + 3];
+            (s[0], s[1], s[2])
+        } else if from + C == to {
+            let s0 = &sums[from..from + 3];
+            let s1 = &sums[to..to + 3];
+            let (a, bw) = (column.first_weight, column.last_weight);
+            (
+                s0[0] * a + s1[0] * bw,
+                s0[1] * a + s1[1] * bw,
+                s0[2] * a + s1[2] * bw,
+            )
+        } else {
+            let s0 = &sums[from..from + 3];
+            let s1 = &sums[to..to + 3];
+            let (a, bw) = (column.first_weight, column.last_weight);
+            let mut r = s0[0] * a + s1[0] * bw;
+            let mut g = s0[1] * a + s1[1] * bw;
+            let mut b = s0[2] * a + s1[2] * bw;
+            for sample in sums[from + C..to].chunks_exact(C) {
+                r += sample[0];
+                g += sample[1];
+                b += sample[2];
+            }
+            (r, g, b)
+        };
+        let k = column.scale * scale_byte;
+        r *= k;
+        g *= k;
+        b *= k;
+        px.copy_from_slice(&[r, g, b, 1.0]);
+    }
+}
+
+/// Opaque pixels written down column `j` (`swap == true`), when the image covers all of them.
+fn opaque_column<const C: usize>(
+    sums: &[f32],
+    left: usize,
+    columns: &[Span],
+    scale: f32,
+    out: &mut [f32],
+    pitch: usize,
+    j: usize,
+) {
+    let scale_byte = scale * BYTE;
+    if C == 1 {
+        for (i, column) in columns.iter().enumerate() {
+            let from = column.first - left;
+            let to = column.last - left;
+            let sum = if from == to {
+                sums[from]
+            } else if from + 1 == to {
+                sums[from] * column.first_weight + sums[to] * column.last_weight
+            } else {
+                let mut acc = sums[from] * column.first_weight + sums[to] * column.last_weight;
+                for &v in &sums[from + 1..to] {
+                    acc += v;
+                }
+                acc
+            };
+            let v = sum * (column.scale * scale_byte);
+            let at = (i * pitch + j) * 4;
+            out[at..at + 4].copy_from_slice(&[v, v, v, 1.0]);
+        }
+        return;
+    }
+    for (i, column) in columns.iter().enumerate() {
+        let from = (column.first - left) * C;
+        let to = (column.last - left) * C;
+        let (r, g, b) = if from == to {
+            let s = &sums[from..from + 3];
+            (s[0], s[1], s[2])
+        } else if from + C == to {
+            let s0 = &sums[from..from + 3];
+            let s1 = &sums[to..to + 3];
+            let (a, bw) = (column.first_weight, column.last_weight);
+            (
+                s0[0] * a + s1[0] * bw,
+                s0[1] * a + s1[1] * bw,
+                s0[2] * a + s1[2] * bw,
+            )
+        } else {
+            let s0 = &sums[from..from + 3];
+            let s1 = &sums[to..to + 3];
+            let (a, bw) = (column.first_weight, column.last_weight);
+            let mut r = s0[0] * a + s1[0] * bw;
+            let mut g = s0[1] * a + s1[1] * bw;
+            let mut b = s0[2] * a + s1[2] * bw;
+            for sample in sums[from + C..to].chunks_exact(C) {
+                r += sample[0];
+                g += sample[1];
+                b += sample[2];
+            }
+            (r, g, b)
+        };
+        let k = column.scale * scale_byte;
+        let at = (i * pitch + j) * 4;
+        out[at..at + 4].copy_from_slice(&[r * k, g * k, b * k, 1.0]);
     }
 }
 
@@ -678,18 +978,29 @@ impl Aligned {
             .fold(0, usize::saturating_add)
     }
 
+    /// Whether every pixel in `area` is completely covered by opaque samples.
+    fn covers_all(&self, area: IRect) -> bool {
+        let across = area.x0 as usize..area.x1 as usize;
+        let down = area.y0 as usize..area.y1 as usize;
+        let (lines, columns) = match self.swap {
+            false => (&self.lines[down], &self.columns[across]),
+            true => (&self.lines[across], &self.columns[down]),
+        };
+        lines.iter().all(|l| l.coverage > 0.0) && columns.iter().all(|c| c.coverage > 0.0)
+    }
+
     /// Computes the pixels of `area`, given relative to the first one of the image. The ones that
     /// it does not touch stay as they are. There are `pitch` pixels from one row of `out` to the
     /// next one.
     fn render(&self, area: IRect, scratch: &mut Scratch, out: &mut [f32], pitch: usize) {
         match self.samples.channels() {
-            1 => self.render_with::<1, 1>(area, scratch, out, pitch),
-            3 => self.render_with::<3, 4>(area, scratch, out, pitch),
-            _ => self.render_with::<4, 4>(area, scratch, out, pitch),
+            1 => self.render_with::<1>(area, scratch, out, pitch),
+            3 => self.render_with::<3>(area, scratch, out, pitch),
+            _ => self.render_with::<4>(area, scratch, out, pitch),
         }
     }
 
-    fn render_with<const C: usize, const L: usize>(
+    fn render_with<const C: usize>(
         &self,
         area: IRect,
         scratch: &mut Scratch,
@@ -741,17 +1052,23 @@ impl Aligned {
                 false => {
                     let out = &mut out[j * pitch * 4..][..width * 4];
                     if is_whole && line.coverage == 1.0 {
-                        opaque_row::<C, L>(sums, left, columns, line.scale, out);
+                        opaque_row::<C>(sums, left, columns, line.scale, out);
                         continue;
                     }
                     means(sums, left, columns, line.scale, |i, mean, coverage| {
                         out[i * 4..i * 4 + 4].copy_from_slice(&color(mean, coverage));
                     });
                 }
-                true => means(sums, left, columns, line.scale, |i, mean, coverage| {
-                    let at = (i * pitch + j) * 4;
-                    out[at..at + 4].copy_from_slice(&color(mean, coverage));
-                }),
+                true => {
+                    if is_whole && line.coverage == 1.0 {
+                        opaque_column::<C>(sums, left, columns, line.scale, out, pitch, j);
+                        continue;
+                    }
+                    means(sums, left, columns, line.scale, |i, mean, coverage| {
+                        let at = (i * pitch + j) * 4;
+                        out[at..at + 4].copy_from_slice(&color(mean, coverage));
+                    });
+                }
             }
         }
     }
@@ -1044,7 +1361,11 @@ impl Picture {
             y1: area.y1 - self.rect.y0,
         };
         let width = self.rect.width();
-        out.fill(0.0);
+        let skip_zero = matches!(&self.colors, Plane::Aligned(plane) if plane.covers_all(area))
+            || matches!(&self.colors, Plane::Done(_));
+        if !skip_zero {
+            out.fill(0.0);
+        }
         self.colors.render(area, width, scratch, out, area.width());
         if self.is_stencil {
             out.chunks_exact_mut(4).for_each(|px| px[3] *= px[0]);
@@ -1348,22 +1669,49 @@ impl Resampling<'_> {
         let mut order: Vec<usize> = (0..lines.len()).collect();
         order.retain(|i| lines[*i].coverage > 0.0);
         order.sort_by_key(|i| lines[*i].first);
+        // Reuse scratch buffers across decoded blocks (freed when `sums` returns).
+        let scratch_pool: Mutex<Vec<Scratch>> = Mutex::new(Vec::new());
         // Sums of the samples in a block of rows for each line that needs them.
         let add = |block: &Block, range: Range<usize>| {
             let first = order.partition_point(|i| lines[*i].last < range.start);
             let end = order.partition_point(|i| lines[*i].first < range.end);
-            let mut scratch = Scratch::default();
-            let sum = |&i: &usize| {
-                let line = &lines[i];
-                samples.add_rows(block, &range, line, used.start, used.len(), &mut scratch);
-                scratch.report()?;
-                let mut sums = vec![[0.0f32; 4]; width];
-                samples.means(&scratch.sums, used.start, columns, 1.0, |i, mean| {
-                    sums[i] = mean;
-                });
-                Ok((i, sums))
-            };
-            order[first..end.max(first)].iter().map(sum).collect()
+            let mut scratch = scratch_pool
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .pop()
+                .unwrap_or_default();
+            scratch.row.held = None;
+            let result: NovaResult<Vec<_>> = order[first..end.max(first)]
+                .iter()
+                .map(|&i| {
+                    let line = &lines[i];
+                    let mut sums = vec![[0.0f32; 4]; width];
+                    if samples.add_rows_whole_u16(
+                        block,
+                        &range,
+                        line,
+                        used.start,
+                        used.len(),
+                        &mut scratch,
+                    ) {
+                        samples.means_u16(&scratch.whole, used.start, columns, |col, mean| {
+                            sums[col] = mean;
+                        });
+                    } else {
+                        samples.add_rows(block, &range, line, used.start, used.len(), &mut scratch);
+                        scratch.report()?;
+                        samples.means(&scratch.sums, used.start, columns, 1.0, |col, mean| {
+                            sums[col] = mean;
+                        });
+                    }
+                    Ok((i, sums))
+                })
+                .collect();
+            scratch_pool
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push(scratch);
+            result
         };
         let scratch_bytes = samples.scratch_bytes(used.len());
         // Lines that are not complete.
@@ -1404,6 +1752,25 @@ impl Resampling<'_> {
 }
 
 impl Samples {
+    /// Means along a row of `u16` sums, with zeros in the channels that these samples do not have.
+    fn means_u16(
+        &self,
+        whole: &[u16],
+        left: usize,
+        columns: &[Span],
+        mut to: impl FnMut(usize, [f32; 4]),
+    ) {
+        match self.channels() {
+            1 => means_u16::<1>(whole, left, columns, |i, [v]| {
+                to(i, [v, 0.0, 0.0, 0.0]);
+            }),
+            3 => means_u16::<3>(whole, left, columns, |i, [r, g, b]| {
+                to(i, [r, g, b, 0.0]);
+            }),
+            _ => means_u16::<4>(whole, left, columns, to),
+        }
+    }
+
     /// Means along a row of sums, with zeros in the channels that these samples do not have.
     fn means(
         &self,
@@ -1723,5 +2090,64 @@ mod tests {
         assert_eq!((span.first, span.coverage), (9, 1.0));
         assert_eq!(crop_axis((250.0, 750.0), 10.0, 1000), ((248, 753), 5));
         assert_eq!(crop_axis((-3000.0, 4000.0), 0.1, 1000), ((0, 1000), 1));
+    }
+
+    #[test]
+    fn u16_whole_row_fast_path_matches_f32_path() {
+        let dict = format!(
+            "/Subtype /Image /Width {W} /Height {H} /ColorSpace /DeviceRGB /BitsPerComponent 8"
+        );
+        let bytes = noise(W * H * 3, 42);
+        let doc = document(&[(dict, bytes)]);
+        let image = Arc::new(load(&doc));
+        let samples = Samples::new(&image, Part::Colors);
+        let block = Block::default();
+        // Unit-weight span of rows 2..=12 intersected with block range 3..9.
+        let line = Span {
+            first: 2,
+            last: 12,
+            first_weight: 0.4,
+            last_weight: 0.6,
+            coverage: 1.0,
+            scale: 1.0 / 10.0,
+        };
+        let range = 3..9;
+        let columns: Vec<Span> = (0..5)
+            .map(|i| {
+                Span::new(
+                    Linear {
+                        origin: 0.0,
+                        step: 4.5,
+                    },
+                    i as f64,
+                    W,
+                    true,
+                    false,
+                )
+            })
+            .collect();
+        let used = Span::used(&columns);
+        let mut s_u16 = Scratch::default();
+        let mut s_f32 = Scratch::default();
+        assert!(samples.add_rows_whole_u16(
+            &block,
+            &range,
+            &line,
+            used.start,
+            used.len(),
+            &mut s_u16
+        ));
+        samples.add_rows(&block, &range, &line, used.start, used.len(), &mut s_f32);
+        let mut out_u16 = vec![[0.0f32; 4]; columns.len()];
+        let mut out_f32 = vec![[0.0f32; 4]; columns.len()];
+        samples.means_u16(&s_u16.whole, used.start, &columns, |i, m| out_u16[i] = m);
+        samples.means(&s_f32.sums, used.start, &columns, 1.0, |i, m| {
+            out_f32[i] = m
+        });
+        for (a, b) in out_u16.iter().zip(&out_f32) {
+            for (x, y) in a.iter().zip(b) {
+                assert!((x - y).abs() < 1e-4, "{a:?} vs {b:?}");
+            }
+        }
     }
 }

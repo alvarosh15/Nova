@@ -303,6 +303,30 @@ impl EmbeddedFont {
             Self::Type1(f) => Ok(f.glyph_outline(gid, budget)?.advance_width),
         }
     }
+
+    /// Returns the advance width normalized to 1000-unit PDF glyph space without extracting a
+    /// TrueType glyph outline.
+    pub fn advance_width_1000(&self, gid: u16, budget: &Budget) -> NovaResult<f64> {
+        match self {
+            Self::TrueType(f) => {
+                if gid >= f.num_glyphs {
+                    return Err(NovaError::Font(format!(
+                        "TrueType glyph id {gid} >= numGlyphs {}",
+                        f.num_glyphs
+                    )));
+                }
+                let aw = f.advance_width(gid);
+                let upem = f64::from(f.units_per_em);
+                Ok(if upem > 0.0 && upem.is_finite() {
+                    aw * (1000.0 / upem)
+                } else {
+                    aw
+                })
+            }
+            Self::Cff(f) => Ok(f.glyph_outline(gid, budget)?.advance_width_1000()),
+            Self::Type1(f) => Ok(f.glyph_outline(gid, budget)?.advance_width_1000()),
+        }
+    }
 }
 
 #[cfg(test)]
@@ -354,5 +378,24 @@ mod tests {
         assert_eq!(font.glyph_id_for_code(b' ', Some(&enc)), space_gid);
         assert_ne!(font.glyph_id_for_code(b' ', Some(&enc)), Some(0));
         assert_eq!(font.glyph_id_for_code(b'A', Some(&enc)), None);
+    }
+
+    #[test]
+    fn advance_width_1000_matches_glyph_outline() {
+        let Some(font) = resolve_system_font("Times-Roman", false, 0) else {
+            return;
+        };
+        let budget = Budget::default();
+        for ch in [' ', 'A', 'W', 'i', '0'] {
+            if let Some(gid) = font.glyph_id_for_unicode(ch) {
+                let fast = font.advance_width_1000(gid, &budget).unwrap();
+                let full = font
+                    .glyph_outline(gid, &budget)
+                    .unwrap()
+                    .advance_width_1000();
+                assert!((fast - full).abs() < 1e-9, "gid {gid}: {fast} vs {full}");
+            }
+        }
+        assert!(font.advance_width_1000(u16::MAX, &budget).is_err());
     }
 }

@@ -108,11 +108,16 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 ## 3. Adobe Predefined CJK CMap Tables (`src/cmap_tables.rs`)
 
-The 33 predefined legacy CJK CID CMap range tables in `src/cmap_tables.rs`
-(23 Adobe-Japan1 CMaps: `EUC-H/V`, `H/V`, `90ms-RKSJ-H/V`, `90msp-RKSJ-H/V`,
-`83pv-RKSJ-H`, `90pv-RKSJ-H/V`, `Add-RKSJ-H/V`, `Ext-RKSJ-H/V`, `RKSJ-H/V`,
-`78-EUC-H/V`, `78-RKSJ-H/V`, `78ms-RKSJ-H/V`; and 10 Adobe-GB1 CMaps: `GB-EUC-H/V`,
-`GBpc-EUC-H/V`, `GBK-EUC-H/V`, `GBKp-EUC-H/V`, `GBK2K-H/V`)
+The 55 predefined legacy CJK CID CMap range tables in `src/cmap_tables.rs`:
+- 23 **Adobe-Japan1** CMaps (Adobe Tech Note #5078): `EUC-H/V`, `H/V`, `90ms-RKSJ-H/V`,
+  `90msp-RKSJ-H/V`, `83pv-RKSJ-H`, `90pv-RKSJ-H/V`, `Add-RKSJ-H/V`, `Ext-RKSJ-H/V`,
+  `RKSJ-H/V`, `78-EUC-H/V`, `78-RKSJ-H/V`, `78ms-RKSJ-H/V`;
+- 10 **Adobe-GB1** CMaps (Adobe Tech Note #5079): `GB-EUC-H/V`, `GBpc-EUC-H/V`,
+  `GBK-EUC-H/V`, `GBKp-EUC-H/V`, `GBK2K-H/V`;
+- 12 **Adobe-CNS1** CMaps (Adobe Tech Note #5080): `B5-H/V`, `B5pc-H/V`, `ETen-B5-H/V`,
+  `ETenms-B5-H/V`, `HKscs-B5-H/V`, `CNS-EUC-H/V`; and
+- 10 **Adobe-Korea1** CMaps (Adobe Tech Note #5093): `KSC-EUC-H/V`, `KSC-H/V`,
+  `KSCms-UHC-H/V`, `KSCms-UHC-HW-H/V`, `KSCpc-EUC-H/V`
 
 are derived from the official Adobe CMap Resources (`adobe-type-tools/cmap-resources`).
 

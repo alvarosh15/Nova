@@ -413,8 +413,11 @@ impl CMap {
     }
 
     /// Resolves a predefined PDF CMap name (`Identity-H/V`, `UniJIS/UniGB/UniCNS/UniKS-*`,
-    /// or legacy Adobe-Japan1 / Adobe-GB1 CMaps such as `EUC-H/V`, `90ms-RKSJ-H/V`,
-    /// `GBK-EUC-H/V`, `GBKp-EUC-H/V`, `GB-EUC-H/V`, `GBpc-EUC-H/V`, `GBK2K-H/V`).
+    /// or legacy Adobe-Japan1, Adobe-GB1, Adobe-CNS1, and Adobe-Korea1 CMaps such as
+    /// `EUC-H/V`, `90ms-RKSJ-H/V`, `GBK-EUC-H/V`, `GBKp-EUC-H/V`, `GB-EUC-H/V`,
+    /// `GBpc-EUC-H/V`, `GBK2K-H/V`, `B5-H/V`, `B5pc-H/V`, `ETen-B5-H/V`, `ETenms-B5-H/V`,
+    /// `HKscs-B5-H/V`, `CNS-EUC-H/V`, `KSC-EUC-H/V`, `KSC-H/V`, `KSCms-UHC-H/V`,
+    /// `KSCms-UHC-HW-H/V`, `KSCpc-EUC-H/V`).
     pub fn from_predefined(name: &str) -> Option<Self> {
         let clean = name.strip_prefix('/').unwrap_or(name);
         match clean {
@@ -1928,5 +1931,190 @@ endcmap
         assert_eq!(gbk2k.lookup_cid(0xA2E3, 2), Some(22353)); // Euro sign in GBK2K
         assert_eq!(crate::adobe_cid_to_unicode("GB1", 22353), Some('\u{20AC}'));
         assert!(CMap::from_predefined("GBK2K-V").unwrap().is_vertical());
+    }
+
+    #[test]
+    fn predefined_legacy_cns1_cmaps_decode_big5_eten_hkscs_and_cns_euc() {
+        // `ETen-B5-H`: `<A672>` -> CID 959, half-width ASCII `0x20..=0x7E` -> `13648..=13742`
+        let eten_h = CMap::from_predefined("ETen-B5-H").expect("ETen-B5-H");
+        assert!(!eten_h.is_vertical());
+        assert_eq!(eten_h.decode_cids(&[0xA6, 0x72]), vec![959]);
+        assert_eq!(eten_h.decode_cids(b" A~"), vec![13648, 13681, 13742]);
+        assert_eq!(eten_h.lookup_cid(0xC6E4, 2), Some(13758));
+
+        // `ETen-B5-V`: vertical overrides (`0xA15D` -> 130, `0xC6E4` -> 14097) + fallback to H
+        let eten_v = CMap::from_predefined("ETen-B5-V").expect("ETen-B5-V");
+        assert!(eten_v.is_vertical());
+        assert_eq!(eten_v.lookup_cid(0xA15D, 2), Some(130));
+        assert_eq!(eten_v.lookup_cid(0xC6E4, 2), Some(14097));
+        assert_eq!(eten_v.decode_cids(&[0xA6, 0x72]), vec![959]);
+
+        // `ETenms-B5-H` / `ETenms-B5-V`: proportional ASCII (`1..=95`) & Windows vertical overrides
+        let etenms_h = CMap::from_predefined("ETenms-B5-H").expect("ETenms-B5-H");
+        assert!(!etenms_h.is_vertical());
+        assert_eq!(etenms_h.decode_cids(b" A~"), vec![1, 34, 95]);
+        assert_eq!(etenms_h.lookup_cid(0xA672, 2), Some(959));
+        assert_eq!(etenms_h.lookup_cid(0xA14C, 2), Some(111));
+        let etenms_v = CMap::from_predefined("ETenms-B5-V").expect("ETenms-B5-V");
+        assert!(etenms_v.is_vertical());
+        assert_eq!(etenms_v.decode_cids(b" A"), vec![1, 34]);
+        assert_eq!(etenms_v.lookup_cid(0xA14C, 2), Some(109));
+        assert_eq!(etenms_v.lookup_cid(0xA672, 2), Some(959));
+
+        // `B5-H` / `B5-V` and `B5pc-H` / `B5pc-V`
+        let b5_h = CMap::from_predefined("B5-H").expect("B5-H");
+        assert_eq!(b5_h.decode_cids(&[0xA6, 0x72]), vec![959]);
+        assert_eq!(b5_h.lookup_cid(0xA15D, 2), Some(128));
+        assert_eq!(b5_h.lookup_cid(0xA3C0, 2), None);
+        let b5_v = CMap::from_predefined("B5-V").expect("B5-V");
+        assert!(b5_v.is_vertical());
+        assert_eq!(b5_v.lookup_cid(0xA15D, 2), Some(130));
+
+        let b5pc_h = CMap::from_predefined("B5pc-H").expect("B5pc-H");
+        assert_eq!(b5pc_h.decode_cids(b" A~"), vec![1, 34, 95]);
+        assert_eq!(
+            b5pc_h.decode_cids(&[0x80, 0xFD, 0xFE, 0xFF]),
+            vec![61, 96, 97, 98]
+        );
+        assert_eq!(b5pc_h.lookup_cid(0xA3C0, 2), Some(562));
+        assert_eq!(b5pc_h.decode_cids(&[0xA6, 0x72]), vec![959]);
+        let b5pc_v = CMap::from_predefined("B5pc-V").expect("B5pc-V");
+        assert!(b5pc_v.is_vertical());
+        assert_eq!(b5pc_v.lookup_cid(0xA15D, 2), Some(130));
+        assert_eq!(b5pc_v.lookup_cid(0xA3C0, 2), Some(562));
+
+        // `HKscs-B5-H` / `HKscs-B5-V`: Hong Kong Supplementary Character Set (`0x8740..`)
+        let hk_h = CMap::from_predefined("HKscs-B5-H").expect("HKscs-B5-H");
+        assert!(!hk_h.is_vertical());
+        assert_eq!(hk_h.decode_cids(b" A"), vec![1, 34]);
+        assert_eq!(
+            hk_h.decode_cids(&[0x87, 0x40, 0xA6, 0x72]),
+            vec![18965, 959]
+        );
+        let hk_v = CMap::from_predefined("HKscs-B5-V").expect("HKscs-B5-V");
+        assert!(hk_v.is_vertical());
+        assert_eq!(hk_v.lookup_cid(0xC6E4, 2), Some(14097));
+        assert_eq!(hk_v.lookup_cid(0x8740, 2), Some(18965));
+
+        // `CNS-EUC-H` / `CNS-EUC-V`: 1-byte ASCII, 2-byte plane 1, and 4-byte EUC-TW planes 1 & 2
+        let cns_h = CMap::from_predefined("CNS-EUC-H").expect("CNS-EUC-H");
+        assert!(!cns_h.is_vertical());
+        assert_eq!(
+            cns_h.decode_cids(&[
+                0x20, // ASCII space
+                0xC4, 0xA1, // 2-byte plane 1
+                0x8E, 0xA1, 0xC4, 0xA1, // 4-byte plane 1
+                0x8E, 0xA2, 0xA1, 0xA1, // 4-byte plane 2
+            ]),
+            vec![13648, 595, 595, 5996]
+        );
+        assert_eq!(cns_h.lookup_cid(0xA1BE, 2), Some(128));
+        let cns_v = CMap::from_predefined("CNS-EUC-V").expect("CNS-EUC-V");
+        assert!(cns_v.is_vertical());
+        assert_eq!(cns_v.decode_cids(&[0xA1, 0xBE]), vec![130]);
+        assert_eq!(cns_v.decode_cids(&[0x8E, 0xA1, 0xA1, 0xBE]), vec![130]);
+        assert_eq!(cns_v.decode_cids(&[0x8E, 0xA2, 0xA1, 0xA1]), vec![5996]);
+    }
+
+    #[test]
+    fn predefined_legacy_korea1_cmaps_decode_ksc_euc_uhc_and_kscpc() {
+        // `KSC-EUC-H`: `<B0A1>` -> CID 1086, half-width ASCII `0x20..=0x7E` -> `8094..=8188`
+        let ksc_h = CMap::from_predefined("KSC-EUC-H").expect("KSC-EUC-H");
+        assert!(!ksc_h.is_vertical());
+        assert_eq!(ksc_h.decode_cids(&[0xB0, 0xA1]), vec![1086]);
+        assert_eq!(ksc_h.decode_cids(b" A~"), vec![8094, 8127, 8188]);
+
+        // `KSC-EUC-V`: vertical override (`0xA1A2` -> 8056) + fallback to H
+        let ksc_v = CMap::from_predefined("KSC-EUC-V").expect("KSC-EUC-V");
+        assert!(ksc_v.is_vertical());
+        assert_eq!(ksc_v.lookup_cid(0xA1A2, 2), Some(8056));
+        assert_ne!(ksc_v.lookup_cid(0xA1A2, 2), ksc_h.lookup_cid(0xA1A2, 2));
+        assert_eq!(ksc_v.decode_cids(&[0xB0, 0xA1]), vec![1086]);
+
+        // `KSC-H` / `KSC-V`: 7-bit KS X 1001 (`0x3021` == `0xB0A1` -> CID 1086)
+        let ksc7_h = CMap::from_predefined("KSC-H").expect("KSC-H");
+        assert!(!ksc7_h.is_vertical());
+        assert_eq!(ksc7_h.decode_cids(&[0x30, 0x21]), vec![1086]);
+        let ksc7_v = CMap::from_predefined("KSC-V").expect("KSC-V");
+        assert!(ksc7_v.is_vertical());
+        assert_eq!(ksc7_v.lookup_cid(0x2122, 2), Some(8056));
+        assert_eq!(ksc7_v.decode_cids(&[0x30, 0x21]), vec![1086]);
+
+        // `KSCms-UHC-H` / `KSCms-UHC-V` (proportional ASCII + UHC Hangul `0x8141..`)
+        let uhc_h = CMap::from_predefined("KSCms-UHC-H").expect("KSCms-UHC-H");
+        assert!(!uhc_h.is_vertical());
+        assert_eq!(uhc_h.decode_cids(b" A~"), vec![1, 34, 95]);
+        assert_eq!(
+            uhc_h.decode_cids(&[0x81, 0x41, 0xB0, 0xA1]),
+            vec![9333, 1086]
+        );
+        let uhc_v = CMap::from_predefined("KSCms-UHC-V").expect("KSCms-UHC-V");
+        assert!(uhc_v.is_vertical());
+        assert_eq!(uhc_v.lookup_cid(0xA1A2, 2), Some(8056));
+        assert_eq!(uhc_v.lookup_cid(0x8141, 2), Some(9333));
+
+        // `KSCms-UHC-HW-H` / `KSCms-UHC-HW-V` (half-width ASCII `8094..=8188` + UHC Hangul)
+        let uhc_hw_h = CMap::from_predefined("KSCms-UHC-HW-H").expect("KSCms-UHC-HW-H");
+        assert!(!uhc_hw_h.is_vertical());
+        assert_eq!(uhc_hw_h.decode_cids(b" A~"), vec![8094, 8127, 8188]);
+        assert_eq!(uhc_hw_h.lookup_cid(0x8141, 2), Some(9333));
+        let uhc_hw_v = CMap::from_predefined("KSCms-UHC-HW-V").expect("KSCms-UHC-HW-V");
+        assert!(uhc_hw_v.is_vertical());
+        assert_eq!(uhc_hw_v.lookup_cid(0xA1A2, 2), Some(8056));
+        assert_eq!(uhc_hw_v.lookup_cid(0x8141, 2), Some(9333));
+
+        // `KSCpc-EUC-H` / `KSCpc-EUC-V` (Mac Korean extensions + proportional ASCII)
+        let kscpc_h = CMap::from_predefined("KSCpc-EUC-H").expect("KSCpc-EUC-H");
+        assert!(!kscpc_h.is_vertical());
+        assert_eq!(kscpc_h.decode_cids(b" A~"), vec![1, 34, 95]);
+        assert_eq!(
+            kscpc_h.decode_cids(&[0x81, 0x82, 0x83, 0xFE, 0xFF]),
+            vec![96, 97, 98, 99, 100]
+        );
+        assert_eq!(
+            kscpc_h.decode_cids(&[0xA1, 0x41, 0xB0, 0xA1]),
+            vec![8191, 1086]
+        );
+        let kscpc_v = CMap::from_predefined("KSCpc-EUC-V").expect("KSCpc-EUC-V");
+        assert!(kscpc_v.is_vertical());
+        assert_eq!(kscpc_v.lookup_cid(0xA1A2, 2), Some(8056));
+        assert_eq!(kscpc_v.lookup_cid(0xA141, 2), Some(8191));
+    }
+
+    #[test]
+    fn predefined_cjk_four_collections_conformance_codes() {
+        // Exact predefined CMap test vectors across all 4 Adobe CJK collections:
+        // GB1 (`/GBK-EUC-H`), CNS1 (`/ETen-B5-H`), Korea1 (`/KSC-EUC-H`), Japan1 (`/90ms-RKSJ-H`).
+        let cases: &[(&str, [u8; 2], u32)] = &[
+            ("/GBK-EUC-H", [0xCD, 0xBC], 3693),
+            ("/ETen-B5-H", [0xA6, 0x72], 959),
+            ("/KSC-EUC-H", [0xB0, 0xA1], 1086),
+            ("/90ms-RKSJ-H", [0x8C, 0xEA], 1952),
+        ];
+        for &(name, bytes, expected_cid) in cases {
+            let cmap = CMap::from_predefined(name).unwrap_or_else(|| panic!("missing {name}"));
+            assert!(!cmap.is_vertical());
+            assert_eq!(
+                cmap.decode_cids(&bytes),
+                vec![expected_cid],
+                "unexpected CID for {name} <{:02x}{:02x}>",
+                bytes[0],
+                bytes[1]
+            );
+        }
+
+        // Verify `usecmap` inherits predefined CNS1 and Korea1 CMaps cleanly.
+        let derived = CMap::parse(
+            b"begincmap\n/ETen-B5-H usecmap\nendcmap\n",
+            &Budget::default(),
+        )
+        .expect("derived ETen-B5-H");
+        assert_eq!(derived.decode_cids(&[0xA6, 0x72]), vec![959]);
+        let derived_kr = CMap::parse(
+            b"begincmap\n/KSC-EUC-H usecmap\nendcmap\n",
+            &Budget::default(),
+        )
+        .expect("derived KSC-EUC-H");
+        assert_eq!(derived_kr.decode_cids(&[0xB0, 0xA1]), vec![1086]);
     }
 }

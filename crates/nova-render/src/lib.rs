@@ -32,6 +32,7 @@ mod gradient;
 mod icc;
 mod image;
 mod ink;
+mod inline_scan;
 mod interpreter;
 mod mix;
 mod mosaic;

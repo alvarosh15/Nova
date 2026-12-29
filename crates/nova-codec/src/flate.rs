@@ -337,21 +337,21 @@ impl Tree {
     // must fit in the primary index. Zero falls back to the full decoder.
     // Bytes from low to high: bit count, literal count, literal, length.
     fn prepare_pairs(&mut self) {
-        if self.root != ROOT_BITS {
-            return;
-        }
+        // For shallow trees repeat the root in the unused high bits.
+        // Those bits can still be part of the second symbol.
+        let mask = (1usize << self.root) - 1;
         let mut pairs = Box::new([0u32; 1 << ROOT_BITS]);
         for (i, pair) in pairs.iter_mut().enumerate() {
-            let mut e = self.table[i];
+            let mut e = self.table[i & mask];
             let mut width = 0;
             let mut prefix = 0;
             if e.base() < 256 {
                 width = e.width();
                 prefix = (u32::from(e.base()) << 16) | 256;
                 *pair = prefix | u32::from(width);
-                e = self.table[i >> width];
+                e = self.table[(i >> width) & mask];
             }
-            if (259..=288).contains(&e.base()) && e.extra() == 0 && e.width() + width <= self.root {
+            if (259..=288).contains(&e.base()) && e.extra() == 0 && e.width() + width <= ROOT_BITS {
                 *pair = prefix | ((u32::from(e.base()) - 256) << 24) | u32::from(e.width() + width);
             }
         }
@@ -429,15 +429,27 @@ impl Trees {
         let mut pos = *written;
         let lmask = (1usize << self.literal.root) - 1;
         let dmask = (1usize << self.distance.root) - 1;
+        // A primary pair needs at most two primary indices and thirteen
+        // distance extra bits. Refill for a full 48-bit match only when
+        // leaving this fast path, so each load supplies more fresh bytes.
+        let threshold = if !LITERALS && self.literal.pairs.is_some() {
+            2 * ROOT_BITS + 13
+        } else {
+            48
+        };
+        let mut refill = |bits: &mut u64, count: &mut u8| {
+            let Some(word) = input.first_chunk::<8>() else {
+                return false;
+            };
+            *bits |= u64::from_le_bytes(*word) << *count;
+            let take = (64 - *count) / 8;
+            *count += 8 * take;
+            input = &input[usize::from(take)..];
+            true
+        };
         while pos <= buf.len() - 258 {
-            if count < 48 {
-                let Some(word) = input.first_chunk::<8>() else {
-                    break;
-                };
-                bits |= u64::from_le_bytes(*word) << count;
-                let take = (64 - count) / 8;
-                count += 8 * take;
-                input = &input[usize::from(take)..];
+            if count < threshold && !refill(&mut bits, &mut count) {
+                break;
             }
             if LITERALS && let Some(words) = &self.literal.literals {
                 let mut word = words[bits as usize & ((1 << ROOT_BITS) - 1)];
@@ -493,6 +505,9 @@ impl Trees {
                     count -= pair as u8;
                     continue;
                 }
+            }
+            if count < 48 && !refill(&mut bits, &mut count) {
+                break;
             }
             // Subtables only exist at full root width, so their offsets
             // are >= 1024. Only a literal has a high half below 256.
@@ -653,6 +668,7 @@ pub(crate) struct Deflate<R> {
     block: Block,
     last: bool,
     wrapped: bool,
+    allow_eof: bool,
     distance: usize,
     remaining: usize,
     stop_bit: usize,
@@ -729,6 +745,7 @@ impl<R: Read> Deflate<R> {
             block: Block::Header,
             last: false,
             wrapped: false,
+            allow_eof: true,
             distance: 0,
             remaining: 0,
             stop_bit: usize::MAX,
@@ -806,6 +823,7 @@ impl<R: Read> Deflate<R> {
             // accept a short stored payload, partial match or malformed tree.
             if self.bits.count == 0
                 && self.wrapped
+                && self.allow_eof
                 && (produced != 0 || *written != 0)
                 && self.bits.source.buffer().is_empty()
                 && matches!(self.block, Block::Fixed | Block::Dynamic(_) | Block::Header)
@@ -1164,15 +1182,41 @@ impl<R: Read> Read for FlateDecoder<R> {
 }
 
 pub(crate) fn sequential(input: &[u8], max_output: usize) -> NovaResult<Vec<u8>> {
+    Ok(decode_bytes::<true>(input, max_output, false)?.data)
+}
+
+// For boundary checks discard each chunk after updating history and
+// Adler-32. No output-sized allocation is needed to locate the next token.
+pub(super) fn decode_bytes<const COLLECT: bool>(
+    input: &[u8],
+    max_output: usize,
+    prefix: bool,
+) -> NovaResult<crate::DecodedPrefix> {
     let mut decoder = FlateDecoder::new(input, max_output);
+    // Compatibility recovery at EOF cannot prove a prefix boundary.
+    decoder.decoder.allow_eof = !prefix;
     let mut out = Vec::new();
     let mut chunk = [0; 32768];
     loop {
         let n = decoder.read_chunk(&mut chunk)?;
         if n == 0 {
-            return Ok(out);
+            // The bit reader and BufReader both prefetch. Count only
+            // whole bytes touched by the final symbol and its padding.
+            let bits = &decoder.decoder.bits;
+            let mut consumed = bits.consumed - usize::from(bits.count / 8);
+            // PDF producers sometimes omit the wrapper checksum. In
+            // that case the four bytes read as Adler belong to the PDF.
+            if decoder.checksum_valid() == Some(false) {
+                consumed -= 4;
+            }
+            return Ok(crate::DecodedPrefix {
+                data: out,
+                consumed,
+            });
         }
-        append(&mut out, &chunk[..n], max_output)?;
+        if COLLECT {
+            append(&mut out, &chunk[..n], max_output)?;
+        }
     }
 }
 
@@ -1201,5 +1245,32 @@ fn primary_distances_match_checked_codes() {
     ] {
         let d = Distance::new(entry);
         assert_eq!((d.value(u64::MAX), d.width()), (0, 0));
+    }
+}
+
+#[cfg(test)]
+mod pair_tests {
+    use super::*;
+
+    #[test]
+    fn shallow_root_pairs_use_the_next_codes_bits() {
+        let mut lengths = [0; 258];
+        // One-bit literal, two-bit EOB and length three.
+        lengths[65] = 1;
+        lengths[256] = 2;
+        lengths[257] = 2;
+        let mut tree = Tree::build(&lengths, Alphabet::Literal).unwrap();
+        tree.prepare_pairs();
+        let pairs = tree.pairs.unwrap();
+        for (i, &pair) in pairs.iter().enumerate() {
+            let expected = match i & 7 {
+                0 | 4 | 2 => (65 << 16) | 256 | 1,
+                1 | 5 => 0,
+                3 | 7 => (3 << 24) | 2,
+                6 => (3 << 24) | (65 << 16) | 256 | 3,
+                _ => unreachable!(),
+            };
+            assert_eq!(pair, expected);
+        }
     }
 }

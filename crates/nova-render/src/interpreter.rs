@@ -5,6 +5,7 @@
 
 use crate::ahead::{DASH_COST, Done, Look, MAX_DASHES, Scene, Segment, Tint};
 use crate::batch::{Chunk, Paint};
+use crate::clip::{EdgeCount, check_shape};
 use crate::content::{Operand, Scanned, ShownText, name, numbers, parse_operand, scan, string};
 use crate::dots::{Line, Spacing, bounds_on, dot_rect, is_small, share_dot};
 use crate::gallery::{Content, Gallery, ImageKey, Search, Watched};
@@ -17,7 +18,7 @@ use crate::pattern::{
 };
 use crate::picture::{Picture, Place};
 use crate::raster::{Canvas, CoverageMask, IRect, Winding, rasterize_mask};
-use crate::resources::{ExtGState, ResourceLoader, Resources, WeightedCache, device_space};
+use crate::resources::{ExtGState, ResourceLoader, Resources, WeightedCache};
 use crate::reuse::{GroupKey, GroupTexture, GroupUse};
 use crate::rope::{Rope, Strand};
 use crate::shading::{Shading, render_shading};
@@ -61,11 +62,11 @@ const TAPES_AHEAD: usize = 12;
 const MAX_OPERANDS: usize = 1024;
 /// Limit of segments of one path, about 2 GB.
 const MAX_PATH_VERBS: usize = 1 << 25;
-/// Segments of a path that is moved instead of copied, and of one that grows more slowly.
+/// Segments of a path that is moved instead of copied, and of one that is kept in pieces.
 const HUGE_PATH: usize = 1 << 12;
 const BIG_PATH: usize = 1 << 18;
-/// Segments that may be appended to a path before its length is checked again.
-const MAX_PATH_MARGIN: usize = 1 << 20;
+/// Segments from which the edges of a clip are counted before making them.
+const MIN_COUNTED_PATH: usize = 1 << 16;
 /// Segments of the glyphs of one string that are filled together.
 const MAX_TEXT_VERBS: usize = 1 << 20;
 const FORM_CACHE_BYTES: usize = 256 << 20;
@@ -75,6 +76,9 @@ const MAX_FORM_IN_MEMORY: usize = 8 << 20;
 /// Contents that run while other threads read them, one inside another. Deeper ones are decoded by
 /// the thread that runs them, so that the number of threads does not grow with the depth.
 const MAX_CONTENTS_AHEAD: usize = 3;
+/// Contents that run one inside another. None of them is inside itself, so there is an end anyway:
+/// what this limits is the stack, where the thread that paints has room for many more.
+const MAX_NESTED_CONTENT: usize = 768;
 /// Memory for what forms have painted, and length of the shortest form worth remembering.
 const REPLAY_CACHE_BYTES: usize = 64 << 20;
 const MIN_REPLAY_CONTENT: usize = 1024;
@@ -92,6 +96,13 @@ const INLINE_LOOKAHEAD: usize = 16;
 
 fn bad(message: impl Into<String>) -> NovaError {
     NovaError::Render(message.into())
+}
+
+/// Adds the segments of a strand to `out`.
+fn unpack(strand: Arc<Strand>, out: &mut Vec<PathVerb>) {
+    let mut rope = Rope::default();
+    rope.push(strand);
+    rope.unpack(out);
 }
 
 /// Whether an error invalidates the whole page instead of a single object.
@@ -130,6 +141,8 @@ pub(crate) struct Ctx {
     path: Path,
     /// What goes before it if it is very long. The path is never empty then.
     rope: Rope,
+    /// The pieces of `rope`.
+    strands: Vec<Arc<Strand>>,
     /// `W` or `W*` seen since the last path-painting operator.
     pending_clip: Option<FillRule>,
     /// Open marked-content sequences, and whether each one hides its content.
@@ -152,6 +165,7 @@ impl Ctx {
             is_glyph: false,
             path: Path::new(),
             rope: Rope::default(),
+            strands: Vec::new(),
             pending_clip: None,
             marked: Vec::new(),
             hidden: 0,
@@ -172,10 +186,24 @@ impl Ctx {
     fn gather_path(&mut self) {
         if !self.rope.is_empty() {
             let mut verbs = Vec::new();
-            std::mem::take(&mut self.rope).unpack(&mut verbs);
+            verbs.reserve_exact(self.rope.len() + self.path.verbs.len());
+            self.rope = Rope::default();
+            // Each one is released as soon as it has been copied.
+            for strand in std::mem::take(&mut self.strands) {
+                unpack(strand, &mut verbs);
+            }
             verbs.append(&mut self.path.verbs);
             self.path.verbs = verbs;
         }
+    }
+
+    /// Moves the first `count` segments of the path to its rope.
+    fn wind(&mut self, count: usize) {
+        let segments = self.path.verbs.drain(..count);
+        let strand = Arc::new(Strand::new(segments.as_slice()));
+        drop(segments);
+        self.strands.push(Arc::clone(&strand));
+        self.rope.push(strand);
     }
 
     /// Appends many segments to the path, those of `strands` and `last`, and sets the start of its
@@ -187,29 +215,42 @@ impl Ctx {
         start: Point,
         current: Point,
     ) {
-        let verbs = &mut self.path.verbs;
-        if !verbs.is_empty() {
-            self.rope.push(Arc::new(Strand::new(verbs)));
-            verbs.clear();
+        if !self.path.is_empty() {
+            self.wind(self.path.verbs.len());
         }
         strands.iter().for_each(|s| self.rope.push(Arc::clone(s)));
-        verbs.extend_from_slice(last);
+        self.strands.extend_from_slice(strands);
+        self.path.verbs.extend_from_slice(last);
         set_points(&mut self.path, start, current);
     }
 
-    /// Limits the length of the path, and gets it ready to grow.
+    /// Fails if the path has so many edges that there is no memory for a clip made of them. Its
+    /// segments, which take more, are not put together to know it.
+    fn check_clip(&self, budget: &Budget) -> NovaResult<()> {
+        if self.rope.len() + self.path.verbs.len() < MIN_COUNTED_PATH {
+            return Ok(());
+        }
+        let mut count = EdgeCount::new(self.gs.clip.bounds, self.gs.ctm, budget);
+        let mut verbs = Vec::new();
+        for strand in &self.strands {
+            verbs.clear();
+            unpack(Arc::clone(strand), &mut verbs);
+            count.add(&verbs)?;
+        }
+        count.add(&self.path.verbs)
+    }
+
+    /// Limits the length of the path, and the memory that it takes while it grows.
     fn check_path(&mut self) -> NovaResult<()> {
-        let verbs = &mut self.path.verbs;
-        if self.rope.len() + verbs.len() > MAX_PATH_VERBS {
+        let count = self.path.verbs.len();
+        if self.rope.len() + count > MAX_PATH_VERBS {
             return Err(NovaError::LimitExceeded(
                 "path has too many segments".into(),
             ));
         }
-        if verbs.len() >= BIG_PATH && verbs.capacity() <= MAX_PATH_VERBS {
-            // Memory that is not used costs nothing, but moving hundreds of megabytes every time
-            // that they grow does. If there is no room for so much, it grows as usual.
-            let missing = MAX_PATH_VERBS + MAX_PATH_MARGIN - verbs.len();
-            let _ = verbs.try_reserve_exact(missing);
+        if count >= BIG_PATH {
+            // What comes next may depend on the last one.
+            self.wind(count - 1);
         }
         Ok(())
     }
@@ -721,6 +762,11 @@ impl<'a> Renderer<'a> {
         else {
             return Ok(());
         };
+        // The appearance is a form, which may be in a group of its own (§8.11.3.3). If it is hidden,
+        // there is no need to decode it.
+        if !self.is_visible(stream.dict.get("OC")) {
+            return Ok(());
+        }
         let form = self.form(appearance.as_ref(), stream)?;
         let Some(bbox) = form.bbox else {
             return Err(bad("appearance stream without /BBox"));
@@ -824,7 +870,7 @@ impl<'a> Renderer<'a> {
             self.refused += 1;
             return Err(bad(format!("object {key} contains itself")));
         }
-        if self.depth >= self.budget.max_recursion_depth {
+        if self.depth >= MAX_NESTED_CONTENT {
             return Err(NovaError::LimitExceeded("content nested too deep".into()));
         }
         self.work.charge(STREAM_COST)?;
@@ -940,6 +986,8 @@ impl<'a> Renderer<'a> {
             && self.detail == 1.0
             && ctx.tiles.is_single()
             && self.layer.batch().is_some()
+            // Segments only know the device spaces as such.
+            && !self.loader.has_default_spaces(&ctx.resources)
     }
 
     /// Adds fonts to those that segments can use.
@@ -1842,23 +1890,22 @@ impl<'a> Renderer<'a> {
         let stroke = operator[0].is_ascii_uppercase();
         let budget = &self.budget;
         let mut device = |space, components: &[f64]| {
+            let default = self.loader.default_space(&space, &ctx.resources);
             let gs = ctx.gs.edit();
             let color = if stroke { &mut gs.stroke } else { &mut gs.fill };
-            color.set_device(space, components, budget)
+            match default {
+                Some(space) => *color = Color::new(space, components.to_vec(), budget)?,
+                None => color.set_device(space, components, budget)?,
+            }
+            Ok(())
         };
         let color = match operator {
             b"G" | b"g" => return device(ColorSpace::DeviceGray, &numbers::<1>(args)?),
             b"RG" | b"rg" => return device(ColorSpace::DeviceRGB, &numbers::<3>(args)?),
             b"K" | b"k" => return device(ColorSpace::DeviceCMYK, &numbers::<4>(args)?),
             b"CS" | b"cs" => {
-                let space = name(args)?;
-                let space = match device_space(space) {
-                    Some(device) => Arc::new(device),
-                    None => {
-                        let space = PdfObj::Name(space.to_vec());
-                        self.loader.color_space(&space, Some(&ctx.resources))?
-                    }
-                };
+                let space = PdfObj::Name(name(args)?.to_vec());
+                let space = self.loader.color_space(&space, Some(&ctx.resources))?;
                 Color::initial(space, budget)?
             }
             _ => {
@@ -1928,6 +1975,9 @@ impl<'a> Renderer<'a> {
         fill: Option<FillRule>,
         stroke: bool,
     ) -> NovaResult<()> {
+        if ctx.pending_clip.is_some() && ctx.tiles.is_single() {
+            ctx.check_clip(&self.budget)?;
+        }
         if !ctx.rope.is_empty() {
             // Dashes have to be counted first.
             let is_only_stroke = fill.is_none()
@@ -1937,6 +1987,7 @@ impl<'a> Renderer<'a> {
             if is_only_stroke && ctx.hidden == 0 && self.can_wait(ctx, &ctx.gs.stroke) {
                 let (mut rope, last) =
                     (std::mem::take(&mut ctx.rope), std::mem::take(&mut ctx.path));
+                ctx.strands.clear();
                 rope.push(Arc::new(Strand::new(&last.verbs)));
                 return self.stroke_rope(ctx, rope);
             }
@@ -2029,6 +2080,7 @@ impl<'a> Renderer<'a> {
             .charge((path.verbs.len() * 16) as u64 * ctx.tiles.offsets.len() as u64)?;
         let path = ctx.tiles.cut(path, &self.budget)?;
         let shape = Shape::new(&path, &ctx.tiles.offsets, winding, bounds, &self.budget)?;
+        check_shape(&shape, &self.budget)?;
         self.work
             .charge((shape.edges.len() + shape.rect.height()) as u64)?;
         Ok(ctx.gs.clip.intersect(shape))
@@ -2537,12 +2589,15 @@ impl<'a> Renderer<'a> {
                 let halvings = Image::halvings(&self.loader, &stream.dict, ctx.gs.ctm);
                 let key = key.map(|key| (key, halvings));
                 let known = key.and_then(|k| self.images.get(&k));
-                let known = known.filter(|k| {
-                    let resources = k.resources.as_ref();
-                    resources.is_none_or(|r| Rc::ptr_eq(r, &ctx.resources))
+                // Those of the gallery were loaded without knowing these resources.
+                let space = stream.dict.get("ColorSpace");
+                let is_replaced = self.loader.is_replaced(space, &ctx.resources);
+                let known = known.filter(|k| match &k.resources {
+                    Some(resources) => Rc::ptr_eq(resources, &ctx.resources),
+                    None => !is_replaced,
                 });
                 let loaded = match (&known, key, &self.gallery) {
-                    (None, Some(key), Some(gallery)) => gallery.image(key),
+                    (None, Some(key), Some(gallery)) => gallery.image(key).filter(|_| !is_replaced),
                     _ => None,
                 };
                 let mut image = match (known, loaded) {
@@ -2892,6 +2947,12 @@ impl<'a> Renderer<'a> {
             is_end(length + blank).then_some(InlineEnd::Found(length, length + blank + 2))
         };
         let expected = Image::expected_bytes(&self.loader, dict, Some(&ctx.resources));
+        use crate::inline_scan::{Scan, scan};
+        match scan(&self.loader, dict, data, expected, more, &self.work)? {
+            Scan::Found(n, end) => return Ok(InlineEnd::Found(n, end)),
+            Scan::NeedMore => return Ok(InlineEnd::Unknown),
+            Scan::Fallback => {}
+        }
         let encoded = dict
             .get("Filter")
             .is_some_and(|f| !f.is_null() && f.as_array().is_none_or(|a| !a.is_empty()));
@@ -3146,11 +3207,8 @@ impl<'a> Renderer<'a> {
         glyph: Glyph,
         to_user: Matrix,
     ) -> NovaResult<()> {
-        // Glyph procedures paint as they please whatever the rendering mode, but the two modes that
-        // paint nothing hide them. They add nothing to the clip (ISO 32000-2 §9.3.6).
-        if matches!(ctx.gs.text.render_mode, 3 | 7) {
-            return Ok(());
-        }
+        // The rendering mode has no effect on these glyphs, not even the ones that paint nothing or
+        // that add the text to the clip (§9.3.6).
         let Some(procedure) = font.procedure(&self.loader, glyph)? else {
             return Ok(());
         };
@@ -3311,9 +3369,18 @@ mod tests {
 
     #[test]
     fn nesting_stops_at_the_depth_limit() {
-        let doc = document("/F Do", &chain(100, 1));
+        let run = |length| {
+            let doc = document("/F Do", &chain(length, 1));
+            // As much stack as the thread that paints has.
+            let builder = std::thread::Builder::new().stack_size(64 << 20);
+            std::thread::scope(|scope| {
+                let handle = builder.spawn_scoped(scope, || run(&doc, 1 << 30));
+                handle.unwrap().join().unwrap()
+            })
+        };
+        assert!(run(MAX_NESTED_CONTENT - 1).unwrap().is_empty());
         assert!(matches!(
-            run(&doc, 1 << 30),
+            run(MAX_NESTED_CONTENT + 1),
             Err(NovaError::LimitExceeded(_))
         ));
     }

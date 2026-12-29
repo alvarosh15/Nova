@@ -43,10 +43,10 @@ open apps/macos/Nova.app
 | Crate | Responsibility |
 |---|---|
 | `nova-core` | `f64` geometry, paths, `Pixmap`/PPM I/O, `Budget`, reusable `std::thread::scope` pool |
-| `nova-codec` | Flate (sequential, parallel, and streaming), PNG/TIFF predictors, LZW, RLE, ASCIIHex/ASCII85 (in-memory & streaming), CCITT G3/G4, JPEG (baseline, progressive, CMYK/YCCK, 1/2–1/8 IDCT scaling), JBIG2 (T.88), JPEG 2000 (T.800), RC4 & AES-128/256 (PDF R2–R6) |
+| `nova-codec` | Flate (sequential, parallel, and streaming), PNG/TIFF predictors, LZW, RLE, ASCIIHex/ASCII85 (in-memory & streaming), CCITT G3/G4, JPEG (baseline, progressive, CMYK/YCCK, 1/2–1/8 IDCT scaling), JBIG2 (T.88), JPEG 2000 (T.800 with DWT resolution-level scaling), RC4 & AES-128/256 (PDF R2–R6) |
 | `nova-ps` | PDF Functions Type 0/2/3/4, SSA register compiler with algebraic canonicalization, exact cycle detection (Brent's algorithm), and batched evaluators |
 | `nova-color` | ISO §8.6 color spaces (`Device*`, `Cal*`, `Lab`, `Indexed`, `Separation`, `DeviceN`, `ICCBased`, `Pattern`), ICC v2/v4 profiles, ISO 12647-2 Neugebauer CMYK, and all 16 §11.3 blend modes |
-| `nova-font` | TrueType/OpenType/TTC + bounded bytecode VM, CFF/Type 1C/CID, Type 1, `O(log n)` CMap engine, Adobe-Japan1/GB1, AGL, and OS system-font substitution |
+| `nova-font` | TrueType/OpenType/TTC + bounded bytecode VM, CFF/Type 1C/CID, Type 1, `O(log n)` CMap engine, Adobe-Japan1/GB1/CNS1/Korea1, AGL, and OS system-font substitution |
 | `nova-parse` | Lazy random-access PDF 1.7 parser (`pread`), classic & stream XRefs, linear repair scanner, `ObjStm`, iterative `/Count`-skipping page tree, and decryption |
 | `nova-render` | Content-stream interpreter, analytic coverage rasterizer, Type 1–7 shadings, tiling patterns, deferred clip chains, banded transparency/soft masks, and `RenderSession` |
 | `nova-cli` | `nova` binary supporting the [PDF Arena](https://pdf-arena.com/) CLI protocol and `--serve` persistent session mode |

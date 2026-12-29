@@ -193,9 +193,9 @@ impl Job {
             if bytes.capacity() < len {
                 bytes.try_reserve_exact(self.cap - bytes.len()).ok()?;
             }
-            bytes.resize(len, 0);
-            convert(&mut bytes[..len - n], &symbols[..len - n]);
-            bytes[len - n..].copy_from_slice(&history[256 + WINDOW - n..256 + WINDOW]);
+            bytes.resize(len - n, 0);
+            convert(bytes, &symbols[..len - n]);
+            bytes.extend_from_slice(&history[256 + WINDOW - n..256 + WINDOW]);
         }
         Some((end, history))
     }

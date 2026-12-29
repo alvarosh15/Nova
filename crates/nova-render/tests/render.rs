@@ -3,7 +3,7 @@
 
 mod support;
 
-use nova_core::Budget;
+use nova_core::{Budget, NovaError};
 use support::*;
 
 // ---- Paths ------------------------------------------------------------------------------------
@@ -1457,16 +1457,14 @@ fn type_3_fonts() {
     picture.check((42, 12), BLUE, 0);
     picture.check((60, 12), WHITE, 0);
 
-    // The modes that paint nothing hide them, but they still advance.
-    for mode in [3, 7] {
-        let content = format!("BT /F 20 Tf 10 10 Td {mode} Tr (a) Tj 0 Tr (b) Tj ET");
+    // The rendering mode has no effect on them, whatever it is (§9.3.6).
+    for mode in 0..8 {
+        let content = format!("0 0 1 rg BT /F 20 Tf 10 10 Td {mode} Tr (ab) Tj ET");
         let picture = doc.render(content);
-        picture.check((12, 12), WHITE, 0);
+        picture.check((12, 12), BLUE, 0);
+        picture.check((27, 12), WHITE, 0);
         picture.check((32, 12), RED, 0);
     }
-    // The others change nothing.
-    let picture = doc.render("BT /F 20 Tf 10 10 Td 1 Tr (b) Tj ET");
-    picture.check((12, 12), RED, 0);
     // They add nothing to the clip, and an empty text clip does not clip (§9.3.6).
     let picture = doc.render("BT /F 20 Tf 10 10 Td 7 Tr (a) Tj ET 0 0 1 rg 0 0 100 100 re f");
     picture.check((12, 12), BLUE, 0);
@@ -1679,6 +1677,26 @@ fn metrics_of_unicode_cmaps_go_by_the_cids_of_the_collection() {
     let far = "[41 [500] 233 [3000]]";
     let two = end(&show("Korea1", "UniKS-UCS2-H", far, "00E90048"));
     assert!((34..=41).contains(&two), "{two}");
+}
+
+#[test]
+fn dots_edge_to_edge_fill_their_area() {
+    // Squares of an eighth of a pixel, and others that are not aligned with the pixels.
+    for (size, count) in [(0.125, 240u32), (0.124, 240), (0.1, 300), (0.3, 100)] {
+        let places = (0..count).flat_map(|y| (0..count).map(move |x| (x, y)));
+        let squares: String = places
+            .map(|(x, y)| (20.0 + f64::from(x) * size, 20.0 + f64::from(y) * size))
+            .map(|(x, y)| format!("{x:.3} {y:.3} {size} {size} re f\n"))
+            .collect();
+        let picture = Doc::new().render(format!("0 1 0 rg 0 0 100 100 re f 1 0 0 rg {squares}"));
+        for x in 21..49 {
+            for y in 21..49 {
+                picture.check((x, y), RED, 0);
+            }
+        }
+        picture.check((18, 30), GREEN, 0);
+        picture.check((52, 30), GREEN, 0);
+    }
 }
 
 #[test]
@@ -2056,6 +2074,73 @@ fn optional_content() {
 }
 
 #[test]
+fn appearances_may_be_hidden() {
+    let catalog = "/OCProperties << /OCGs [10 0 R 11 0 R] /D << /OFF [11 0 R] >> >>";
+    let form = |group: u32| format!("/Subtype /Form /BBox [0 0 10 10] /OC {group} 0 R");
+    let doc = Doc::new()
+        .catalog(catalog)
+        .page(
+            "/Annots [<< /Subtype /Stamp /Rect [20 20 40 40] /AP << /N 12 0 R >> >> \
+             << /Subtype /Stamp /Rect [60 60 80 80] /AP << /N 13 0 R >> >> \
+             << /Subtype /Stamp /Rect [60 20 80 40] /OC 11 0 R /AP << /N 12 0 R >> >>]",
+        )
+        .object(10, "<< /Type /OCG /Name (on) >>")
+        .object(11, "<< /Type /OCG /Name (off) >>")
+        .stream(12, &form(10), "1 0 0 rg 0 0 10 10 re f")
+        // Its content cannot be decoded, but there is no need to.
+        .stream(
+            13,
+            &(form(11) + " /Filter /None"),
+            "0 0 1 rg 0 0 10 10 re f",
+        );
+    let picture = doc.render("");
+    picture.check((30, 30), RED, 0);
+    picture.check((70, 70), WHITE, 0);
+    picture.check((70, 30), WHITE, 0);
+}
+
+/// Forms from object 10 on, each of which draws the next one, except for the last one.
+fn nested_forms(count: u32, entries: &str, last: &str) -> Doc {
+    let mut doc = Doc::new().resources("/XObject << /F 10 0 R >> /ExtGState << /G 9 0 R >>");
+    doc = doc.object(9, "<< /ca 0.999 >>");
+    for i in 0..count {
+        let next = 11 + i;
+        let entries = format!(
+            "/Subtype /Form /BBox [0 0 100 100] {entries} \
+             /Resources << /XObject << /F {next} 0 R /Again 10 0 R >> /ExtGState << /G 9 0 R >> >>"
+        );
+        let content = if i + 1 < count { "/G gs /F Do" } else { last };
+        doc = doc.stream(10 + i, &entries, content);
+    }
+    doc
+}
+
+#[test]
+fn forms_nested_very_deep() {
+    let last = "1 0 0 rg 0 0 50 50 re f";
+    let picture = nested_forms(600, "", last).render("/F Do");
+    // The alpha does not add up without groups.
+    picture.check((20, 20), RED, 1);
+    picture.check((70, 70), WHITE, 0);
+    // With them, 0.999^500 is what is left of it.
+    let groups = nested_forms(500, "/Group << /S /Transparency /I true >>", last);
+    let picture = groups.render("/G gs /F Do");
+    picture.check((20, 20), [255, 100, 100], 3);
+    picture.check((70, 70), WHITE, 0);
+}
+
+#[test]
+fn deep_forms_that_contain_the_first_one() {
+    let doc = nested_forms(400, "", "/Again Do 1 0 0 rg 0 0 50 50 re f");
+    let (picture, warnings) = doc.render_damaged("/F Do");
+    picture.check((20, 20), RED, 0);
+    assert!(
+        warnings.iter().any(|w| w.contains("contains itself")),
+        "{warnings:?}"
+    );
+}
+
+#[test]
 fn annotations_show_their_appearance() {
     let form = "/Type /XObject /Subtype /Form /BBox [0 0 10 10] /Resources << >>";
     let doc = Doc::new()
@@ -2153,4 +2238,192 @@ fn fonts_are_the_same_whoever_loads_them() {
         assert!(found == expected);
         assert_eq!(others, warnings);
     }
+}
+
+// ---- Default colour spaces --------------------------------------------------------------------
+
+/// Resources whose device spaces stand for others: gray is inverted, red and blue change places, and
+/// inks are always green.
+fn default_spaces() -> Doc {
+    let function = |inputs: usize| {
+        let domain = "0 1 ".repeat(inputs);
+        format!("/FunctionType 4 /Domain [{domain}] /Range [0 1 0 1 0 1]")
+    };
+    Doc::new()
+        .resources(
+            "/ColorSpace << /DefaultGray [/Separation /X /DeviceRGB 10 0 R] \
+             /DefaultRGB [/DeviceN [/X /Y /Z] /DeviceRGB 11 0 R] \
+             /DefaultCMYK [/DeviceN [/A /B /C /D] /DeviceRGB 12 0 R] /Alias /DeviceRGB \
+             /Spot [/Separation /S /DeviceRGB 13 0 R] /Tint [/Pattern /DeviceRGB] >> \
+             /XObject << /I 14 0 R /Own 15 0 R /Inherits 16 0 R /J 14 0 R >> \
+             /Shading << /S 17 0 R >> /Pattern << /P 18 0 R >>",
+        )
+        .stream(10, &function(1), "{ 1 exch sub dup dup }")
+        .stream(11, &function(3), "{ 3 1 roll exch }")
+        .stream(12, &function(4), "{ pop pop pop pop 0 1 0 }")
+        .stream(13, &function(1), "{ pop 1 0 0 }")
+        .stream(
+            14,
+            "/Subtype /Image /Width 1 /Height 1 /ColorSpace /DeviceRGB /BitsPerComponent 8",
+            [255, 0, 0],
+        )
+        .stream(
+            15,
+            "/Subtype /Form /BBox [0 0 100 100] /Resources << /XObject << /I 14 0 R >> >>",
+            "1 0 0 rg 0 0 10 10 re f q 10 0 0 10 10 0 cm /I Do Q",
+        )
+        .stream(
+            16,
+            "/Subtype /Form /BBox [0 0 100 100]",
+            "1 0 0 rg 0 0 10 10 re f",
+        )
+        .object(
+            17,
+            "<< /ShadingType 2 /ColorSpace /DeviceRGB /Coords [0 0 1 0] /Extend [true true] \
+             /Function << /FunctionType 2 /Domain [0 1] /C0 [1 0 0] /C1 [1 0 0] /N 1 >> >>",
+        )
+        .stream(
+            18,
+            "/PatternType 1 /PaintType 2 /TilingType 1 /BBox [0 0 5 5] /XStep 5 /YStep 5 \
+             /Resources << >>",
+            "0 0 5 5 re f",
+        )
+}
+
+#[test]
+fn device_spaces_have_defaults() {
+    let doc = default_spaces();
+    // What sets the colour, and how it is seen.
+    for (content, expected) in [
+        ("1 g", BLACK),
+        ("0 g", WHITE),
+        ("1 0 0 rg", BLUE),
+        ("0 0 0 1 k", GREEN),
+        ("/DeviceGray cs 1 sc", BLACK),
+        ("/DeviceRGB cs 1 0 0 sc", BLUE),
+        ("/DeviceCMYK cs", GREEN),
+        ("/Alias cs 1 0 0 sc", BLUE),
+        // The spaces that others are defined by are not replaced.
+        ("/Spot cs 1 sc", RED),
+        ("/Tint cs 1 0 0 /P scn", BLUE),
+    ] {
+        let fill = format!("0.5 0.5 0.5 rg 0 0 100 100 re f {content} 10 10 50 50 re f");
+        doc.render(fill).check((30, 30), expected, 0);
+        // The same with the operators for strokes.
+        if !content.contains('/') {
+            let stroke = content.to_ascii_uppercase();
+            let picture = doc.render(format!("0 g 0 0 9 9 re f 20 w {stroke} 0 30 m 90 30 l S"));
+            picture.check((30, 30), expected, 0);
+        }
+    }
+    // Nobody has selected the initial colour, which is black.
+    doc.render("0 0 50 50 re f").check((20, 20), BLACK, 0);
+}
+
+#[test]
+fn defaults_of_images_and_shadings() {
+    let doc = default_spaces();
+    doc.render("/S sh").check((30, 30), BLUE, 0);
+    let image = doc.render("50 0 0 50 0 0 cm /I Do");
+    image.check((30, 30), BLUE, 0);
+    let content = "q 50 0 0 50 0 0 cm BI /W 1 /H 1 /BPC 8 /CS /RGB /F /AHx ID ff0000> EI Q";
+    doc.render(content).check((30, 30), BLUE, 0);
+    // The same image depends on where it is drawn: a form with resources of its own has no
+    // defaults, and one without them takes those of the page.
+    for order in [
+        "/I Do Q {own} q 10 0 0 10 0 50 cm /J Do",
+        "Q {own} q 10 0 0 10 20 20 cm /I Do",
+    ] {
+        let content = format!("q 10 0 0 10 20 20 cm {order} Q").replace("{own}", "/Own Do");
+        let picture = doc.render(content);
+        picture.check((25, 25), BLUE, 0);
+        picture.check((5, 5), RED, 0);
+        picture.check((15, 5), RED, 0);
+    }
+    doc.render("/Inherits Do").check((5, 5), BLUE, 0);
+}
+
+#[test]
+fn defaults_of_long_content() {
+    // Other threads read it, and they do not know these spaces.
+    let squares = "1 0 0 rg 0 0 10 10 re f 1 g 10 0 10 10 re f\n".repeat(30_000);
+    let picture = default_spaces().render(squares);
+    picture.check((5, 5), BLUE, 0);
+    picture.check((15, 5), BLACK, 0);
+}
+
+#[test]
+fn invalid_defaults_are_ignored() {
+    for default in [
+        "/DefaultRGB",
+        "/DeviceGray",
+        "/DeviceRGB",
+        "/Missing",
+        "[/Indexed /DeviceRGB 0 <00ff00>]",
+        "[/Lab << /WhitePoint [0.9505 1 1.089] >>]",
+        "[/Pattern /DeviceRGB]",
+        "[/DeviceN [/A] /DeviceRGB 10 0 R]",
+    ] {
+        let doc = Doc::new().resources(&format!("/ColorSpace << /DefaultRGB {default} >>"));
+        let picture = doc.render("1 0 0 rg 0 0 50 50 re f");
+        picture.check((20, 20), RED, 0);
+    }
+}
+
+// ---- Clips of many edges ----------------------------------------------------------------------
+
+/// Path that crosses the page from top to bottom, or only a part of it, once for each segment.
+fn zigzag(count: u32, height: u32) -> String {
+    let mut out = String::from("0 0 m\n");
+    for i in 1..count {
+        let y = if i % 2 == 0 { 0 } else { height };
+        out.push_str(&format!("{} {y} l\n", i * 37 % 100));
+    }
+    out + "h W n 1 0 0 rg 0 0 100 100 re f"
+}
+
+#[test]
+fn clips_with_too_many_edges() {
+    let start = std::time::Instant::now();
+    let result = support::render(Doc::new().bytes(zigzag(3_000_000, 100)));
+    let error = result.map(|(_, warnings)| warnings).unwrap_err();
+    assert!(
+        matches!(&error, NovaError::LimitExceeded(what) if what.contains("clip")),
+        "{error}"
+    );
+    assert!(start.elapsed() < std::time::Duration::from_secs(60));
+}
+
+#[test]
+fn clips_with_many_edges() {
+    // Longer than the pieces that long paths are kept in.
+    let picture = Doc::new().render(zigzag(300_001, 2));
+    assert!(picture.at(50, 0) != WHITE);
+    picture.check((50, 5), WHITE, 0);
+}
+
+#[test]
+fn long_paths_are_the_same_in_pieces() {
+    // Stairs of a single subpath, that end where they started.
+    const STEPS: u32 = 200_000;
+    let step = |i: u32| f64::from(i) / f64::from(STEPS) * 80.0 + 10.0;
+    let mut path = String::from("10 10 m\n");
+    for i in 1..=STEPS {
+        path += &format!(
+            "{:.4} {:.4} l {:.4} {:.4} l\n",
+            step(i),
+            step(i - 1),
+            step(i),
+            step(i)
+        );
+    }
+    for (end, inside) in [("h f", BLACK), ("h W n 1 0 0 rg 0 0 100 100 re f", RED)] {
+        let picture = Doc::new().render(format!("{path} 10 90 l {end}"));
+        picture.check((20, 60), inside, 0);
+        picture.check((60, 20), WHITE, 0);
+        picture.check((5, 50), WHITE, 0);
+    }
+    let picture = Doc::new().render(format!("{path} 2 w S"));
+    picture.check((50, 50), BLACK, 0);
+    picture.check((60, 20), WHITE, 0);
 }

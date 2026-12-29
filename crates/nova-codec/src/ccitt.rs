@@ -464,10 +464,12 @@ impl Raster {
         self.begin()?;
         let mut black = false;
         let mut initial = true;
+        let mut empty_run = false;
         while self.x < self.width {
             let start = (self.start, self.x);
             let pos = bits.pos;
-            if one_d && !bits.uncompressed_1d() {
+            let run = one_d && !bits.uncompressed_1d();
+            if run {
                 let count = bits.run(black, self.width - self.x)?;
                 self.put(count, black)?;
                 black = !black;
@@ -514,10 +516,13 @@ impl Raster {
                     }
                 }
             }
-            // Only the imaginary initial white run can be empty.
-            if bits.pos <= pos || (!initial && (self.start, self.x) == start) {
+            // Some T.4 writers split a long run by inserting a zero
+            // run of the other colour. Each pair must still advance.
+            let empty = (self.start, self.x) == start;
+            if bits.pos <= pos || (empty && !initial && (!run || empty_run)) {
                 return Err(invalid("non-advancing fax run"));
             }
+            empty_run = empty;
             initial = false;
         }
         Ok(())
@@ -567,6 +572,21 @@ pub(super) fn decode(
     max_output: usize,
     pixel_limit: u64,
 ) -> NovaResult<Vec<u8>> {
+    Ok(decode_rows(input, p, max_output, pixel_limit, false)?.data)
+}
+
+// A bounded stream may use EOF to terminate the fax. An inline prefix
+// must establish its own end from Rows or a complete RTC/EOFB.
+pub(super) fn decode_rows(
+    input: &[u8],
+    p: &CcittParams,
+    max_output: usize,
+    pixel_limit: u64,
+    prefix: bool,
+) -> NovaResult<crate::DecodedPrefix> {
+    if prefix && !p.end_of_block && p.rows == 0 {
+        return Err(invalid("fax prefix requires Rows or EndOfBlock"));
+    }
     let width = p.columns as usize;
     if width == 0 {
         return Err(invalid("zero fax Columns"));
@@ -578,7 +598,7 @@ pub(super) fn decode(
         .checked_mul(p.rows.max(1) as usize)
         .filter(|&n| n <= max)
         .ok_or_else(limit)?;
-    if !p.end_of_block && p.rows != 0 {
+    if (prefix || !p.end_of_block) && p.rows != 0 {
         max = needed;
     }
     let len = input.len().checked_mul(8).ok_or_else(limit)?;
@@ -593,22 +613,24 @@ pub(super) fn decode(
     };
     loop {
         let rows = raster.data.len() / stride;
-        if !p.end_of_block && p.rows != 0 && rows == p.rows as usize {
+        let complete = p.rows != 0 && rows == p.rows as usize;
+        if !p.end_of_block && complete {
             break;
         }
         if p.encoded_byte_align {
             bits.pos = bits.pos.next_multiple_of(8);
         }
+        let row_end = bits;
         if len - bits.pos < 8 && (bits.pos == len || input[bits.pos / 8] << (bits.pos % 8) == 0) {
+            if prefix && !complete {
+                return Err(invalid("unterminated fax prefix"));
+            }
             if p.end_of_block && p.rows != 0 && rows < p.rows as usize {
                 return Err(invalid("missing fax rows"));
             }
             break;
         }
         let eol = bits.eol();
-        if p.end_of_line && !eol {
-            return Err(invalid("missing fax EOL"));
-        }
         if eol && p.end_of_block {
             let mut probe = bits;
             let count = if p.k < 0 { 2 } else { 6 };
@@ -620,15 +642,28 @@ pub(super) fn decode(
                 seen += 1;
             }
             if seen == count
-                || (p.k == 0
+                || (!prefix
+                    && p.k == 0
                     && seen >= 2
                     && rows != 0
                     && rows >= p.rows as usize
                     && len - probe.pos < 8
                     && (probe.pos == len || input[probe.pos / 8] << (probe.pos % 8) == 0))
             {
+                // In mixed mode each of the six EOLs carries a 1-D tag.
+                if p.k > 0 && prefix && !probe.bit()? {
+                    return Err(invalid("missing fax RTC tag"));
+                }
+                bits = probe;
                 break;
             }
+        }
+        if prefix && complete {
+            bits = row_end;
+            break;
+        }
+        if p.end_of_line && !eol {
+            return Err(invalid("missing fax EOL"));
         }
         let one_d = p.k == 0 || (p.k > 0 && bits.bit()?);
         raster.line(&mut bits, one_d, false)?;
@@ -642,7 +677,10 @@ pub(super) fn decode(
             row[stride - 1] &= 0xff << ((8 - width % 8) % 8);
         }
     }
-    Ok(out)
+    Ok(crate::DecodedPrefix {
+        data: out,
+        consumed: bits.pos.div_ceil(8),
+    })
 }
 
 #[cfg(test)]

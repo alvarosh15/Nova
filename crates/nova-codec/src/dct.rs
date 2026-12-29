@@ -89,6 +89,36 @@ impl<'a> Reader<'a> {
     }
 }
 
+/// Walk the JPEG marker grammar independently of the raster decoder,
+/// which may finish as soon as the last sequential MCU is available.
+pub(super) fn prefix_len(input: &[u8]) -> NovaResult<usize> {
+    let mut r = Reader(input);
+    if r.marker()? != 0xd8 {
+        return Err(invalid("missing JPEG SOI"));
+    }
+    let mut entropy = false;
+    loop {
+        if entropy {
+            let n =
+                r.0.iter()
+                    .position(|&b| b == 0xff)
+                    .ok_or_else(|| invalid("missing JPEG EOI"))?;
+            r.take(n)?;
+        }
+        let marker = r.marker()?;
+        match marker {
+            0x00 | 0xd0..=0xd7 if entropy => continue, // stuffing or restart
+            0x01 => continue,                          // standalone TEM
+            0xd9 => return Ok(input.len() - r.0.len()),
+            0x00 | 0xd0..=0xd8 => return Err(invalid("unexpected JPEG marker")),
+            _ => {
+                r.segment()?;
+                entropy = marker == 0xda;
+            }
+        }
+    }
+}
+
 type Block = [i16; 64];
 type Quant = [u16; 64];
 

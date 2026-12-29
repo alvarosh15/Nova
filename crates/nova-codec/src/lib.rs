@@ -12,6 +12,7 @@ pub mod jpx;
 pub mod lzw;
 mod mq_states;
 pub mod predictor;
+mod prefix;
 pub mod rle;
 pub mod streaming_image;
 
@@ -29,6 +30,9 @@ pub use jpx::{
 pub use lzw::decode_lzw;
 pub use nova_core::{Budget, NovaError, NovaResult};
 pub use predictor::{apply_predictor, unfilter_png_row};
+pub use prefix::{
+    DecodedPrefix, decode_filter_chain_prefix, decode_filter_prefix, encoded_prefix_len,
+};
 pub use rle::decode_run_length;
 pub use streaming_image::{StreamingImageSpec, stream_flate_downsample};
 
@@ -163,7 +167,10 @@ pub fn decode_filter_chain(
         )?;
         return Ok(out);
     };
-    let mut out = decode_filter(input, first, budget)?;
+    decode_remaining(decode_filter(input, first, budget)?, rest, budget)
+}
+
+fn decode_remaining(mut out: Vec<u8>, rest: &[FilterSpec], budget: &Budget) -> NovaResult<Vec<u8>> {
     for filter in rest {
         let mut remaining = *budget;
         remaining.max_memory_bytes = budget.max_memory_bytes.saturating_sub(out.capacity());

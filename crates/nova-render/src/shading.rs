@@ -8,15 +8,17 @@
 //! - Type 7: Tensor-product patch mesh
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use nova_color::space::ColorSpace;
 use nova_core::path::{FillRule, Path};
+use nova_core::pool::default_threads;
 use nova_core::{Budget, Matrix, NovaError, NovaResult, Point, Rect};
 use nova_ps::{PdfFunction, PostScriptFunction, PsInstr, PsOp};
 
 use crate::gradient::Ramps;
-use crate::pool::par_jobs;
+use crate::pool::{par_jobs, take, try_par_jobs};
 use crate::raster::{Canvas, CoverageMask, IRect, Winding, rasterize_mask, threads_for};
 use crate::texture::size_on_device;
 use crate::work::WorkMeter;
@@ -729,8 +731,12 @@ impl<'a> Pixels<'a> {
     ) -> NovaResult<()> {
         let rect = self.canvas.rect;
         let threads = threads_for(usize::try_from(self.effort).unwrap_or(usize::MAX));
+        let has_failure = AtomicBool::new(false);
         let failure: Mutex<Option<(i32, NovaError)>> = Mutex::new(None);
         let failed_before = |y: i32| {
+            if !has_failure.load(Ordering::Relaxed) {
+                return false;
+            }
             let failure = failure.lock().unwrap_or_else(PoisonError::into_inner);
             failure.as_ref().is_some_and(|(row, _)| *row < y)
         };
@@ -751,6 +757,7 @@ impl<'a> Pixels<'a> {
                     if failure.as_ref().is_none_or(|(row, _)| y < *row) {
                         *failure = Some((y, e));
                     }
+                    has_failure.store(true, Ordering::Release);
                     return;
                 }
                 for (p, color) in points.iter().zip(colors) {
@@ -936,6 +943,35 @@ impl<'a> Programs<'a> {
         }
         let count: usize = self.0.iter().map(|f| f.num_outputs()).sum();
         outputs.resize(inputs.len(), [0.0; 4]);
+        if self.0.len() == 1 && budget.max_recursion_depth > 0 {
+            let f = self.0[0];
+            let n = f.num_outputs();
+            if matches!(space, ColorSpace::DeviceRGB) && n == 3 {
+                f.eval_batch(inputs, outputs, 3, budget)?;
+                for (i, v) in positions.iter().zip(&*outputs) {
+                    if v[0].is_nan() || v[1].is_nan() || v[2].is_nan() {
+                        return Err(NovaError::Color("NaN color component".into()));
+                    }
+                    colors[*i] = Some([
+                        v[0].clamp(0.0, 1.0),
+                        v[1].clamp(0.0, 1.0),
+                        v[2].clamp(0.0, 1.0),
+                    ]);
+                }
+                return Ok(());
+            }
+            if matches!(space, ColorSpace::DeviceGray) && n == 1 {
+                f.eval_batch(inputs, outputs, 1, budget)?;
+                for (i, v) in positions.iter().zip(&*outputs) {
+                    if v[0].is_nan() {
+                        return Err(NovaError::Color("NaN color component".into()));
+                    }
+                    let g = v[0].clamp(0.0, 1.0);
+                    colors[*i] = Some([g, g, g]);
+                }
+                return Ok(());
+            }
+        }
         comps.resize(inputs.len() * count, 0.0);
         let mut first = 0;
         for f in &self.0 {
@@ -945,6 +981,29 @@ impl<'a> Programs<'a> {
                 comps[first..first + n].copy_from_slice(&values[..n]);
             }
             first += n;
+        }
+        if budget.max_recursion_depth > 0 && matches!(space, ColorSpace::DeviceRGB) && count == 3 {
+            for (i, c) in positions.iter().zip(comps.chunks_exact(3)) {
+                if c[0].is_nan() || c[1].is_nan() || c[2].is_nan() {
+                    return Err(NovaError::Color("NaN color component".into()));
+                }
+                colors[*i] = Some([
+                    c[0].clamp(0.0, 1.0),
+                    c[1].clamp(0.0, 1.0),
+                    c[2].clamp(0.0, 1.0),
+                ]);
+            }
+            return Ok(());
+        }
+        if budget.max_recursion_depth > 0 && matches!(space, ColorSpace::DeviceGray) && count == 1 {
+            for (i, c) in positions.iter().zip(comps.chunks_exact(1)) {
+                if c[0].is_nan() {
+                    return Err(NovaError::Color("NaN color component".into()));
+                }
+                let g = c[0].clamp(0.0, 1.0);
+                colors[*i] = Some([g, g, g]);
+            }
+            return Ok(());
         }
         for (i, comps) in positions.iter().zip(comps.chunks_exact(count)) {
             colors[*i] = Some(space.to_rgb(comps, budget)?);
@@ -967,6 +1026,11 @@ impl<'a> BitReader<'a> {
         Self { data, bit_pos: 0 }
     }
 
+    fn at_bit(data: &'a [u8], bit_pos: usize) -> Self {
+        Self { data, bit_pos }
+    }
+
+    #[inline]
     fn remaining_bits(&self) -> usize {
         self.data
             .len()
@@ -974,13 +1038,44 @@ impl<'a> BitReader<'a> {
             .saturating_sub(self.bit_pos)
     }
 
+    #[inline]
     fn read_bits(&mut self, count: u8) -> Option<u32> {
-        let count = count as usize;
-        if count == 0 || count > 32 || count > self.remaining_bits() {
+        let count_usize = count as usize;
+        if (self.bit_pos & 7) == 0 {
+            let byte_idx = self.bit_pos >> 3;
+            match count {
+                8 => {
+                    let b = *self.data.get(byte_idx)?;
+                    self.bit_pos += 8;
+                    return Some(u32::from(b));
+                }
+                16 => {
+                    let slice = self.data.get(byte_idx..byte_idx + 2)?;
+                    self.bit_pos += 16;
+                    return Some(u32::from(u16::from_be_bytes([slice[0], slice[1]])));
+                }
+                24 => {
+                    let slice = self.data.get(byte_idx..byte_idx + 3)?;
+                    self.bit_pos += 24;
+                    return Some(
+                        (u32::from(slice[0]) << 16)
+                            | (u32::from(slice[1]) << 8)
+                            | u32::from(slice[2]),
+                    );
+                }
+                32 => {
+                    let slice = self.data.get(byte_idx..byte_idx + 4)?;
+                    self.bit_pos += 32;
+                    return Some(u32::from_be_bytes([slice[0], slice[1], slice[2], slice[3]]));
+                }
+                _ => {}
+            }
+        }
+        if count_usize == 0 || count_usize > 32 || count_usize > self.remaining_bits() {
             return None;
         }
         let mut val = 0u32;
-        let mut rem = count;
+        let mut rem = count_usize;
         while rem > 0 {
             let byte_idx = self.bit_pos >> 3;
             let bit_off = self.bit_pos & 7;
@@ -996,6 +1091,7 @@ impl<'a> BitReader<'a> {
         Some(val)
     }
 
+    #[inline]
     fn align_byte(&mut self) {
         let rem = self.bit_pos & 7;
         if rem != 0 {
@@ -1004,16 +1100,114 @@ impl<'a> BitReader<'a> {
     }
 }
 
-fn decode_val(raw: u32, bits: u8, dmin: f64, dmax: f64) -> f64 {
-    let denom = if bits == 32 {
+#[inline]
+fn bit_denom(bits: u8) -> f64 {
+    if bits == 32 {
         u32::MAX as f64
     } else {
         ((1u64 << bits) - 1) as f64
-    };
-    if denom <= 0.0 {
-        dmin
-    } else {
-        dmin + (f64::from(raw) / denom) * (dmax - dmin)
+    }
+}
+
+/// Precomputed coordinate and component decode parameters for mesh streams.
+struct MeshDecoder {
+    bpc_coord: u8,
+    bpc_comp: u8,
+    x_min: f64,
+    x_scale: f64,
+    y_min: f64,
+    y_scale: f64,
+    /// Fused device transform when `ctm` is axis-aligned (`b == 0 && c == 0`).
+    aligned_xy: Option<(f64, f64, f64, f64)>,
+    ctm: Matrix,
+    comps: Vec<(f64, f64)>,
+}
+
+impl MeshDecoder {
+    fn new(bpc_coord: u8, bpc_comp: u8, n_comps: usize, decode: &[f64], ctm: Matrix) -> Self {
+        let c_denom = bit_denom(bpc_coord);
+        let x_min = decode[0];
+        let x_scale = if c_denom > 0.0 {
+            (decode[1] - decode[0]) / c_denom
+        } else {
+            0.0
+        };
+        let y_min = decode[2];
+        let y_scale = if c_denom > 0.0 {
+            (decode[3] - decode[2]) / c_denom
+        } else {
+            0.0
+        };
+        let aligned_xy = if ctm.b == 0.0 && ctm.c == 0.0 {
+            let ox = ctm.a * x_min + ctm.e;
+            let sx = ctm.a * x_scale;
+            let oy = ctm.d * y_min + ctm.f;
+            let sy = ctm.d * y_scale;
+            (ox.is_finite() && sx.is_finite() && oy.is_finite() && sy.is_finite())
+                .then_some((ox, sx, oy, sy))
+        } else {
+            None
+        };
+        let k_denom = bit_denom(bpc_comp);
+        let comps = (0..n_comps)
+            .map(|i| {
+                let dmin = decode[4 + i * 2];
+                let dmax = decode[4 + i * 2 + 1];
+                let scale = if k_denom > 0.0 {
+                    (dmax - dmin) / k_denom
+                } else {
+                    0.0
+                };
+                (dmin, scale)
+            })
+            .collect();
+        Self {
+            bpc_coord,
+            bpc_comp,
+            x_min,
+            x_scale,
+            y_min,
+            y_scale,
+            aligned_xy,
+            ctm,
+            comps,
+        }
+    }
+
+    #[inline(always)]
+    fn decode_point(&self, rx: u32, ry: u32) -> Point {
+        if let Some((ox, sx, oy, sy)) = self.aligned_xy {
+            Point::new(f64::from(rx).mul_add(sx, ox), f64::from(ry).mul_add(sy, oy))
+        } else {
+            let x = f64::from(rx).mul_add(self.x_scale, self.x_min);
+            let y = f64::from(ry).mul_add(self.y_scale, self.y_min);
+            self.ctm.transform_point(Point::new(x, y))
+        }
+    }
+
+    #[inline]
+    fn read_point(&self, br: &mut BitReader<'_>) -> Option<Point> {
+        let rx = br.read_bits(self.bpc_coord)?;
+        let ry = br.read_bits(self.bpc_coord)?;
+        Some(self.decode_point(rx, ry))
+    }
+
+    #[inline]
+    fn read_comps_into(&self, br: &mut BitReader<'_>, out: &mut [f64]) -> Option<()> {
+        for (dst, &(dmin, scale)) in out.iter_mut().zip(&self.comps) {
+            let raw = br.read_bits(self.bpc_comp)?;
+            *dst = f64::from(raw).mul_add(scale, dmin);
+        }
+        Some(())
+    }
+
+    #[inline]
+    fn read_comps_push(&self, br: &mut BitReader<'_>, out: &mut Vec<f64>) -> Option<()> {
+        for &(dmin, scale) in &self.comps {
+            let raw = br.read_bits(self.bpc_comp)?;
+            out.push(f64::from(raw).mul_add(scale, dmin));
+        }
+        Some(())
     }
 }
 
@@ -1039,33 +1233,26 @@ fn validate_mesh_bits(bpc_coord: u8, bpc_comp: u8, bpf: Option<u8>) -> NovaResul
 /// Work units of decoding a vertex, apart from those of its components.
 const VERTEX_COST: u64 = 8;
 
-#[derive(Debug, Clone)]
-struct MeshVertex {
-    pt: Point,       // device space
-    comps: Vec<f64>, // shading space color components (or 1D function parameter t)
-}
-
-impl MeshVertex {
-    fn view(&self) -> Vertex<'_> {
-        Vertex {
-            pt: self.pt,
-            comps: &self.comps,
-        }
-    }
-}
-
-/// A [`MeshVertex`] stored anywhere.
+/// A mesh vertex stored anywhere.
 #[derive(Clone, Copy)]
 struct Vertex<'a> {
     pt: Point,
     comps: &'a [f64],
 }
 
+/// Columns per spatial block for fast Y-band culling on lattice rows (handles both horizontal
+/// and vertical/rotated lattice orientations without scanning out-of-band quads).
+const LATTICE_BLOCK: usize = 64;
+
 /// Row of vertices of a lattice, with the components of all of them together.
 struct LatticeRow {
     points: Vec<Point>,
     comps: Vec<f64>,
     n_comps: usize,
+    min_y: f64,
+    max_y: f64,
+    /// `(min_y, max_y)` over each block of `LATTICE_BLOCK + 1` vertices (covering `LATTICE_BLOCK` quads).
+    block_y: Vec<(f64, f64)>,
 }
 
 impl LatticeRow {
@@ -1080,167 +1267,362 @@ impl LatticeRow {
             points: Vec::with_capacity(vertices),
             comps: Vec::with_capacity(vertices * n_comps),
             n_comps,
+            min_y: f64::INFINITY,
+            max_y: f64::NEG_INFINITY,
+            block_y: Vec::new(),
+        }
+    }
+
+    fn compute_block_bounds(&mut self) {
+        self.block_y.clear();
+        let n_quads = self.points.len().saturating_sub(1);
+        if n_quads == 0 {
+            return;
+        }
+        let n_blocks = n_quads.div_ceil(LATTICE_BLOCK);
+        self.block_y.reserve(n_blocks);
+        for blk in 0..n_blocks {
+            let start = blk * LATTICE_BLOCK;
+            let end = (start + LATTICE_BLOCK + 1).min(self.points.len());
+            let mut bmin = f64::INFINITY;
+            let mut bmax = f64::NEG_INFINITY;
+            for pt in &self.points[start..end] {
+                bmin = bmin.min(pt.y);
+                bmax = bmax.max(pt.y);
+            }
+            self.block_y.push((bmin, bmax));
         }
     }
 
     /// Replaces the row by the next one. `None` if the data end before.
-    fn read(
-        &mut self,
-        br: &mut BitReader<'_>,
-        vertices: usize,
-        (bpc_coord, bpc_comp): (u8, u8),
-        decode: &[f64],
-        ctm: Matrix,
-    ) -> Option<()> {
+    fn read(&mut self, br: &mut BitReader<'_>, vertices: usize, dec: &MeshDecoder) -> Option<()> {
         self.points.clear();
         self.comps.clear();
-        for _ in 0..vertices {
-            self.points.push(read_point(br, bpc_coord, decode, ctm)?);
-            read_comps_to(br, bpc_comp, self.n_comps, decode, &mut self.comps)?;
+        let mut min_y = f64::INFINITY;
+        let mut max_y = f64::NEG_INFINITY;
+
+        // Fast byte-aligned path for 16-bit coords + 8-bit components (most large lattices).
+        if dec.bpc_coord == 16 && dec.bpc_comp == 8 && (br.bit_pos & 7) == 0 {
+            let stride = 4 + self.n_comps;
+            let byte_start = br.bit_pos >> 3;
+            let byte_len = vertices.checked_mul(stride)?;
+            let slice = br.data.get(byte_start..byte_start.checked_add(byte_len)?)?;
+            for rec in slice.chunks_exact(stride) {
+                let rx = u32::from(u16::from_be_bytes([rec[0], rec[1]]));
+                let ry = u32::from(u16::from_be_bytes([rec[2], rec[3]]));
+                let pt = dec.decode_point(rx, ry);
+                min_y = min_y.min(pt.y);
+                max_y = max_y.max(pt.y);
+                self.points.push(pt);
+                for (&raw, &(dmin, scale)) in rec[4..].iter().zip(&dec.comps) {
+                    self.comps.push(f64::from(raw).mul_add(scale, dmin));
+                }
+            }
+            br.bit_pos += byte_len * 8;
+            self.min_y = min_y;
+            self.max_y = max_y;
+            self.compute_block_bounds();
+            return Some(());
         }
+
+        for _ in 0..vertices {
+            let pt = dec.read_point(br)?;
+            min_y = min_y.min(pt.y);
+            max_y = max_y.max(pt.y);
+            self.points.push(pt);
+            dec.read_comps_push(br, &mut self.comps)?;
+        }
+        self.min_y = min_y;
+        self.max_y = max_y;
+        self.compute_block_bounds();
         Some(())
     }
 
+    #[inline(always)]
     fn vertex(&self, i: usize) -> Vertex<'_> {
+        let base = i * self.n_comps;
         Vertex {
             pt: self.points[i],
-            comps: &self.comps[i * self.n_comps..(i + 1) * self.n_comps],
+            comps: &self.comps[base..base + self.n_comps],
         }
     }
 }
 
-fn read_point(br: &mut BitReader<'_>, bpc_coord: u8, decode: &[f64], ctm: Matrix) -> Option<Point> {
-    let rx = br.read_bits(bpc_coord)?;
-    let ry = br.read_bits(bpc_coord)?;
-    let x = decode_val(rx, bpc_coord, decode[0], decode[1]);
-    let y = decode_val(ry, bpc_coord, decode[2], decode[3]);
-    Some(ctm.transform_point(Point::new(x, y)))
-}
-
-fn read_comps(
-    br: &mut BitReader<'_>,
-    bpc_comp: u8,
-    n_comps: usize,
-    decode: &[f64],
-) -> Option<Vec<f64>> {
-    let mut comps = Vec::with_capacity(n_comps);
-    read_comps_to(br, bpc_comp, n_comps, decode, &mut comps)?;
-    Some(comps)
-}
-
-/// Adds the components of a vertex to `out`.
-fn read_comps_to(
-    br: &mut BitReader<'_>,
-    bpc_comp: u8,
-    n_comps: usize,
-    decode: &[f64],
-    out: &mut Vec<f64>,
-) -> Option<()> {
-    for i in 0..n_comps {
-        let raw = br.read_bits(bpc_comp)?;
-        let dmin = decode[4 + i * 2];
-        let dmax = decode[4 + i * 2 + 1];
-        out.push(decode_val(raw, bpc_comp, dmin, dmax));
+/// Splits `canvas` into `num_bands` disjoint horizontal row strips.
+fn canvas_bands(canvas: &mut Canvas, num_bands: usize) -> Vec<(IRect, &mut [f32])> {
+    let rect = canvas.rect;
+    let height = rect.height();
+    let width = rect.width();
+    let n = num_bands.clamp(1, height.max(1));
+    let mut rest = &mut canvas.data[..];
+    let mut out = Vec::with_capacity(n);
+    let mut y = rect.y0;
+    for i in 0..n {
+        let rem_rows = (rect.y1 - y) as usize;
+        let rem_bands = n - i;
+        let rows = rem_rows.div_ceil(rem_bands);
+        let y1 = y + rows as i32;
+        let slice = take(&mut rest, rows * width * 4);
+        out.push((IRect::new(rect.x0, y, rect.x1, y1), slice));
+        y = y1;
     }
-    Some(())
+    out
 }
 
-/// Rasterizes a single Gouraud-shaded triangle over what is already in `canvas` (painter's order).
+/// Direct linear-space RGB conversion without `ColorSpace::to_rgb_with_depth` overhead.
+#[inline(always)]
+fn direct_vertex_rgb(space: &ColorSpace, comps: &[f64]) -> Option<[f64; 3]> {
+    match space {
+        ColorSpace::DeviceRGB if comps.len() == 3 => {
+            let (r, g, b) = (comps[0], comps[1], comps[2]);
+            if r.is_nan() || g.is_nan() || b.is_nan() {
+                return None;
+            }
+            Some([r.clamp(0.0, 1.0), g.clamp(0.0, 1.0), b.clamp(0.0, 1.0)])
+        }
+        ColorSpace::DeviceGray if comps.len() == 1 => {
+            let g = comps[0];
+            if g.is_nan() {
+                return None;
+            }
+            let g = g.clamp(0.0, 1.0);
+            Some([g, g, g])
+        }
+        _ => None,
+    }
+}
+
+/// Tightens a scanline offset interval `[lo, hi]` using the linear inequality `w + k * dw >= -1e-6`.
+#[inline(always)]
+fn clip_edge_span(w: f64, dw: f64, lo: &mut i32, hi: &mut i32) {
+    const EPS: f64 = -1e-6;
+    if dw > 1e-18 {
+        let k = ((EPS - w) / dw).ceil();
+        if k > f64::from(*lo) {
+            *lo = if k > f64::from(*hi) + 1.0 {
+                *hi + 1
+            } else {
+                (k as i32 - 1).max(*lo)
+            };
+        }
+    } else if dw < -1e-18 {
+        let k = ((EPS - w) / dw).floor();
+        if k < f64::from(*hi) {
+            *hi = if k < f64::from(*lo) - 1.0 {
+                *lo - 1
+            } else {
+                (k as i32 + 1).min(*hi)
+            };
+        }
+    } else if w < EPS {
+        *lo = *hi + 1;
+    }
+}
+
+/// Rasterizes a single Gouraud-shaded triangle over `band_data` (painter's order).
+/// Returns the work units consumed for pixels in this band (callers batch-charge `WorkMeter`).
 #[allow(clippy::too_many_arguments)]
-fn rasterize_gouraud_tri(
+fn rasterize_gouraud_tri_band(
     v0: Vertex<'_>,
     v1: Vertex<'_>,
     v2: Vertex<'_>,
     shading: &Shading,
     functions: &[Arc<PdfFunction>],
-    canvas: &mut Canvas,
+    is_direct_rgb: bool,
+    fn_cost: u64,
+    band_rect: IRect,
+    band_data: &mut [f32],
     budget: &Budget,
-    work: &WorkMeter,
     interp_buf: &mut Vec<f64>,
     fn_buf: &mut Vec<f64>,
-) -> NovaResult<()> {
-    let rect = canvas.rect;
-    let min_x = v0.pt.x.min(v1.pt.x).min(v2.pt.x).floor() as i32;
-    let max_x = v0.pt.x.max(v1.pt.x).max(v2.pt.x).ceil() as i32;
-    let min_y = v0.pt.y.min(v1.pt.y).min(v2.pt.y).floor() as i32;
-    let max_y = v0.pt.y.max(v1.pt.y).max(v2.pt.y).ceil() as i32;
-
-    let x0 = min_x.max(rect.x0);
-    let x1 = max_x.min(rect.x1 - 1);
-    let y0 = min_y.max(rect.y0);
-    let y1 = max_y.min(rect.y1 - 1);
-    let area_px = IRect::new(x0, y0, x1.saturating_add(1), y1.saturating_add(1)).area();
-    work.charge(64 + area_px as u64)?;
-    if x0 > x1 || y0 > y1 {
-        return Ok(());
+) -> NovaResult<u64> {
+    let min_yf = v0.pt.y.min(v1.pt.y).min(v2.pt.y);
+    let max_yf = v0.pt.y.max(v1.pt.y).max(v2.pt.y);
+    let min_xf = v0.pt.x.min(v1.pt.x).min(v2.pt.x);
+    let max_xf = v0.pt.x.max(v1.pt.x).max(v2.pt.x);
+    if !min_xf.is_finite() || !max_xf.is_finite() || !min_yf.is_finite() || !max_yf.is_finite() {
+        return Ok(0);
     }
+
+    // Exact pixel-center bounding box (centers sit at x + 0.5, y + 0.5).
+    // Padding covers the `-1e-6` barycentric tolerance even on very large triangles.
+    let pad_y = ((max_yf - min_yf) * 2e-6).max(1e-5);
+    let y0 = ((min_yf - 0.5 - pad_y).ceil() as i32).max(band_rect.y0);
+    let y1 = ((max_yf - 0.5 + pad_y).floor() as i32).min(band_rect.y1 - 1);
+    if y0 > y1 {
+        return Ok(0);
+    }
+    let pad_x = ((max_xf - min_xf) * 2e-6).max(1e-5);
+    let x0 = ((min_xf - 0.5 - pad_x).ceil() as i32).max(band_rect.x0);
+    let x1 = ((max_xf - 0.5 + pad_x).floor() as i32).min(band_rect.x1 - 1);
+    if x0 > x1 {
+        return Ok(0);
+    }
+
+    let area_px = ((x1 - x0 + 1) as u64).saturating_mul((y1 - y0 + 1) as u64);
+    let mut work_units = area_px;
 
     let area =
         (v1.pt.x - v0.pt.x) * (v2.pt.y - v0.pt.y) - (v2.pt.x - v0.pt.x) * (v1.pt.y - v0.pt.y);
     if !area.is_finite() || area.abs() < 1e-12 {
-        return Ok(());
+        return Ok(work_units);
     }
     let inv_area = 1.0 / area;
-    let n_comps = v0.comps.len();
     let has_fn = !functions.is_empty();
     if has_fn {
-        work.charge((area_px as u64).saturating_mul(evaluation_cost(functions)))?;
+        work_units = work_units.saturating_add(area_px.saturating_mul(fn_cost));
     }
 
-    // Fast path when no shading function: preconvert vertex RGBs once (exact for linear color spaces).
-    let direct_rgb = if !has_fn
-        && matches!(
-            shading.color_space,
-            ColorSpace::DeviceGray | ColorSpace::DeviceRGB
-        ) {
+    let width = band_rect.width();
+
+    // Fast path for single-pixel bounding boxes (majority of triangles in dense meshes):
+    // check barycentric inclusion before touching vertex color components.
+    if x0 == x1 && y0 == y1 {
+        let px = f64::from(x0) + 0.5;
+        let py = f64::from(y0) + 0.5;
+        let w0 = ((v1.pt.x - px) * (v2.pt.y - py) - (v2.pt.x - px) * (v1.pt.y - py)) * inv_area;
+        if w0 < -1e-6 {
+            return Ok(work_units);
+        }
+        let w1 = ((v2.pt.x - px) * (v0.pt.y - py) - (v0.pt.x - px) * (v2.pt.y - py)) * inv_area;
+        let w2 = 1.0 - w0 - w1;
+        if w1 < -1e-6 || w2 < -1e-6 {
+            return Ok(work_units);
+        }
+        let rgb = if is_direct_rgb {
+            let c0 = direct_vertex_rgb(&shading.color_space, v0.comps)
+                .ok_or_else(|| NovaError::Color("NaN color component".into()))?;
+            let c1 = direct_vertex_rgb(&shading.color_space, v1.comps)
+                .ok_or_else(|| NovaError::Color("NaN color component".into()))?;
+            let c2 = direct_vertex_rgb(&shading.color_space, v2.comps)
+                .ok_or_else(|| NovaError::Color("NaN color component".into()))?;
+            [
+                (w0 * c0[0] + w1 * c1[0] + w2 * c2[0]).clamp(0.0, 1.0),
+                (w0 * c0[1] + w1 * c1[1] + w2 * c2[1]).clamp(0.0, 1.0),
+                (w0 * c0[2] + w1 * c1[2] + w2 * c2[2]).clamp(0.0, 1.0),
+            ]
+        } else {
+            let n_comps = v0.comps.len();
+            interp_buf.clear();
+            for c in 0..n_comps {
+                interp_buf.push(w0 * v0.comps[c] + w1 * v1.comps[c] + w2 * v2.comps[c]);
+            }
+            if has_fn {
+                eval_shading_color(&shading.color_space, functions, interp_buf, budget, fn_buf)?
+            } else {
+                shading.color_space.to_rgb(interp_buf, budget)?
+            }
+        };
+        let base = ((y0 - band_rect.y0) as usize * width + (x0 - band_rect.x0) as usize) * 4;
+        band_data[base..base + 4].copy_from_slice(&[
+            rgb[0] as f32,
+            rgb[1] as f32,
+            rgb[2] as f32,
+            1.0,
+        ]);
+        return Ok(work_units);
+    }
+
+    let direct_rgb = if is_direct_rgb {
         Some([
-            shading.color_space.to_rgb(v0.comps, budget)?,
-            shading.color_space.to_rgb(v1.comps, budget)?,
-            shading.color_space.to_rgb(v2.comps, budget)?,
+            direct_vertex_rgb(&shading.color_space, v0.comps)
+                .ok_or_else(|| NovaError::Color("NaN color component".into()))?,
+            direct_vertex_rgb(&shading.color_space, v1.comps)
+                .ok_or_else(|| NovaError::Color("NaN color component".into()))?,
+            direct_vertex_rgb(&shading.color_space, v2.comps)
+                .ok_or_else(|| NovaError::Color("NaN color component".into()))?,
         ])
     } else {
         None
     };
 
+    let dw0_dx = (v1.pt.y - v2.pt.y) * inv_area;
+    let dw0_dy = (v2.pt.x - v1.pt.x) * inv_area;
+    let dw1_dx = (v2.pt.y - v0.pt.y) * inv_area;
+    let dw1_dy = (v0.pt.x - v2.pt.x) * inv_area;
+    let dw2_dx = -(dw0_dx + dw1_dx);
+
+    let px0 = f64::from(x0) + 0.5;
+    let py0 = f64::from(y0) + 0.5;
+    let mut w0_row =
+        ((v1.pt.x - px0) * (v2.pt.y - py0) - (v2.pt.x - px0) * (v1.pt.y - py0)) * inv_area;
+    let mut w1_row =
+        ((v2.pt.x - px0) * (v0.pt.y - py0) - (v0.pt.x - px0) * (v2.pt.y - py0)) * inv_area;
+
+    let span_max = x1 - x0;
+    let use_clip = span_max >= 8;
+    let n_comps = v0.comps.len();
+
     for y in y0..=y1 {
-        let py = f64::from(y) + 0.5;
-        for x in x0..=x1 {
-            let px = f64::from(x) + 0.5;
-            let w0 = ((v1.pt.x - px) * (v2.pt.y - py) - (v2.pt.x - px) * (v1.pt.y - py)) * inv_area;
-            let w1 = ((v2.pt.x - px) * (v0.pt.y - py) - (v0.pt.x - px) * (v2.pt.y - py)) * inv_area;
-            let w2 = 1.0 - w0 - w1;
-
-            if w0 < -1e-6 || w1 < -1e-6 || w2 < -1e-6 {
-                continue;
+        let mut k_lo = 0i32;
+        let mut k_hi = span_max;
+        if use_clip {
+            clip_edge_span(w0_row, dw0_dx, &mut k_lo, &mut k_hi);
+            if k_lo <= k_hi {
+                clip_edge_span(w1_row, dw1_dx, &mut k_lo, &mut k_hi);
             }
-            let rgb = if let Some(ref vrgb) = direct_rgb {
-                [
-                    (w0 * vrgb[0][0] + w1 * vrgb[1][0] + w2 * vrgb[2][0]).clamp(0.0, 1.0),
-                    (w0 * vrgb[0][1] + w1 * vrgb[1][1] + w2 * vrgb[2][1]).clamp(0.0, 1.0),
-                    (w0 * vrgb[0][2] + w1 * vrgb[1][2] + w2 * vrgb[2][2]).clamp(0.0, 1.0),
-                ]
-            } else {
-                interp_buf.clear();
-                for c in 0..n_comps {
-                    interp_buf.push(w0 * v0.comps[c] + w1 * v1.comps[c] + w2 * v2.comps[c]);
-                }
-                if has_fn {
-                    eval_shading_color(&shading.color_space, functions, interp_buf, budget, fn_buf)?
-                } else {
-                    shading.color_space.to_rgb(interp_buf, budget)?
-                }
-            };
-
-            let base = ((y - rect.y0) as usize * rect.width() + (x - rect.x0) as usize) * 4;
-            canvas.data[base..base + 4].copy_from_slice(&[
-                rgb[0] as f32,
-                rgb[1] as f32,
-                rgb[2] as f32,
-                1.0,
-            ]);
+            if k_lo <= k_hi {
+                clip_edge_span(1.0 - w0_row - w1_row, dw2_dx, &mut k_lo, &mut k_hi);
+            }
         }
+        if k_lo <= k_hi {
+            let row_base = (y - band_rect.y0) as usize * width;
+            let x_off = (x0 - band_rect.x0) as usize;
+            let kf = f64::from(k_lo);
+            let mut w0 = w0_row + kf * dw0_dx;
+            let mut w1 = w1_row + kf * dw1_dx;
+
+            if let Some(ref vrgb) = direct_rgb {
+                let (c0, c1, c2) = (vrgb[0], vrgb[1], vrgb[2]);
+                for k in k_lo..=k_hi {
+                    let w2 = 1.0 - w0 - w1;
+                    if w0 >= -1e-6 && w1 >= -1e-6 && w2 >= -1e-6 {
+                        let r = (w0 * c0[0] + w1 * c1[0] + w2 * c2[0]).clamp(0.0, 1.0);
+                        let g = (w0 * c0[1] + w1 * c1[1] + w2 * c2[1]).clamp(0.0, 1.0);
+                        let b = (w0 * c0[2] + w1 * c1[2] + w2 * c2[2]).clamp(0.0, 1.0);
+                        let base = (row_base + x_off + k as usize) * 4;
+                        band_data[base..base + 4]
+                            .copy_from_slice(&[r as f32, g as f32, b as f32, 1.0]);
+                    }
+                    w0 += dw0_dx;
+                    w1 += dw1_dx;
+                }
+            } else {
+                for k in k_lo..=k_hi {
+                    let w2 = 1.0 - w0 - w1;
+                    if w0 >= -1e-6 && w1 >= -1e-6 && w2 >= -1e-6 {
+                        interp_buf.clear();
+                        for c in 0..n_comps {
+                            interp_buf.push(w0 * v0.comps[c] + w1 * v1.comps[c] + w2 * v2.comps[c]);
+                        }
+                        let rgb = if has_fn {
+                            eval_shading_color(
+                                &shading.color_space,
+                                functions,
+                                interp_buf,
+                                budget,
+                                fn_buf,
+                            )?
+                        } else {
+                            shading.color_space.to_rgb(interp_buf, budget)?
+                        };
+                        let base = (row_base + x_off + k as usize) * 4;
+                        band_data[base..base + 4].copy_from_slice(&[
+                            rgb[0] as f32,
+                            rgb[1] as f32,
+                            rgb[2] as f32,
+                            1.0,
+                        ]);
+                    }
+                    w0 += dw0_dx;
+                    w1 += dw1_dx;
+                }
+            }
+        }
+        w0_row += dw0_dy;
+        w1_row += dw1_dy;
     }
-    Ok(())
+    Ok(work_units)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1267,102 +1649,284 @@ fn render_freeform_gouraud(
         return Err(NovaError::Render("Type 4 Decode array too short".into()));
     }
 
-    let mut br = BitReader::new(data);
-    let mut v_a: Option<MeshVertex> = None;
-    let mut v_b: Option<MeshVertex> = None;
-    let mut v_c: Option<MeshVertex> = None;
-    let mut interp_buf = Vec::with_capacity(n_comps);
-    let mut fn_buf = Vec::with_capacity(8);
+    let dec = MeshDecoder::new(bpc_coord, bpc_comp, n_comps, decode, ctm);
+    let is_direct_rgb = functions.is_empty()
+        && budget.max_recursion_depth > 0
+        && matches!(
+            shading.color_space,
+            ColorSpace::DeviceGray | ColorSpace::DeviceRGB
+        );
+    let fn_cost = if functions.is_empty() {
+        0
+    } else {
+        evaluation_cost(functions)
+    };
+    let rect = canvas.rect;
+    let rect_y0 = f64::from(rect.y0);
+    let rect_y1 = f64::from(rect.y1);
+    let rect_x0 = f64::from(rect.x0);
+    let rect_x1 = f64::from(rect.x1);
+    let threads = default_threads();
 
-    while let Some(flag) = br.read_bits(bpf) {
-        let Some(pt) = read_point(&mut br, bpc_coord, decode, ctm) else {
-            break;
-        };
-        let Some(comps) = read_comps(&mut br, bpc_comp, n_comps, decode) else {
-            break;
-        };
-        br.align_byte();
-        work.charge(VERTEX_COST + n_comps as u64)?;
-        let v = MeshVertex { pt, comps };
-        match flag {
-            0 => {
-                // Start new free triangle (read two more vertices)
-                let Some(f1) = br.read_bits(bpf) else { break };
-                let _ = f1;
-                let Some(pt1) = read_point(&mut br, bpc_coord, decode, ctm) else {
-                    break;
+    // Bounded triangle chunk for parallel band rasterization without unbounded RSS.
+    const MAX_CHUNK_TRIS: usize = 16_384;
+    let bytes_per_tri = size_of::<([Point; 3], f64, f64)>() + 3 * n_comps * size_of::<f64>();
+    let chunk_cap =
+        (budget.max_memory_bytes.min(8 << 20) / bytes_per_tri.max(1)).clamp(64, MAX_CHUNK_TRIS);
+    let mut tri_pts: Vec<([Point; 3], f64, f64)> = Vec::new();
+    let mut tri_comps: Vec<f64> = Vec::new();
+
+    let flush_chunk = |tri_pts: &mut Vec<([Point; 3], f64, f64)>,
+                       tri_comps: &mut Vec<f64>,
+                       canvas: &mut Canvas|
+     -> NovaResult<()> {
+        if tri_pts.is_empty() {
+            return Ok(());
+        }
+        let n_tris = tri_pts.len();
+        work.charge(n_tris as u64 * 64)?;
+        let use_par = threads > 1 && n_tris >= 2048 && canvas.rect.height() >= 32;
+        if !use_par {
+            let mut interp_buf = Vec::with_capacity(n_comps);
+            let mut fn_buf = Vec::with_capacity(8);
+            let mut local_work = 0u64;
+            let band_rect = canvas.rect;
+            for (i, &(pts, _, _)) in tri_pts.iter().enumerate() {
+                let cbase = i * 3 * n_comps;
+                let v0 = Vertex {
+                    pt: pts[0],
+                    comps: &tri_comps[cbase..cbase + n_comps],
                 };
-                let Some(c1) = read_comps(&mut br, bpc_comp, n_comps, decode) else {
-                    break;
+                let v1 = Vertex {
+                    pt: pts[1],
+                    comps: &tri_comps[cbase + n_comps..cbase + 2 * n_comps],
                 };
-                br.align_byte();
-                let Some(f2) = br.read_bits(bpf) else { break };
-                let _ = f2;
-                let Some(pt2) = read_point(&mut br, bpc_coord, decode, ctm) else {
-                    break;
+                let v2 = Vertex {
+                    pt: pts[2],
+                    comps: &tri_comps[cbase + 2 * n_comps..cbase + 3 * n_comps],
                 };
-                let Some(c2) = read_comps(&mut br, bpc_comp, n_comps, decode) else {
-                    break;
-                };
-                br.align_byte();
-                let v1 = MeshVertex { pt: pt1, comps: c1 };
-                let v2 = MeshVertex { pt: pt2, comps: c2 };
-                rasterize_gouraud_tri(
-                    v.view(),
-                    v1.view(),
-                    v2.view(),
+                local_work = local_work.saturating_add(rasterize_gouraud_tri_band(
+                    v0,
+                    v1,
+                    v2,
                     shading,
                     functions,
-                    canvas,
+                    is_direct_rgb,
+                    fn_cost,
+                    band_rect,
+                    &mut canvas.data,
                     budget,
-                    work,
                     &mut interp_buf,
                     &mut fn_buf,
+                )?);
+                if local_work >= 65_536 {
+                    work.charge(local_work)?;
+                    local_work = 0;
+                }
+            }
+            if local_work > 0 {
+                work.charge(local_work)?;
+            }
+        } else {
+            let num_bands = (threads * 2).min(canvas.rect.height() / 8).max(1);
+            let bands = canvas_bands(canvas, num_bands);
+            let pts_ref: &[([Point; 3], f64, f64)] = tri_pts;
+            let comps_ref: &[f64] = tri_comps;
+            try_par_jobs(
+                bands,
+                threads,
+                || (Vec::with_capacity(n_comps), Vec::with_capacity(8)),
+                |(interp_buf, fn_buf), (band_rect, band_data)| {
+                    let by0 = f64::from(band_rect.y0) - 1.0;
+                    let by1 = f64::from(band_rect.y1) + 1.0;
+                    let mut local_work = 0u64;
+                    for (i, &(pts, min_y, max_y)) in pts_ref.iter().enumerate() {
+                        if max_y < by0 || min_y > by1 {
+                            continue;
+                        }
+                        let cbase = i * 3 * n_comps;
+                        let v0 = Vertex {
+                            pt: pts[0],
+                            comps: &comps_ref[cbase..cbase + n_comps],
+                        };
+                        let v1 = Vertex {
+                            pt: pts[1],
+                            comps: &comps_ref[cbase + n_comps..cbase + 2 * n_comps],
+                        };
+                        let v2 = Vertex {
+                            pt: pts[2],
+                            comps: &comps_ref[cbase + 2 * n_comps..cbase + 3 * n_comps],
+                        };
+                        local_work = local_work.saturating_add(rasterize_gouraud_tri_band(
+                            v0,
+                            v1,
+                            v2,
+                            shading,
+                            functions,
+                            is_direct_rgb,
+                            fn_cost,
+                            band_rect,
+                            band_data,
+                            budget,
+                            interp_buf,
+                            fn_buf,
+                        )?);
+                        if local_work >= 65_536 {
+                            work.charge(local_work)?;
+                            local_work = 0;
+                        }
+                    }
+                    if local_work > 0 {
+                        work.charge(local_work)?;
+                    }
+                    Ok(())
+                },
+            )?;
+        }
+        tri_pts.clear();
+        tri_comps.clear();
+        Ok(())
+    };
+
+    let mut br = BitReader::new(data);
+    let mut pt_a = Point::new(0.0, 0.0);
+    let mut pt_b = Point::new(0.0, 0.0);
+    let mut pt_c = Point::new(0.0, 0.0);
+    let mut comp_a = vec![0.0; n_comps];
+    let mut comp_b = vec![0.0; n_comps];
+    let mut comp_c = vec![0.0; n_comps];
+    let mut has_prev = false;
+    let mut cur_comp = vec![0.0; n_comps];
+    let mut vert_work = 0u64;
+    let v_cost = VERTEX_COST + n_comps as u64;
+
+    let mut push_tri = |p0: Point,
+                        c0: &[f64],
+                        p1: Point,
+                        c1: &[f64],
+                        p2: Point,
+                        c2: &[f64],
+                        vert_work: &mut u64,
+                        canvas: &mut Canvas|
+     -> NovaResult<()> {
+        let min_y = p0.y.min(p1.y).min(p2.y);
+        let max_y = p0.y.max(p1.y).max(p2.y);
+        let min_x = p0.x.min(p1.x).min(p2.x);
+        let max_x = p0.x.max(p1.x).max(p2.x);
+        if max_y < rect_y0 - 1.0
+            || min_y > rect_y1 + 1.0
+            || max_x < rect_x0 - 1.0
+            || min_x > rect_x1 + 1.0
+        {
+            *vert_work = vert_work.saturating_add(64);
+            return Ok(());
+        }
+        tri_pts.push(([p0, p1, p2], min_y, max_y));
+        tri_comps.extend_from_slice(c0);
+        tri_comps.extend_from_slice(c1);
+        tri_comps.extend_from_slice(c2);
+        if tri_pts.len() >= chunk_cap {
+            flush_chunk(&mut tri_pts, &mut tri_comps, canvas)?;
+        }
+        Ok(())
+    };
+
+    while let Some(flag) = br.read_bits(bpf) {
+        let Some(pt) = dec.read_point(&mut br) else {
+            break;
+        };
+        if dec.read_comps_into(&mut br, &mut cur_comp).is_none() {
+            break;
+        }
+        br.align_byte();
+        vert_work = vert_work.saturating_add(v_cost);
+        if vert_work >= 65_536 {
+            work.charge(vert_work)?;
+            vert_work = 0;
+        }
+        match flag {
+            0 => {
+                if br.read_bits(bpf).is_none() {
+                    break;
+                }
+                let Some(pt1) = dec.read_point(&mut br) else {
+                    break;
+                };
+                if dec.read_comps_into(&mut br, &mut comp_b).is_none() {
+                    break;
+                }
+                br.align_byte();
+                if br.read_bits(bpf).is_none() {
+                    break;
+                }
+                let Some(pt2) = dec.read_point(&mut br) else {
+                    break;
+                };
+                if dec.read_comps_into(&mut br, &mut comp_c).is_none() {
+                    break;
+                }
+                br.align_byte();
+                comp_a.copy_from_slice(&cur_comp);
+                pt_a = pt;
+                pt_b = pt1;
+                pt_c = pt2;
+                has_prev = true;
+                push_tri(
+                    pt_a,
+                    &comp_a,
+                    pt_b,
+                    &comp_b,
+                    pt_c,
+                    &comp_c,
+                    &mut vert_work,
+                    canvas,
                 )?;
-                v_a = Some(v);
-                v_b = Some(v1);
-                v_c = Some(v2);
             }
             1 => {
-                if let (Some(vb), Some(vc)) = (v_b.clone(), v_c.clone()) {
-                    rasterize_gouraud_tri(
-                        vb.view(),
-                        vc.view(),
-                        v.view(),
-                        shading,
-                        functions,
+                if has_prev {
+                    push_tri(
+                        pt_b,
+                        &comp_b,
+                        pt_c,
+                        &comp_c,
+                        pt,
+                        &cur_comp,
+                        &mut vert_work,
                         canvas,
-                        budget,
-                        work,
-                        &mut interp_buf,
-                        &mut fn_buf,
                     )?;
-                    v_a = Some(vb);
-                    v_b = Some(vc);
-                    v_c = Some(v);
+                    pt_a = pt_b;
+                    pt_b = pt_c;
+                    pt_c = pt;
+                    comp_a.copy_from_slice(&comp_b);
+                    comp_b.copy_from_slice(&comp_c);
+                    comp_c.copy_from_slice(&cur_comp);
                 }
             }
             2 => {
-                if let (Some(va), Some(vc)) = (v_a.clone(), v_c.clone()) {
-                    rasterize_gouraud_tri(
-                        va.view(),
-                        vc.view(),
-                        v.view(),
-                        shading,
-                        functions,
+                if has_prev {
+                    push_tri(
+                        pt_a,
+                        &comp_a,
+                        pt_c,
+                        &comp_c,
+                        pt,
+                        &cur_comp,
+                        &mut vert_work,
                         canvas,
-                        budget,
-                        work,
-                        &mut interp_buf,
-                        &mut fn_buf,
                     )?;
-                    v_b = Some(vc);
-                    v_c = Some(v);
+                    pt_b = pt_c;
+                    pt_c = pt;
+                    comp_b.copy_from_slice(&comp_c);
+                    comp_c.copy_from_slice(&cur_comp);
                 }
             }
             _ => break,
         }
     }
+    if vert_work > 0 {
+        work.charge(vert_work)?;
+    }
+    flush_chunk(&mut tri_pts, &mut tri_comps, canvas)?;
 
     Ok(())
 }
@@ -1403,49 +1967,224 @@ fn render_lattice_gouraud(
         return Ok(());
     }
     // Decoded vertices take much more than in the stream.
-    let bytes = LatticeRow::bytes(vpr, n_comps).and_then(|row| row.checked_mul(2));
-    if bytes.is_none_or(|bytes| bytes > budget.max_memory_bytes) {
+    let row_bytes = LatticeRow::bytes(vpr, n_comps);
+    let two_rows_bytes = row_bytes.and_then(|row| row.checked_mul(2));
+    if two_rows_bytes.is_none_or(|bytes| bytes > budget.max_memory_bytes) {
         return Err(NovaError::LimitExceeded(
             "mesh rows need too much memory".into(),
         ));
     }
+    let row_bytes = row_bytes.unwrap();
 
-    let mut br = BitReader::new(data);
-    let bits = (bpc_coord, bpc_comp);
-    // Only two rows are in memory at a time, however many there are.
-    let mut above = LatticeRow::with_capacity(vpr, n_comps);
-    let mut below = LatticeRow::with_capacity(vpr, n_comps);
-    let mut interp_buf = Vec::with_capacity(n_comps);
-    let mut fn_buf = Vec::with_capacity(8);
-    let row_cost = (vpr as u64).saturating_mul(VERTEX_COST + n_comps as u64);
-    let mut read = |row: &mut LatticeRow| -> NovaResult<bool> {
-        work.charge(row_cost)?;
-        Ok(row.read(&mut br, vpr, bits, decode, ctm).is_some())
+    let dec = MeshDecoder::new(bpc_coord, bpc_comp, n_comps, decode, ctm);
+    let is_direct_rgb = functions.is_empty()
+        && budget.max_recursion_depth > 0
+        && matches!(
+            shading.color_space,
+            ColorSpace::DeviceGray | ColorSpace::DeviceRGB
+        );
+    let fn_cost = if functions.is_empty() {
+        0
+    } else {
+        evaluation_cost(functions)
     };
+    let bits_per_row = vpr.saturating_mul(bits_per_vert);
+    let total_rows = total_bits / bits_per_row.max(1);
+    let row_cost = (vpr as u64).saturating_mul(VERTEX_COST + n_comps as u64);
+    let threads = default_threads();
 
-    if !read(&mut above)? {
+    // Parallel chunked decode + band-parallel rasterization for substantial lattices.
+    let max_chunk_rows = (budget.max_memory_bytes.min(8 << 20) / row_bytes.max(1)).clamp(2, 96);
+    let use_par = threads > 1
+        && total_rows >= 4
+        && (total_rows - 1).saturating_mul(vpr - 1) >= 4096
+        && canvas.rect.height() >= 32
+        && max_chunk_rows >= 4;
+
+    if !use_par {
+        let mut br = BitReader::new(data);
+        // Only two rows are in memory at a time, however many there are.
+        let mut above = LatticeRow::with_capacity(vpr, n_comps);
+        let mut below = LatticeRow::with_capacity(vpr, n_comps);
+        let mut interp_buf = Vec::with_capacity(n_comps);
+        let mut fn_buf = Vec::with_capacity(8);
+        let band_rect = canvas.rect;
+        let by0 = f64::from(band_rect.y0) - 1.0;
+        let by1 = f64::from(band_rect.y1) + 1.0;
+
+        work.charge(row_cost)?;
+        if above.read(&mut br, vpr, &dec).is_none() {
+            return Ok(());
+        }
+        while {
+            work.charge(row_cost)?;
+            below.read(&mut br, vpr, &dec).is_some()
+        } {
+            let tri_base_work = ((vpr - 1) as u64).saturating_mul(128);
+            let mut local_work = tri_base_work;
+            if above.max_y.max(below.max_y) >= by0 && above.min_y.min(below.min_y) <= by1 {
+                for col in 0..(vpr - 1) {
+                    let (a, b) = (above.vertex(col), above.vertex(col + 1));
+                    let (c, d) = (below.vertex(col), below.vertex(col + 1));
+                    for [v0, v1, v2] in [[a, b, c], [b, d, c]] {
+                        local_work = local_work.saturating_add(rasterize_gouraud_tri_band(
+                            v0,
+                            v1,
+                            v2,
+                            shading,
+                            functions,
+                            is_direct_rgb,
+                            fn_cost,
+                            band_rect,
+                            &mut canvas.data,
+                            budget,
+                            &mut interp_buf,
+                            &mut fn_buf,
+                        )?);
+                    }
+                }
+            }
+            work.charge(local_work)?;
+            std::mem::swap(&mut above, &mut below);
+        }
         return Ok(());
     }
-    while read(&mut below)? {
-        for col in 0..(vpr - 1) {
-            let (a, b) = (above.vertex(col), above.vertex(col + 1));
-            let (c, d) = (below.vertex(col), below.vertex(col + 1));
-            for [v0, v1, v2] in [[a, b, c], [b, d, c]] {
-                rasterize_gouraud_tri(
-                    v0,
-                    v1,
-                    v2,
-                    shading,
-                    functions,
-                    canvas,
-                    budget,
-                    work,
-                    &mut interp_buf,
-                    &mut fn_buf,
-                )?;
-            }
+
+    // Parallel path: decode a chunk of rows in parallel (exact bit offset per row),
+    // then rasterize across disjoint horizontal canvas bands in exact painter's order.
+    let mut rows: Vec<LatticeRow> = (0..max_chunk_rows)
+        .map(|_| LatticeRow::with_capacity(vpr, n_comps))
+        .collect();
+    let num_bands = (threads * 2).min(canvas.rect.height() / 8).max(1);
+
+    let mut next_row = 0usize;
+    let mut carry = false;
+    while next_row < total_rows {
+        let start_slot = usize::from(carry);
+        let to_decode = (total_rows - next_row).min(max_chunk_rows - start_slot);
+        if to_decode == 0 {
+            break;
         }
-        std::mem::swap(&mut above, &mut below);
+        work.charge(row_cost.saturating_mul(to_decode as u64))?;
+
+        let first_row_idx = next_row;
+        let decode_jobs: Vec<(usize, &mut LatticeRow)> = rows[start_slot..start_slot + to_decode]
+            .iter_mut()
+            .enumerate()
+            .collect();
+        par_jobs(
+            decode_jobs,
+            threads,
+            || (),
+            |(), (offset, row)| {
+                let row_idx = first_row_idx + offset;
+                let mut br = BitReader::at_bit(data, row_idx * bits_per_row);
+                let _ = row.read(&mut br, vpr, &dec);
+            },
+        );
+
+        let chunk_len = start_slot + to_decode;
+        next_row += to_decode;
+
+        if chunk_len >= 2 {
+            let pairs = chunk_len - 1;
+            work.charge(
+                (pairs as u64)
+                    .saturating_mul((vpr - 1) as u64)
+                    .saturating_mul(128),
+            )?;
+            let active_rows = &rows[..chunk_len];
+            let bands = canvas_bands(canvas, num_bands);
+            try_par_jobs(
+                bands,
+                threads,
+                || (Vec::with_capacity(n_comps), Vec::with_capacity(8)),
+                |(interp_buf, fn_buf), (band_rect, band_data)| {
+                    let by0 = f64::from(band_rect.y0) - 0.5;
+                    let by1 = f64::from(band_rect.y1) + 0.5;
+                    let bx0 = f64::from(band_rect.x0) - 0.5;
+                    let bx1 = f64::from(band_rect.x1) + 0.5;
+                    let n_quads = vpr - 1;
+                    let mut local_work = 0u64;
+                    for r in 0..pairs {
+                        let above = &active_rows[r];
+                        let below = &active_rows[r + 1];
+                        if above.max_y.max(below.max_y) < by0 || above.min_y.min(below.min_y) > by1
+                        {
+                            continue;
+                        }
+                        let a_pts = &above.points;
+                        let b_pts = &below.points;
+                        for (blk, (&(ay0, ay1), &(by_lo, by_hi))) in
+                            above.block_y.iter().zip(&below.block_y).enumerate()
+                        {
+                            if ay1.max(by_hi) < by0 || ay0.min(by_lo) > by1 {
+                                continue;
+                            }
+                            let c_start = blk * LATTICE_BLOCK;
+                            let c_end = (c_start + LATTICE_BLOCK).min(n_quads);
+                            for col in c_start..c_end {
+                                let pa = a_pts[col];
+                                let pb = a_pts[col + 1];
+                                let pc = b_pts[col];
+                                let pd = b_pts[col + 1];
+                                // Inline quad pixel-center cull: skips empty sub-pixel quads
+                                // without function-call overhead.
+                                let q_min_y = pa.y.min(pb.y).min(pc.y).min(pd.y);
+                                let q_max_y = pa.y.max(pb.y).max(pc.y).max(pd.y);
+                                if q_max_y < by0 || q_min_y > by1 {
+                                    continue;
+                                }
+                                let pad_y = ((q_max_y - q_min_y) * 2e-6).max(1e-5);
+                                if (q_min_y - 0.5 - pad_y).ceil() > (q_max_y - 0.5 + pad_y).floor()
+                                {
+                                    continue;
+                                }
+                                let q_min_x = pa.x.min(pb.x).min(pc.x).min(pd.x);
+                                let q_max_x = pa.x.max(pb.x).max(pc.x).max(pd.x);
+                                if q_max_x < bx0 || q_min_x > bx1 {
+                                    continue;
+                                }
+                                let pad_x = ((q_max_x - q_min_x) * 2e-6).max(1e-5);
+                                if (q_min_x - 0.5 - pad_x).ceil() > (q_max_x - 0.5 + pad_x).floor()
+                                {
+                                    continue;
+                                }
+                                let (a, b) = (above.vertex(col), above.vertex(col + 1));
+                                let (c, d) = (below.vertex(col), below.vertex(col + 1));
+                                for [v0, v1, v2] in [[a, b, c], [b, d, c]] {
+                                    local_work =
+                                        local_work.saturating_add(rasterize_gouraud_tri_band(
+                                            v0,
+                                            v1,
+                                            v2,
+                                            shading,
+                                            functions,
+                                            is_direct_rgb,
+                                            fn_cost,
+                                            band_rect,
+                                            band_data,
+                                            budget,
+                                            interp_buf,
+                                            fn_buf,
+                                        )?);
+                                }
+                            }
+                        }
+                        if local_work >= 65_536 {
+                            work.charge(local_work)?;
+                            local_work = 0;
+                        }
+                    }
+                    if local_work > 0 {
+                        work.charge(local_work)?;
+                    }
+                    Ok(())
+                },
+            )?;
+            rows.swap(0, chunk_len - 1);
+            carry = true;
+        }
     }
 
     Ok(())
@@ -1455,7 +2194,9 @@ fn render_lattice_gouraud(
 #[inline]
 fn bernstein3(t: f64) -> [f64; 4] {
     let s = 1.0 - t;
-    [s * s * s, 3.0 * s * s * t, 3.0 * s * t * t, t * t * t]
+    let s2 = s * s;
+    let t2 = t * t;
+    [s2 * s, 3.0 * s2 * t, 3.0 * s * t2, t2 * t]
 }
 
 /// Converts a Coons patch (12 boundary points in ISO 32000-1 §8.7.4.5.7 order)
@@ -1481,13 +2222,14 @@ fn coons_to_tensor(c: &[Point; 12]) -> [[Point; 4]; 4] {
     p[1][0] = c[11];
 
     // Interior control points from exact Coons formula (ISO 32000-1 §8.7.4.5.8):
+    const INV9: f64 = 1.0 / 9.0;
     let interior =
         |a: Point, b: Point, d: Point, e: Point, f: Point, g: Point, h: Point, k: Point| {
             Point::new(
                 (-4.0 * a.x + 6.0 * (b.x + d.x) - 2.0 * (e.x + f.x) + 3.0 * (g.x + h.x) - k.x)
-                    / 9.0,
+                    * INV9,
                 (-4.0 * a.y + 6.0 * (b.y + d.y) - 2.0 * (e.y + f.y) + 3.0 * (g.y + h.y) - k.y)
-                    / 9.0,
+                    * INV9,
             )
         };
     p[1][1] = interior(
@@ -1503,6 +2245,390 @@ fn coons_to_tensor(c: &[Point; 12]) -> [[Point; 4]; 4] {
         p[3][0], p[3][1], p[2][0], p[3][3], p[0][0], p[0][1], p[2][3], p[0][3],
     );
     p
+}
+
+/// Fast Euclidean distance between two points (avoids libm `hypot` overhead on finite device coords).
+#[inline(always)]
+fn dist(a: Point, b: Point) -> f64 {
+    let dx = b.x - a.x;
+    let dy = b.y - a.y;
+    dx.mul_add(dx, dy * dy).sqrt()
+}
+
+/// Maximum deviation of a cubic Bezier's interior control points from uniform linear interpolation.
+#[inline(always)]
+fn cubic_flatness_err(p0: Point, p1: Point, p2: Point, p3: Point) -> f64 {
+    let l1x = (2.0 * p0.x + p3.x) * (1.0 / 3.0);
+    let l1y = (2.0 * p0.y + p3.y) * (1.0 / 3.0);
+    let l2x = (p0.x + 2.0 * p3.x) * (1.0 / 3.0);
+    let l2y = (p0.y + 2.0 * p3.y) * (1.0 / 3.0);
+    (p1.x - l1x)
+        .abs()
+        .max((p1.y - l1y).abs())
+        .max((p2.x - l2x).abs())
+        .max((p2.y - l2y).abs())
+}
+
+/// Computes tessellation subdivisions `(grid_u, grid_v)` for a tensor-product patch.
+/// Returns `(0, 0)` when the patch is a geometrically flat parallelogram that can be rasterized
+/// directly with exact bilinear color interpolation (zero tessellation error and zero diagonal bias).
+fn patch_subdivision(net: &[[Point; 4]; 4]) -> (usize, usize) {
+    let mut longest_u = 0.0f64;
+    let mut longest_v = 0.0f64;
+    let mut dev = 0.0f64;
+    for (i, row) in net.iter().enumerate() {
+        let lu =
+            dist(net[0][i], net[1][i]) + dist(net[1][i], net[2][i]) + dist(net[2][i], net[3][i]);
+        let lv = dist(row[0], row[1]) + dist(row[1], row[2]) + dist(row[2], row[3]);
+        longest_u = longest_u.max(lu);
+        longest_v = longest_v.max(lv);
+        dev = dev
+            .max(cubic_flatness_err(
+                net[0][i], net[1][i], net[2][i], net[3][i],
+            ))
+            .max(cubic_flatness_err(row[0], row[1], row[2], row[3]));
+    }
+    let twist_x = (net[0][0].x - net[0][3].x - net[3][0].x + net[3][3].x).abs();
+    let twist_y = (net[0][0].y - net[0][3].y - net[3][0].y + net[3][3].y).abs();
+    if dev < 1e-3 && twist_x < 1e-3 && twist_y < 1e-3 {
+        return (0, 0);
+    }
+    let gu = (longest_u / 8.0).ceil().clamp(4.0, 64.0) as usize;
+    let gv = (longest_v / 8.0).ceil().clamp(4.0, 64.0) as usize;
+    (gu, gv)
+}
+
+/// Rasterizes a geometrically flat parallelogram patch directly with exact bilinear `(u, v)`
+/// interpolation over `band_data`.
+#[allow(clippy::too_many_arguments)]
+fn rasterize_flat_patch_band(
+    net: &[[Point; 4]; 4],
+    cols: &[f64],
+    n_comps: usize,
+    shading: &Shading,
+    functions: &[Arc<PdfFunction>],
+    is_direct_rgb: bool,
+    fn_cost: u64,
+    band_rect: IRect,
+    band_data: &mut [f32],
+    budget: &Budget,
+    interp_buf: &mut Vec<f64>,
+    fn_buf: &mut Vec<f64>,
+) -> NovaResult<u64> {
+    let p00 = net[0][0];
+    let p01 = net[0][3];
+    let p11 = net[3][3];
+    let p10 = net[3][0];
+
+    let min_xf = p00.x.min(p01.x).min(p11.x).min(p10.x);
+    let max_xf = p00.x.max(p01.x).max(p11.x).max(p10.x);
+    let min_yf = p00.y.min(p01.y).min(p11.y).min(p10.y);
+    let max_yf = p00.y.max(p01.y).max(p11.y).max(p10.y);
+
+    let pad_y = ((max_yf - min_yf) * 2e-6).max(1e-5);
+    let y0 = ((min_yf - 0.5 - pad_y).ceil() as i32).max(band_rect.y0);
+    let y1 = ((max_yf - 0.5 + pad_y).floor() as i32).min(band_rect.y1 - 1);
+    if y0 > y1 {
+        return Ok(0);
+    }
+    let pad_x = ((max_xf - min_xf) * 2e-6).max(1e-5);
+    let x0 = ((min_xf - 0.5 - pad_x).ceil() as i32).max(band_rect.x0);
+    let x1 = ((max_xf - 0.5 + pad_x).floor() as i32).min(band_rect.x1 - 1);
+    if x0 > x1 {
+        return Ok(0);
+    }
+
+    let eu_x = p10.x - p00.x;
+    let eu_y = p10.y - p00.y;
+    let ev_x = p01.x - p00.x;
+    let ev_y = p01.y - p00.y;
+    let det = eu_x * ev_y - eu_y * ev_x;
+    let area_px = ((x1 - x0 + 1) as u64).saturating_mul((y1 - y0 + 1) as u64);
+    let mut work_units = area_px;
+    if !det.is_finite() || det.abs() < 1e-12 {
+        return Ok(work_units);
+    }
+    let inv_det = 1.0 / det;
+    let has_fn = !functions.is_empty();
+    if has_fn {
+        work_units = work_units.saturating_add(area_px.saturating_mul(fn_cost));
+    }
+
+    let du_dx = ev_y * inv_det;
+    let du_dy = -ev_x * inv_det;
+    let dv_dx = -eu_y * inv_det;
+    let dv_dy = eu_x * inv_det;
+
+    let c00 = &cols[0..n_comps];
+    let c01 = &cols[n_comps..2 * n_comps];
+    let c11 = &cols[2 * n_comps..3 * n_comps];
+    let c10 = &cols[3 * n_comps..4 * n_comps];
+
+    let direct_rgb = if is_direct_rgb {
+        Some([
+            direct_vertex_rgb(&shading.color_space, c00)
+                .ok_or_else(|| NovaError::Color("NaN color component".into()))?,
+            direct_vertex_rgb(&shading.color_space, c01)
+                .ok_or_else(|| NovaError::Color("NaN color component".into()))?,
+            direct_vertex_rgb(&shading.color_space, c11)
+                .ok_or_else(|| NovaError::Color("NaN color component".into()))?,
+            direct_vertex_rgb(&shading.color_space, c10)
+                .ok_or_else(|| NovaError::Color("NaN color component".into()))?,
+        ])
+    } else {
+        None
+    };
+
+    let width = band_rect.width();
+    let dx0 = (f64::from(x0) + 0.5) - p00.x;
+    let dy0 = (f64::from(y0) + 0.5) - p00.y;
+    let mut u_row = (dx0 * ev_y - dy0 * ev_x) * inv_det;
+    let mut v_row = (eu_x * dy0 - eu_y * dx0) * inv_det;
+    let x_off = (x0 - band_rect.x0) as usize;
+    let span_max = x1 - x0;
+
+    for y in y0..=y1 {
+        let row_base = (y - band_rect.y0) as usize * width;
+        let mut u = u_row;
+        let mut v = v_row;
+        if let Some(ref crgb) = direct_rgb {
+            let (r00, r01, r11, r10) = (crgb[0], crgb[1], crgb[2], crgb[3]);
+            for k in 0..=span_max {
+                if (-1e-6..=1.0 + 1e-6).contains(&u) && (-1e-6..=1.0 + 1e-6).contains(&v) {
+                    let uc = u.clamp(0.0, 1.0);
+                    let vc = v.clamp(0.0, 1.0);
+                    let ou = 1.0 - uc;
+                    let ov = 1.0 - vc;
+                    let r = (ou * (ov * r00[0] + vc * r01[0]) + uc * (ov * r10[0] + vc * r11[0]))
+                        .clamp(0.0, 1.0);
+                    let g = (ou * (ov * r00[1] + vc * r01[1]) + uc * (ov * r10[1] + vc * r11[1]))
+                        .clamp(0.0, 1.0);
+                    let b = (ou * (ov * r00[2] + vc * r01[2]) + uc * (ov * r10[2] + vc * r11[2]))
+                        .clamp(0.0, 1.0);
+                    let base = (row_base + x_off + k as usize) * 4;
+                    band_data[base..base + 4].copy_from_slice(&[r as f32, g as f32, b as f32, 1.0]);
+                }
+                u += du_dx;
+                v += dv_dx;
+            }
+        } else {
+            for k in 0..=span_max {
+                if (-1e-6..=1.0 + 1e-6).contains(&u) && (-1e-6..=1.0 + 1e-6).contains(&v) {
+                    let uc = u.clamp(0.0, 1.0);
+                    let vc = v.clamp(0.0, 1.0);
+                    let ou = 1.0 - uc;
+                    let ov = 1.0 - vc;
+                    interp_buf.clear();
+                    for c in 0..n_comps {
+                        let cu0 = ov * c00[c] + vc * c01[c];
+                        let cu1 = ov * c10[c] + vc * c11[c];
+                        interp_buf.push(ou * cu0 + uc * cu1);
+                    }
+                    let rgb = if has_fn {
+                        eval_shading_color(
+                            &shading.color_space,
+                            functions,
+                            interp_buf,
+                            budget,
+                            fn_buf,
+                        )?
+                    } else {
+                        shading.color_space.to_rgb(interp_buf, budget)?
+                    };
+                    let base = (row_base + x_off + k as usize) * 4;
+                    band_data[base..base + 4].copy_from_slice(&[
+                        rgb[0] as f32,
+                        rgb[1] as f32,
+                        rgb[2] as f32,
+                        1.0,
+                    ]);
+                }
+                u += du_dx;
+                v += dv_dx;
+            }
+        }
+        u_row += du_dy;
+        v_row += dv_dy;
+    }
+
+    Ok(work_units)
+}
+
+struct VisiblePatch {
+    net: [[Point; 4]; 4],
+    min_y: f64,
+    max_y: f64,
+    grid_u: usize,
+    grid_v: usize,
+    col_offset: usize,
+}
+
+/// Per-thread reusable scratch buffers for zero-allocation bicubic patch tessellation.
+struct PatchScratch {
+    pts: Vec<Point>,
+    comps: Vec<f64>,
+    bv_table: Vec<[f64; 4]>,
+    interp_buf: Vec<f64>,
+    fn_buf: Vec<f64>,
+}
+
+impl PatchScratch {
+    fn new(n_comps: usize) -> Self {
+        Self {
+            pts: Vec::new(),
+            comps: Vec::new(),
+            bv_table: Vec::new(),
+            interp_buf: Vec::with_capacity(n_comps),
+            fn_buf: Vec::with_capacity(8),
+        }
+    }
+}
+
+/// Tessellates and rasterizes a single bicubic patch into `band_data` with zero heap allocations.
+#[allow(clippy::too_many_arguments)]
+fn rasterize_patch_band(
+    patch: &VisiblePatch,
+    cols: &[f64],
+    n_comps: usize,
+    shading: &Shading,
+    functions: &[Arc<PdfFunction>],
+    is_direct_rgb: bool,
+    fn_cost: u64,
+    band_rect: IRect,
+    band_data: &mut [f32],
+    budget: &Budget,
+    scratch: &mut PatchScratch,
+) -> NovaResult<u64> {
+    let gu = patch.grid_u;
+    let gv = patch.grid_v;
+    let net = &patch.net;
+
+    // Fast path for geometrically flat parallelogram patch: exact bilinear (u, v) evaluation.
+    if gu == 0 && gv == 0 {
+        return rasterize_flat_patch_band(
+            net,
+            cols,
+            n_comps,
+            shading,
+            functions,
+            is_direct_rgb,
+            fn_cost,
+            band_rect,
+            band_data,
+            budget,
+            &mut scratch.interp_buf,
+            &mut scratch.fn_buf,
+        );
+    }
+
+    let stride = gv + 1;
+    let total_verts = (gu + 1) * stride;
+    scratch.pts.clear();
+    scratch.pts.reserve(total_verts);
+    scratch.comps.clear();
+    scratch.comps.reserve(total_verts * n_comps);
+
+    scratch.bv_table.clear();
+    let inv_gv = 1.0 / gv as f64;
+    for iv in 0..=gv {
+        scratch.bv_table.push(bernstein3(iv as f64 * inv_gv));
+    }
+
+    let c0 = &cols[0..n_comps];
+    let c1 = &cols[n_comps..2 * n_comps];
+    let c2 = &cols[2 * n_comps..3 * n_comps];
+    let c3 = &cols[3 * n_comps..4 * n_comps];
+
+    // Separable bicubic evaluation: collapse u-basis into 4 control points per iu row.
+    let inv_gu = 1.0 / gu as f64;
+    for iu in 0..=gu {
+        let u = iu as f64 * inv_gu;
+        let bu = bernstein3(u);
+        let mut q = [Point::new(0.0, 0.0); 4];
+        for j in 0..4 {
+            q[j] = Point::new(
+                bu[0] * net[0][j].x
+                    + bu[1] * net[1][j].x
+                    + bu[2] * net[2][j].x
+                    + bu[3] * net[3][j].x,
+                bu[0] * net[0][j].y
+                    + bu[1] * net[1][j].y
+                    + bu[2] * net[2][j].y
+                    + bu[3] * net[3][j].y,
+            );
+        }
+        for iv in 0..=gv {
+            let v = iv as f64 * inv_gv;
+            let bv = scratch.bv_table[iv];
+            let sx = bv[0] * q[0].x + bv[1] * q[1].x + bv[2] * q[2].x + bv[3] * q[3].x;
+            let sy = bv[0] * q[0].y + bv[1] * q[1].y + bv[2] * q[2].y + bv[3] * q[3].y;
+            scratch.pts.push(Point::new(sx, sy));
+            let one_u = 1.0 - u;
+            let one_v = 1.0 - v;
+            for k in 0..n_comps {
+                let c_u0 = one_v * c0[k] + v * c1[k];
+                let c_u1 = one_v * c3[k] + v * c2[k];
+                scratch.comps.push(one_u * c_u0 + u * c_u1);
+            }
+        }
+    }
+
+    let mut local_work = 0u64;
+    for iu in 0..gu {
+        let r0 = iu * stride;
+        let r1 = (iu + 1) * stride;
+        for iv in 0..gv {
+            let i00 = r0 + iv;
+            let i10 = r1 + iv;
+            let i01 = r0 + iv + 1;
+            let i11 = r1 + iv + 1;
+            let v00 = Vertex {
+                pt: scratch.pts[i00],
+                comps: &scratch.comps[i00 * n_comps..(i00 + 1) * n_comps],
+            };
+            let v10 = Vertex {
+                pt: scratch.pts[i10],
+                comps: &scratch.comps[i10 * n_comps..(i10 + 1) * n_comps],
+            };
+            let v01 = Vertex {
+                pt: scratch.pts[i01],
+                comps: &scratch.comps[i01 * n_comps..(i01 + 1) * n_comps],
+            };
+            let v11 = Vertex {
+                pt: scratch.pts[i11],
+                comps: &scratch.comps[i11 * n_comps..(i11 + 1) * n_comps],
+            };
+            local_work = local_work.saturating_add(rasterize_gouraud_tri_band(
+                v00,
+                v10,
+                v01,
+                shading,
+                functions,
+                is_direct_rgb,
+                fn_cost,
+                band_rect,
+                band_data,
+                budget,
+                &mut scratch.interp_buf,
+                &mut scratch.fn_buf,
+            )?);
+            local_work = local_work.saturating_add(rasterize_gouraud_tri_band(
+                v10,
+                v11,
+                v01,
+                shading,
+                functions,
+                is_direct_rgb,
+                fn_cost,
+                band_rect,
+                band_data,
+                budget,
+                &mut scratch.interp_buf,
+                &mut scratch.fn_buf,
+            )?);
+        }
+    }
+    Ok(local_work)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1532,21 +2658,132 @@ fn render_patch_mesh(
         ));
     }
 
+    let dec = MeshDecoder::new(bpc_coord, bpc_comp, n_comps, decode, ctm);
+    let has_fn = !functions.is_empty();
+    let is_direct_rgb = !has_fn
+        && budget.max_recursion_depth > 0
+        && matches!(
+            shading.color_space,
+            ColorSpace::DeviceGray | ColorSpace::DeviceRGB
+        );
+    let fn_cost = if has_fn {
+        evaluation_cost(functions)
+    } else {
+        0
+    };
+    let rect = canvas.rect;
+    let rect_x0 = f64::from(rect.x0);
+    let rect_x1 = f64::from(rect.x1);
+    let rect_y0 = f64::from(rect.y0);
+    let rect_y1 = f64::from(rect.y1);
+    let threads = default_threads();
+
+    const MAX_CHUNK_PATCHES: usize = 4096;
+    let bytes_per_patch = size_of::<VisiblePatch>() + 4 * n_comps * size_of::<f64>();
+    let chunk_cap = (budget.max_memory_bytes.min(8 << 20) / bytes_per_patch.max(1))
+        .clamp(32, MAX_CHUNK_PATCHES);
+
+    let mut chunk_patches: Vec<VisiblePatch> = Vec::new();
+    let mut chunk_cols: Vec<f64> = Vec::new();
+    let mut single_scratch = PatchScratch::new(n_comps);
+
+    let flush_chunk = |patches: &mut Vec<VisiblePatch>,
+                       cols: &mut Vec<f64>,
+                       scratch: &mut PatchScratch,
+                       canvas: &mut Canvas|
+     -> NovaResult<()> {
+        if patches.is_empty() {
+            return Ok(());
+        }
+        let use_par = threads > 1 && patches.len() >= 128 && canvas.rect.height() >= 32;
+        if !use_par {
+            let band_rect = canvas.rect;
+            let mut local_work = 0u64;
+            for patch in patches.iter() {
+                let pcols = &cols[patch.col_offset..patch.col_offset + 4 * n_comps];
+                local_work = local_work.saturating_add(rasterize_patch_band(
+                    patch,
+                    pcols,
+                    n_comps,
+                    shading,
+                    functions,
+                    is_direct_rgb,
+                    fn_cost,
+                    band_rect,
+                    &mut canvas.data,
+                    budget,
+                    scratch,
+                )?);
+                if local_work >= 65_536 {
+                    work.charge(local_work)?;
+                    local_work = 0;
+                }
+            }
+            if local_work > 0 {
+                work.charge(local_work)?;
+            }
+        } else {
+            let num_bands = (threads * 2).min(canvas.rect.height() / 8).max(1);
+            let bands = canvas_bands(canvas, num_bands);
+            let patches_ref: &[VisiblePatch] = patches;
+            let cols_ref: &[f64] = cols;
+            try_par_jobs(
+                bands,
+                threads,
+                || PatchScratch::new(n_comps),
+                |scratch, (band_rect, band_data)| {
+                    let by0 = f64::from(band_rect.y0) - 1.0;
+                    let by1 = f64::from(band_rect.y1) + 1.0;
+                    let mut local_work = 0u64;
+                    for patch in patches_ref {
+                        if patch.max_y < by0 || patch.min_y > by1 {
+                            continue;
+                        }
+                        let pcols = &cols_ref[patch.col_offset..patch.col_offset + 4 * n_comps];
+                        local_work = local_work.saturating_add(rasterize_patch_band(
+                            patch,
+                            pcols,
+                            n_comps,
+                            shading,
+                            functions,
+                            is_direct_rgb,
+                            fn_cost,
+                            band_rect,
+                            band_data,
+                            budget,
+                            scratch,
+                        )?);
+                        if local_work >= 65_536 {
+                            work.charge(local_work)?;
+                            local_work = 0;
+                        }
+                    }
+                    if local_work > 0 {
+                        work.charge(local_work)?;
+                    }
+                    Ok(())
+                },
+            )?;
+        }
+        patches.clear();
+        cols.clear();
+        Ok(())
+    };
+
     let mut br = BitReader::new(data);
     let mut prev_net: Option<[[Point; 4]; 4]> = None;
-    let mut prev_cols: Option<[Vec<f64>; 4]> = None; // [c00, c01, c11, c10]
-    let mut interp_buf = Vec::with_capacity(n_comps);
-    let mut fn_buf = Vec::with_capacity(8);
+    let mut prev_cols = vec![0.0; 4 * n_comps];
+    let mut cur_cols = vec![0.0; 4 * n_comps];
+    let mut decode_work = 0u64;
+    let total_pts = if is_tensor { 16 } else { 12 };
 
     while let Some(flag) = br.read_bits(bpf) {
         let mut pts = [Point::new(0.0, 0.0); 16];
-        let mut cols: [Vec<f64>; 4] = [Vec::new(), Vec::new(), Vec::new(), Vec::new()];
 
-        let total_pts = if is_tensor { 16 } else { 12 };
         if flag == 0 {
             let mut ok = true;
             for pt in pts.iter_mut().take(total_pts) {
-                if let Some(p) = read_point(&mut br, bpc_coord, decode, ctm) {
+                if let Some(p) = dec.read_point(&mut br) {
                     *pt = p;
                 } else {
                     ok = false;
@@ -1556,10 +2793,11 @@ fn render_patch_mesh(
             if !ok {
                 break;
             }
-            for col in &mut cols {
-                if let Some(c) = read_comps(&mut br, bpc_comp, n_comps, decode) {
-                    *col = c;
-                } else {
+            for c in 0..4 {
+                if dec
+                    .read_comps_into(&mut br, &mut cur_cols[c * n_comps..(c + 1) * n_comps])
+                    .is_none()
+                {
                     ok = false;
                     break;
                 }
@@ -1568,31 +2806,19 @@ fn render_patch_mesh(
                 break;
             }
         } else if matches!(flag, 1..=3) {
-            let (Some(pnet), Some(pcols)) = (&prev_net, &prev_cols) else {
+            let Some(pnet) = prev_net else {
                 break;
             };
             // Shared edge from previous patch (ISO 32000-1 Table 81 / 82)
-            let (shared_pts, c0, c1) = match flag {
-                1 => (
-                    [pnet[0][3], pnet[1][3], pnet[2][3], pnet[3][3]],
-                    pcols[1].clone(),
-                    pcols[2].clone(),
-                ),
-                2 => (
-                    [pnet[3][3], pnet[3][2], pnet[3][1], pnet[3][0]],
-                    pcols[2].clone(),
-                    pcols[3].clone(),
-                ),
-                _ => (
-                    [pnet[3][0], pnet[2][0], pnet[1][0], pnet[0][0]],
-                    pcols[3].clone(),
-                    pcols[0].clone(),
-                ),
+            let (shared_pts, c0_idx, c1_idx) = match flag {
+                1 => ([pnet[0][3], pnet[1][3], pnet[2][3], pnet[3][3]], 1, 2),
+                2 => ([pnet[3][3], pnet[3][2], pnet[3][1], pnet[3][0]], 2, 3),
+                _ => ([pnet[3][0], pnet[2][0], pnet[1][0], pnet[0][0]], 3, 0),
             };
             pts[0..4].copy_from_slice(&shared_pts);
             let mut ok = true;
             for pt in pts.iter_mut().take(total_pts).skip(4) {
-                if let Some(p) = read_point(&mut br, bpc_coord, decode, ctm) {
+                if let Some(p) = dec.read_point(&mut br) {
                     *pt = p;
                 } else {
                     ok = false;
@@ -1602,16 +2828,22 @@ fn render_patch_mesh(
             if !ok {
                 break;
             }
-            cols[0] = c0;
-            cols[1] = c1;
-            let Some(c2) = read_comps(&mut br, bpc_comp, n_comps, decode) else {
+            cur_cols[0..n_comps]
+                .copy_from_slice(&prev_cols[c0_idx * n_comps..(c0_idx + 1) * n_comps]);
+            cur_cols[n_comps..2 * n_comps]
+                .copy_from_slice(&prev_cols[c1_idx * n_comps..(c1_idx + 1) * n_comps]);
+            if dec
+                .read_comps_into(&mut br, &mut cur_cols[2 * n_comps..3 * n_comps])
+                .is_none()
+            {
                 break;
-            };
-            let Some(c3) = read_comps(&mut br, bpc_comp, n_comps, decode) else {
+            }
+            if dec
+                .read_comps_into(&mut br, &mut cur_cols[3 * n_comps..4 * n_comps])
+                .is_none()
+            {
                 break;
-            };
-            cols[2] = c2;
-            cols[3] = c3;
+            }
         } else {
             break;
         }
@@ -1628,84 +2860,80 @@ fn render_patch_mesh(
             coons_to_tensor(pts[..12].try_into().unwrap())
         };
 
-        // Tessellate the bicubic patch finely enough for its size: the control polygons are never
-        // shorter than the curves they define.
-        let span = |line: &dyn Fn(usize) -> Point| -> f64 {
-            (0..3)
-                .map(|i| {
-                    let (p, q) = (line(i), line(i + 1));
-                    (q.x - p.x).hypot(q.y - p.y)
-                })
-                .sum()
-        };
-        let longest = (0..4)
-            .flat_map(|i| [span(&|j| net[i][j]), span(&|j| net[j][i])])
-            .fold(0.0, f64::max);
-        let grid_n = (longest / 8.0).ceil().clamp(4.0, 64.0) as usize;
-        let vertices = (grid_n as u64 + 1).pow(2);
-        work.charge(vertices * (VERTEX_COST + n_comps as u64))?;
-        let mut grid: Vec<Vec<MeshVertex>> = Vec::with_capacity(grid_n + 1);
-        for iu in 0..=grid_n {
-            let u = iu as f64 / grid_n as f64;
-            let bu = bernstein3(u);
-            let mut row = Vec::with_capacity(grid_n + 1);
-            for iv in 0..=grid_n {
-                let v = iv as f64 / grid_n as f64;
-                let bv = bernstein3(v);
-                let mut sx = 0.0;
-                let mut sy = 0.0;
-                for i in 0..4 {
-                    for j in 0..4 {
-                        let w = bu[i] * bv[j];
-                        sx += w * net[i][j].x;
-                        sy += w * net[i][j].y;
-                    }
-                }
-                let color = |k: usize| {
-                    let c_u0 = (1.0 - v) * cols[0][k] + v * cols[1][k];
-                    let c_u1 = (1.0 - v) * cols[3][k] + v * cols[2][k];
-                    (1.0 - u) * c_u0 + u * c_u1
-                };
-                row.push(MeshVertex {
-                    pt: Point::new(sx, sy),
-                    comps: (0..n_comps).map(color).collect(),
-                });
-            }
-            grid.push(row);
-        }
-
-        for iu in 0..grid_n {
-            for iv in 0..grid_n {
-                rasterize_gouraud_tri(
-                    grid[iu][iv].view(),
-                    grid[iu + 1][iv].view(),
-                    grid[iu][iv + 1].view(),
-                    shading,
-                    functions,
-                    canvas,
-                    budget,
-                    work,
-                    &mut interp_buf,
-                    &mut fn_buf,
-                )?;
-                rasterize_gouraud_tri(
-                    grid[iu + 1][iv].view(),
-                    grid[iu + 1][iv + 1].view(),
-                    grid[iu][iv + 1].view(),
-                    shading,
-                    functions,
-                    canvas,
-                    budget,
-                    work,
-                    &mut interp_buf,
-                    &mut fn_buf,
-                )?;
-            }
-        }
-
         prev_net = Some(net);
-        prev_cols = Some(cols);
+        prev_cols.copy_from_slice(&cur_cols);
+
+        // Convex-hull AABB check: skip degenerate points and off-screen patches before tessellation.
+        let mut min_x = f64::INFINITY;
+        let mut max_x = f64::NEG_INFINITY;
+        let mut min_y = f64::INFINITY;
+        let mut max_y = f64::NEG_INFINITY;
+        for row in &net {
+            for pt in row {
+                min_x = min_x.min(pt.x);
+                max_x = max_x.max(pt.x);
+                min_y = min_y.min(pt.y);
+                max_y = max_y.max(pt.y);
+            }
+        }
+        if !min_x.is_finite()
+            || !max_x.is_finite()
+            || !min_y.is_finite()
+            || !max_y.is_finite()
+            || (max_x - min_x < 1e-9 && max_y - min_y < 1e-9)
+            || max_x < rect_x0 - 1.0
+            || min_x > rect_x1 + 1.0
+            || max_y < rect_y0 - 1.0
+            || min_y > rect_y1 + 1.0
+        {
+            decode_work = decode_work.saturating_add(16 * (VERTEX_COST + n_comps as u64));
+            if decode_work >= 65_536 {
+                work.charge(decode_work)?;
+                decode_work = 0;
+            }
+            continue;
+        }
+
+        let (grid_u, grid_v) = patch_subdivision(&net);
+        let vertices = (grid_u.max(1) as u64 + 1) * (grid_v.max(1) as u64 + 1);
+        let tris = (grid_u.max(1) as u64) * (grid_v.max(1) as u64) * 2;
+        decode_work = decode_work
+            .saturating_add(vertices * (VERTEX_COST + n_comps as u64))
+            .saturating_add(tris * 64);
+        if decode_work >= 65_536 {
+            work.charge(decode_work)?;
+            decode_work = 0;
+        }
+
+        let col_offset = chunk_cols.len();
+        chunk_cols.extend_from_slice(&cur_cols);
+        chunk_patches.push(VisiblePatch {
+            net,
+            min_y,
+            max_y,
+            grid_u,
+            grid_v,
+            col_offset,
+        });
+        if chunk_patches.len() >= chunk_cap {
+            flush_chunk(
+                &mut chunk_patches,
+                &mut chunk_cols,
+                &mut single_scratch,
+                canvas,
+            )?;
+        }
     }
+
+    if decode_work > 0 {
+        work.charge(decode_work)?;
+    }
+    flush_chunk(
+        &mut chunk_patches,
+        &mut chunk_cols,
+        &mut single_scratch,
+        canvas,
+    )?;
 
     Ok(())
 }
@@ -2152,6 +3380,147 @@ mod tests {
             };
             let is_near = px.iter().zip(expected).all(|(a, b)| (a - b).abs() < 1e-5);
             assert!(is_near, "{px:?} instead of {expected:?}");
+        }
+    }
+
+    #[test]
+    fn parallel_lattice_matches_expected_gradient_in_both_orientations() {
+        // 80x80 lattice (6,241 quads > 4,096 threshold) exercising the parallel band path
+        // for both horizontal and 90-degree rotated (vertical row) orientations.
+        const N: usize = 80;
+        let mut data = Vec::with_capacity(N * N * 7);
+        for row in 0..N {
+            let y_u16 = ((row * 65535) / (N - 1)) as u16;
+            for col in 0..N {
+                let x_u16 = ((col * 65535) / (N - 1)) as u16;
+                let r = ((col * 255) / (N - 1)) as u8;
+                let g = ((row * 255) / (N - 1)) as u8;
+                data.extend_from_slice(&x_u16.to_be_bytes());
+                data.extend_from_slice(&y_u16.to_be_bytes());
+                data.extend_from_slice(&[r, g, 0]);
+            }
+        }
+        let s = Shading {
+            kind: ShadingKind::LatticeGouraud {
+                bits_per_coordinate: 16,
+                bits_per_component: 8,
+                vertices_per_row: N as u32,
+                decode: vec![0.0, 64.0, 0.0, 64.0, 0.0, 1.0, 0.0, 1.0, 0.0, 1.0],
+                functions: Vec::new(),
+                data,
+            },
+            ..shading(ColorSpace::DeviceRGB, Vec::new())
+        };
+        let region = IRect::new(0, 0, 64, 64);
+        let budget = Budget::default();
+        // Horizontal rows: r increases with x, g increases with y.
+        let horiz = render_shading(
+            &s,
+            Matrix::IDENTITY,
+            region,
+            &[],
+            false,
+            &budget,
+            &WorkMeter::default(),
+        )
+        .unwrap();
+        // 90-degree swapped rows: rows run vertically across every horizontal band.
+        let swapped = Matrix::new(0.0, 1.0, 1.0, 0.0, 0.0, 0.0);
+        let vert = render_shading(
+            &s,
+            swapped,
+            region,
+            &[],
+            false,
+            &budget,
+            &WorkMeter::default(),
+        )
+        .unwrap();
+        for y in 0..64i32 {
+            for x in 0..64i32 {
+                let ph = horiz.pixel(x, y);
+                let pv = vert.pixel(y, x);
+                assert_eq!(ph[3], 1.0, "hole at ({x}, {y})");
+                assert_eq!(pv[3], 1.0, "hole in swapped at ({y}, {x})");
+                let er = (x as f32 + 0.5) / 64.0;
+                let eg = (y as f32 + 0.5) / 64.0;
+                assert!((ph[0] - er).abs() < 0.02 && (ph[1] - eg).abs() < 0.02);
+                assert!((pv[0] - er).abs() < 0.02 && (pv[1] - eg).abs() < 0.02);
+            }
+        }
+    }
+
+    #[test]
+    fn flat_coons_patch_bilinear_matches_exact_formula() {
+        // Flat square [0, 40] x [0, 40] with twisted corner colors (r, g, r, g)
+        // plus degenerate zero-size patches that must be skipped without affecting output.
+        let encode_pt = |x: f64, y: f64, out: &mut Vec<u8>| {
+            let ux = (x / 40.0 * 65535.0).round() as u16;
+            let uy = (y / 40.0 * 65535.0).round() as u16;
+            out.extend_from_slice(&ux.to_be_bytes());
+            out.extend_from_slice(&uy.to_be_bytes());
+        };
+        let mut data = Vec::new();
+        // Degenerate zero-area patch first.
+        data.push(0);
+        for _ in 0..12 {
+            encode_pt(10.0, 10.0, &mut data);
+        }
+        data.extend_from_slice(&[255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255]);
+        // Flat square patch covering [0, 40]^2.
+        data.push(0);
+        let pts = [
+            (0.0, 0.0),
+            (0.0, 40.0 / 3.0),
+            (0.0, 80.0 / 3.0),
+            (0.0, 40.0),
+            (40.0 / 3.0, 40.0),
+            (80.0 / 3.0, 40.0),
+            (40.0, 40.0),
+            (40.0, 80.0 / 3.0),
+            (40.0, 40.0 / 3.0),
+            (40.0, 0.0),
+            (80.0 / 3.0, 0.0),
+            (40.0 / 3.0, 0.0),
+        ];
+        for (x, y) in pts {
+            encode_pt(x, y, &mut data);
+        }
+        // c00 = red, c01 = green, c11 = red, c10 = green
+        data.extend_from_slice(&[255, 0, 0, 0, 255, 0, 255, 0, 0, 0, 255, 0]);
+        let s = Shading {
+            kind: ShadingKind::CoonsPatch {
+                bits_per_coordinate: 16,
+                bits_per_component: 8,
+                bits_per_flag: 8,
+                decode: vec![0.0, 40.0, 0.0, 40.0, 0.0, 1.0, 0.0, 1.0, 0.0, 1.0],
+                functions: Vec::new(),
+                data,
+            },
+            ..shading(ColorSpace::DeviceRGB, Vec::new())
+        };
+        let region = IRect::new(0, 0, 40, 40);
+        let canvas = render_shading(
+            &s,
+            Matrix::IDENTITY,
+            region,
+            &[],
+            false,
+            &Budget::default(),
+            &WorkMeter::default(),
+        )
+        .unwrap();
+        for y in 0..40i32 {
+            for x in 0..40i32 {
+                let u = (x as f32 + 0.5) / 40.0;
+                let v = (y as f32 + 0.5) / 40.0;
+                let expected_r = (1.0 - u) * (1.0 - v) + u * v;
+                let expected_g = (1.0 - u) * v + u * (1.0 - v);
+                let px = canvas.pixel(x, y);
+                assert!((px[0] - expected_r).abs() < 1e-4, "({x},{y}): {px:?}");
+                assert!((px[1] - expected_g).abs() < 1e-4, "({x},{y}): {px:?}");
+                assert_eq!(px[3], 1.0);
+            }
         }
     }
 }

@@ -581,8 +581,8 @@ impl OutlineFont {
         let widths = read_widths(loader, dict)?;
         let own_width = |gid: Option<u16>, unicode: Option<char>| match (&program, gid) {
             (Some(program), Some(gid)) => program
-                .glyph_outline(gid, &loader.budget)
-                .map_or(0.0, |o| o.advance_width_1000()),
+                .advance_width_1000(gid, &loader.budget)
+                .unwrap_or(0.0),
             _ if base_font.contains("Courier") => 600.0,
             _ => unicode.map_or(0.0, fallback_advance_width),
         };
@@ -817,7 +817,11 @@ impl OutlineFont {
                     let fit = fit_width(width, own).clamp(0.5, 2.0);
                     m = m.concat(Matrix::new(fit, 0.0, 0.0, 1.0, 0.0, 0.0));
                 }
-                outline.path.transform(m)
+                if m == Matrix::IDENTITY {
+                    outline.path
+                } else {
+                    outline.path.transform(m)
+                }
             }
             // The font lacks this glyph. Often it is a space left out of a subset.
             (Some(_), None) if !self.substituted => return Ok(None),

@@ -9,18 +9,155 @@
 //! the pixels that it crosses. Each clip also keeps which of some points of those pixels it takes,
 //! and the coverage comes from the ones that all the clips have in common.
 
+use crate::curve::flatten;
 use crate::pool::{bands, par_jobs, take};
-use crate::raster::{CoverageMask, IRect, threads_for};
-use crate::scan::{BAND_ROWS, Points, Run, Scanner, intersect_runs};
+use crate::raster::{CoverageMask, FLATNESS, IRect, threads_for};
+use crate::scan::{BAND_ROWS, Edge, Points, Run, Scanner, band_of, intersect_runs};
 use crate::shape::Shape;
 use crate::transparency::SoftMaskValues;
 use crate::work::WorkMeter;
-use nova_core::{Budget, NovaResult};
+use nova_core::path::PathVerb;
+use nova_core::{Budget, Matrix, NovaError, NovaResult, Point, Rect};
 use std::ops::Range;
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 /// Result of the clip up to one node: a mask, or nothing if it covers all of its bounds.
 type Covered = Option<Arc<CoverageMask>>;
+
+/// Memory to follow an edge along the rows of a band, and bands that may be followed at once. It is
+/// not the number of threads of this machine, for the result not to depend on it.
+const EDGE_IN_BAND_BYTES: usize = 256;
+const BANDS_AT_ONCE: usize = 8;
+
+/// Refuses a clip that would take too much memory: it has `edges`, that add up to `in_bands` if each
+/// one counts in every band that it touches, and at most `densest` of them in one band.
+fn check_edges(edges: usize, in_bands: usize, densest: usize, budget: &Budget) -> NovaResult<()> {
+    let kept = edges.saturating_mul(size_of::<Edge>());
+    let index = in_bands.saturating_mul(size_of::<u32>());
+    let followed = densest.saturating_mul(EDGE_IN_BAND_BYTES * BANDS_AT_ONCE);
+    if kept.saturating_add(index).saturating_add(followed) > budget.max_memory_bytes / 4 {
+        return Err(NovaError::LimitExceeded("clip with too many edges".into()));
+    }
+    Ok(())
+}
+
+/// The same for the area of a clip.
+pub(crate) fn check_shape(shape: &Shape, budget: &Budget) -> NovaResult<()> {
+    let edges = shape.edges.len();
+    let (in_bands, densest) = shape.index.as_ref().map_or((edges, edges), |index| {
+        let bands = band_of(shape.rect.y0)..=band_of(shape.rect.y1 - 1);
+        let in_bands = index.byte_size() / size_of::<u32>();
+        let densest = bands.map(|band| index.count(band)).max();
+        (in_bands, densest.unwrap_or(0))
+    });
+    check_edges(edges, in_bands, densest, budget)
+}
+
+/// Counts the edges that a path would have as a clip, to know whether there is memory for them
+/// before taking it. The path may be given in many pieces.
+pub(crate) struct EdgeCount<'a> {
+    window: Rect,
+    matrix: Matrix,
+    budget: &'a Budget,
+    edges: usize,
+    in_bands: usize,
+    /// Edges that start in each band of the window, minus those that ended in the previous one.
+    changes: Vec<i64>,
+    /// Where the subpath starts, and the current point, on the device.
+    start: Point,
+    current: Point,
+    curve: Vec<Point>,
+}
+
+impl<'a> EdgeCount<'a> {
+    /// `matrix` leads from the path to the device, seen through `window`.
+    pub(crate) fn new(window: IRect, matrix: Matrix, budget: &'a Budget) -> Self {
+        let bands = match window.is_empty() {
+            true => 0,
+            false => band_of(window.y1 - 1) - band_of(window.y0) + 1,
+        };
+        Self {
+            window: window.to_rect(),
+            matrix,
+            budget,
+            edges: 0,
+            in_bands: 0,
+            changes: vec![0; bands as usize + 1],
+            start: Point::new(0.0, 0.0),
+            current: Point::new(0.0, 0.0),
+            curve: Vec::new(),
+        }
+    }
+
+    /// Adds the next segments. It is an error if there are too many already.
+    pub(crate) fn add(&mut self, verbs: &[PathVerb]) -> NovaResult<()> {
+        /// Segments counted before looking at the limit again.
+        const PIECE: usize = 1 << 12;
+        for piece in verbs.chunks(PIECE) {
+            for verb in piece {
+                match *verb {
+                    PathVerb::MoveTo(p) => {
+                        self.line(self.start);
+                        self.start = self.matrix.transform_point(p);
+                        self.current = self.start;
+                    }
+                    PathVerb::LineTo(p) => self.line(self.matrix.transform_point(p)),
+                    PathVerb::CubicTo(b, c, d) => {
+                        let [b, c, d] = [b, c, d].map(|p| self.matrix.transform_point(p));
+                        self.curve([self.current, b, c, d]);
+                    }
+                    PathVerb::Close => self.line(self.start),
+                }
+            }
+            self.check()?;
+        }
+        Ok(())
+    }
+
+    fn check(&self) -> NovaResult<()> {
+        let counts = self.changes.iter().scan(0, |count, change| {
+            *count += change;
+            Some(*count)
+        });
+        let densest = counts.max().unwrap_or(0) as usize;
+        check_edges(self.edges, self.in_bands, densest, self.budget)
+    }
+
+    fn curve(&mut self, curve: [Point; 4]) {
+        let w = self.window;
+        let all = |f: fn(Point, Rect) -> bool| curve.iter().all(|p| f(*p, w));
+        // Beyond a side of the window it is worth the same as its chord.
+        let is_beside = all(|p, w| p.y <= w.y0)
+            || all(|p, w| p.y >= w.y1)
+            || all(|p, w| p.x <= w.x0)
+            || all(|p, w| p.x >= w.x1);
+        if is_beside || !all(|p, _| p.x.is_finite() && p.y.is_finite()) {
+            return self.line(curve[3]);
+        }
+        let mut points = std::mem::take(&mut self.curve);
+        points.clear();
+        flatten(curve, FLATNESS, &mut points);
+        points.iter().for_each(|p| self.line(*p));
+        self.curve = points;
+    }
+
+    fn line(&mut self, to: Point) {
+        let from = std::mem::replace(&mut self.current, to);
+        let w = self.window;
+        let (y0, y1) = (from.y.min(to.y).max(w.y0), from.y.max(to.y).min(w.y1));
+        // Nothing that is not a number is less than anything.
+        let is_seen = y0 < y1 && from.x.min(to.x) < w.x1;
+        if !is_seen {
+            return;
+        }
+        let band = |y: f64| band_of(y as i32) - band_of(w.y0 as i32);
+        let (first, last) = (band(y0.floor()) as usize, band(y1.ceil() - 1.0) as usize);
+        self.edges += 1;
+        self.in_bands += last + 1 - first;
+        self.changes[first] += 1;
+        self.changes[last + 1] -= 1;
+    }
+}
 
 /// What a node leaves of the previous clip.
 #[derive(Debug)]
@@ -515,6 +652,56 @@ mod tests {
         let origin = [Point::new(0.0, 0.0)];
         let rule = Winding::Fill(FillRule::NonZero);
         Shape::new(&path, &origin, rule, window, &Budget::default()).unwrap()
+    }
+
+    #[test]
+    fn edges_are_counted_without_making_them() {
+        let window = IRect::new(5, 7, 90, 300);
+        let mut path = Path::new();
+        for i in 0..400 {
+            let x = f64::from(i * 37 % 100);
+            path.move_to(x, f64::from(i * 53 % 350) - 20.0);
+            path.line_to(x + 3.0, f64::from(i * 91 % 350) - 20.0);
+            path.cubic_to(x, 5.0, x + 9.0, 60.0, x - 4.0, f64::from(i));
+            path.close();
+        }
+        let budget = Budget::default();
+        let turned = Matrix::new(0.6, 0.3, -0.1, 0.9, 40.0, -8.0);
+        let mut count = EdgeCount::new(window, turned, &budget);
+        // It does not matter where the path is cut.
+        path.verbs.chunks(7).for_each(|v| count.add(v).unwrap());
+        let shape = Shape::new(
+            &path.transform(turned),
+            &[Point::new(0.0, 0.0)],
+            Winding::Fill(FillRule::NonZero),
+            window,
+            &budget,
+        )
+        .unwrap();
+        let index = shape.index.as_ref().unwrap();
+        let bands = band_of(window.y0)..=band_of(window.y1 - 1);
+        let mut current = 0;
+        for (band, change) in bands.zip(&count.changes) {
+            current += change;
+            let made = index.count(band) as i64;
+            // Those of contours that are not seen at all are counted too.
+            assert!(
+                current >= made && current <= made + made / 8 + 4,
+                "{current} {made}"
+            );
+        }
+        assert!(count.edges >= shape.edges.len());
+        check_shape(&shape, &budget).unwrap();
+        let small = Budget {
+            max_memory_bytes: 1 << 20,
+            ..budget
+        };
+        assert!(check_shape(&shape, &small).is_err());
+        assert!(
+            EdgeCount::new(window, turned, &small)
+                .add(&path.verbs)
+                .is_err()
+        );
     }
 
     #[test]

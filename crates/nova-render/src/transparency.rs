@@ -10,9 +10,10 @@ use crate::batch::{Batch, Kept, Target};
 use crate::mosaic::Mosaic;
 use crate::paper::Paper;
 use crate::raster::{Canvas, CoverageMask, IRect, threads_for};
+use crate::texture::Points;
 use crate::work::WorkMeter;
 use nova_color::{
-    BlendMode, KnockoutState, composite_knockout_step, composite_src_over, lum,
+    BlendMode, KnockoutState, blend_rgb, composite_knockout_step, composite_src_over, lum,
     remove_group_backdrop,
 };
 use nova_core::pool::par_chunks_mut;
@@ -141,6 +142,8 @@ fn apply_transfer(f: &PdfFunction, value: f64, budget: &Budget) -> NovaResult<f6
 pub enum Source<'a> {
     Solid([f32; 3]),
     Raster(&'a Canvas, AlphaMeaning<'a>),
+    /// Like a raster whose alpha is its shape.
+    Points(Points<'a>),
 }
 
 /// What the alpha of a raster source stands for (§11.3.7).
@@ -539,6 +542,14 @@ fn paint_band(
     // Shape and opacity of the source at each pixel of the row.
     let mut shape = vec![0.0f32; n];
     let mut opacity = vec![0.0f32; n];
+    // Colours of the points, times their alpha, and as in any other raster.
+    let taken = if matches!(source, Source::Points(_)) {
+        n
+    } else {
+        0
+    };
+    let mut points = vec![[0.0f32; 4]; taken];
+    let mut pixels = vec![0.0f32; taken * 4];
     for (r, colors) in band.colors.chunks_exact_mut(width * 4).enumerate() {
         let y = band.y + r as i32;
         match with.coverage {
@@ -562,6 +573,30 @@ fn paint_band(
             multiply_soft(constant, soft, y, area.x0);
         }
         let mut raster: &[f32] = &[];
+        if let Source::Points(from) = source {
+            let found = from.row(y, area.x0, &mut points);
+            if !knockout && band.shape.is_empty() && band.group_alpha.is_empty() {
+                let is_masked =
+                    with.coverage.is_some() || with.clip.is_some() || with.soft_mask.is_some();
+                let factor = is_masked.then(|| {
+                    multiply(&mut shape, &opacity);
+                    &shape[found.clone()]
+                });
+                let alpha = if is_masked { 1.0 } else { with.alpha as f32 };
+                let colors = &mut colors[(columns.start + found.start) * 4..][..found.len() * 4];
+                blend_points(colors, &points[found], factor, alpha, with.mode);
+                continue;
+            }
+            points[..found.start].fill([0.0; 4]);
+            points[found.end..].fill([0.0; 4]);
+            for (px, [r, g, b, a]) in pixels.chunks_exact_mut(4).zip(&points) {
+                let over = if *a > 0.0 { 1.0 / a } else { 0.0 };
+                px.copy_from_slice(&[r * over, g * over, b * over, *a]);
+            }
+            let alphas = points.iter().map(|p| p[3]);
+            shape.iter_mut().zip(alphas).for_each(|(s, a)| *s *= a);
+            raster = &pixels;
+        }
         if let Source::Raster(canvas, meaning) = source {
             raster = canvas.row(y, area.x0, area.x1);
             let alphas = raster.chunks_exact(4).map(|px| px[3]);
@@ -593,7 +628,9 @@ fn paint_band(
         }
         let color_at = |i: usize| match source {
             Source::Solid(rgb) => rgb,
-            Source::Raster(..) => [raster[i * 4], raster[i * 4 + 1], raster[i * 4 + 2]],
+            Source::Raster(..) | Source::Points(_) => {
+                [raster[i * 4], raster[i * 4 + 1], raster[i * 4 + 2]]
+            }
         };
         if knockout {
             let below = backdrop.map(|b| b.row(y, area.x0, area.x1));
@@ -663,6 +700,91 @@ fn blend_row(
         }
         if let Some(g) = group_alpha.get_mut(i) {
             *g += a - *g * a;
+        }
+    }
+}
+
+/// Basic compositing formula (§11.3.6) for points, whose colours are multiplied by their alpha, over
+/// the pixels of a row. The opacity is `alpha`, times that of `factor` if there is any.
+fn blend_points(
+    colors: &mut [f32],
+    points: &[[f32; 4]],
+    factor: Option<&[f32]>,
+    alpha: f32,
+    mode: BlendMode,
+) {
+    // The functions of Tables 136 and 137 take here colours times their alpha, and give the result
+    // times both alphas, `both`. That way there is nothing to divide.
+    let lum = |c: [f32; 4]| 0.3 * c[0] + 0.59 * c[1] + 0.11 * c[2];
+    let set_lum = |c: [f32; 4], l: f32, both: f32| {
+        let d = l - lum(c);
+        let mut c = [c[0] + d, c[1] + d, c[2] + d];
+        let (low, high) = (c[0].min(c[1]).min(c[2]), c[0].max(c[1]).max(c[2]));
+        if low < 0.0 && l > low {
+            c = c.map(|c| l + (c - l) * l / (l - low));
+        }
+        if high > both && high > l {
+            c = c.map(|c| l + (c - l) * (both - l) / (high - l));
+        }
+        c.map(|c| c.clamp(0.0, both))
+    };
+    let times = |c: [f32; 4], by: f32| c.map(|c| c * by);
+    let run = PointRun {
+        colors,
+        points,
+        factor,
+        alpha,
+    };
+    match mode {
+        BlendMode::Normal => run.blend(|b, s, _| [s[0] * b[3], s[1] * b[3], s[2] * b[3]]),
+        BlendMode::Multiply => run.blend(|b, s, _| [b[0] * s[0], b[1] * s[1], b[2] * s[2]]),
+        BlendMode::Screen => {
+            run.blend(|b, s, _| [0, 1, 2].map(|i| b[i] * s[3] + s[i] * b[3] - b[i] * s[i]))
+        }
+        BlendMode::Difference => {
+            run.blend(|b, s, _| [0, 1, 2].map(|i| (b[i] * s[3] - s[i] * b[3]).abs()))
+        }
+        BlendMode::Color => run.blend(|b, s, both| set_lum(times(s, b[3]), lum(b) * s[3], both)),
+        BlendMode::Luminosity => {
+            run.blend(|b, s, both| set_lum(times(b, s[3]), lum(s) * b[3], both))
+        }
+        _ => run.blend(|b, s, both| {
+            let color = |c: [f32; 4]| [0, 1, 2].map(|i| f64::from(c[i]) / f64::from(c[3]));
+            blend_rgb(color(b), color(s), mode).map(|c| c as f32 * both)
+        }),
+    }
+}
+
+/// What [`blend_points`] works on.
+struct PointRun<'a> {
+    colors: &'a mut [f32],
+    points: &'a [[f32; 4]],
+    factor: Option<&'a [f32]>,
+    alpha: f32,
+}
+
+impl PointRun<'_> {
+    #[inline(always)]
+    fn blend(self, function: impl Fn([f32; 4], [f32; 4], f32) -> [f32; 3]) {
+        let pixels = self.colors.chunks_exact_mut(4).zip(self.points);
+        for (i, (px, point)) in pixels.enumerate() {
+            let s = point.map(|c| c * self.factor.map_or(self.alpha, |f| f[i] * self.alpha));
+            if s[3] <= 0.0 {
+                continue;
+            }
+            let b = [px[0] * px[3], px[1] * px[3], px[2] * px[3], px[3]];
+            let sum = if b[3] <= 0.0 {
+                s
+            } else {
+                let both = b[3] * s[3];
+                let [x, y, z] = function(b, s, both);
+                let blended = [x, y, z, both];
+                [0, 1, 2, 3].map(|i| b[i] * (1.0 - s[3]) + s[i] * (1.0 - b[3]) + blended[i])
+            };
+            let over = 1.0 / sum[3];
+            let color = |c: f32| (c * over).min(1.0);
+            let alpha = sum[3].min(1.0);
+            px.copy_from_slice(&[color(sum[0]), color(sum[1]), color(sum[2]), alpha]);
         }
     }
 }
@@ -830,5 +952,78 @@ mod tests {
         assert_eq!(row, [1.0, 1.0, 0.75, 1.0]);
         multiply_soft(&mut row, &v, 9, -2);
         assert_eq!(row, [1.0, 1.0, 0.75, 1.0]);
+    }
+
+    #[test]
+    fn points_blend_as_rasters_do() {
+        use nova_color::BlendMode::*;
+        let modes = [
+            Normal, Multiply, Screen, Overlay, Darken, Lighten, ColorDodge, ColorBurn, HardLight,
+            SoftLight, Difference, Exclusion, Hue, Saturation, Color, Luminosity,
+        ];
+        let rect = IRect::new(3, 2, 19, 11);
+        let mut seed = 7u64;
+        let mut noise = |opaque: bool| {
+            let mut canvas = Canvas::transparent(rect, 1 << 20).unwrap();
+            for (i, v) in canvas.data.iter_mut().enumerate() {
+                seed = seed
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                *v = (seed >> 40) as f32 / (1u64 << 24) as f32;
+                if i % 4 == 3 {
+                    // Some of them are transparent, and some opaque.
+                    *v = if opaque {
+                        1.0
+                    } else {
+                        (*v * 1.4 - 0.2).clamp(0.0, 1.0)
+                    };
+                }
+            }
+            canvas
+        };
+        let budget = Budget::default();
+        let mut mask = CoverageMask::filled(rect, 0.0, 1 << 20).unwrap();
+        mask.alpha
+            .iter_mut()
+            .enumerate()
+            .for_each(|(i, a)| *a = (i % 5) as f32 / 4.0);
+        let from_device =
+            nova_core::Matrix::new(1.0 / 16.0, 0.0, 0.0, 1.0 / 9.0, -3.0 / 16.0, -2.0 / 9.0);
+        for (i, mode) in modes.into_iter().enumerate() {
+            let (below, above) = (noise(i % 3 == 0), noise(false));
+            let from = crate::texture::PointSource::Canvas(&above);
+            let points = Source::Points(Points { from_device, from });
+            let raster = Source::Raster(&above, AlphaMeaning::Shape);
+            for (clip, isolated) in [(None, true), (Some(&mask), true), (Some(&mask), false)] {
+                let with = Compositing {
+                    bounds: rect,
+                    clip,
+                    ..with(0.8, mode)
+                };
+                let [a, b] = [points, raster].map(|source| {
+                    let mut page = Layer::isolated(rect, &budget).unwrap();
+                    let whole = Compositing {
+                        bounds: rect,
+                        ..self::with(1.0, Normal)
+                    };
+                    page.paint(Source::Raster(&below, AlphaMeaning::Shape), &whole);
+                    let mut group = page.nested(rect, kind(isolated, false), &budget).unwrap();
+                    if isolated {
+                        group = page;
+                    }
+                    group.paint(source, &with);
+                    group.finish().0.data
+                });
+                for (a, b) in a.chunks_exact(4).zip(b.chunks_exact(4)) {
+                    // Colours matter as much as their alpha.
+                    let differ = |i: usize| (a[i] * a[3] - b[i] * b[3]).abs();
+                    let worst = differ(0)
+                        .max(differ(1))
+                        .max(differ(2))
+                        .max((a[3] - b[3]).abs());
+                    assert!(worst < 2e-4, "{mode:?} {isolated}: {a:?} != {b:?}");
+                }
+            }
+        }
     }
 }

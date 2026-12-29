@@ -88,33 +88,42 @@ fn has_stroke_constructed_glyf(
     let mut composite_with_inst = 0usize;
     let mut max_composite_parts_with_inst = 0usize;
 
-    for gid in 0..usize::from(num_glyphs) {
-        let (start, end) = if index_to_loc_format == 0 {
-            let off = gid * 2;
+    let count = usize::from(num_glyphs);
+    if index_to_loc_format == 0 && loca.len() < 4 {
+        return false;
+    }
+    if index_to_loc_format != 0 && loca.len() < 8 {
+        return false;
+    }
+    let mut next_start = if index_to_loc_format == 0 {
+        usize::from(u16::from_be_bytes([loca[0], loca[1]])) * 2
+    } else {
+        u32::from_be_bytes([loca[0], loca[1], loca[2], loca[3]]) as usize
+    };
+
+    for gid in 0..count {
+        let start = next_start;
+        let raw_end = if index_to_loc_format == 0 {
+            let off = gid * 2 + 2;
+            if off + 2 > loca.len() {
+                break;
+            }
+            usize::from(u16::from_be_bytes([loca[off], loca[off + 1]])) * 2
+        } else {
+            let off = gid * 4 + 4;
             if off + 4 > loca.len() {
                 break;
             }
-            let s = usize::from(u16::from_be_bytes([loca[off], loca[off + 1]])) * 2;
-            let e = usize::from(u16::from_be_bytes([loca[off + 2], loca[off + 3]])) * 2;
-            (s, e)
-        } else {
-            let off = gid * 4;
-            if off + 8 > loca.len() {
-                break;
-            }
-            let s = u32::from_be_bytes([loca[off], loca[off + 1], loca[off + 2], loca[off + 3]])
-                as usize;
-            let e = u32::from_be_bytes([loca[off + 4], loca[off + 5], loca[off + 6], loca[off + 7]])
-                as usize;
-            (s, e)
+            u32::from_be_bytes([loca[off], loca[off + 1], loca[off + 2], loca[off + 3]]) as usize
         };
-        let end = if end < start && !sorted_loca_offsets.is_empty() {
+        next_start = raw_end;
+        let end = if raw_end < start && !sorted_loca_offsets.is_empty() {
             match sorted_loca_offsets.binary_search(&start) {
                 Ok(idx) if idx + 1 < sorted_loca_offsets.len() => sorted_loca_offsets[idx + 1],
                 _ => continue,
             }
         } else {
-            end
+            raw_end
         };
         if end <= start || end > glyf.len() || end - start < 10 {
             continue;
@@ -122,6 +131,9 @@ fn has_stroke_constructed_glyf(
         let glyph = &glyf[start..end];
         let num_contours = i16::from_be_bytes([glyph[0], glyph[1]]);
         if num_contours >= 0 {
+            if simple_with_inst > 0 {
+                continue;
+            }
             let inst_len_off = 10usize.saturating_add(usize::from(num_contours as u16) * 2);
             if inst_len_off + 2 <= glyph.len() {
                 let inst_len = u16::from_be_bytes([glyph[inst_len_off], glyph[inst_len_off + 1]]);

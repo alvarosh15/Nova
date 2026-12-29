@@ -364,7 +364,18 @@ impl<T: Copy> Bands<T> {
         for i in 2..starts.len() {
             starts[i] += starts[i - 1];
         }
-        let mut all = vec![elements[0]; starts[starts.len() - 1] as usize];
+        let count = starts[starts.len() - 1] as usize;
+        // A stream already ordered by band, with no straddling items,
+        // needs just the offsets. Keep its original storage and paint order.
+        if count == elements.len() && elements.iter().map(|e| bands(e)[0]).is_sorted() {
+            starts.remove(0);
+            return Self {
+                first,
+                starts,
+                all: elements,
+            };
+        }
+        let mut all = vec![elements[0]; count];
         for element in &elements {
             for band in places(element) {
                 let at = &mut starts[band + 1];
@@ -4031,6 +4042,21 @@ mod tests {
                 "scene {scene}, value {i}: {a} now and {b} later"
             );
         }
+    }
+
+    #[test]
+    fn ordered_bands_keep_their_storage_and_empty_gaps() {
+        let items = vec![-3, -3, 0, 0, 1];
+        let storage = items.as_ptr();
+        let bands = Bands::new(items, |&i| [i, i]);
+        assert_eq!(bands.all.as_ptr(), storage);
+        assert_eq!(bands.band(-3), &[-3, -3]);
+        assert_eq!(bands.band(-2), &[]);
+        assert_eq!(bands.band(0), &[0, 0]);
+        assert_eq!(bands.band(1), &[1]);
+        assert_eq!(bands.band(2), &[]);
+        let split = Bands::new(vec![2, 0, 1], |&i| [i, i + 1]);
+        assert_eq!(split.band(2), &[2, 1]);
     }
 
     #[test]

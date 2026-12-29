@@ -11,8 +11,8 @@
 //! The opposite happens to crowds of dots of the same colour, much smaller than a pixel. A thousand
 //! of them along a line leave the area of the line, but if each one hides its part of what the
 //! previous ones have left, nothing is left in the end. Painting them has to be the same as painting
-//! their union, so only the points that are new add something. Larger shapes that overlap are
-//! composited one over another, as usual: a border drawn twice is darker, and it has to be so from
+//! their union, so each pixel of a crowd has a fine [`Grid`] of the places that are already taken,
+//! and only what falls on the others adds something. Larger shapes that overlap are composited one over another, as usual: a border drawn twice is darker, and it has to be so from
 //! end to end, even if there is something in between that makes this forget the first one.
 //!
 //! Strokes do not take part in this. [`crate::apart::Row`] does something similar for them, whose
@@ -54,32 +54,155 @@ impl Piece {
             bounds: [0.0; 4],
         }
     }
+}
 
-    /// Most that it can add to an area that includes `other`: what is left of it without the least
-    /// that they have in common, which is what their bounds have, except for the parts of them that
-    /// each one leaves empty.
-    fn beyond(&self, other: &Self) -> f32 {
-        let empty = |piece: &Self| (area_of(piece.bounds) - piece.cover).max(0.0);
-        let ([ax0, ay0, ax1, ay1], [bx0, by0, bx1, by1]) = (self.bounds, other.bounds);
-        let common = area_of([ax0.max(bx0), ay0.max(by0), ax1.min(bx1), ay1.min(by1)]);
-        self.cover - (common - empty(self) - empty(other)).clamp(0.0, self.cover)
+/// Points per side of the grid of a pixel.
+const GRID: usize = 32;
+
+/// Points of a pixel that a crowd takes, in rows from top to bottom.
+type Grid = [u32; GRID];
+
+/// Points of a grid that a dot takes.
+#[derive(Clone, Copy, Default)]
+struct Patch {
+    /// First column and row, and the ones after the last. It may lie between the points.
+    left: u8,
+    top: u8,
+    right: u8,
+    bottom: u8,
+    /// Fraction of them that it takes, where [`Patch::ALL`] is all of them.
+    density: u8,
+}
+
+impl Patch {
+    const ALL: u8 = u8::MAX;
+
+    /// Dots edge to edge never have points in common, nor leave any between them.
+    fn new(piece: &Piece) -> Self {
+        /// Part of its bounds from which a dot is as good as a rectangle.
+        const FULL: f32 = 0.97;
+        let point = |v: f32| ((v * GRID as f32 - 0.5).ceil().max(0.0) as u8).min(GRID as u8);
+        let [left, top, right, bottom] = piece.bounds.map(point);
+        let room = area_of(piece.bounds);
+        Self {
+            left,
+            top,
+            right,
+            bottom,
+            density: match piece.cover < room * FULL {
+                true => (piece.cover / room * f32::from(Self::ALL)) as u8,
+                false => Self::ALL,
+            },
+        }
     }
+
+    /// Adds its points to a grid. Returns how many they are, and how many nobody had. If it does not
+    /// take all of them, it is not known which ones it does: they are spread as `seed` tells.
+    #[inline]
+    fn add_to(self, grid: &mut Grid, seed: u32) -> [u32; 2] {
+        if self.left >= self.right {
+            return [0; 2];
+        }
+        let columns = ((1u64 << self.right) - (1u64 << self.left)) as u32;
+        let (mut all, mut new) = (0, 0);
+        let mut random = u64::from(seed) << 1 | 1;
+        for row in &mut grid[usize::from(self.top)..usize::from(self.bottom.max(self.top))] {
+            let points = match self.density {
+                Self::ALL => columns,
+                density => columns & spread(density, &mut random),
+            };
+            all += points.count_ones();
+            new += (points & !*row).count_ones();
+            *row |= points;
+        }
+        [all, new]
+    }
+}
+
+/// Bits of which `density` out of 256 are set, anywhere.
+fn spread(density: u8, random: &mut u64) -> u32 {
+    /// Precision of the density, in bits.
+    const STEPS: u32 = 5;
+    (u8::BITS - STEPS..u8::BITS).fold(0, |bits, step| {
+        *random = random.wrapping_mul(0x5851_F42D_4C95_7F2D).wrapping_add(1);
+        let half = (*random >> 32) as u32;
+        // Each bit of the density decides between the lower and the upper half of what remains.
+        match density >> step & 1 {
+            0 => bits & half,
+            _ => bits | half,
+        }
+    })
+}
+
+/// What is known about the shapes of a pixel.
+#[derive(Clone, Copy, Default, PartialEq)]
+enum Crowd {
+    /// They are not a crowd.
+    #[default]
+    No,
+    /// There is only an opaque dot of the colour of the cell.
+    First,
+    /// All of them are, and their points are in the grid.
+    Many,
 }
 
 /// What a pixel had before the shapes that are in it. It takes one line of the caches.
 #[derive(Clone, Copy, Default)]
 #[repr(align(64))]
 struct Cell {
-    /// Fraction that the shapes take, and which points.
+    /// Fraction that the shapes take.
     sum: f32,
-    points: Points,
-    /// Those that are not a guess.
+    /// The points that are not a guess.
     known: Points,
-    /// Whether all the shapes are opaque dots of the colour `rgb`.
-    is_crowd: bool,
+    crowd: Crowd,
+    /// Colour, first dot and sum of the areas of all the dots of a crowd.
     rgb: [f32; 3],
+    first: Patch,
+    all: f32,
+    /// Points of all of them, and how many are different.
+    points: u32,
+    taken: u32,
+    /// Position of its grid in the block plus one, or 0. It is always the same one, whatever is in
+    /// the pixel.
+    grid: u8,
     /// Colour multiplied by its alpha, alpha, and alpha of the group.
     below: [f32; 5],
+}
+
+impl Cell {
+    /// Area that a dot adds to the union of its crowd.
+    ///
+    /// The points are a sample of the pixel, so the union has the same part of the area of all the
+    /// dots as different points there are among all of theirs. That is exact as long as they do not
+    /// overlap, and it is never more than the area of all of them.
+    fn added_area(&mut self, grids: &mut Vec<Grid>, dot: &Piece) -> f32 {
+        const POINTS: u32 = (GRID * GRID) as u32;
+        if self.grid == 0 {
+            grids.push([0; GRID]);
+            self.grid = grids.len() as u8;
+        }
+        let grid = &mut grids[usize::from(self.grid) - 1];
+        if self.crowd != Crowd::Many {
+            self.crowd = Crowd::Many;
+            *grid = [0; GRID];
+            [self.points, self.taken] = self.first.add_to(grid, 0);
+        }
+        let [points, new] = Patch::new(dot).add_to(grid, self.sum.to_bits());
+        self.points = self.points.saturating_add(points);
+        self.taken += new;
+        self.all += dot.cover;
+        let mut union = self.all;
+        if self.taken < POINTS {
+            let taken = self.taken as f32;
+            if self.points > 0 {
+                union *= taken / self.points as f32;
+            }
+            // The same dot may be there many times without any point. This is as many as there could
+            // reasonably have been if it was so large.
+            union = union.min((taken + 3.0 * taken.sqrt() + 10.0) / POINTS as f32);
+        }
+        union - self.sum
+    }
 }
 
 /// Pixels in a block.
@@ -92,6 +215,8 @@ struct Block {
     valid: u64,
     /// Empty until one of them is needed.
     cells: Vec<Cell>,
+    /// Those of the pixels that have had a crowd.
+    grids: Vec<Grid>,
 }
 
 /// What is known about the pixels of a row. It can be left for the next shapes that are painted on
@@ -106,9 +231,6 @@ pub(crate) struct Mosaic {
     blocks: Vec<Block>,
     /// Colour of the last dot.
     last: [f32; 3],
-    /// Last dot painted in one of the even columns and in one of the odd ones, and which. If a pixel
-    /// has a crowd and its column is here, this is the last dot of the crowd.
-    previous: [Option<(usize, Piece)>; 2],
 }
 
 impl Default for Mosaic {
@@ -118,7 +240,6 @@ impl Default for Mosaic {
             blocks: Vec::new(),
             // It is not equal to any other.
             last: [f32::NAN; 3],
-            previous: [None; 2],
         }
     }
 }
@@ -143,30 +264,6 @@ const MAX_OVERLAP: u32 = 16;
 const SLIVER: f32 = 0.25;
 /// Excess of the sum of coverages that is only rounding.
 const SLACK: f32 = 1.0 / 64.0;
-
-/// Area that a dot adds to the union of its crowd.
-///
-/// `points` are those of the crowd and `sum` its area, which is spread over the part of the pixel
-/// that these stand for. The dot has the fraction `cover` of the pixel, shared equally among the
-/// points `dot`. What falls on points that nobody had is new. The rest lies anywhere in the part of
-/// the crowd, so it hides what is already there in proportion to how full that part is, as any
-/// shape is composited over another one.
-///
-/// It is never more than `cover`, so the union never has more area than all its dots together, and
-/// it does not go on growing beyond the part of the pixel where the dots fall.
-fn added_area(points: Points, sum: f32, dot: Points, cover: f32) -> f32 {
-    let part = points.count_ones() as f32 / Points::BITS as f32;
-    let fullness = if part > 0.0 {
-        (sum / part).min(1.0)
-    } else {
-        sum
-    };
-    let shared = match dot.count_ones() {
-        0 => 1.0,
-        count => (points & dot).count_ones() as f32 / count as f32,
-    };
-    cover * (1.0 - shared * fullness)
-}
 
 impl Mosaic {
     /// Something else is painted, or in another place: what comes next starts again.
@@ -276,7 +373,7 @@ impl Mosaic {
         let Piece { cover, points, .. } = piece;
         let known = if piece.is_guess { 0 } else { points };
         let is_opaque_dot = piece.is_dot && alpha >= 1.0;
-        let is_same = is_valid && is_opaque_dot && cell.is_crowd && cell.rgb == rgb;
+        let is_same = is_valid && is_opaque_dot && cell.crowd != Crowd::No && cell.rgb == rgb;
         if is_same && cell.sum >= 1.0 {
             // There is nothing left for the rest of the crowd.
             return true;
@@ -285,29 +382,29 @@ impl Mosaic {
             let least = || a.count_ones().min(b.count_ones());
             a & b == 0 || (a & b).count_ones() * MAX_OVERLAP <= least()
         };
-        let previous = match piece.is_dot {
-            true => self.previous[column % 2].replace((column, piece)),
-            false => None,
-        };
+        // If there is no room for a guess, it is over the others and has to be seen.
         let is_apart = is_valid
-            && match is_same {
-                // It does not matter which ones overlap, only how much.
-                true => points != 0 && are_apart(cell.points, points),
-                // If there is no room for a guess, it is over the others and has to be seen.
-                false => {
-                    cell.sum + cover <= 1.0 + SLACK
-                        && (!piece.is_guess || cover <= SLIVER)
-                        && are_apart(cell.known, known)
-                }
-            };
+            && cell.sum + cover <= 1.0 + SLACK
+            && (!piece.is_guess || cover <= SLIVER)
+            && are_apart(cell.known, known);
         if !is_apart && !is_same {
             let a = px[3];
             *cell = Cell {
                 sum: cover,
-                points,
                 known,
-                is_crowd: is_opaque_dot,
+                crowd: match is_opaque_dot {
+                    true => Crowd::First,
+                    false => Crowd::No,
+                },
                 rgb,
+                first: match is_opaque_dot {
+                    true => Patch::new(&piece),
+                    false => Patch::default(),
+                },
+                all: cover,
+                points: 0,
+                taken: 0,
+                grid: cell.grid,
                 below: [
                     px[0] * a,
                     px[1] * a,
@@ -319,19 +416,16 @@ impl Mosaic {
             return false;
         }
         let added = match is_same {
-            false => cover,
-            true => {
-                let previous = previous.filter(|p| p.0 == column);
-                let most = previous.map_or(cover, |(_, other)| piece.beyond(&other));
-                added_area(cell.points, cell.sum, points, cover).min(most)
+            true => cell.added_area(&mut block.grids, &piece),
+            false => {
+                cell.crowd = Crowd::No;
+                cover
             }
         };
-        cell.points |= points;
         cell.known |= known;
         let cover = added.min(1.0 - cell.sum).max(0.0);
         let share = cover * alpha;
         cell.sum += cover;
-        cell.is_crowd = is_same;
         let [below @ .., below_alpha, below_group] = cell.below;
         let before = px[3];
         let after = (before + share * (1.0 - below_alpha)).min(1.0);
@@ -394,37 +488,68 @@ mod tests {
     #[test]
     fn dots_of_one_colour_paint_their_union() {
         let mut mosaic = Mosaic::default();
-        let dot = |cover, points| Piece {
-            is_dot: true,
-            ..Piece::new(cover, points)
-        };
         let mut px = [0.0, 0.0, 1.0, 1.0];
         // A quarter of the pixel, displaced a bit each time, but never beyond its left half.
-        let points = |i: u32| 0x000f_000f_000f_000f << (i % 5);
-        assert!(!mosaic.paint(0, &mut px, None, dot(0.25, points(0)), RED, 1.0));
+        let column = |i: u32| {
+            let x = (i % 9) as f32 / 32.0;
+            dot([x, 0.0, x + 0.25, 1.0])
+        };
+        assert!(!mosaic.paint(0, &mut px, None, column(0), RED, 1.0));
         px = [0.25, 0.0, 0.75, 1.0];
         for i in 1..100 {
-            assert!(mosaic.paint(0, &mut px, None, dot(0.25, points(i)), RED, 1.0));
+            assert!(mosaic.paint(0, &mut px, None, column(i), RED, 1.0));
         }
         assert!(near(&px, &[0.5, 0.0, 0.5, 1.0]), "{px:?}");
         // All over the pixel, but with less area than what was left.
         for i in 0..4 {
-            assert!(mosaic.paint(0, &mut px, None, dot(0.1, 0xf << (16 * i + 12)), RED, 1.0));
+            let y = i as f32 / 4.0;
+            let row = dot([0.6, y, 1.0, y + 0.25]);
+            assert!(mosaic.paint(0, &mut px, None, row, RED, 1.0));
         }
-        assert!(px[0] > 0.8 && px[0] < 0.901, "{px:?}");
+        assert!((px[0] - 0.9).abs() < 0.01, "{px:?}");
         // Until there is nothing left.
-        for i in 0..400 {
-            let points = 0x0003_0003_0003_0003 << (i % 15);
-            assert!(mosaic.paint(0, &mut px, None, dot(0.1, points), RED, 1.0));
-        }
+        assert!(mosaic.paint(0, &mut px, None, dot([0.45, 0.0, 0.7, 1.0]), RED, 1.0));
         assert!(near(&px, &[1.0, 0.0, 0.0, 1.0]), "{px:?}");
         // Translucent ones add up, and the rest is not painted twice.
-        assert!(!mosaic.paint(0, &mut px, None, dot(0.25, points(0)), RED, 0.5));
-        assert!(!mosaic.paint(0, &mut px, None, dot(0.25, points(0)), RED, 0.5));
-        assert!(!mosaic.paint(0, &mut px, None, dot(0.25, points(0)), RED, 1.0));
+        assert!(!mosaic.paint(0, &mut px, None, column(0), RED, 0.5));
+        assert!(!mosaic.paint(0, &mut px, None, column(0), RED, 0.5));
+        assert!(!mosaic.paint(0, &mut px, None, column(0), RED, 1.0));
         // Something larger is not one of them.
-        assert!(mosaic.paint(0, &mut px, None, dot(0.25, points(0)), RED, 1.0));
-        assert!(!mosaic.paint(0, &mut px, None, Piece::new(0.25, points(0)), RED, 1.0));
+        assert!(mosaic.paint(0, &mut px, None, column(0), RED, 1.0));
+        assert!(!mosaic.paint(0, &mut px, None, Piece::new(0.25, LEFT), RED, 1.0));
+    }
+
+    /// Opaque rectangle inside of a pixel.
+    fn dot(bounds: Bounds) -> Piece {
+        let [x0, y0, x1, y1] = bounds.map(f64::from);
+        Piece {
+            cover: area_of(bounds),
+            points: crate::scan::box_points(nova_core::Rect::new(x0, y0, x1, y1), 0, 0),
+            is_guess: false,
+            is_dot: true,
+            bounds,
+        }
+    }
+
+    #[test]
+    fn dots_edge_to_edge_leave_nothing_of_what_is_below() {
+        // Wherever the first one starts, and whatever their size.
+        for size in [0.3, 0.125, 0.124, 0.0625, 0.05, 0.0311, 0.01] {
+            for offset in [0.0f32, 0.17, 0.5, 0.93] {
+                let mut mosaic = Mosaic::default();
+                let mut px = [0.0, 0.0, 1.0, 1.0];
+                let side = |i: u32| ((i as f32 - offset) * size).clamp(0.0, 1.0);
+                let count = (1.0 / size + offset).ceil() as u32;
+                for (row, column) in (0..count).flat_map(|r| (0..count).map(move |c| (r, c))) {
+                    let piece = dot([side(column), side(row), side(column + 1), side(row + 1)]);
+                    if piece.cover > 0.0 && !mosaic.paint(0, &mut px, None, piece, RED, 1.0) {
+                        px = [piece.cover, 0.0, 1.0 - piece.cover, 1.0];
+                    }
+                }
+                let error = 1.0 - px[0];
+                assert!(error.abs() < 1e-3, "{size} {offset}: {px:?}");
+            }
+        }
     }
 
     /// Squares or circles of a colour inside of a pixel, `size` wide. Returns what is painted, the
@@ -583,6 +708,11 @@ mod tests {
         assert!(mosaic.follows(RED));
         mosaic.clear();
         assert!(!mosaic.follows(RED));
+    }
+
+    #[test]
+    fn cells_take_a_line_of_the_caches() {
+        assert_eq!(size_of::<Cell>(), 64);
     }
 
     #[test]

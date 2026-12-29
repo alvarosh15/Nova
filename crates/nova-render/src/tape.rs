@@ -519,7 +519,9 @@ impl Tape {
                         at += 1;
                         continue;
                     }
-                    Some(b'a'..=b'z') if matches!(text.get(at + 1), Some(b' ' | b'\n')) => {
+                    Some(b'a'..=b'z' | b'A'..=b'Z')
+                        if matches!(text.get(at + 1), Some(b' ' | b'\n')) =>
+                    {
                         let operator = &text[at..=at];
                         let is_path = add(
                             &mut run,
@@ -558,7 +560,9 @@ impl Tape {
                             verbs,
                             strands,
                         );
-                        at += 2;
+                        // A slash also terminates an operator, but belongs to
+                        // the following name.
+                        at += if text[at + 2] == b'/' { 2 } else { 3 };
                         continue;
                     }
                     Some(b'[') => {
@@ -916,8 +920,14 @@ fn good_cut(text: &[u8], max: usize) -> usize {
     let after_operator = |at: usize| {
         let is_letter = |b: u8| b.is_ascii_alphabetic() || matches!(b, b'*' | b'\'' | b'"');
         let word = text[..at].iter().rev().take_while(|b| is_regular(**b));
-        let word: Vec<u8> = word.take(4).copied().collect();
-        (1..=3).contains(&word.len()) && word.iter().all(|b| is_letter(*b))
+        let mut length = 0;
+        for &b in word.take(4) {
+            if !is_letter(b) {
+                return false;
+            }
+            length += 1;
+        }
+        (1..=3).contains(&length)
     };
     let find = |end: fn(&u8) -> bool| {
         let mut ends = (from..text.len()).rev().filter(|i| end(&text[*i]));

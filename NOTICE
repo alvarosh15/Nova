@@ -46,8 +46,8 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 ```
 
 ### 2. Adobe CJK Predefined CMap Resources (`cmap-resources`)
-- **Used in:** `crates/nova-font/src/cmap_tables.rs` (33 predefined Japanese and Simplified Chinese CID CMaps)
-- **Source:** Adobe Type Tools `cmap-resources` (https://github.com/adobe-type-tools/cmap-resources; Adobe Tech Notes #5078, #5079)
+- **Used in:** `crates/nova-font/src/cmap_tables.rs` (55 predefined Japanese, Simplified Chinese, Traditional Chinese, and Korean CID CMaps across `Adobe-Japan1`, `Adobe-GB1`, `Adobe-CNS1`, and `Adobe-Korea1`)
+- **Source:** Adobe Type Tools `cmap-resources` (https://github.com/adobe-type-tools/cmap-resources; Adobe Tech Notes #5078, #5079, #5080, #5093)
 - **Modifications:** Pre-compiled into compact Rust range/delta lookup tables for `O(log n)` binary-search lookup.
 - **License:** BSD-3-Clause (`Copyright 1990-2023 Adobe. All rights reserved.`, same BSD-3-Clause terms as above; full verbatim block in `crates/nova-font/NOTICE`).
 

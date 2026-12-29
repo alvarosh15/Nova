@@ -9,6 +9,7 @@ use crate::work::WorkMeter;
 use nova_core::pool::par_chunks_mut;
 use nova_core::{Matrix, NovaResult, Point, Rect};
 use std::cell::RefCell;
+use std::ops::Range;
 use std::rc::Rc;
 
 /// Units per side of a texture, for the coordinates of textures that do not repeat.
@@ -31,6 +32,10 @@ const MAX_BITS: u32 = 20;
 const TILING_TEXELS: f64 = 64.0;
 const TILING_POINTS: usize = 16;
 const TILING_MAX_BITS: u32 = 22;
+/// Limits of the sides of the textures that are copied at points. The smaller ones stand for groups
+/// that are seen whole in a pixel, so their few points have to be a good sample of them.
+const MIN_POINT_SIDE: usize = 256;
+const MAX_POINT_SIDE: usize = 2048;
 /// Values that the detail of a texture may take between two powers of two. Copies of similar size
 /// share the texture that way.
 const DETAIL_STEPS: f64 = 4.0;
@@ -104,6 +109,28 @@ impl Resolution {
         )
     }
 
+    /// For groups of `size` pixels that are copied at points, without averaging their texels, or
+    /// `None` if the texture would have fewer texels than they have pixels.
+    pub(crate) fn at_points(size: (f64, f64), detail: f64) -> Option<Self> {
+        // Halving the size has to halve the number of texels, whatever the rounding errors.
+        let side = |size: f64| {
+            let bits = (size.log2() - 1e-3).ceil().max(0.0) as u32;
+            (bits <= MAX_POINT_SIDE.ilog2()).then(|| (1usize << bits).max(MIN_POINT_SIDE))
+        };
+        let (width, height) = (side(size.0)?, side(size.1)?);
+        let across = width as f64 * detail / size.0;
+        let along = height as f64 * detail / size.1;
+        Some(Self {
+            columns: width,
+            rows: height,
+            width,
+            height,
+            detail: across.min(along).log2().round().exp2().max(2.0),
+            grid: 1,
+            bilinear: false,
+        })
+    }
+
     fn build(
         size: (f64, f64),
         detail: f64,
@@ -113,13 +140,18 @@ impl Resolution {
         keep_rendered_size: bool,
         bilinear: bool,
     ) -> Self {
-        let flat = is_flat(size, detail);
+        let page_flat = is_flat(size, detail);
+        let surface_flat = if detail.is_infinite() {
+            is_flat(size, 1.0)
+        } else {
+            page_flat
+        };
         // Halving the size has to halve the number of texels, whatever the rounding errors.
         let side = |size: f64| {
             let bits = (size / detail * texels_target).log2() - 0.25;
             1usize << bits.ceil().clamp(0.0, f64::from(max_bits)) as u32
         };
-        let (mut columns, mut rows) = match flat {
+        let (mut columns, mut rows) = match page_flat {
             true => (1, 1),
             false => (side(size.0), side(size.1)),
         };
@@ -130,11 +162,21 @@ impl Resolution {
             }
         }
         let (width, height) = (columns.max(MIN_SIDE), rows.max(MIN_SIDE));
-        if keep_rendered_size && !flat {
+        if keep_rendered_size && !page_flat {
             columns = width;
             rows = height;
+        } else if keep_rendered_size && !surface_flat {
+            // Sub-page-pixel pattern rendered onto an upscaled parent cell canvas:
+            // match the ripmap level to the child's actual texel span on this surface so spatial
+            // masking within the parent cell stays accurate without minification aliasing.
+            let surf = |s: f64, max_s: usize| {
+                let bits = s.log2().ceil().clamp(0.0, f64::from(max_bits)) as u32;
+                (1usize << bits).min(max_s)
+            };
+            columns = surf(size.0, width);
+            rows = surf(size.1, height);
         }
-        let detail_inside = match flat {
+        let detail_inside = match page_flat {
             true => f64::INFINITY,
             false => {
                 let across = width as f64 * detail / size.0;
@@ -146,6 +188,7 @@ impl Resolution {
         let texels = (columns as f64 / size.0).max(rows as f64 / size.1);
         let grid = match detail <= 1.0 {
             true => (points as f64).min(4.0 * texels),
+            false if detail.is_infinite() => (4.0f64).min(2.0 * texels),
             false => (texels_target / detail).max(2.0 * texels),
         };
         Self {
@@ -350,6 +393,118 @@ pub(crate) fn draw(
         copy(level, place, area, through, &mut canvas, units, find);
     }
     Ok(canvas)
+}
+
+/// Result of a group to be taken at points, the centres of the pixels, without averaging anything.
+#[derive(Clone, Copy)]
+pub struct Points<'a> {
+    /// From device space to a space where the box of the group takes the unit square.
+    pub(crate) from_device: Matrix,
+    pub(crate) from: PointSource<'a>,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum PointSource<'a> {
+    /// Drawn on the unit square.
+    Level(&'a Level),
+    /// Drawn in device space, without cutting it to its box.
+    Canvas(&'a Canvas),
+}
+
+impl Points<'_> {
+    /// Finds the colours, multiplied by their alpha, of the pixels from `x0` on of the row `y`.
+    /// Those out of the returned range have none.
+    pub(crate) fn row(&self, y: i32, x0: i32, out: &mut [[f32; 4]]) -> Range<usize> {
+        let m = self.from_device;
+        let first = m.transform_point(Point::new(f64::from(x0) + 0.5, f64::from(y) + 0.5));
+        let mut inside = 0.0..out.len() as f64;
+        for (start, step) in [(first.x, m.a), (first.y, m.b)] {
+            // Pixels `i` such that `start + i * step` is in the unit interval.
+            let ends = [-start / step, (1.0 - start) / step];
+            if ends.iter().any(|v| v.is_nan()) || step == 0.0 {
+                if !(0.0..1.0).contains(&start) {
+                    return 0..0;
+                }
+                continue;
+            }
+            inside.start = inside.start.max(ends[0].min(ends[1]));
+            inside.end = inside.end.min(ends[0].max(ends[1]));
+        }
+        let mut inside = inside.start.ceil() as usize..inside.end.ceil() as usize;
+        if inside.is_empty() {
+            return 0..0;
+        }
+        match self.from {
+            PointSource::Level(level) => {
+                let (columns, rows) = level.size();
+                let one = (1u64 << UNIT_BITS) as f64;
+                let units = |v: f64| (v.clamp(-FAR, FAR) * one) as i64;
+                let skipped = inside.start as f64;
+                let mut u = units(first.x + skipped * m.a);
+                let mut v = units(first.y + skipped * m.b);
+                let (du, dv) = (units(m.a), units(m.b));
+                let (last_column, last_row) = (columns as i64 - 1, rows as i64 - 1);
+                let (to_column, to_row) = (UNIT_BITS - level.columns, UNIT_BITS - level.rows);
+                for texel in &mut out[inside.clone()] {
+                    // Rounding may leave the points of the border out by a hair.
+                    let column = (u >> to_column).clamp(0, last_column) as usize;
+                    let row = (v >> to_row).clamp(0, last_row) as usize;
+                    *texel = level.texels[(row << level.columns) | column];
+                    u = u.wrapping_add(du);
+                    v = v.wrapping_add(dv);
+                }
+            }
+            PointSource::Canvas(canvas) => {
+                let rect = canvas.rect;
+                if y < rect.y0 || y >= rect.y1 {
+                    return 0..0;
+                }
+                let column = |x: i32| (i64::from(x) - i64::from(x0)).max(0) as usize;
+                inside.start = inside.start.max(column(rect.x0));
+                inside.end = inside.end.min(column(rect.x1));
+                if inside.is_empty() {
+                    return 0..0;
+                }
+                let (from, to) = (x0 + inside.start as i32, x0 + inside.end as i32);
+                let pixels = canvas.row(y, from, to).chunks_exact(4);
+                for (texel, px) in out[inside.clone()].iter_mut().zip(pixels) {
+                    *texel = [px[0] * px[3], px[1] * px[3], px[2] * px[3], px[3]];
+                }
+            }
+        }
+        inside
+    }
+}
+
+/// Puts in the pixels `tile` of `out` the averages of `points`, which are `grid` by `grid` in each
+/// one.
+pub(crate) fn average(points: &Points<'_>, grid: usize, tile: IRect, out: &mut Canvas) {
+    let (rect, width) = (out.rect, out.rect.width());
+    let skipped = (tile.x0 - rect.x0) as usize;
+    let from = (tile.y0 - rect.y0) as usize * width * 4;
+    let lines = &mut out.data[from..][..tile.height() * width * 4];
+    let threads = threads_for(tile.area() * grid * grid);
+    par_chunks_mut(lines, width * 4, threads, |row, out| {
+        let mut sums = vec![[0.0f32; 4]; tile.width()];
+        let mut line = vec![[0.0f32; 4]; tile.width() * grid];
+        for i in 0..grid {
+            let y = (tile.y0 + row as i32) * grid as i32 + i as i32;
+            let found = points.row(y, tile.x0 * grid as i32, &mut line);
+            line[..found.start].fill([0.0; 4]);
+            line[found.end.max(found.start)..].fill([0.0; 4]);
+            for (sum, group) in sums.iter_mut().zip(line.chunks_exact(grid)) {
+                for texel in group {
+                    for (s, c) in sum.iter_mut().zip(texel) {
+                        *s += c;
+                    }
+                }
+            }
+        }
+        let pixels = out[skipped * 4..].chunks_exact_mut(4);
+        for (px, sum) in pixels.zip(sums) {
+            px.copy_from_slice(&settle(sum, (grid * grid) as f32));
+        }
+    });
 }
 
 /// Averages at every pixel the texels that `find` gives for the coordinates of its points, which
@@ -721,6 +876,28 @@ mod tests {
             (flat.columns, flat.rows, flat.detail),
             (1, 1, f64::INFINITY)
         );
+
+        // Inside a flat parent (detail = inf), a child whose cell is >= FLAT on the parent surface
+        // preserves full rendered resolution (so partial masks remain spatially accurate) while
+        // keeping infinite inner detail for DAG cache sharing.
+        let child = Resolution::for_tiling((64.0, 64.0), f64::INFINITY, large_budget);
+        assert_eq!(
+            (
+                child.columns,
+                child.rows,
+                child.width,
+                child.height,
+                child.detail
+            ),
+            (MIN_SIDE, MIN_SIDE, MIN_SIDE, MIN_SIDE, f64::INFINITY)
+        );
+
+        // A child that is itself sub-texel on the parent surface still collapses to 1x1.
+        let subtexel = Resolution::for_tiling((0.2, 0.2), f64::INFINITY, large_budget);
+        assert_eq!(
+            (subtexel.columns, subtexel.rows, subtexel.detail),
+            (1, 1, f64::INFINITY)
+        );
     }
 
     #[test]
@@ -777,5 +954,81 @@ mod tests {
             .unwrap();
             assert!(c.data.iter().all(|v| (0.0..=1.0).contains(v)));
         }
+    }
+
+    #[test]
+    fn points_take_what_lies_under_them() {
+        let texture = board();
+        let level = texture.level(usize::MAX, usize::MAX);
+        let (columns, rows) = level.size();
+        let mut canvas = Canvas::transparent(IRect::new(1, 2, 30, 25), 1 << 20).unwrap();
+        for (i, px) in canvas.data.chunks_exact_mut(4).enumerate() {
+            px.copy_from_slice(&[(i % 7) as f32 / 7.0, 0.5, (i % 3) as f32 / 3.0, 0.25]);
+        }
+        for m in [
+            Matrix::new(20.3, 0.0, 0.0, 17.1, 4.27, 3.31),
+            Matrix::new(0.0, 14.6, -19.2, 0.0, 25.1, 2.9),
+            Matrix::new(15.7, 6.1, -7.3, 13.9, 9.4, 1.2),
+            Matrix::new(-900.0, 310.0, 280.0, 700.0, 80.0, -90.0),
+        ] {
+            let from_device = m.invert().unwrap();
+            let unit = |x: i32, y: i32| {
+                let center = Point::new(f64::from(x) + 0.5, f64::from(y) + 0.5);
+                from_device.transform_point(center)
+            };
+            let is_inside = |p: Point| (0.0..1.0).contains(&p.x) && (0.0..1.0).contains(&p.y);
+            for from in [PointSource::Level(&level), PointSource::Canvas(&canvas)] {
+                let points = Points { from_device, from };
+                for y in -5..40 {
+                    let mut out = vec![[0.0; 4]; 50];
+                    let found = points.row(y, -6, &mut out);
+                    for (i, texel) in out.iter().enumerate() {
+                        let x = i as i32 - 6;
+                        let p = unit(x, y);
+                        let expected = match from {
+                            _ if !is_inside(p) => [0.0; 4],
+                            PointSource::Level(level) => {
+                                let column = (p.x * columns as f64) as usize;
+                                level.row((p.y * rows as f64) as usize)[column]
+                            }
+                            PointSource::Canvas(canvas) => {
+                                let [r, g, b, a] = canvas.pixel(x, y);
+                                [r * a, g * a, b * a, a]
+                            }
+                        };
+                        let texel = if found.contains(&i) { *texel } else { [0.0; 4] };
+                        assert_eq!(texel, expected, "{m:?} at {x}, {y}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn averages_of_points_are_weighted_by_alpha() {
+        let tile = IRect::new(2, 1, 4, 2);
+        let mut fine = Canvas::transparent(IRect::new(4, 2, 8, 4), 1 << 20).unwrap();
+        // One opaque red point and one translucent blue one in the first pixel.
+        fine.data[..8].copy_from_slice(&[1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 0.5]);
+        let points = Points {
+            from_device: Matrix::new(0.1, 0.0, 0.0, 0.1, 0.0, 0.0),
+            from: PointSource::Canvas(&fine),
+        };
+        let mut out = Canvas::transparent(IRect::new(0, 0, 5, 3), 1 << 20).unwrap();
+        average(&points, 2, tile, &mut out);
+        assert_eq!(out.pixel(2, 1), [1.0 / 1.5, 0.0, 0.5 / 1.5, 1.5 / 4.0]);
+        assert_eq!(out.data.iter().filter(|v| **v > 0.0).count(), 3);
+    }
+
+    #[test]
+    fn textures_for_points_are_never_enlarged() {
+        for size in [0.01, 1.0, 255.0, 256.0, 257.0, 1024.0, 1500.0, 2048.0] {
+            let resolution = Resolution::at_points((size, size / 3.0), 16.0).unwrap();
+            assert!(resolution.width as f64 >= size.max(256.0));
+            assert_eq!((resolution.grid, resolution.columns), (1, resolution.width));
+            let detail = resolution.width as f64 * 16.0 / size;
+            assert!((resolution.detail / detail).log2().abs() <= 2.1, "{size}");
+        }
+        assert!(Resolution::at_points((2100.0, 4.0), 16.0).is_none());
     }
 }

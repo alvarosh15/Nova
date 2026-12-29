@@ -103,13 +103,35 @@ pub(crate) fn apply_in_place(
 // Keep each left neighbour in a register instead of reloading the
 // preceding pixel from the same buffer after every byte write.
 fn sub<const C: usize>(row: &mut [u8]) {
-    let (pixels, tail) = row.as_chunks_mut::<C>();
+    let (mut pixels, tail) = row.as_chunks_mut::<C>();
     let mut left = [0u8; C];
-    for pixel in pixels {
+    let add = |pixel: &mut [u8; C], left: &mut [u8; C]| {
         for c in 0..C {
             left[c] = left[c].wrapping_add(pixel[c]);
         }
-        *pixel = left;
+        *pixel = *left;
+    };
+    // A flat span in an RGB scan has all-zero differences. Solid
+    // grey, including white margins, needs just one byte to fill it.
+    if C == 3 {
+        let (blocks, rest) = pixels.as_chunks_mut::<16>();
+        for block in blocks {
+            if block.as_flattened() == [0; 48] {
+                if left[0] == left[1] && left[1] == left[2] {
+                    block.as_flattened_mut().fill(left[0]);
+                } else {
+                    block.fill(left);
+                }
+            } else {
+                for pixel in block {
+                    add(pixel, &mut left);
+                }
+            }
+        }
+        pixels = rest;
+    }
+    for pixel in pixels {
+        add(pixel, &mut left);
     }
     for (sample, prev) in tail.iter_mut().zip(left) {
         *sample = sample.wrapping_add(prev);
@@ -220,12 +242,35 @@ fn dependent<const C: usize>(row: &mut [u8], prev: &[u8], filter: u8) {
             *pixel = left;
         }
     } else {
-        for (pixel, up) in pixels.iter_mut().zip(above) {
+        let add = |pixel: &mut [u8; C], up: &[u8; C], left: &mut [u8; C], corner: &mut [u8; C]| {
             for c in 0..C {
                 left[c] = pixel[c].wrapping_add(paeth(left[c], up[c], corner[c]));
             }
-            corner = *up;
-            *pixel = left;
+            *corner = *up;
+            *pixel = *left;
+        };
+        let (mut pixels, mut above) = (pixels, above);
+        if C == 3 {
+            let (blocks, remaining) = pixels.as_chunks_mut::<16>();
+            let (tops, up_tail) = above.as_chunks::<16>();
+            for (block, up) in blocks.iter_mut().zip(tops) {
+                // With left equal to the corner Paeth predicts above.
+                // Zero residuals preserve that invariant across the span.
+                if left == corner && block.as_flattened() == [0; 48] {
+                    *block = *up;
+                    left = up[15];
+                    corner = left;
+                } else {
+                    for (pixel, top) in block.iter_mut().zip(up) {
+                        add(pixel, top, &mut left, &mut corner);
+                    }
+                }
+            }
+            pixels = remaining;
+            above = up_tail;
+        }
+        for (pixel, up) in pixels.iter_mut().zip(above) {
+            add(pixel, up, &mut left, &mut corner);
         }
     }
     for (c, (sample, &up)) in tail.iter_mut().zip(rest).enumerate() {

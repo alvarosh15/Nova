@@ -28,7 +28,7 @@ use std::sync::Arc;
 /// Images with more pixels are not decoded into memory the first time they are drawn.
 const MAX_PIXELS_IN_MEMORY: usize = 16_000_000;
 /// Samples of an image, or of an image and its mask, that are processed at once while decoding.
-const BLOCK_BYTES: usize = 1 << 20;
+const BLOCK_BYTES: usize = 2 << 20;
 /// Most times that the resolution of a JPEG image may be halved while it is decoded, if it is drawn
 /// small, and the samples that have to be left for each pixel along each axis: at least one. The
 /// decoder can do it up to three times.

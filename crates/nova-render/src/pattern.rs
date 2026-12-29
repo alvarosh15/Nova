@@ -461,10 +461,15 @@ impl Renderer<'_> {
         // Content that blends with what is below looks different in each place.
         let may_copy = may_copy && !self.loader.may_blend(t.resources);
         if may_copy && (many || self.copies_pay(t, size)) {
+            let flat = if self.detail.is_infinite() {
+                is_flat(size, 1.0)
+            } else {
+                is_flat(size, self.detail)
+            };
             return Ok(Tiled::Copied(Copies {
                 from_device: to_periods,
                 resolution: Resolution::for_tiling(size, self.detail, self.budget.max_memory_bytes),
-                flat: is_flat(size, self.detail),
+                flat,
             }));
         }
         let too_many = || NovaError::LimitExceeded("pattern with too many tiles".into());
@@ -560,7 +565,12 @@ impl Renderer<'_> {
         } else {
             SMALL_TURNED_CELL
         };
-        let small = size.0.max(size.1) < limit * self.detail;
+        let scale = if self.detail.is_finite() {
+            limit * self.detail
+        } else {
+            limit
+        };
+        let small = size.0.max(size.1) < scale;
         let once = t.pattern.key.is_some() && t.pattern.resources.is_some();
         small
             && once
@@ -736,5 +746,152 @@ mod tests {
         // Cells of 10 with a step of 20: 0..10, 20..30, 40..50.
         assert_eq!(tile_range((10.0, 40.0), (0.0, 10.0), 20.0), (1.0, 1.0));
         assert_eq!(tile_range((-5.0, 41.0), (0.0, 10.0), 20.0), (0.0, 2.0));
+    }
+
+    fn build_pdf(objects: &[String]) -> Vec<u8> {
+        let mut out = Vec::from(&b"%PDF-1.7\n"[..]);
+        let mut offsets = vec![0usize];
+        for (i, body) in objects.iter().enumerate() {
+            offsets.push(out.len());
+            out.extend_from_slice(format!("{} 0 obj\n{}\nendobj\n", i + 1, body).as_bytes());
+        }
+        let xref = out.len();
+        out.extend_from_slice(
+            format!("xref\n0 {}\n0000000000 65535 f \n", offsets.len()).as_bytes(),
+        );
+        for off in &offsets[1..] {
+            out.extend_from_slice(format!("{off:010} 00000 n \n").as_bytes());
+        }
+        out.extend_from_slice(
+            format!(
+                "trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n",
+                offsets.len()
+            )
+            .as_bytes(),
+        );
+        out
+    }
+
+    fn stream_obj(dict: &str, content: &str) -> String {
+        format!(
+            "<< {dict} /Length {} >>\nstream\n{content}\nendstream",
+            content.len()
+        )
+    }
+
+    #[test]
+    fn subpixel_nested_pattern_preserves_spatial_masking() {
+        use crate::{CodecStreamDecoder, render_page};
+        use nova_parse::PdfDoc;
+        use std::sync::Arc;
+
+        // Outer sub-pixel pattern /P (0.2 px cell at 1000 px) paints only its left half [0, 0.5]
+        // with inner pattern /Q, whose left half is light green and right half is purple.
+        // Per ISO 32000-1 §8.7.3.1, /Q lives in /P's initial pattern space, so only /Q's left half
+        // is visible inside /P's [0, 0.5] mask: 50% bg (20,200,154) + 50% left (227,240,194)
+        // = (123.5, 220, 174).
+        let page_content = "0.078431 0.78431 0.60392 rg 0 0 200 200 re f\n\
+                            /Pattern cs /P scn 0 0 200 200 re f";
+        let q_content = "0.8902 0.94118 0.76078 rg 0 0 0.5 1 re f\n\
+                         0.47843 0.039216 0.73725 rg 0.5 0 0.5 1 re f";
+        let two_level = build_pdf(&[
+            "<< /Type /Catalog /Pages 2 0 R >>".into(),
+            "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".into(),
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] \
+             /Resources << /Pattern << /P 5 0 R >> >> /Contents 4 0 R >>"
+                .into(),
+            stream_obj("", page_content),
+            stream_obj(
+                "/Type /Pattern /PatternType 1 /PaintType 1 /TilingType 1 \
+                 /BBox [0 0 1 1] /XStep 1 /YStep 1 /Matrix [0.04 0 0 0.04 0 0] \
+                 /Resources << /Pattern << /Q 6 0 R >> >>",
+                "/Pattern cs /Q scn 0 0 0.5 1 re f",
+            ),
+            stream_obj(
+                "/Type /Pattern /PatternType 1 /PaintType 1 /TilingType 1 \
+                 /BBox [0 0 1 1] /XStep 1 /YStep 1 /Resources << >>",
+                q_content,
+            ),
+        ]);
+        let doc =
+            PdfDoc::from_bytes(two_level, Arc::new(CodecStreamDecoder), Budget::default()).unwrap();
+        let page = render_page(&doc, 0, 1000).unwrap();
+        let mid = (500 * 1000 + 500) * 3;
+        let px = &page.pixmap.rgb[mid..mid + 3];
+        assert!(
+            px[0].abs_diff(124) <= 1 && px[1].abs_diff(220) <= 1 && px[2].abs_diff(174) <= 1,
+            "2-level sub-pixel nested pattern got {px:?}, expected ~(124, 220, 174)"
+        );
+
+        // 3-level sub-pixel nested pattern (/P -> /Q -> /R), where /Q itself has nested tiles
+        // inside /P's flat cell and must retain full spatial resolution rather than collapsing to
+        // its 1x1 average.
+        let three_level = build_pdf(&[
+            "<< /Type /Catalog /Pages 2 0 R >>".into(),
+            "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".into(),
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] \
+             /Resources << /Pattern << /P 5 0 R >> >> /Contents 4 0 R >>"
+                .into(),
+            stream_obj("", page_content),
+            stream_obj(
+                "/Type /Pattern /PatternType 1 /PaintType 1 /TilingType 1 \
+                 /BBox [0 0 1 1] /XStep 1 /YStep 1 /Matrix [0.04 0 0 0.04 0 0] \
+                 /Resources << /Pattern << /Q 6 0 R >> >>",
+                "/Pattern cs /Q scn 0 0 0.5 1 re f",
+            ),
+            stream_obj(
+                "/Type /Pattern /PatternType 1 /PaintType 1 /TilingType 1 \
+                 /BBox [0 0 1 1] /XStep 1 /YStep 1 \
+                 /Resources << /Pattern << /R 7 0 R >> >>",
+                "/Pattern cs /R scn 0 0 1 1 re f",
+            ),
+            stream_obj(
+                "/Type /Pattern /PatternType 1 /PaintType 1 /TilingType 1 \
+                 /BBox [0 0 1 1] /XStep 1 /YStep 1 /Resources << >>",
+                q_content,
+            ),
+        ]);
+        let doc3 = PdfDoc::from_bytes(three_level, Arc::new(CodecStreamDecoder), Budget::default())
+            .unwrap();
+        let page3 = render_page(&doc3, 0, 1000).unwrap();
+        let px3 = &page3.pixmap.rgb[mid..mid + 3];
+        assert!(
+            px3[0].abs_diff(124) <= 1 && px3[1].abs_diff(220) <= 1 && px3[2].abs_diff(174) <= 1,
+            "3-level sub-pixel nested pattern got {px3:?}, expected ~(124, 220, 174)"
+        );
+
+        // Sub-texel inner pattern (/Q at 0.001x inside /P's 64x64 cell => 0.064 texels < FLAT)
+        // genuinely averages both halves of /Q: 50% bg (20,200,154) + 50% avg(Q) (174.5,125,191)
+        // -> (97, 162, 172).
+        let subtexel = build_pdf(&[
+            "<< /Type /Catalog /Pages 2 0 R >>".into(),
+            "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".into(),
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] \
+             /Resources << /Pattern << /P 5 0 R >> >> /Contents 4 0 R >>"
+                .into(),
+            stream_obj("", page_content),
+            stream_obj(
+                "/Type /Pattern /PatternType 1 /PaintType 1 /TilingType 1 \
+                 /BBox [0 0 1 1] /XStep 1 /YStep 1 /Matrix [0.04 0 0 0.04 0 0] \
+                 /Resources << /Pattern << /Q 6 0 R >> >>",
+                "/Pattern cs /Q scn 0 0 0.5 1 re f",
+            ),
+            stream_obj(
+                "/Type /Pattern /PatternType 1 /PaintType 1 /TilingType 1 \
+                 /BBox [0 0 1 1] /XStep 1 /YStep 1 /Matrix [0.001 0 0 0.001 0 0] \
+                 /Resources << >>",
+                q_content,
+            ),
+        ]);
+        let doc_sub =
+            PdfDoc::from_bytes(subtexel, Arc::new(CodecStreamDecoder), Budget::default()).unwrap();
+        let page_sub = render_page(&doc_sub, 0, 1000).unwrap();
+        let px_sub = &page_sub.pixmap.rgb[mid..mid + 3];
+        assert!(
+            px_sub[0].abs_diff(97) <= 1
+                && px_sub[1].abs_diff(162) <= 1
+                && px_sub[2].abs_diff(172) <= 1,
+            "sub-texel inner pattern got {px_sub:?}, expected ~(97, 162, 172)"
+        );
     }
 }

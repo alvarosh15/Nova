@@ -152,3 +152,41 @@ fn shortened_t4_rtc_only_at_eof() {
     p.rows = 2;
     assert!(decode_ccitt(&pack(&stream), &p, 2).is_err());
 }
+
+#[test]
+fn prefix_counts_complete_rtc_eofb_and_aligned_rows() {
+    let eol = "000000000001";
+    for (k, rows, align, stream) in [
+        (0, 0, false, format!("10011{}", eol.repeat(6))),
+        (
+            1,
+            0,
+            false,
+            format!("{eol}110011{}", format!("{eol}1").repeat(6)),
+        ),
+        (-1, 1, false, format!("1{}", eol.repeat(2))),
+        (-1, 0, true, format!("10000000{}", eol.repeat(2))),
+        (0, 2, true, "10011000 10011".into()),
+        (0, 1, false, "10011".into()),
+    ] {
+        let p = CcittParams {
+            end_of_block: true,
+            encoded_byte_align: align,
+            ..params(k, rows)
+        };
+        let mut data = pack(&stream);
+        let len = data.len();
+        data.extend_from_slice(b"\r\nEI Q");
+        let prefix =
+            crate::decode_filter_prefix(&data, &FilterSpec::Ccitt(p), &Budget::default()).unwrap();
+        assert_eq!(prefix.consumed, len);
+        assert_eq!(prefix.data, vec![0; rows.max(1) as usize]);
+    }
+}
+
+#[test]
+fn t4_zero_white_run_splits_black_without_stalling() {
+    // W0 B3 W0 B5. An isolated empty run is bounded by two real runs.
+    let bytes = pack("00110101 10 00110101 0011");
+    assert_eq!(decode_ccitt(&bytes, &params(0, 1), 1).unwrap(), [255]);
+}

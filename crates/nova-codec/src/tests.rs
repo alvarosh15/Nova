@@ -720,3 +720,34 @@ fn png_filters_match_scalar_reference_with_partial_pixels() {
         }
     }
 }
+
+mod prefix;
+
+#[test]
+fn rgb_flat_spans_preserve_state_across_blocks_and_partial_pixels() {
+    for filter in [1, 4] {
+        for first in [[0; 3], [255; 3], [32, 45, 73]] {
+            let mut row = vec![0; 48 * 5 + 2];
+            row[..3].copy_from_slice(&first);
+            row[96..99].copy_from_slice(&[42, 200, 7]);
+            let above: Vec<_> = (0..row.len()).map(|i| (i * 97) as u8).collect();
+            let mut expected = row.clone();
+            for i in 0..row.len() {
+                let left = if i < 3 { 0 } else { expected[i - 3] };
+                let corner = if i < 3 { 0 } else { above[i - 3] };
+                let prediction = if filter == 1 {
+                    left
+                } else {
+                    let [a, b, c] = [left, above[i], corner].map(i32::from);
+                    [a, b, c]
+                        .into_iter()
+                        .min_by_key(|v| (a + b - c - v).abs())
+                        .unwrap() as u8
+                };
+                expected[i] = expected[i].wrapping_add(prediction);
+            }
+            unfilter_png_row(filter, &mut row, &above, 3).unwrap();
+            assert_eq!(row, expected);
+        }
+    }
+}

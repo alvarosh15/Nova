@@ -12,6 +12,14 @@ struct Phrase {
 }
 
 pub fn decode_lzw(input: &[u8], early_change: bool, max_output: usize) -> NovaResult<Vec<u8>> {
+    Ok(prefix(input, early_change, max_output)?.data)
+}
+
+pub(super) fn prefix(
+    input: &[u8],
+    early_change: bool,
+    max_output: usize,
+) -> NovaResult<crate::DecodedPrefix> {
     // Every new phrase is the preceding output phrase plus the first byte
     // of the current one. They are contiguous, so no prefix walk is needed.
     let mut table = vec![Phrase::default(); 4096];
@@ -40,7 +48,12 @@ pub fn decode_lzw(input: &[u8], early_change: bool, max_output: usize) -> NovaRe
                 width = 9;
                 continue;
             }
-            EOD => return Ok(out),
+            EOD => {
+                return Ok(crate::DecodedPrefix {
+                    data: out,
+                    consumed: input.len() - bytes.len(),
+                });
+            }
             0..=255 => append(&mut out, &[code as u8], max_output)?,
             _ if code < next => {
                 let phrase = table[code];
@@ -74,7 +87,10 @@ pub fn decode_lzw(input: &[u8], early_change: bool, max_output: usize) -> NovaRe
                     if (width..width + 8).contains(&remaining) {
                         let tail = bytes.clone().fold(bits, |v, &b| (v << 8) | u32::from(b));
                         if tail & ((1 << remaining) - 1) == (EOD as u32) << (remaining - width) {
-                            return Ok(out);
+                            return Ok(crate::DecodedPrefix {
+                                data: out,
+                                consumed: input.len(),
+                            });
                         }
                     }
                 }
