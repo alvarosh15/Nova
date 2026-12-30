@@ -1,7 +1,7 @@
 //! PostScript CMap parser (ISO 32000-1 §9.7.5 & §9.10.3, Adobe TN #5014).
 //!
 //! Designed for hostile-PDF resilience:
-//! - `bfrange` and `cidrange` intervals are stored compactly and searched via binary search,
+//! - `bfrange`, `cidrange` and `notdefrange` intervals are stored compactly and searched via binary search,
 //!   never expanded into per-code HashMaps (so a 4-billion-code range uses O(1) memory & time).
 //! - Hex tokens, token counts, and nesting are strictly bounded.
 
@@ -30,12 +30,14 @@ impl CodeSpaceRange {
         if slice.len() < len || len == 0 || len > 4 {
             return false;
         }
-        for (i, &b) in slice.iter().enumerate().take(len) {
-            if b < self.low_bytes[i] || b > self.high_bytes[i] {
-                return false;
-            }
-        }
-        true
+        self.matches_prefix(&slice[..len])
+    }
+
+    fn matches_prefix(&self, prefix: &[u8]) -> bool {
+        prefix
+            .iter()
+            .enumerate()
+            .all(|(i, b)| (self.low_bytes[i]..=self.high_bytes[i]).contains(b))
     }
 }
 
@@ -61,6 +63,22 @@ struct CidRange {
     start: u32,
     end: u32,
     start_cid: u32,
+}
+
+#[derive(Clone, Copy)]
+enum CidMapping {
+    Normal,
+    Notdef,
+}
+
+impl CidMapping {
+    // When splitting a notdefrange, its right half still starts at the same CID.
+    fn cid_at(self, range: CidRange, code: u32) -> Option<u32> {
+        match self {
+            Self::Normal => range.start_cid.checked_add(code - range.start),
+            Self::Notdef => Some(range.start_cid),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default)]
@@ -163,42 +181,42 @@ impl CodespaceIndex {
         idx
     }
 
-    fn match_code(&self, bytes: &[u8]) -> (u32, u8) {
-        let b0 = bytes[0];
-        if self.has_len1 && byte_bit_is_set(&self.len1_mask, b0) {
-            return (u32::from(b0), 1);
+    /// Match a complete code or a nonempty prefix of a code of the specified length.
+    fn matches_prefix(&self, len: usize, prefix: &[u8]) -> bool {
+        let b0 = prefix[0];
+        if len == 1 {
+            return self.has_len1 && byte_bit_is_set(&self.len1_mask, b0);
         }
-        for len in 2..=4usize {
-            if bytes.len() < len {
+        let bucket = &self.multi[len - 2];
+        if !byte_bit_is_set(&bucket.first_byte_mask, b0) {
+            return false;
+        }
+        if prefix.len() == 1 {
+            return true;
+        }
+        // Project both ends of each sorted interval onto the prefix. This keeps
+        // partial matches logarithmic even with thousands of disjoint ranges.
+        if !bucket.exact_1d.is_empty() {
+            let shift = 8 * (len - prefix.len());
+            let val = bytes_to_u32(prefix);
+            let pos = bucket
+                .exact_1d
+                .partition_point(|&(lo, _)| lo >> shift <= val);
+            if pos > 0 && val <= bucket.exact_1d[pos - 1].1 >> shift {
+                return true;
+            }
+        }
+        let mut pos = bucket.hyper.partition_point(|r| r.low_bytes[0] <= b0);
+        while pos > 0 {
+            pos -= 1;
+            if bucket.hyper_prefix_max_b0[pos] < b0 {
                 break;
             }
-            let bucket = &self.multi[len - 2];
-            if !byte_bit_is_set(&bucket.first_byte_mask, b0) {
-                continue;
-            }
-            let val = bytes_to_u32(&bytes[..len]);
-            if !bucket.exact_1d.is_empty() {
-                let pos = bucket.exact_1d.partition_point(|&(lo, _)| lo <= val);
-                if pos > 0 && val <= bucket.exact_1d[pos - 1].1 {
-                    return (val, len as u8);
-                }
-            }
-            if !bucket.hyper.is_empty() {
-                let mut pos = bucket.hyper.partition_point(|r| r.low_bytes[0] <= b0);
-                while pos > 0 {
-                    pos -= 1;
-                    if bucket.hyper_prefix_max_b0[pos] < b0 {
-                        break;
-                    }
-                    if bucket.hyper[pos].matches_bytes(&bytes[..len]) {
-                        return (val, len as u8);
-                    }
-                }
+            if bucket.hyper[pos].matches_prefix(prefix) {
+                return true;
             }
         }
-
-        let min_len = usize::from(self.min_len.max(1)).clamp(1, bytes.len());
-        (bytes_to_u32(&bytes[..min_len]), min_len as u8)
+        false
     }
 }
 
@@ -231,6 +249,8 @@ pub struct CMap {
     cid_chars: HashMap<(u8, u32), u32>,
     /// Disjoint, sorted `cidrange` intervals bucketed by `byte_len - 1` (`0..4`).
     cid_ranges: [Vec<CidRange>; 4],
+    /// Constant-CID intervals. Singletons share the same last-definition-wins ordering.
+    notdef_ranges: [Vec<CidRange>; 4],
     base_cmap: Option<Box<CMap>>,
 }
 
@@ -331,20 +351,22 @@ impl CMap {
                         parse_bfrange(&mut lex, &mut cmap, &mut total_entries)?;
                         prev_tokens.clear();
                     }
-                    "begincidchar" => {
-                        parse_cidchar(&mut lex, &mut cmap, &mut total_entries)?;
+                    "begincidchar" | "beginnotdefchar" => {
+                        let kind = if w == "begincidchar" {
+                            CidMapping::Normal
+                        } else {
+                            CidMapping::Notdef
+                        };
+                        parse_cidchar(&mut lex, &mut cmap, &mut total_entries, kind)?;
                         prev_tokens.clear();
                     }
-                    "begincidrange" => {
-                        parse_cidrange(&mut lex, &mut cmap, &mut total_entries)?;
-                        prev_tokens.clear();
-                    }
-                    "beginnotdefchar" => {
-                        skip_until_word(&mut lex, "endnotdefchar")?;
-                        prev_tokens.clear();
-                    }
-                    "beginnotdefrange" => {
-                        skip_until_word(&mut lex, "endnotdefrange")?;
+                    "begincidrange" | "beginnotdefrange" => {
+                        let kind = if w == "begincidrange" {
+                            CidMapping::Normal
+                        } else {
+                            CidMapping::Notdef
+                        };
+                        parse_cidrange(&mut lex, &mut cmap, &mut total_entries, kind)?;
                         prev_tokens.clear();
                     }
                     "usecmap" => {
@@ -396,13 +418,44 @@ impl CMap {
             let raw_bf = std::mem::take(&mut self.bf_ranges[b_idx]);
             self.bf_ranges[b_idx] = flatten_bf_bucket(raw_bf);
             let raw_cid = std::mem::take(&mut self.cid_ranges[b_idx]);
-            self.cid_ranges[b_idx] = flatten_cid_bucket(raw_cid);
+            self.cid_ranges[b_idx] = flatten_cid_bucket(raw_cid, CidMapping::Normal);
+            let raw_notdef = std::mem::take(&mut self.notdef_ranges[b_idx]);
+            self.notdef_ranges[b_idx] = flatten_cid_bucket(raw_notdef, CidMapping::Notdef);
         }
         self.codespace_index = CodespaceIndex::from_ranges(&self.codespace_ranges);
     }
 
-    /// Looks up a CID for a `(code, byte_len)` character code.
+    fn chain(&self) -> impl Iterator<Item = &Self> {
+        std::iter::successors(Some(self), |map| map.base_cmap.as_deref())
+    }
+
+    /// Looks up a character code, consulting the entire chain of normal mappings
+    /// before trying any notdef mapping (ISO 32000-1 §9.7.6.2).
     pub fn lookup_cid(&self, code: u32, byte_len: u8) -> Option<u32> {
+        let len = usize::from(byte_len);
+        if !(1..=4).contains(&len) {
+            return None;
+        }
+        let bytes = code.to_be_bytes();
+        let valid = self
+            .chain()
+            .any(|map| map.matches_prefix(len, &bytes[4 - len..]))
+            || self.chain().all(|map| map.codespace_ranges.is_empty());
+        if valid && let Some(cid) = self.chain().find_map(|map| map.normal_cid(code, byte_len)) {
+            return Some(cid);
+        }
+        self.lookup_notdef(code, byte_len)
+    }
+
+    /// Substitute CID for an undefined character in this CMap or its base.
+    pub fn lookup_notdef(&self, code: u32, byte_len: u8) -> Option<u32> {
+        let index = usize::from(byte_len.checked_sub(1)?);
+        self.chain().find_map(|map| {
+            lookup_cid_range(map.notdef_ranges.get(index)?, code, CidMapping::Notdef)
+        })
+    }
+
+    fn normal_cid(&self, code: u32, byte_len: u8) -> Option<u32> {
         match self.builtin {
             BuiltinMapping::Identity => return Some(code),
             BuiltinMapping::Predefined(cmap) => return cmap.cid(code, byte_len),
@@ -413,41 +466,11 @@ impl CMap {
         {
             return Some(cid);
         }
-        if let Some(cid) = self.lookup_cid_range(code, byte_len) {
-            return Some(cid);
-        }
-        if let Some(ref base) = self.base_cmap {
-            return base.lookup_cid(code, byte_len);
-        }
-        None
-    }
-
-    fn lookup_cid_range(&self, code: u32, byte_len: u8) -> Option<u32> {
-        if !(1..=4).contains(&byte_len) {
-            return None;
-        }
-        // Each bucket is strictly sorted and disjoint by `start..=end`, so a single binary
-        // search over `u32` is O(log n) with zero linear scan.
-        let ranges = &self.cid_ranges[usize::from(byte_len - 1)];
-        let mut lo = 0usize;
-        let mut hi = ranges.len();
-        while lo < hi {
-            let mid = lo + ((hi - lo) >> 1);
-            if ranges[mid].start <= code {
-                lo = mid + 1;
-            } else {
-                hi = mid;
-            }
-        }
-        if lo == 0 {
-            return None;
-        }
-        let r = &ranges[lo - 1];
-        if code > r.end {
-            return None;
-        }
-        let delta = code - r.start;
-        r.start_cid.checked_add(delta)
+        lookup_cid_range(
+            &self.cid_ranges[usize::from(byte_len - 1)],
+            code,
+            CidMapping::Normal,
+        )
     }
 
     /// Looks up a Unicode string for a `(code, byte_len)` character code. The codes of predefined
@@ -501,54 +524,65 @@ impl CMap {
         }
     }
 
-    /// Reads the next character code `(code, byte_len)` from `bytes` using the CMap's
-    /// codespace ranges (or base CMap's codespace ranges).
+    fn matches_prefix(&self, len: usize, prefix: &[u8]) -> bool {
+        if self.codespace_index.source_len == self.codespace_ranges.len() {
+            self.codespace_index.matches_prefix(len, prefix)
+        } else {
+            // Callers can append ranges directly to the public vector.
+            self.codespace_ranges
+                .iter()
+                .any(|r| usize::from(r.byte_len) == len && r.matches_prefix(prefix))
+        }
+    }
+
+    /// Reads the next character code using local and inherited codespaces.
     pub fn next_code(&self, bytes: &[u8]) -> Option<(u32, u8)> {
         if bytes.is_empty() {
             return None;
         }
-        if let Some(owner) = self.effective_codespace_owner() {
-            if owner.codespace_index.source_len == owner.codespace_ranges.len() {
-                return Some(owner.codespace_index.match_code(bytes));
+        let available = bytes.len().min(4);
+        for len in 1..=available {
+            if self
+                .chain()
+                .any(|map| map.matches_prefix(len, &bytes[..len]))
+            {
+                return Some((bytes_to_u32(&bytes[..len]), len as u8));
             }
-            // Fallback if caller manually mutated `pub codespace_ranges` after construction.
-            let ranges = &owner.codespace_ranges;
-            for r in ranges {
-                let len = r.byte_len as usize;
-                if bytes.len() >= len && r.matches_bytes(&bytes[..len]) {
-                    return Some((bytes_to_u32(&bytes[..len]), r.byte_len));
+        }
+        // ISO 32000-1 §9.7.6.2: prefer the longest partial match, breaking
+        // ties by shortest total code length. Never read beyond a truncated string.
+        for matched in (1..=available.min(3)).rev() {
+            for len in matched + 1..=4 {
+                if self
+                    .chain()
+                    .any(|map| map.matches_prefix(len, &bytes[..matched]))
+                {
+                    let take = len.min(available);
+                    return Some((bytes_to_u32(&bytes[..take]), take as u8));
                 }
             }
-            let min_len = ranges
-                .iter()
-                .map(|r| r.byte_len as usize)
-                .min()
-                .unwrap_or(1)
-                .clamp(1, bytes.len());
-            return Some((bytes_to_u32(&bytes[..min_len]), min_len as u8));
         }
-
-        if matches!(self.builtin, BuiltinMapping::Identity) {
-            if bytes.len() >= 2 {
-                return Some((u32::from(u16::from_be_bytes([bytes[0], bytes[1]])), 2));
-            }
-            return Some((u32::from(bytes[0]), 1));
-        }
-
-        Some((u32::from(bytes[0]), 1))
+        let shortest = self
+            .chain()
+            .filter_map(|map| {
+                if map.codespace_index.source_len == map.codespace_ranges.len() {
+                    let min = map.codespace_index.min_len;
+                    (min != 0).then_some(min)
+                } else {
+                    map.codespace_ranges
+                        .iter()
+                        .map(|r| r.byte_len)
+                        .filter(|n| (1..=4).contains(n))
+                        .min()
+                }
+            })
+            .min()
+            .unwrap_or(1);
+        let take = usize::from(shortest).min(available);
+        Some((bytes_to_u32(&bytes[..take]), take as u8))
     }
 
-    fn effective_codespace_owner(&self) -> Option<&CMap> {
-        if !self.codespace_ranges.is_empty() {
-            Some(self)
-        } else if let Some(ref base) = self.base_cmap {
-            base.effective_codespace_owner()
-        } else {
-            None
-        }
-    }
-
-    /// Decodes a PDF string byte slice into a sequence of `(cid, byte_len)` pairs.
+    /// Decodes a PDF string byte slice into a sequence of CIDs.
     pub fn decode_cids(&self, mut bytes: &[u8]) -> Vec<u32> {
         let mut out = Vec::new();
         while let Some((code, len)) = self.next_code(bytes) {
@@ -757,10 +791,15 @@ fn parse_cidchar(
     lex: &mut CMapLexer<'_>,
     cmap: &mut CMap,
     total_entries: &mut usize,
+    kind: CidMapping,
 ) -> NovaResult<()> {
+    let end = match kind {
+        CidMapping::Normal => "endcidchar",
+        CidMapping::Notdef => "endnotdefchar",
+    };
     while let Some(tok) = lex.next_token()? {
         match tok {
-            Token::Word("endcidchar") => return Ok(()),
+            Token::Word(w) if w == end => return Ok(()),
             Token::Hex(src) => {
                 let Some(Token::Number(cid)) = lex.next_token()? else {
                     break;
@@ -777,7 +816,16 @@ fn parse_cidchar(
                 }
                 let code = bytes_to_u32(src);
                 if let Ok(cid_u32) = u32::try_from(cid) {
-                    cmap.cid_chars.insert((src.len() as u8, code), cid_u32);
+                    match kind {
+                        CidMapping::Normal => {
+                            cmap.cid_chars.insert((src.len() as u8, code), cid_u32);
+                        }
+                        CidMapping::Notdef => cmap.notdef_ranges[src.len() - 1].push(CidRange {
+                            start: code,
+                            end: code,
+                            start_cid: cid_u32,
+                        }),
+                    }
                 }
             }
             _ => {}
@@ -790,10 +838,15 @@ fn parse_cidrange(
     lex: &mut CMapLexer<'_>,
     cmap: &mut CMap,
     total_entries: &mut usize,
+    kind: CidMapping,
 ) -> NovaResult<()> {
+    let end = match kind {
+        CidMapping::Normal => "endcidrange",
+        CidMapping::Notdef => "endnotdefrange",
+    };
     while let Some(tok) = lex.next_token()? {
         match tok {
-            Token::Word("endcidrange") => return Ok(()),
+            Token::Word(w) if w == end => return Ok(()),
             Token::Hex(lo) => {
                 let Some(Token::Hex(hi)) = lex.next_token()? else {
                     break;
@@ -818,7 +871,11 @@ fn parse_cidrange(
                     continue;
                 }
                 if let Ok(cid_u32) = u32::try_from(start_cid) {
-                    cmap.cid_ranges[lo.len() - 1].push(CidRange {
+                    let ranges = match kind {
+                        CidMapping::Normal => &mut cmap.cid_ranges,
+                        CidMapping::Notdef => &mut cmap.notdef_ranges,
+                    };
+                    ranges[lo.len() - 1].push(CidRange {
                         start,
                         end,
                         start_cid: cid_u32,
@@ -831,20 +888,18 @@ fn parse_cidrange(
     Ok(())
 }
 
-fn skip_until_word(lex: &mut CMapLexer<'_>, end_word: &str) -> NovaResult<()> {
-    while let Some(tok) = lex.next_token()? {
-        if let Token::Word(w) = tok
-            && w == end_word
-        {
-            return Ok(());
-        }
+fn lookup_cid_range(ranges: &[CidRange], code: u32, kind: CidMapping) -> Option<u32> {
+    let pos = ranges.partition_point(|r| r.start <= code);
+    let range = *ranges.get(pos.checked_sub(1)?)?;
+    if code > range.end {
+        return None;
     }
-    Ok(())
+    kind.cid_at(range, code)
 }
 
 /// Flattens overlapping `CidRange` intervals for a single `byte_len` into strictly sorted,
 /// disjoint intervals preserving PDF CMap last-wins precedence in O(n log n) time.
-fn flatten_cid_bucket(bucket: Vec<CidRange>) -> Vec<CidRange> {
+fn flatten_cid_bucket(bucket: Vec<CidRange>, kind: CidMapping) -> Vec<CidRange> {
     if bucket.len() <= 1 || bucket.windows(2).all(|w| w[0].end < w[1].start) {
         return bucket;
     }
@@ -856,8 +911,7 @@ fn flatten_cid_bucket(bucket: Vec<CidRange>) -> Vec<CidRange> {
         |r| (r.start, r.end),
         |prio, seg_start, seg_end| {
             let r = bucket[prio];
-            let offset = seg_start - r.start;
-            let Some(start_cid) = r.start_cid.checked_add(offset) else {
+            let Some(start_cid) = kind.cid_at(r, seg_start) else {
                 last_prio = None;
                 return;
             };
@@ -1382,6 +1436,139 @@ endcmap
             cmap.decode_unicode(&[0x00, 0x01, 0x00, 0x02, 0x00, 0x11]),
             "Afib"
         );
+    }
+
+    #[test]
+    fn notdef_ranges_are_constant_across_splits_and_block_boundaries() {
+        let cmap = CMap::parse(
+            b"1 begincodespacerange <00000000> <FFFFFFFF> endcodespacerange
+              1 beginnotdefrange <00000000> <FFFFFFFF> 37 endnotdefrange
+              2 beginnotdefchar <00000020> 8 <00000040> 9 endnotdefchar
+              1 beginnotdefrange <00000030> <00000050> 42 endnotdefrange
+              1 beginnotdefchar <00000031> 0 endnotdefchar",
+            &Budget::default(),
+        )
+        .unwrap();
+        assert_eq!(cmap.notdef_ranges[3].len(), 7);
+        for (code, cid) in [
+            (0, 37),
+            (0x20, 8),
+            (0x21, 37),
+            (0x30, 42),
+            (0x31, 0),
+            (0x32, 42),
+            (0x40, 42),
+            (0x50, 42),
+            (0x51, 37),
+            (u32::MAX, 37),
+        ] {
+            assert_eq!(cmap.lookup_cid(code, 4), Some(cid), "{code:X}");
+        }
+    }
+
+    #[test]
+    fn notdef_keys_include_byte_length_and_pad_odd_hex_digits_on_the_right() {
+        let cmap = CMap::parse(
+            b"4 begincodespacerange
+                <10> <7F> <0080> <00FF> <810000> <81FFFF> <82000000> <82FFFFFF>
+              endcodespacerange
+              4 beginnotdefchar <4> 1 <00 8> 2 <81 00 0> 3 <8200000> 4 endnotdefchar
+              4 beginnotdefrange
+                <41> <4F> 5 <009> <00AF> 6 <81001> <810020> 7 <8200001> <82000020> 8
+              endnotdefrange",
+            &Budget::default(),
+        )
+        .unwrap();
+        assert_eq!(
+            cmap.decode_cids(&[
+                0x40, 0, 0x80, 0x81, 0, 0, 0x82, 0, 0, 0, 0x4f, 0, 0xa2, 0x81, 0, 0x1a, 0x82, 0, 0,
+                0x20, 0x50,
+            ]),
+            [1, 2, 3, 4, 5, 6, 7, 8, 0]
+        );
+        assert_eq!(cmap.lookup_cid(0x40, 2), None);
+        assert_eq!(cmap.lookup_cid(0x80, 1), None);
+        assert_eq!(cmap.lookup_unicode(0x40, 1), None);
+    }
+
+    #[test]
+    fn normal_mappings_in_any_base_precede_local_notdef() {
+        let parse = |src: &[u8]| CMap::parse(src, &Budget::default()).unwrap();
+        let base = parse(
+            b"1 begincodespacerange <00> <7F> endcodespacerange
+            2 begincidchar <41> 0 <42> 2 endcidchar
+            1 begincidrange <43> <44> 3 endcidrange
+            1 beginnotdefchar <45> 5 endnotdefchar
+            1 beginnotdefrange <46> <49> 6 endnotdefrange",
+        );
+        let mut middle = parse(b"1 beginnotdefchar <47> 7 endnotdefchar");
+        middle.set_base(base);
+        let mut child = parse(
+            b"1 begincodespacerange <8000> <80FF> endcodespacerange
+            2 beginnotdefrange <41> <44> 20 <8000> <80FF> 11 endnotdefrange
+            1 beginnotdefchar <48> 8 endnotdefchar
+            1 begincidchar <49> 9 endcidchar",
+        );
+        child.set_base(middle);
+        assert_eq!(
+            child.decode_cids(b"ABCDEFGHIJ\x80\x12"),
+            [0, 2, 3, 4, 5, 6, 7, 8, 9, 0, 11]
+        );
+        let derived = parse(
+            b"/Identity-H usecmap
+            1 beginnotdefrange <0000> <FFFF> 55 endnotdefrange",
+        );
+        assert_eq!(derived.decode_cids(&[0x12, 0x34]), [0x1234]);
+
+        // A predefined base cannot supply a normal mapping for a code length
+        // introduced only by its child.
+        let extended = parse(
+            b"/UniJIS-UTF16-H usecmap
+              1 begincodespacerange <FF> <FF> endcodespacerange
+              1 beginnotdefchar <FF> 23 endnotdefchar",
+        );
+        assert_eq!(extended.decode_cids(&[0xFF, 0, 0x41]), [23, 34]);
+    }
+
+    #[test]
+    fn invalid_codes_take_longest_prefix_then_shortest_length_and_only_use_notdef() {
+        let cmap = CMap::parse(
+            b"4 begincodespacerange
+                <20> <7F> <8140> <827E> <819001> <81900F> <81908000> <819080FF>
+              endcodespacerange
+              3 begincidchar <41> 1 <8100> 90 <FF> 91 endcidchar
+              5 beginnotdefchar
+                <8100> 2 <819000> 3 <FF> 4 <8190> 5 <81> 6
+              endnotdefchar",
+            &Budget::default(),
+        )
+        .unwrap();
+        // One matching byte in all three multibyte ranges, then two in the longer two.
+        assert_eq!(
+            cmap.decode_cids(&[0x81, 0, 0x41, 0x81, 0x90, 0, 0x41]),
+            [2, 1, 3, 1]
+        );
+        // No common prefix, or only part of the code left at end of string.
+        assert_eq!(cmap.decode_cids(&[0xff, 0x41, 0x81, 0x90]), [4, 1, 5]);
+        assert_eq!(cmap.decode_cids(&[0x81]), [6]);
+        assert_eq!(cmap.decode_cids(&[0x82, 0x10, 0x41]), [0, 1]);
+        assert_eq!(
+            cmap.next_code(&[0x81, 0x90, 0x80, 0x41]),
+            Some((0x81908041, 4))
+        );
+        assert_eq!(cmap.next_code(&[]), None);
+    }
+
+    #[test]
+    fn invalid_notdef_entries_are_ignored_without_losing_following_blocks() {
+        let cmap = CMap::parse(
+            b"4 beginnotdefchar <> 1 <0000000000> 2 <41> -3 <42> 4294967296 endnotdefchar
+              3 beginnotdefrange <40> <0042> 4 <42> <40> 5 <40> <42> -6 endnotdefrange
+              1 beginnotdefchar <43> 7 endnotdefchar",
+            &Budget::default(),
+        )
+        .unwrap();
+        assert_eq!(cmap.decode_cids(b"ABC"), [0, 0, 7]);
     }
 
     #[test]

@@ -1998,6 +1998,71 @@ fn small_truetype() -> Vec<u8> {
     out
 }
 
+/// CIDs 7 and 8 both select the half-em rectangle (GID 1). CID 0 is a full square.
+/// The parent supplies the codespace and a constant substitute for a whole range.
+fn notdef_font(mode: u8) -> Doc {
+    Doc::new()
+        .resources("/Font << /F 10 0 R >>")
+        .object(
+            10,
+            "<< /Type /Font /Subtype /Type0 /BaseFont /Small /Encoding 11 0 R
+                       /DescendantFonts [13 0 R] >>",
+        )
+        .stream(
+            11,
+            &format!("/UseCMap 12 0 R /WMode {mode}"),
+            "begincmap /Parent usecmap
+             2 beginnotdefchar <9000> 8 <9001> 10 endnotdefchar
+             3 begincidchar <8100> 0 <8101> 9 <8102> 6 endcidchar endcmap",
+        )
+        .stream(
+            12,
+            "/CMapName /Parent",
+            "begincmap /CMapName /Parent def
+             1 begincodespacerange <0000> <FFFF> endcodespacerange
+             1 beginnotdefrange <8000> <8FFF> 7 endnotdefrange endcmap",
+        )
+        .object(
+            13,
+            "<< /Type /Font /Subtype /CIDFontType2 /BaseFont /Small
+                       /CIDSystemInfo << /Registry (Adobe) /Ordering (Identity) /Supplement 0 >>
+                       /DW 2000 /W [0 [1100] 7 [1500]] /DW2 [600 -2000] /W2 [7 [-1500 200 800]]
+                       /FontDescriptor << /Type /FontDescriptor /Flags 4 /FontFile2 14 0 R >>
+                       /CIDToGIDMap 15 0 R >>",
+        )
+        .stream(14, "", small_truetype())
+        .stream(15, "", [vec![0; 14], vec![0, 1, 0, 1]].concat())
+}
+
+#[test]
+fn notdef_range_selects_embedded_glyph_and_horizontal_width() {
+    // Both endpoints and an interior code use /W[7]. CID 8 takes /DW.
+    // The explicit CID 0 inside the range still selects its own glyph and width.
+    let actual = notdef_font(0).render("BT /F 10 Tf 5 30 Td <800080AB8FFF900081008001> Tj ET");
+    let expected = Doc::new().render(
+        "5 30 5 10 re 20 30 5 10 re 35 30 5 10 re 50 30 5 10 re
+         70 30 10 10 re 81 30 5 10 re f",
+    );
+    assert_same(&actual, &expected, 0);
+}
+
+#[test]
+fn notdef_replaces_missing_embedded_glyphs_before_measuring() {
+    // CID 9 lies outside the map and CID 6 has GID 0. Both use CID 7.
+    // The substitute for <9001> is itself absent, so use CID 0.
+    let actual = notdef_font(0).render("BT /F 10 Tf 5 30 Td <8101810290018000> Tj ET");
+    let expected = Doc::new().render("5 30 5 10 re 20 30 5 10 re 35 30 10 10 re 46 30 5 10 re f");
+    assert_same(&actual, &expected, 0);
+}
+
+#[test]
+fn notdef_range_uses_vertical_origins_and_advances() {
+    // CID 7 uses /W2. CID 8 takes its origin from /DW and /DW2, and advance from /DW2.
+    let actual = notdef_font(1).render("BT /F 10 Tf 40 90 Td <80008FFF900080AB> Tj ET");
+    let expected = Doc::new().render("38 82 5 10 re 38 67 5 10 re 30 54 5 10 re 38 32 5 10 re f");
+    assert_same(&actual, &expected, 0);
+}
+
 #[test]
 fn characters_without_a_glyph_in_a_truetype_font() {
     let widths = |from: u8, given: &str| {

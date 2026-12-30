@@ -117,7 +117,10 @@ impl Font {
                             .map(|b| glyph(*b, chars[usize::from(*b)].width)),
                     );
                 }
-                Codes::Composite(c) => c.decode(bytes, out),
+                Codes::Composite(c) => {
+                    let embedded = f.program.as_deref().filter(|_| !f.substituted);
+                    c.decode(bytes, out, embedded);
+                }
             },
         }
     }
@@ -999,11 +1002,27 @@ fn read_cmap(loader: &ResourceLoader<'_>, obj: &PdfObj, depth: usize) -> NovaRes
 }
 
 impl CompositeCodes {
-    fn decode(&self, mut bytes: &[u8], glyphs: &mut Vec<Glyph>) {
+    fn decode(&self, mut bytes: &[u8], glyphs: &mut Vec<Glyph>, embedded: Option<&EmbeddedFont>) {
         while let Some((code, length)) = self.cmap.next_code(bytes) {
             bytes = bytes.get(usize::from(length.max(1))..).unwrap_or_default();
-            let cid = self.cmap.lookup_cid(code, length);
-            let cid = cid.unwrap_or_else(|| self.without_cid(code, length));
+            let mut cid = self
+                .cmap
+                .lookup_cid(code, length)
+                .unwrap_or_else(|| self.without_cid(code, length));
+            // A normal mapping may point outside an embedded subset (§9.7.6.2).
+            // A substitute system font cannot tell us which original CIDs exist.
+            if cid != 0
+                && let Some(program) = embedded
+                && let Some(substitute) = self.cmap.lookup_notdef(code, length)
+            {
+                let present = |id| {
+                    self.glyph_id(program, id)
+                        .is_some_and(|gid| gid != 0 && usize::from(gid) < program.num_glyphs())
+                };
+                if !present(cid) {
+                    cid = if present(substitute) { substitute } else { 0 };
+                }
+            }
             let width = self.width(cid);
             let (advance, origin) = if self.cmap.is_vertical() {
                 let [advance, x, y] = self.vertical.get(cid).unwrap_or([
@@ -1043,7 +1062,7 @@ impl CompositeCodes {
 
     fn glyph_id(&self, program: &EmbeddedFont, cid: u32) -> Option<u16> {
         if let Some(map) = &self.cid_to_gid {
-            let at = cid as usize * 2;
+            let at = (cid as usize).checked_mul(2)?;
             return Some(u16::from_be_bytes([*map.get(at)?, *map.get(at + 1)?]));
         }
         program.glyph_id_for_cid(u16::try_from(cid).ok()?)
@@ -1161,7 +1180,7 @@ mod tests {
             let mut glyphs = Vec::new();
             // `<C7B3>` = '浅', `0x20` = ASCII space -> GB1 CID 7716 (U+2002 EN SPACE).
             match &font.codes {
-                Codes::Composite(c) => c.decode(&[0xC7, 0xB3, 0x20], &mut glyphs),
+                Codes::Composite(c) => c.decode(&[0xC7, 0xB3, 0x20], &mut glyphs, None),
                 Codes::Simple(_) => unreachable!(),
             }
             assert_eq!(glyphs.len(), 2);
@@ -1212,7 +1231,7 @@ mod tests {
             ),
         ] {
             let (codes, mut glyphs) = (codes(is_embedded), Vec::new());
-            codes.decode(&text, &mut glyphs);
+            codes.decode(&text, &mut glyphs, None);
             let ids: Vec<u32> = glyphs.iter().map(|g| g.id).collect();
             assert_eq!(ids, expected);
             let characters: Vec<_> = glyphs.iter().map(|g| codes.unicode(*g)).collect();
