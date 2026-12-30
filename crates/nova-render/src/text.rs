@@ -34,10 +34,13 @@ fn text_of(name: &[u8]) -> String {
     String::from_utf8_lossy(name).into_owned()
 }
 
+/// Added to a character to get the [`Glyph::id`] of one that is not in the collection of its font.
+const NOT_IN_COLLECTION: u32 = 1 << 31;
+
 /// A glyph selected by a string.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) struct Glyph {
-    /// Character code in simple fonts and CID in composite ones.
+    /// Character code in simple fonts and CID in composite ones, or see [`NOT_IN_COLLECTION`].
     pub(crate) id: u32,
     code: (u32, u8),
     /// Displacement in text space for a font size of 1: horizontal, or vertical in vertical mode.
@@ -461,8 +464,8 @@ struct SimpleChar {
 
 struct CompositeCodes {
     cmap: CMap,
-    /// See [`first_latin_cid`].
-    latin: Option<u32>,
+    /// Whether the font has its own program, and not one of the system or none.
+    is_embedded: bool,
     /// The CIDs are those of one of the Adobe collections of Chinese, Japanese or Korean.
     is_cjk: bool,
     /// `/CIDSystemInfo /Ordering` name (e.g. `"Japan1"`, `"GB1"`).
@@ -680,6 +683,7 @@ impl OutlineFont {
             },
         };
 
+        let is_embedded = program.is_some() && !substituted;
         let encoding = dict.get("Encoding").cloned().unwrap_or_default();
         let cmap = match read_cmap(loader, &encoding, 0) {
             Ok(cmap) => cmap,
@@ -691,10 +695,6 @@ impl OutlineFont {
                     _ => CMap::identity_h(),
                 }
             }
-        };
-        let latin = match loader.doc.resolve(&encoding)?.as_name() {
-            Some(name) => first_latin_cid(name),
-            None => None,
         };
         let to_unicode = dict.get("ToUnicode");
         let to_unicode = to_unicode.and_then(|t| read_cmap(loader, t, 0).ok());
@@ -709,7 +709,7 @@ impl OutlineFont {
             substituted,
             codes: Codes::Composite(Box::new(CompositeCodes {
                 cmap,
-                latin,
+                is_embedded,
                 is_cjk,
                 ordering: ordering_str,
                 to_unicode,
@@ -813,8 +813,7 @@ impl OutlineFont {
                         // If the substituted font has a matching CID ROS (e.g. Adobe-Japan1 or
                         // Adobe-GB1), use direct CID->GID lookup, ignoring any PDF /CIDToGIDMap
                         // stream meant for a missing embedded font.
-                        if c.latin.is_none()
-                            && c.ordering.is_some()
+                        if c.ordering.is_some()
                             && p.cid_ordering() == c.ordering.as_deref()
                             && let Ok(cid) = u16::try_from(glyph.id)
                             && let Some(gid) = p.glyph_id_for_cid(cid)
@@ -1003,13 +1002,11 @@ impl CompositeCodes {
     fn decode(&self, mut bytes: &[u8], glyphs: &mut Vec<Glyph>) {
         while let Some((code, length)) = self.cmap.next_code(bytes) {
             bytes = bytes.get(usize::from(length.max(1))..).unwrap_or_default();
-            let cid = self.cmap.lookup_cid(code, length).unwrap_or(0);
+            let cid = self.cmap.lookup_cid(code, length);
+            let cid = cid.unwrap_or_else(|| self.without_cid(code, length));
             let width = self.width(cid);
             let (advance, origin) = if self.cmap.is_vertical() {
-                let metrics = self
-                    .in_collection(cid)
-                    .and_then(|cid| self.vertical.get(cid));
-                let [advance, x, y] = metrics.unwrap_or([
+                let [advance, x, y] = self.vertical.get(cid).unwrap_or([
                     self.default_vertical[1],
                     width * 500.0,
                     self.default_vertical[0],
@@ -1028,22 +1025,23 @@ impl CompositeCodes {
         }
     }
 
-    /// CID in the character collection of the font for one that `cmap` gives, if it is known.
-    fn in_collection(&self, cid: u32) -> Option<u32> {
-        let Some(latin) = self.latin else {
-            return Some(cid);
-        };
-        // Here `cid` is a Unicode value.
-        (0x20..=0x7E).contains(&cid).then(|| cid - 0x20 + latin)
+    /// What to show for a code without a CID. It is the CID 0 (§9.7.6.3), but a font of the system
+    /// may have a character that is not in the collection of the original.
+    fn without_cid(&self, code: u32, length: u8) -> u32 {
+        if self.is_embedded {
+            return 0;
+        }
+        let text = self.cmap.lookup_unicode(code, length);
+        let character = text.and_then(|text| text.chars().next());
+        character.map_or(0, |c| NOT_IN_COLLECTION | u32::from(c))
     }
 
     fn width(&self, cid: u32) -> f64 {
-        let given = self.in_collection(cid).and_then(|cid| self.widths.get(cid));
+        let given = self.widths.get(cid);
         given.map_or(self.default_width, |[w]| w) / 1000.0
     }
 
     fn glyph_id(&self, program: &EmbeddedFont, cid: u32) -> Option<u16> {
-        let cid = self.in_collection(cid).unwrap_or(cid);
         if let Some(map) = &self.cid_to_gid {
             let at = cid as usize * 2;
             return Some(u16::from_be_bytes([*map.get(at)?, *map.get(at + 1)?]));
@@ -1056,31 +1054,17 @@ impl CompositeCodes {
         let text = self.to_unicode.as_ref();
         let text = text.and_then(|t| t.lookup_unicode(code, length));
         let given = text.and_then(|t| t.chars().next());
-        given.or_else(|| match self.latin {
-            Some(_) => char::from_u32(glyph.id),
+        // The codes of some predefined CMaps are Unicode.
+        let own = || self.cmap.lookup_unicode(code, length)?.chars().next();
+        given.or_else(own).or_else(|| match &self.ordering {
             // ASCII, in the same order in the four collections, then Adobe CID tables.
-            None if self.is_cjk && (1..=95).contains(&glyph.id) => char::from_u32(glyph.id + 0x1F),
-            None => self
-                .ordering
-                .as_deref()
-                .and_then(|ord| nova_font::adobe_cid_to_unicode(ord, glyph.id)),
+            Some(_) if self.is_cjk && (1..=95).contains(&glyph.id) => {
+                char::from_u32(glyph.id + 0x1F)
+            }
+            Some(ordering) => nova_font::adobe_cid_to_unicode(ordering, glyph.id),
+            None => None,
         })
     }
-}
-
-/// CID of the space in the character collections of the predefined CMaps whose codes are Unicode
-/// (Table 118). `None` for any other CMap.
-///
-/// `nova-font` gives the Unicode value as the CID of these CMaps. In Adobe-GB1, Adobe-CNS1,
-/// Adobe-Japan1 and Adobe-Korea1 the proportional characters of ASCII are the CIDs from 1 to 95, in
-/// the same order. The half-width ones that `UniJIS-UCS2-HW` prefers start at 231.
-fn first_latin_cid(cmap: &[u8]) -> Option<u32> {
-    let families = [&b"UniGB-"[..], b"UniCNS-", b"UniJIS", b"UniKS-"];
-    let is_unicode = families.iter().any(|family| cmap.starts_with(family));
-    is_unicode.then(|| match cmap.starts_with(b"UniJIS-UCS2-HW-") {
-        true => 231,
-        false => 1,
-    })
 }
 
 /// Metrics by ranges of CIDs: arrays `/W` and `/W2` (§9.7.4.3).
@@ -1148,7 +1132,7 @@ mod tests {
             substituted: true,
             codes: Codes::Composite(Box::new(CompositeCodes {
                 cmap: CMap::from_predefined("GBK-EUC-H").expect("GBK-EUC-H"),
-                latin: None,
+                is_embedded: false,
                 is_cjk: true,
                 ordering: Some("GB1".into()),
                 to_unicode: None,
@@ -1196,6 +1180,45 @@ mod tests {
             assert!(
                 space.is_none(),
                 "space CID 7716 drew unexpected ink in {family}"
+            );
+        }
+    }
+
+    #[test]
+    fn characters_out_of_the_collection_are_told_apart_without_an_embedded_font() {
+        let codes = |is_embedded| CompositeCodes {
+            cmap: CMap::from_predefined("UniJIS-UTF16-H").expect("UniJIS-UTF16-H"),
+            is_embedded,
+            is_cjk: true,
+            ordering: Some("Japan1".into()),
+            to_unicode: None,
+            widths: CidTable(BTreeMap::new()),
+            default_width: 1000.0,
+            vertical: CidTable(BTreeMap::new()),
+            default_vertical: [880.0, -1000.0],
+            cid_to_gid: None,
+        };
+        // U+20BB7, and U+1F600 and U+AC00, which are not in Adobe-Japan1.
+        let text = [0xD8, 0x42, 0xDF, 0xB7, 0xD8, 0x3D, 0xDE, 0x00, 0xAC, 0x00];
+        for (is_embedded, expected) in [
+            (true, [13706, 0, 0]),
+            (
+                false,
+                [
+                    13706,
+                    NOT_IN_COLLECTION | 0x1F600,
+                    NOT_IN_COLLECTION | 0xAC00,
+                ],
+            ),
+        ] {
+            let (codes, mut glyphs) = (codes(is_embedded), Vec::new());
+            codes.decode(&text, &mut glyphs);
+            let ids: Vec<u32> = glyphs.iter().map(|g| g.id).collect();
+            assert_eq!(ids, expected);
+            let characters: Vec<_> = glyphs.iter().map(|g| codes.unicode(*g)).collect();
+            assert_eq!(
+                characters,
+                [Some('\u{20BB7}'), Some('\u{1F600}'), Some('가')]
             );
         }
     }

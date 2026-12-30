@@ -6,31 +6,58 @@
 //! - **Adobe-GB1-5** (30279 mapped CIDs: 30273 BMP entries in `GB1_BMP_RUNS` +
 //!   6 supplementary-plane entries in `GB1_SUP_ENTRIES`).
 //!
-//! `"CNS1"` and `"Korea1"` currently map the common ASCII subset (CIDs `1..=95`,
-//! corresponding to `U+0020..=U+007E`).
+//! For `"CNS1"` and `"Korea1"`, and for the CIDs that those tables do not have, the mapping is the
+//! inverse of the predefined CMaps `Uni*-UTF32-H` and `-V` of the collection.
 //!
 //! Used when rendering non-embedded CIDFonts (such as `Ryumin-Light`, `GothicBBB-Medium`,
 //! `STSong-Light`, or `SimHei` with legacy predefined CMaps or `/Identity-H` and no `/ToUnicode`
 //! stream) onto system fonts that do not share the same native CFF ROS collection.
 
+use crate::cmap_tables::characters_by_cid;
+use std::sync::OnceLock;
+
 /// Maps an Adobe character collection CID to its canonical Unicode scalar value.
 ///
-/// Provides full Adobe-Japan1-6 coverage for `"Japan1"`, full Adobe-GB1-5 coverage for `"GB1"`,
-/// and maps the common ASCII subset (CIDs `1..=95`) for `"CNS1"` and `"Korea1"`.
+/// Knows the collections `"Japan1"`, `"GB1"`, `"CNS1"` and `"Korea1"`.
 pub fn adobe_cid_to_unicode(ordering: &str, cid: u32) -> Option<char> {
     match ordering {
-        "Japan1" => adobe_japan1_cid_to_unicode(cid),
-        "GB1" => adobe_gb1_cid_to_unicode(cid),
-        "CNS1" | "Korea1" => {
-            if (1..=95).contains(&cid) {
-                char::from_u32(cid + 0x1F)
-            } else {
-                None
-            }
-        }
+        "Japan1" => adobe_japan1_cid_to_unicode(cid).or_else(|| JAPAN1.character(cid)),
+        "GB1" => adobe_gb1_cid_to_unicode(cid).or_else(|| GB1.character(cid)),
+        // Half-width ASCII, whose codes are not in the CMaps for Unicode.
+        "CNS1" if (13648..=13742).contains(&cid) => char::from_u32(cid - 13648 + 0x20),
+        "Korea1" if (8094..=8188).contains(&cid) => char::from_u32(cid - 8094 + 0x20),
+        "CNS1" => CNS1.character(cid),
+        "Korea1" => KOREA1.character(cid),
         _ => None,
     }
 }
+
+/// Characters by CID according to the CMaps for Unicode of a collection, found the first time that
+/// they are needed.
+struct Inverse {
+    prefix: &'static str,
+    characters: OnceLock<Vec<Option<char>>>,
+}
+
+impl Inverse {
+    const fn new(prefix: &'static str) -> Self {
+        Self {
+            prefix,
+            characters: OnceLock::new(),
+        }
+    }
+
+    fn character(&self, cid: u32) -> Option<char> {
+        let find = || characters_by_cid(self.prefix);
+        let characters = self.characters.get_or_init(find);
+        *characters.get(usize::try_from(cid).ok()?)?
+    }
+}
+
+static JAPAN1: Inverse = Inverse::new("UniJIS");
+static GB1: Inverse = Inverse::new("UniGB");
+static CNS1: Inverse = Inverse::new("UniCNS");
+static KOREA1: Inverse = Inverse::new("UniKS");
 
 /// Maps an Adobe-GB1-5 CID (`1..=30283`) to its canonical Unicode scalar value.
 pub fn adobe_gb1_cid_to_unicode(cid: u32) -> Option<char> {
@@ -5318,5 +5345,33 @@ mod tests {
         assert_eq!(adobe_cid_to_unicode("GB1", 814), Some('!'));
         assert_eq!(adobe_gb1_cid_to_unicode(0), None);
         assert_eq!(adobe_gb1_cid_to_unicode(99999), None);
+    }
+
+    #[test]
+    fn adobe_cns1_and_korea1_come_from_their_unicode_cmaps() {
+        for (ordering, cid, expected) in [
+            ("CNS1", 1, Some(' ')),
+            ("CNS1", 34, Some('A')),
+            ("CNS1", 595, Some('一')),
+            ("CNS1", 661, Some('中')),
+            ("CNS1", 13648, Some(' ')),
+            ("CNS1", 13681, Some('A')),
+            ("CNS1", 16061, Some('\u{27FF9}')),
+            ("Korea1", 34, Some('A')),
+            ("Korea1", 1086, Some('가')),
+            ("Korea1", 6922, Some('中')),
+            ("Korea1", 8127, Some('A')),
+            // Only in Adobe-GB1-6.
+            ("GB1", 30376, Some('\u{20164}')),
+            ("CNS1", 0, None),
+            ("Korea1", 0, None),
+            ("Korea1", 99999, None),
+        ] {
+            assert_eq!(
+                adobe_cid_to_unicode(ordering, cid),
+                expected,
+                "{ordering} {cid}"
+            );
+        }
     }
 }

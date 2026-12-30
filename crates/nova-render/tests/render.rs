@@ -2033,6 +2033,54 @@ fn characters_without_a_glyph_in_a_truetype_font() {
     assert_eq!(ink(&widths(165, "500"), "\\000A"), 0.0);
 }
 
+/// Codes of one, two and four bytes of predefined CMaps, whose CIDs are those of the collection and
+/// not the code points, reach the glyphs of an embedded font through `/CIDToGIDMap`.
+#[test]
+fn predefined_cmaps_with_an_embedded_font() {
+    for (cmap, ordering, code, cid) in [
+        ("UniJIS-UTF16-H", "Japan1", "D842DFB7", 13706),
+        ("UniCNS-UTF16-H", "CNS1", "D85FDFF9", 16061),
+        ("UniGB-UTF16-H", "GB1", "4E2D", 4559),
+        ("UniKS-UTF16-H", "Korea1", "AC00", 1086),
+        ("UniKS-UCS2-H", "Korea1", "AC00", 1086),
+        ("UniJIS-UCS2-HW-H", "Japan1", "0041", 264),
+        ("90ms-RKSJ-H", "Japan1", "41", 264),
+        ("H", "Japan1", "2422", 843),
+        ("GBK2K-H", "GB1", "8139EE39", 22529),
+        ("CNS-EUC-H", "CNS1", "8EA2A1A1", 5996),
+    ] {
+        // The glyph 1, half as wide as the 0, only for that CID.
+        let mut map = vec![0; cid * 2];
+        map.extend([0, 1]);
+        let picture = Doc::new()
+            .resources("/Font << /F 10 0 R >>")
+            .object(
+                10,
+                &format!(
+                    "<< /Type /Font /Subtype /Type0 /BaseFont /Small /Encoding /{cmap} \
+                     /DescendantFonts [11 0 R] >>"
+                ),
+            )
+            .object(
+                11,
+                &format!(
+                    "<< /Type /Font /Subtype /CIDFontType2 /BaseFont /Small /DW 1000 \
+                     /W [{cid} [2000]] /CIDToGIDMap 13 0 R /FontDescriptor 12 0 R \
+                     /CIDSystemInfo << /Registry (Adobe) /Ordering ({ordering}) /Supplement 0 >> >>"
+                ),
+            )
+            .object(12, "<< /Type /FontDescriptor /Flags 4 /FontFile2 14 0 R >>")
+            .stream(13, "", map)
+            .stream(14, "", small_truetype())
+            .render(format!("BT /F 10 Tf 10 10 Td <{code}{code}> Tj ET"));
+        // Two glyphs, the second one at twice the size of the font.
+        assert!((picture.ink() - 100.0).abs() < 1.0, "{cmap}");
+        for (x, color) in [(12, BLACK), (17, WHITE), (27, WHITE), (32, BLACK)] {
+            assert_eq!(picture.at(x, 15), color, "{cmap} {x}");
+        }
+    }
+}
+
 // ---- Document ---------------------------------------------------------------------------------
 
 #[test]

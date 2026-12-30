@@ -106,20 +106,23 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 ---
 
-## 3. Adobe Predefined CJK CMap Tables (`src/cmap_tables.rs`)
+## 3. Adobe Predefined CJK CMap Tables (`src/cmap_tables.bin`)
 
-The 55 predefined legacy CJK CID CMap range tables in `src/cmap_tables.rs`:
-- 23 **Adobe-Japan1** CMaps (Adobe Tech Note #5078): `EUC-H/V`, `H/V`, `90ms-RKSJ-H/V`,
-  `90msp-RKSJ-H/V`, `83pv-RKSJ-H`, `90pv-RKSJ-H/V`, `Add-RKSJ-H/V`, `Ext-RKSJ-H/V`,
-  `RKSJ-H/V`, `78-EUC-H/V`, `78-RKSJ-H/V`, `78ms-RKSJ-H/V`;
-- 10 **Adobe-GB1** CMaps (Adobe Tech Note #5079): `GB-EUC-H/V`, `GBpc-EUC-H/V`,
-  `GBK-EUC-H/V`, `GBKp-EUC-H/V`, `GBK2K-H/V`;
-- 12 **Adobe-CNS1** CMaps (Adobe Tech Note #5080): `B5-H/V`, `B5pc-H/V`, `ETen-B5-H/V`,
-  `ETenms-B5-H/V`, `HKscs-B5-H/V`, `CNS-EUC-H/V`; and
-- 10 **Adobe-Korea1** CMaps (Adobe Tech Note #5093): `KSC-EUC-H/V`, `KSC-H/V`,
-  `KSCms-UHC-H/V`, `KSCms-UHC-HW-H/V`, `KSCpc-EUC-H/V`
+`src/cmap_tables.bin`, read by `src/cmap_tables.rs`, has the 141 CMaps of these character
+collections in the official Adobe CMap Resources (`adobe-type-tools/cmap-resources`, commit
+`f5cf3bca7fdfeaceb77aa82847e974f2306c20b4`), which include all those of ISO 32000-1 Table 118:
+- 59 of **Adobe-Japan1-7** (Adobe Tech Note #5078);
+- 26 of **Adobe-GB1-6** (Adobe Tech Note #5079);
+- 36 of **Adobe-CNS1-7** (Adobe Tech Note #5080); and
+- 20 of **Adobe-Korea1-2** (Adobe Tech Note #5093).
 
-are derived from the official Adobe CMap Resources (`adobe-type-tools/cmap-resources`).
+Modifications vs. upstream: `examples/pack_cmaps.rs` packs the codespace and CID ranges of the
+original files into delta-encoded ranges, without changing any code or CID. The `notdef` ranges and
+the identity CMaps named after the collections (`Adobe-Japan1-0`, etc.) are not included.
+`tests/data/predefined_cmaps.txt` has the number of codes and a checksum of each original CMap.
+
+`src/cid.rs` also uses the inverse of the `Uni*-UTF32-H/V` CMaps as CID-to-Unicode mapping of
+Adobe-CNS1 and Adobe-Korea1, and of the CIDs of the other two that the tables of section 2 lack.
 
 Upstream repository: <https://github.com/adobe-type-tools/cmap-resources>
 

@@ -46,9 +46,9 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 ```
 
 ### 2. Adobe CJK Predefined CMap Resources (`cmap-resources`)
-- **Used in:** `crates/nova-font/src/cmap_tables.rs` (55 predefined Japanese, Simplified Chinese, Traditional Chinese, and Korean CID CMaps across `Adobe-Japan1`, `Adobe-GB1`, `Adobe-CNS1`, and `Adobe-Korea1`)
-- **Source:** Adobe Type Tools `cmap-resources` (https://github.com/adobe-type-tools/cmap-resources; Adobe Tech Notes #5078, #5079, #5080, #5093)
-- **Modifications:** Pre-compiled into compact Rust range/delta lookup tables for `O(log n)` binary-search lookup.
+- **Used in:** `crates/nova-font/src/cmap_tables.bin`, read by `src/cmap_tables.rs` (the 141 CMaps of `Adobe-Japan1-7`, `Adobe-GB1-6`, `Adobe-CNS1-7`, and `Adobe-Korea1-2`, including all those of ISO 32000-1 Table 118), and their checksums in `crates/nova-font/tests/data/predefined_cmaps.txt`
+- **Source:** Adobe Type Tools `cmap-resources` (https://github.com/adobe-type-tools/cmap-resources, commit `f5cf3bc`; Adobe Tech Notes #5078, #5079, #5080, #5093)
+- **Modifications:** Packed by `crates/nova-font/examples/pack_cmaps.rs` into delta-encoded ranges, without changing any code or CID; `notdef` ranges are not included. The inverse of the `UTF32` CMaps is also used as CID-to-Unicode mapping.
 - **License:** BSD-3-Clause (`Copyright 1990-2023 Adobe. All rights reserved.`, same BSD-3-Clause terms as above; full verbatim block in `crates/nova-font/NOTICE`).
 
 ### 3. Adobe PDF Mapping Resources (`mapping-resources-pdf`: `Adobe-Japan1-UCS2` and `Adobe-GB1-UCS2`)
