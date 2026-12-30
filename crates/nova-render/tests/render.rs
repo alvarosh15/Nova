@@ -1457,14 +1457,23 @@ fn type_3_fonts() {
     picture.check((42, 12), BLUE, 0);
     picture.check((60, 12), WHITE, 0);
 
-    // The rendering mode has no effect on them, whatever it is (§9.3.6).
-    for mode in 0..8 {
+    // Only invisible mode affects Type 3 glyphs (§9.3.6), including those with their own colour.
+    let invisible = doc.render("BT /F 20 Tf 10 10 Td 3 Tr (ab) Tj ET");
+    assert_eq!(invisible.ink(), 0.0);
+    for mode in [0, 1, 2, 4, 5, 6, 7] {
         let content = format!("0 0 1 rg BT /F 20 Tf 10 10 Td {mode} Tr (ab) Tj ET");
         let picture = doc.render(content);
         picture.check((12, 12), BLUE, 0);
         picture.check((27, 12), WHITE, 0);
         picture.check((32, 12), RED, 0);
     }
+    // Both invisible glyphs advance by their widths and character spacing (20 + 2 + 10 + 2).
+    let picture = doc.render("0 0 1 rg BT /F 20 Tf 10 10 Td 2 Tc 3 Tr (ab) Tj 0 Tr (a) Tj ET");
+    picture.check((43, 12), WHITE, 0);
+    picture.check((44, 12), BLUE, 0);
+    picture.check((59, 12), BLUE, 0);
+    picture.check((60, 12), WHITE, 0);
+
     // They add nothing to the clip, and an empty text clip does not clip (§9.3.6).
     let picture = doc.render("BT /F 20 Tf 10 10 Td 7 Tr (a) Tj ET 0 0 1 rg 0 0 100 100 re f");
     picture.check((12, 12), BLUE, 0);
@@ -2375,8 +2384,8 @@ fn device_spaces_have_defaults() {
         ("/DeviceRGB cs 1 0 0 sc", BLUE),
         ("/DeviceCMYK cs", GREEN),
         ("/Alias cs 1 0 0 sc", BLUE),
-        // The spaces that others are defined by are not replaced.
-        ("/Spot cs 1 sc", RED),
+        // Defaults also apply to /Separation alternates and /Indexed bases (§8.6.5.6).
+        ("/Spot cs 1 sc", BLUE),
         ("/Tint cs 1 0 0 /P scn", BLUE),
     ] {
         let fill = format!("0.5 0.5 0.5 rg 0 0 100 100 re f {content} 10 10 50 50 re f");

@@ -1843,7 +1843,9 @@ fn render_freeform_gouraud(
         Ok(())
     };
 
-    while let Some(flag) = br.read_bits(bpf) {
+    while let Some(raw_flag) = br.read_bits(bpf) {
+        // ISO 32000-1 Table 82: only the least significant 2 bits of the edge flag are meaningful.
+        let flag = raw_flag & 0x03;
         let Some(pt) = dec.read_point(&mut br) else {
             break;
         };
@@ -2862,7 +2864,9 @@ fn render_patch_mesh(
     let mut decode_work = 0u64;
     let total_pts = if is_tensor { 16 } else { 12 };
 
-    while let Some(flag) = br.read_bits(bpf) {
+    while let Some(raw_flag) = br.read_bits(bpf) {
+        // ISO 32000-1 Table 82: only the least significant 2 bits of the edge flag are meaningful.
+        let flag = raw_flag & 0x03;
         let mut pts = [Point::new(0.0, 0.0); 16];
 
         if flag == 0 {

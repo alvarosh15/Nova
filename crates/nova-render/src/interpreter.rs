@@ -3273,7 +3273,8 @@ impl<'a> Renderer<'a> {
             );
             let to_user = origin.concat(size).concat(text.tm);
             let extra = text.char_space + if glyph.is_space { text.word_space } else { 0.0 };
-            if ctx.hidden == 0 {
+            // Invisible text still advances. Mode 3 is the only mode that affects Type 3 (§9.3.6).
+            if ctx.hidden == 0 && text.render_mode != 3 {
                 match f(self, ctx, glyph, to_user) {
                     Err(e) if is_fatal(&e) => return Err(e),
                     Err(e) if result.is_ok() => result = Err(e),
@@ -3394,8 +3395,6 @@ impl<'a> Renderer<'a> {
         glyph: Glyph,
         to_user: Matrix,
     ) -> NovaResult<()> {
-        // The rendering mode has no effect on these glyphs, not even the ones that paint nothing or
-        // that add the text to the clip (§9.3.6).
         let Some(procedure) = font.procedure(&self.loader, glyph)? else {
             return Ok(());
         };

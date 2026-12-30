@@ -359,8 +359,8 @@ impl Renderer<'_> {
         const MAX_WAITING_SHOWS: usize = 4_096;
         let is_seen = match font {
             Font::Outline(_) => painting(ctx.gs.text.render_mode) != (None, false),
-            // The rendering mode does not affect them.
-            Font::Type3(_) => true,
+            // Mode 3 is the only rendering mode that affects Type 3 glyphs (§9.3.6).
+            Font::Type3(_) => ctx.gs.text.render_mode != 3,
         };
         let keep = is_seen && ctx.hidden == 0 && !glyphs.is_empty();
         let mut rest = glyphs;

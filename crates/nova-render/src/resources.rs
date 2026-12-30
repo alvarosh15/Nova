@@ -422,24 +422,68 @@ impl<'a> ResourceLoader<'a> {
         }
     }
 
-    /// The space that `resources` give instead of a device one that is selected (§8.6.5.6). Spaces
-    /// that others are defined by stay as they are, among them those of the default ones.
+    /// The space that `resources` give instead of a device one that is selected (§8.6.5.6),
+    /// including the base of `/Indexed` and the alternate of `/Separation`/`/DeviceN`.
+    /// Spaces used to define the defaults themselves are resolved via `space()` without this step.
     fn with_defaults(&self, space: ColorSpace, resources: &Resources) -> Arc<ColorSpace> {
-        let selected = match &space {
+        Arc::new(self.apply_defaults(space, resources))
+    }
+
+    fn apply_defaults(&self, space: ColorSpace, resources: &Resources) -> ColorSpace {
+        if let Some(default) = self.default_space(&space, resources) {
+            self.names_used.set(true);
+            return (*default).clone();
+        }
+        match space {
             ColorSpace::Pattern {
                 underlying: Some(base),
-            } => base,
-            space => space,
-        };
-        let Some(default) = self.default_space(selected, resources) else {
-            return Arc::new(space);
-        };
-        self.names_used.set(true);
+            } => ColorSpace::Pattern {
+                underlying: Some(Box::new(self.apply_defaults(*base, resources))),
+            },
+            ColorSpace::Indexed {
+                base,
+                hival,
+                lookup,
+            } => ColorSpace::Indexed {
+                base: Box::new(self.apply_defaults(*base, resources)),
+                hival,
+                lookup,
+            },
+            ColorSpace::Separation {
+                name,
+                alternate,
+                tint_transform,
+            } => ColorSpace::Separation {
+                name,
+                alternate: Box::new(self.apply_defaults(*alternate, resources)),
+                tint_transform,
+            },
+            ColorSpace::DeviceN {
+                names,
+                alternate,
+                tint_transform,
+            } => ColorSpace::DeviceN {
+                names,
+                alternate: Box::new(self.apply_defaults(*alternate, resources)),
+                tint_transform,
+            },
+            other => other,
+        }
+    }
+
+    fn uses_default(&self, space: &ColorSpace, resources: &Resources) -> bool {
+        if self.default_space(space, resources).is_some() {
+            return true;
+        }
         match space {
-            ColorSpace::Pattern { .. } => Arc::new(ColorSpace::Pattern {
-                underlying: Some(Box::new((*default).clone())),
-            }),
-            _ => default,
+            ColorSpace::Pattern {
+                underlying: Some(base),
+            }
+            | ColorSpace::Indexed { base, .. } => self.uses_default(base, resources),
+            ColorSpace::Separation { alternate, .. } | ColorSpace::DeviceN { alternate, .. } => {
+                self.uses_default(alternate, resources)
+            }
+            _ => false,
         }
     }
 
@@ -469,7 +513,7 @@ impl<'a> ResourceLoader<'a> {
         self.has_default_spaces(resources)
             && space
                 .and_then(|space| self.space(space, None, 0).ok())
-                .is_some_and(|space| self.default_space(&space, resources).is_some())
+                .is_some_and(|space| self.uses_default(&space, resources))
     }
 
     fn default_spaces<'r>(&self, resources: &'r Resources) -> &'r [Option<Arc<ColorSpace>>; 3] {
