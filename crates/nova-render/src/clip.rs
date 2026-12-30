@@ -358,25 +358,54 @@ impl ClipNode {
                 out.points.resize(out.runs.len(), Points::MAX);
             }
             None => match &self.cover {
-                Cover::Shape(shape) if is_fine => {
-                    shape.scan_points(scanner, area, |y, runs, points| {
-                        out.start(y);
-                        match parent {
-                            Some(parent) => out.meet(parent, y, runs, points),
-                            None => {
-                                out.runs.extend_from_slice(runs);
-                                out.points.extend_from_slice(points);
+                Cover::Shape(shape) => {
+                    let scan_area = match parent {
+                        Some(p) => area.intersect(p.active_bounds()),
+                        None => area,
+                    };
+                    if !scan_area.is_empty() {
+                        match shape.band_constant_inside(scan_area) {
+                            Some(true) => match parent {
+                                Some(parent) => out.copy_from(parent, scan_area),
+                                None => {
+                                    for y in scan_area.y0..scan_area.y1 {
+                                        out.start(y);
+                                        out.runs.push(Run {
+                                            x0: scan_area.x0,
+                                            x1: scan_area.x1,
+                                            cover: 1.0,
+                                        });
+                                    }
+                                    if is_fine {
+                                        out.points.resize(out.runs.len(), Points::MAX);
+                                    }
+                                }
+                            },
+                            Some(false) => {}
+                            None if is_fine => {
+                                shape.scan_points(scanner, scan_area, |y, runs, points| {
+                                    out.start(y);
+                                    match parent {
+                                        Some(parent) => out.meet(parent, y, runs, points),
+                                        None => {
+                                            out.runs.extend_from_slice(runs);
+                                            out.points.extend_from_slice(points);
+                                        }
+                                    }
+                                });
                             }
+                            None => shape.scan(scanner, scan_area, |y, runs| {
+                                out.start(y);
+                                match parent {
+                                    Some(parent) => {
+                                        intersect_runs(parent.row(y), runs, |r| out.runs.push(r))
+                                    }
+                                    None => out.runs.extend_from_slice(runs),
+                                }
+                            }),
                         }
-                    });
-                }
-                Cover::Shape(shape) => shape.scan(scanner, area, |y, runs| {
-                    out.start(y);
-                    match parent {
-                        Some(parent) => intersect_runs(parent.row(y), runs, |r| out.runs.push(r)),
-                        None => out.runs.extend_from_slice(runs),
                     }
-                }),
+                }
                 Cover::Soft(mask) => {
                     let all = [Run {
                         x0: area.x0,
@@ -473,6 +502,78 @@ impl ClipRows {
         self.runs.clear();
         self.points.clear();
         self.rows = 0;
+    }
+
+    /// Tight bounding box of all non-empty runs in this band.
+    pub(crate) fn active_bounds(&self) -> IRect {
+        if self.runs.is_empty() {
+            return IRect::EMPTY;
+        }
+        let mut x0 = i32::MAX;
+        let mut x1 = i32::MIN;
+        let mut y0 = i32::MAX;
+        let mut y1 = i32::MIN;
+        for row in 0..self.area.height() {
+            let start = self.starts[row] as usize;
+            let end = self.starts[row + 1] as usize;
+            if start < end {
+                let y = self.area.y0 + row as i32;
+                y0 = y0.min(y);
+                y1 = y1.max(y + 1);
+                x0 = x0.min(self.runs[start].x0);
+                x1 = x1.max(self.runs[end - 1].x1);
+            }
+        }
+        if x0 < x1 && y0 < y1 {
+            IRect::new(x0, y0, x1, y1)
+        } else {
+            IRect::EMPTY
+        }
+    }
+
+    /// Copies the runs (and points, if `self.is_fine`) of `other` clipped to `area`.
+    fn copy_from(&mut self, other: &Self, area: IRect) {
+        if self.area == other.area && area == self.area && self.is_fine == other.is_fine {
+            self.runs.extend_from_slice(&other.runs);
+            if self.is_fine {
+                self.points.extend_from_slice(&other.points);
+            }
+            self.starts = other.starts;
+            self.rows = other.rows;
+            return;
+        }
+        for y in area.y0..area.y1 {
+            let runs = other.row(y);
+            if runs.is_empty() {
+                continue;
+            }
+            self.start(y);
+            if self.is_fine {
+                let pts = other.row_points(y);
+                for (r, &p) in runs.iter().zip(pts) {
+                    let (rx0, rx1) = (r.x0.max(area.x0), r.x1.min(area.x1));
+                    if rx0 < rx1 {
+                        self.runs.push(Run {
+                            x0: rx0,
+                            x1: rx1,
+                            cover: r.cover,
+                        });
+                        self.points.push(p);
+                    }
+                }
+            } else {
+                for r in runs {
+                    let (rx0, rx1) = (r.x0.max(area.x0), r.x1.min(area.x1));
+                    if rx0 < rx1 {
+                        self.runs.push(Run {
+                            x0: rx0,
+                            x1: rx1,
+                            cover: r.cover,
+                        });
+                    }
+                }
+            }
+        }
     }
 
     /// Whether the clip leaves some pixels whole.
@@ -785,5 +886,35 @@ mod tests {
         // What two sides of a pixel have in common is nothing.
         let halves = [[0.0, 0.0, 5.5, 16.0], [5.5, 0.0, 9.0, 16.0]].map(|r| shape(r, area));
         assert!(rows_of(halves, area).is_empty());
+    }
+
+    #[test]
+    fn band_constant_inside_handles_multi_segment_and_nonconvex_left_boundaries() {
+        let window = IRect::new(0, 0, 100, 32);
+        // Non-convex polygon with a multi-segment jagged left boundary (x in 5..15) and right
+        // boundary at x = 90, enclosing [20..80] x [0..16].
+        let mut path = Path::new();
+        path.move_to(10.0, -4.0);
+        path.line_to(5.0, 4.3);
+        path.line_to(14.0, 8.7);
+        path.line_to(6.0, 12.1);
+        path.line_to(12.0, 20.0);
+        path.line_to(90.0, 20.0);
+        path.line_to(90.0, -4.0);
+        path.close();
+        let origin = [Point::new(0.0, 0.0)];
+        for rule in [FillRule::NonZero, FillRule::EvenOdd] {
+            let s = Shape::new(&path, &origin, Winding::Fill(rule), window, &Budget::default())
+                .unwrap();
+            // Strictly inside -> constant true even with multi-segment left boundary!
+            assert_eq!(s.band_constant_inside(IRect::new(20, 0, 80, 16)), Some(true));
+            // Strictly to the left -> constant false.
+            assert_eq!(s.band_constant_inside(IRect::new(0, 0, 4, 16)), Some(false));
+            // Strictly to the right -> constant false.
+            assert_eq!(s.band_constant_inside(IRect::new(92, 0, 100, 16)), Some(false));
+            // Crossing the left or right boundary -> None (needs scan conversion).
+            assert_eq!(s.band_constant_inside(IRect::new(10, 0, 80, 16)), None);
+            assert_eq!(s.band_constant_inside(IRect::new(20, 0, 95, 16)), None);
+        }
     }
 }

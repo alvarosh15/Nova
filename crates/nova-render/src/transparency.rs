@@ -742,6 +742,54 @@ pub(crate) fn blend_multiplied(
     alpha: f32,
     mode: BlendMode,
 ) {
+    // Fast algebraically simplified 4-channel vector paths when source points are already scaled.
+    if factor.is_none() && alpha == 1.0 {
+        match mode {
+            BlendMode::Normal => {
+                for (b, s) in below.iter_mut().zip(points) {
+                    let inv_sa = 1.0 - s[3];
+                    for c in 0..4 {
+                        b[c] = s[c] + b[c] * inv_sa;
+                    }
+                }
+                return;
+            }
+            BlendMode::Screen => {
+                // b*(1-sa) + s*(1-ba) + (b*sa + s*ba - b*s) = b + s - b*s for all 4 channels.
+                for (b, s) in below.iter_mut().zip(points) {
+                    for c in 0..4 {
+                        b[c] = b[c] + s[c] - b[c] * s[c];
+                    }
+                }
+                return;
+            }
+            BlendMode::Multiply => {
+                // b*(1-sa) + s*(1-ba) + b*s = b*(1-sa+s) + s*(1-ba), which also equals ba+sa-ba*sa for c=3.
+                for (b, s) in below.iter_mut().zip(points) {
+                    let inv_sa = 1.0 - s[3];
+                    let inv_ba = 1.0 - b[3];
+                    for c in 0..4 {
+                        b[c] = b[c] * (inv_sa + s[c]) + s[c] * inv_ba;
+                    }
+                }
+                return;
+            }
+            BlendMode::Difference => {
+                // b*(1-sa) + s*(1-ba) + |b*sa - s*ba| = b + s - 2*min(b*sa, s*ba) for RGB.
+                for (b, s) in below.iter_mut().zip(points) {
+                    let ba = b[3];
+                    let sa = s[3];
+                    for c in 0..3 {
+                        let m = (b[c] * sa).min(s[c] * ba);
+                        b[c] = b[c] + s[c] - 2.0 * m;
+                    }
+                    b[3] = ba + sa - ba * sa;
+                }
+                return;
+            }
+            _ => {}
+        }
+    }
     let (mut below, mut points, mut factor) = (below, points, factor);
     if matches!(mode, BlendMode::Color | BlendMode::Luminosity) {
         // The most expensive ones are done by several points at once.

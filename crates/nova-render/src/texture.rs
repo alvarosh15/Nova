@@ -574,8 +574,28 @@ impl SmoothMask {
         is_smooth.then_some(Self { side, values })
     }
 
+    #[inline(always)]
+    fn sample(&self, u: f32, v: f32, most: f32) -> f32 {
+        let x = u.clamp(0.0, most);
+        let y = v.clamp(0.0, most);
+        let (column, row) = (x as usize, y as usize);
+        let (fx, fy) = (x - column as f32, y - row as f32);
+        let at = row * self.side + column;
+        let values = &self.values;
+        let a0 = values[at];
+        let a1 = values[at + 1];
+        let b0 = values[at + self.side];
+        let b1 = values[at + self.side + 1];
+        let above = a0 + (a1 - a0) * fx;
+        let below = b0 + (b1 - b0) * fx;
+        above + (below - above) * fy
+    }
+
     /// Multiplies `out` by the values at the pixels that start with the one whose centre is `first`.
     pub(crate) fn multiply(&self, from_device: Matrix, first: Point, out: &mut [f32]) {
+        if out.is_empty() {
+            return;
+        }
         let m = from_device;
         let first = m.transform_point(first);
         let side = self.side as f64;
@@ -583,28 +603,26 @@ impl SmoothMask {
         let most = (self.side - 1) as f32 - 1e-3;
         let (u, v) = ((first.x * side - 0.5) as f32, (first.y * side - 0.5) as f32);
         let (du, dv) = ((m.a * side) as f32, (m.b * side) as f32);
-        let value = |i: usize| {
-            let x = (u + i as f32 * du).clamp(0.0, most);
-            let y = (v + i as f32 * dv).clamp(0.0, most);
-            let (column, row) = (x as usize, y as usize);
-            let (x, y) = (x - column as f32, y - row as f32);
-            let at = row * self.side + column;
-            let (above, below) = (&self.values[at..][..2], &self.values[at + self.side..][..2]);
-            let above = above[0] + (above[1] - above[0]) * x;
-            let below = below[0] + (below[1] - below[0]) * x;
-            above + (below - above) * y
-        };
         if du.abs().max(dv.abs()) * Self::RUN as f32 > 1.0 {
-            out.iter_mut().enumerate().for_each(|(i, o)| *o *= value(i));
+            for (i, o) in out.iter_mut().enumerate() {
+                let fi = i as f32;
+                *o *= self.sample(u + fi * du, v + fi * dv, most);
+            }
             return;
         }
         // What is closer than the values that are known can be interpolated too.
-        let mut start = value(0);
-        for (i, run) in out.chunks_mut(Self::RUN).enumerate() {
-            let end = value((i + 1) * Self::RUN);
-            let step = (end - start) / Self::RUN as f32;
-            for (i, out) in run.iter_mut().enumerate() {
-                *out *= start + i as f32 * step;
+        let du_run = du * Self::RUN as f32;
+        let dv_run = dv * Self::RUN as f32;
+        let inv_run = 1.0 / Self::RUN as f32;
+        let mut start = self.sample(u, v, most);
+        let (mut xu, mut yv) = (u, v);
+        for run in out.chunks_mut(Self::RUN) {
+            xu += du_run;
+            yv += dv_run;
+            let end = self.sample(xu, yv, most);
+            let step = (end - start) * inv_run;
+            for (j, o) in run.iter_mut().enumerate() {
+                *o *= start + j as f32 * step;
             }
             start = end;
         }

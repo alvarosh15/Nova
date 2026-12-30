@@ -329,6 +329,27 @@ impl PostScriptFunction {
                     }
                     idx += 64;
                 }
+                // Pad a trailing slice of >8 lanes into a single 64-wide batch rather than
+                // running multiple latency-bound 8-wide batches.
+                let rem = total - idx;
+                if rem > 8 {
+                    let mut in_pad = [inputs_xy[idx]; 64];
+                    in_pad[..rem].copy_from_slice(&inputs_xy[idx..total]);
+                    let mut out_pad = [[0.0f64; 4]; 64];
+                    if eval_compiled_batch64(
+                        compiled_fn,
+                        &self.domain,
+                        &self.range,
+                        &in_pad,
+                        &mut out_pad,
+                        n_out,
+                    )
+                    .is_ok()
+                    {
+                        outputs[idx..total].copy_from_slice(&out_pad[..rem]);
+                        idx = total;
+                    }
+                }
             }
             while idx + 8 <= total {
                 let in_chunk: &[[f64; 2]; 8] = inputs_xy[idx..idx + 8].try_into().unwrap();

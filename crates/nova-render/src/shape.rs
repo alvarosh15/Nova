@@ -2,7 +2,7 @@
 
 use crate::curve::{flatten, flatten_path};
 use crate::raster::{FLATNESS, IRect};
-use crate::scan::{BandIndex, Edge, Points, Run, Scanner, inside};
+use crate::scan::{BandIndex, Edge, Points, Run, Scanner, band_of, inside};
 use nova_core::path::{FillRule, Path, PathVerb};
 use nova_core::{Budget, Matrix, NovaError, NovaResult, Point, Rect};
 
@@ -335,6 +335,80 @@ impl Shape {
     pub(crate) fn byte_size(&self) -> usize {
         let index = self.index.as_ref().map_or(0, BandIndex::byte_size);
         self.edges.capacity() * size_of::<Edge>() + index
+    }
+
+    /// If no edge of this shape crosses `area` (which must lie within a single band) and the
+    /// winding number contributed by edges strictly to the left of `area` is constant across
+    /// `(area.y0, area.y1)`, returns `Some(true)` if `area` is completely inside or `Some(false)`
+    /// if completely outside. Returns `None` if scan conversion is required.
+    pub(crate) fn band_constant_inside(&self, area: IRect) -> Option<bool> {
+        const SLACK: f64 = 1e-9;
+        const MAX_LEFT_EVENTS: usize = 64;
+        if area.is_empty() || area.intersect(self.rect).is_empty() {
+            return Some(false);
+        }
+        let r = area.to_rect();
+        let mut winding = 0i32;
+        let mut events = [(0.0f64, 0i32); MAX_LEFT_EVENTS];
+        let mut n_events = 0usize;
+
+        let mut visit = |e: &Edge| -> bool {
+            if e.y1 <= r.y0 + SLACK || e.y0 >= r.y1 - SLACK || e.x0.min(e.x1) >= r.x1 - SLACK {
+                return true;
+            }
+            if e.x0.max(e.x1) > r.x0 + SLACK {
+                return false;
+            }
+            if e.y0 <= r.y0 + SLACK && e.y1 >= r.y1 - SLACK {
+                winding += e.dir;
+                return true;
+            }
+            if n_events + 2 > MAX_LEFT_EVENTS {
+                return false;
+            }
+            events[n_events] = (e.y0.max(r.y0), e.dir);
+            events[n_events + 1] = (e.y1.min(r.y1), -e.dir);
+            n_events += 2;
+            true
+        };
+
+        if let Some(index) = &self.index {
+            for &id in index.band(band_of(area.y0)) {
+                if !visit(&self.edges[id as usize]) {
+                    return None;
+                }
+            }
+        } else if self.edges.len() <= 64 {
+            for e in &self.edges {
+                if !visit(e) {
+                    return None;
+                }
+            }
+        } else {
+            return None;
+        }
+
+        if n_events > 0 {
+            let ev = &mut events[..n_events];
+            ev.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
+            let mut i = 0;
+            while i < ev.len() {
+                let y = ev[i].0;
+                let mut delta = ev[i].1;
+                i += 1;
+                while i < ev.len() && (ev[i].0 - y).abs() <= SLACK {
+                    delta += ev[i].1;
+                    i += 1;
+                }
+                if y <= r.y0 + SLACK {
+                    winding += delta;
+                } else if y < r.y1 - SLACK && delta != 0 {
+                    return None;
+                }
+            }
+        }
+
+        Some(inside(self.rule, winding))
     }
 }
 

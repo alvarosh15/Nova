@@ -115,8 +115,10 @@ impl BandIndex {
         Some(Self { first, starts, ids })
     }
 
-    fn band(&self, band: i32) -> &[u32] {
-        let i = (band - self.first).max(0) as usize;
+    pub(crate) fn band(&self, band: i32) -> &[u32] {
+        let Some(i) = band.checked_sub(self.first).and_then(|d| usize::try_from(d).ok()) else {
+            return &[];
+        };
         match (self.starts.get(i), self.starts.get(i + 1)) {
             (Some(&from), Some(&to)) => &self.ids[from as usize..to as usize],
             _ => &[],

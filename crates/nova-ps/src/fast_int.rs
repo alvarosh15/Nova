@@ -161,16 +161,26 @@ pub(crate) struct QuadMixVarRound {
 #[derive(Debug, Clone)]
 pub(crate) enum QuadMixSegment {
     /// Constant non-power-of-two modulus `p`, pure `add`, 8 bytes/round `[c_enc, k]`.
+    /// When `2 <= p <= 4096`, `rounds_f32` holds pre-centered `[sq_f, c_f, k_f]` so
+    /// centered modular arithmetic `r = s - round(s / p) * p` runs exact in `f32`
+    /// with zero branches and zero widening products.
     ConstModAddOnly {
         p: u32,
         magic: u32,
         shift: u32,
         rounds: Vec<[u32; 2]>,
+        rounds_f32: Option<Vec<[f32; 3]>>,
     },
     /// Constant power-of-two modulus (`mask = 2^k - 1`), pure `add`, 8 bytes/round `[c_enc, k]`.
     Pow2MaskAddOnly { mask: u32, rounds: Vec<[u32; 2]> },
     /// Constant power-of-two modulus (`mask = 2^k - 1`), mixed `{add, xor}`, 8 bytes/round `[c_enc, k_enc]`.
-    Pow2MaskAddXor { mask: u32, rounds: Vec<[u32; 2]> },
+    /// When `mask <= u16::MAX`, `rounds_u16` holds precomputed `[sq_mask, coeff, k, xor_mask]`
+    /// to avoid branch unswitching in the hot SIMD loop.
+    Pow2MaskAddXor {
+        mask: u32,
+        rounds: Vec<[u32; 2]>,
+        rounds_u16: Option<Vec<[u16; 4]>>,
+    },
     /// Constant non-power-of-two modulus `p`, mixed `{add, xor}`, 8 bytes/round `[c_enc, k_enc]`.
     ConstModAddXor {
         p: u32,
@@ -2399,12 +2409,31 @@ pub(crate) fn exec_fast_int_plan_batch<const N: usize>(
                         magic,
                         shift,
                         rounds,
-                    } => exec_quad_mix_const_mod_add_n(a, b, *p, *magic, *shift, &rounds[..take]),
+                        rounds_f32,
+                    } => {
+                        if let Some(rf) = rounds_f32.as_deref()
+                            && take >= 2
+                        {
+                            exec_quad_mix_const_mod_add_f32_n(a, b, *p, &rf[..take]);
+                        } else {
+                            exec_quad_mix_const_mod_add_n(a, b, *p, *magic, *shift, &rounds[..take]);
+                        }
+                    }
                     QuadMixSegment::Pow2MaskAddOnly { mask, rounds } => {
                         exec_quad_mix_pow2_add_n(a, b, *mask, &rounds[..take]);
                     }
-                    QuadMixSegment::Pow2MaskAddXor { mask, rounds } => {
-                        exec_quad_mix_pow2_add_xor_n(a, b, *mask, &rounds[..take]);
+                    QuadMixSegment::Pow2MaskAddXor {
+                        mask,
+                        rounds,
+                        rounds_u16,
+                    } => {
+                        if let Some(r16) = rounds_u16.as_deref()
+                            && take >= 2
+                        {
+                            exec_quad_mix_pow2_add_xor_u16_n(a, b, *mask, &r16[..take]);
+                        } else {
+                            exec_quad_mix_pow2_add_xor_n(a, b, *mask, &rounds[..take]);
+                        }
                     }
                     QuadMixSegment::ConstModAddXor {
                         p,
@@ -2590,7 +2619,13 @@ fn try_build_segmented_quad_mix(
             if p0.is_power_of_two() {
                 let mask = p0 - 1;
                 if any_xor {
-                    segments.push(QuadMixSegment::Pow2MaskAddXor { mask, rounds });
+                    let rounds_u16 = (mask <= u32::from(u16::MAX))
+                        .then(|| build_pow2_add_xor_u16_table(&rounds));
+                    segments.push(QuadMixSegment::Pow2MaskAddXor {
+                        mask,
+                        rounds,
+                        rounds_u16,
+                    });
                 } else {
                     segments.push(QuadMixSegment::Pow2MaskAddOnly { mask, rounds });
                 }
@@ -2604,11 +2639,15 @@ fn try_build_segmented_quad_mix(
                         rounds,
                     });
                 } else {
+                    let rounds_f32 = (2..=MAX_CENTERED_F32_MOD)
+                        .contains(&p_eff)
+                        .then(|| build_const_mod_add_f32_table(p_eff, &rounds));
                     segments.push(QuadMixSegment::ConstModAddOnly {
                         p: p_eff,
                         magic,
                         shift,
                         rounds,
+                        rounds_f32,
                     });
                 }
             }
@@ -2634,6 +2673,126 @@ fn try_build_segmented_quad_mix(
     Some(FastIntPlan::Feistel2SegmentedQuadMix { a_slot, segments })
 }
 
+/// Maximum modulus `p` for exact centered `f32` modular reduction:
+/// for `|x|, |y| <= p/2 + 1 <= 2049`, `|y * rhs + x + k| <= 4_202_498 < 2^23 < 2^24`,
+/// so every intermediate value and quotient `q = round(s / p)` is an exact IEEE-754 `f32` integer.
+const MAX_CENTERED_F32_MOD: u32 = 4096;
+
+#[inline]
+fn center_mod_f32(v: u32, p: u32) -> f32 {
+    let r = v % p;
+    if r > p / 2 {
+        (r as i32 - p as i32) as f32
+    } else {
+        r as f32
+    }
+}
+
+fn build_const_mod_add_f32_table(p: u32, rounds: &[[u32; 2]]) -> Vec<[f32; 3]> {
+    rounds
+        .iter()
+        .map(|&[c_enc, k]| {
+            if (c_enc as i32) < 0 {
+                [1.0f32, 0.0f32, center_mod_f32(k, p)]
+            } else {
+                [0.0f32, center_mod_f32(c_enc, p), center_mod_f32(k, p)]
+            }
+        })
+        .collect()
+}
+
+fn build_pow2_add_xor_u16_table(rounds: &[[u32; 2]]) -> Vec<[u16; 4]> {
+    rounds
+        .iter()
+        .map(|&[c_enc, k_enc]| {
+            let sq_mask = if (c_enc as i32) < 0 { u16::MAX } else { 0 };
+            let coeff = if sq_mask != 0 { 0 } else { c_enc as u16 };
+            let xor_mask = if (k_enc as i32) < 0 { u16::MAX } else { 0 };
+            [sq_mask, coeff, k_enc as u16, xor_mask]
+        })
+        .collect()
+}
+
+#[inline(always)]
+fn advance_const_mod_add_f32<const N: usize>(
+    a: &mut [f32; N],
+    b: &[f32; N],
+    neg_p: f32,
+    inv_p: f32,
+    [sq_f, c_f, k_f]: [f32; 3],
+) {
+    for l in 0..N {
+        let bl = b[l];
+        let rhs = bl.mul_add(sq_f, c_f);
+        let s = bl.mul_add(rhs, a[l] + k_f);
+        let q = (s * inv_p).round_ties_even();
+        a[l] = q.mul_add(neg_p, s);
+    }
+}
+
+/// Branchless, zero-store centered `f32` modular reduction for `2 <= p <= 4096` and `rounds.len() >= 2`.
+#[inline(never)]
+fn exec_quad_mix_const_mod_add_f32_n<const N: usize>(
+    a: &mut [u32; N],
+    b: &mut [u32; N],
+    p: u32,
+    rounds: &[[f32; 3]],
+) {
+    // Tile to 32 lanes (8 NEON f32x4 vectors per state array) to hide FMA/FRINTN
+    // pipeline latency without exhausting vector registers.
+    if N > 32 && N.is_multiple_of(32) {
+        for (x, y) in a
+            .as_chunks_mut::<32>()
+            .0
+            .iter_mut()
+            .zip(b.as_chunks_mut::<32>().0)
+        {
+            exec_quad_mix_const_mod_add_f32_n(x, y, p, rounds);
+        }
+        return;
+    }
+    let mut x = a.map(|v| center_mod_f32(v, p));
+    let mut y = b.map(|v| center_mod_f32(v, p));
+    let neg_p = -(p as f32);
+    let inv_p = (1.0f64 / f64::from(p)) as f32;
+    let (pairs, tail) = rounds.as_chunks::<2>();
+    for &[first, second] in pairs {
+        advance_const_mod_add_f32(&mut x, &y, neg_p, inv_p, first);
+        advance_const_mod_add_f32(&mut y, &x, neg_p, inv_p, second);
+    }
+    let pi = p as i32;
+    if let [last] = tail {
+        advance_const_mod_add_f32(&mut x, &y, neg_p, inv_p, *last);
+        for l in 0..N {
+            a[l] = (y[l] as i32).rem_euclid(pi) as u32;
+            b[l] = (x[l] as i32).rem_euclid(pi) as u32;
+        }
+    } else {
+        for l in 0..N {
+            a[l] = (x[l] as i32).rem_euclid(pi) as u32;
+            b[l] = (y[l] as i32).rem_euclid(pi) as u32;
+        }
+    }
+}
+
+#[inline(always)]
+fn advance_const_mod_add_u32<const N: usize>(
+    a: &mut [u32; N],
+    b: &[u32; N],
+    p: u32,
+    magic: u32,
+    shift: u32,
+    [c, k]: [u32; 2],
+) {
+    let square = ((c as i32) >> 31) as u32;
+    let coefficient = c & !square;
+    for l in 0..N {
+        let rhs = (b[l] & square) | coefficient;
+        let s = b[l].wrapping_mul(rhs).wrapping_add(k).wrapping_add(a[l]);
+        a[l] = barrett_rem_u32_fast(s, p, magic, shift);
+    }
+}
+
 #[inline(never)]
 fn exec_quad_mix_const_mod_add_n<const N: usize>(
     a: &mut [u32; N],
@@ -2656,33 +2815,19 @@ fn exec_quad_mix_const_mod_add_n<const N: usize>(
         }
         return;
     }
-    // Alternate the state registers in pairs. A single round per lane
-    // loop gives the vectorizer independent multiply/reduce chains.
-    let advance = |a: &mut [u32; N], b: &[u32; N], [c, k]: [u32; 2]| {
-        let square = ((c as i32) >> 31) as u32;
-        let coefficient = c & !square;
-        for l in 0..N {
-            let rhs = (b[l] & square) | coefficient;
-            let s = b[l].wrapping_mul(rhs).wrapping_add(k).wrapping_add(a[l]);
-            a[l] = barrett_rem_u32_fast(s, p, magic, shift);
-        }
-    };
-    let mut chunks = rounds.chunks_exact(2);
-    for pair in &mut chunks {
-        advance(a, b, pair[0]);
-        advance(b, a, pair[1]);
+    let mut x = *a;
+    let mut y = *b;
+    let (pairs, tail) = rounds.as_chunks::<2>();
+    for &[first, second] in pairs {
+        advance_const_mod_add_u32(&mut x, &y, p, magic, shift, first);
+        advance_const_mod_add_u32(&mut y, &x, p, magic, shift, second);
     }
-    if let Some(&[c, k]) = chunks.remainder().first() {
-        let qm = ((c as i32) >> 31) as u32;
-        let cv = c & !qm;
-        for l in 0..N {
-            let rhs = (b[l] & qm) | cv;
-            let s = b[l].wrapping_mul(rhs).wrapping_add(k).wrapping_add(a[l]);
-            let next = barrett_rem_u32_fast(s, p, magic, shift);
-            a[l] = b[l];
-            b[l] = next;
-        }
+    if let [last] = tail {
+        advance_const_mod_add_u32(&mut x, &y, p, magic, shift, *last);
+        std::mem::swap(&mut x, &mut y);
     }
+    *a = x;
+    *b = y;
 }
 
 #[inline(never)]
@@ -2720,6 +2865,49 @@ fn exec_quad_mix_pow2_add_n<const N: usize>(
     }
 }
 
+#[inline(always)]
+fn advance_pow2_add_xor_u16<const N: usize>(
+    a: &mut [u16; N],
+    b: &[u16; N],
+    [sq_mask, coeff, k, xor_mask]: [u16; 4],
+) {
+    let not_xor = !xor_mask;
+    for l in 0..N {
+        let rhs = (b[l] & sq_mask) | coeff;
+        let t = b[l].wrapping_mul(rhs).wrapping_add(k);
+        a[l] = t.wrapping_add(a[l] & not_xor) ^ (a[l] & xor_mask);
+    }
+}
+
+/// Precomputed branchless `u16` execution for `mask <= u16::MAX` and `rounds.len() >= 2`.
+#[inline(never)]
+fn exec_quad_mix_pow2_add_xor_u16_n<const N: usize>(
+    a: &mut [u32; N],
+    b: &mut [u32; N],
+    mask: u32,
+    rounds: &[[u16; 4]],
+) {
+    let mut x = a.map(|v| v as u16);
+    let mut y = b.map(|v| v as u16);
+    let (pairs, tail) = rounds.as_chunks::<2>();
+    for &[first, second] in pairs {
+        advance_pow2_add_xor_u16(&mut x, &y, first);
+        advance_pow2_add_xor_u16(&mut y, &x, second);
+    }
+    if let [last] = tail {
+        advance_pow2_add_xor_u16(&mut x, &y, *last);
+        for l in 0..N {
+            a[l] = u32::from(y[l]) & mask;
+            b[l] = u32::from(x[l]) & mask;
+        }
+    } else {
+        for l in 0..N {
+            a[l] = u32::from(x[l]) & mask;
+            b[l] = u32::from(y[l]) & mask;
+        }
+    }
+}
+
 #[inline(never)]
 fn exec_quad_mix_pow2_add_xor_n<const N: usize>(
     a: &mut [u32; N],
@@ -2733,25 +2921,34 @@ fn exec_quad_mix_pow2_add_xor_n<const N: usize>(
     if mask <= u32::from(u16::MAX) && rounds.len() >= 2 {
         let mut x = a.map(|v| v as u16);
         let mut y = b.map(|v| v as u16);
-        let advance = |a: &mut [u16; N], b: &[u16; N], [c, ke]: [u32; 2]| {
-            let square = ((c as i32) >> 31) as u16;
-            let coefficient = c as u16 & !square;
-            let xor = ((ke as i32) >> 31) as u16;
-            let k = ke as u16;
-            for l in 0..N {
-                let t = b[l]
-                    .wrapping_mul((b[l] & square) | coefficient)
-                    .wrapping_add(k);
-                a[l] = t.wrapping_add(a[l] & !xor) ^ (a[l] & xor);
-            }
-        };
         let (pairs, tail) = rounds.as_chunks::<2>();
         for &[first, second] in pairs {
-            advance(&mut x, &y, first);
-            advance(&mut y, &x, second);
+            let sq0 = ((first[0] as i32) >> 31) as u16;
+            let r0 = [
+                sq0,
+                first[0] as u16 & !sq0,
+                first[1] as u16,
+                ((first[1] as i32) >> 31) as u16,
+            ];
+            let sq1 = ((second[0] as i32) >> 31) as u16;
+            let r1 = [
+                sq1,
+                second[0] as u16 & !sq1,
+                second[1] as u16,
+                ((second[1] as i32) >> 31) as u16,
+            ];
+            advance_pow2_add_xor_u16(&mut x, &y, r0);
+            advance_pow2_add_xor_u16(&mut y, &x, r1);
         }
         if let [last] = tail {
-            advance(&mut x, &y, *last);
+            let sq = ((last[0] as i32) >> 31) as u16;
+            let r = [
+                sq,
+                last[0] as u16 & !sq,
+                last[1] as u16,
+                ((last[1] as i32) >> 31) as u16,
+            ];
+            advance_pow2_add_xor_u16(&mut x, &y, r);
             std::mem::swap(&mut x, &mut y);
         }
         // Intermediate masks may be deferred for the same reason.
@@ -3811,6 +4008,7 @@ pub(crate) fn exec_fast_int_plan_scalar(
                         magic,
                         shift,
                         rounds,
+                        ..
                     } => {
                         for &[c_enc, k] in &rounds[..take] {
                             let rhs = if (c_enc as i32) < 0 { b } else { c_enc };
@@ -3828,7 +4026,7 @@ pub(crate) fn exec_fast_int_plan_scalar(
                             b = next;
                         }
                     }
-                    QuadMixSegment::Pow2MaskAddXor { mask, rounds } => {
+                    QuadMixSegment::Pow2MaskAddXor { mask, rounds, .. } => {
                         for &[c_enc, k_enc] in &rounds[..take] {
                             let rhs = if (c_enc as i32) < 0 { b } else { c_enc };
                             let k = k_enc & 0x7FFF_FFFF;
@@ -3923,6 +4121,87 @@ mod tests {
                     }
                 }
                 assert_eq!((a, b), (x, y));
+            }
+        }
+    }
+
+    #[test]
+    fn centered_f32_const_mod_matches_exact_u64() {
+        let mut seed = 0x1234_5678_9abc_def0u64;
+        let mut next_u32 = || {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+            (seed >> 32) as u32
+        };
+        for p in [2u32, 3, 5, 17, 255, 257, 1009, 3617, 4093, 4095, 4096] {
+            let mut rounds = Vec::with_capacity(1001);
+            for _ in 0..1001 {
+                let c_enc = if next_u32() & 1 == 0 {
+                    u32::MAX
+                } else {
+                    next_u32() % p
+                };
+                let k = next_u32() % p;
+                rounds.push([c_enc, k]);
+            }
+            let rf = build_const_mod_add_f32_table(p, &rounds);
+            for n in [2usize, 3, 7, 100, 1000, 1001] {
+                let mut a = [0u32; 64];
+                let mut b = [0u32; 64];
+                for l in 0..64 {
+                    a[l] = next_u32() % (p.saturating_mul(3).max(10));
+                    b[l] = next_u32() % (p.saturating_mul(3).max(10));
+                }
+                let (mut rx, mut ry) = (a, b);
+                exec_quad_mix_const_mod_add_f32_n(&mut a, &mut b, p, &rf[..n]);
+                let p64 = u64::from(p);
+                for &[c_enc, k] in &rounds[..n] {
+                    for l in 0..64 {
+                        let bv = u64::from(ry[l]);
+                        let rhs = if (c_enc as i32) < 0 {
+                            bv
+                        } else {
+                            u64::from(c_enc)
+                        };
+                        let next = ((bv * rhs + u64::from(k) + u64::from(rx[l])) % p64) as u32;
+                        rx[l] = ry[l];
+                        ry[l] = next;
+                    }
+                }
+                assert_eq!((a, b), (rx, ry), "mismatch for p={p}, n={n}");
+            }
+        }
+    }
+
+    #[test]
+    fn precomputed_u16_pow2_add_xor_matches_reference() {
+        let mut seed = 0xfedc_ba98_7654_3210u64;
+        let mut next_u32 = || {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+            (seed >> 32) as u32
+        };
+        for mask in [1u32, 15, 255, 4095, 65535] {
+            let mut rounds = Vec::with_capacity(201);
+            for _ in 0..201 {
+                let c_enc = if next_u32() & 1 == 0 {
+                    u32::MAX
+                } else {
+                    next_u32() & mask
+                };
+                let k_enc = (next_u32() & mask) | if next_u32() & 1 == 0 { 0x8000_0000 } else { 0 };
+                rounds.push([c_enc, k_enc]);
+            }
+            let r16 = build_pow2_add_xor_u16_table(&rounds);
+            for n in [2usize, 3, 50, 200, 201] {
+                let mut a = [0u32; 64];
+                let mut b = [0u32; 64];
+                for l in 0..64 {
+                    a[l] = next_u32();
+                    b[l] = next_u32();
+                }
+                let (mut rx, mut ry) = (a, b);
+                exec_quad_mix_pow2_add_xor_u16_n(&mut a, &mut b, mask, &r16[..n]);
+                exec_quad_mix_pow2_add_xor_n(&mut rx, &mut ry, mask, &rounds[..n]);
+                assert_eq!((a, b), (rx, ry), "mismatch for mask={mask}, n={n}");
             }
         }
     }
