@@ -651,7 +651,7 @@ impl<'a> ResourceLoader<'a> {
         depth: usize,
     ) -> NovaResult<ColorSpace> {
         let n = self.integer(&stream.dict, "N").unwrap_or(0);
-        if let (Ok(components @ (1 | 3)), Some(space)) = (
+        if let (Ok(components @ (1 | 3 | 4)), Some(space)) = (
             u8::try_from(n),
             self.profile(key, stream, n as usize).map(|p| p.space),
         ) {
@@ -676,8 +676,8 @@ impl<'a> ResourceLoader<'a> {
         stream: &PdfStream,
         components: usize,
     ) -> Option<Profile> {
-        if !matches!(components, 1 | 3) {
-            return None; // profiles of inks are large and are not interpreted
+        if !matches!(components, 1 | 3 | 4) {
+            return None;
         }
         if let Some(known) = key.and_then(|k| self.profiles.borrow().get(&k).cloned()) {
             return known;

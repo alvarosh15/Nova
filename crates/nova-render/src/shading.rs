@@ -2269,19 +2269,52 @@ fn cubic_flatness_err(p0: Point, p1: Point, p2: Point, p3: Point) -> f64 {
         .max((p2.y - l2y).abs())
 }
 
-/// Computes tessellation subdivisions `(grid_u, grid_v)` for a tensor-product patch.
-/// Returns `(0, 0)` when the patch is a geometrically flat parallelogram that can be rasterized
-/// directly with exact bilinear color interpolation (zero tessellation error and zero diagonal bias).
-fn patch_subdivision(net: &[[Point; 4]; 4]) -> (usize, usize) {
-    let mut longest_u = 0.0f64;
-    let mut longest_v = 0.0f64;
+/// Symmetric second-difference norm of a cubic Bezier's control polygon (Wang's bound).
+/// Bit-for-bit identical under control-point reversal `(p0, p1, p2, p3) <-> (p3, p2, p1, p0)`.
+#[inline(always)]
+fn cubic_d2(p0: Point, p1: Point, p2: Point, p3: Point) -> f64 {
+    let ax = (p0.x + p2.x) - 2.0 * p1.x;
+    let ay = (p0.y + p2.y) - 2.0 * p1.y;
+    let bx = (p1.x + p3.x) - 2.0 * p2.x;
+    let by = (p1.y + p3.y) - 2.0 * p2.y;
+    ax.mul_add(ax, ay * ay).max(bx.mul_add(bx, by * by)).sqrt()
+}
+
+/// Canonical power-of-two subdivision count for a single cubic Bezier curve.
+/// Depends only on `(p0, p1, p2, p3)` and is bit-for-bit symmetric under reversal, so two
+/// adjacent patches sharing a curved boundary always agree on the exact canonical polyline.
+#[inline(always)]
+fn edge_subdivision(p0: Point, p1: Point, p2: Point, p3: Point) -> usize {
+    let d01 = dist(p0, p1);
+    let d12 = dist(p1, p2);
+    let d23 = dist(p2, p3);
+    let len = (d01 + d23) + d12;
+    let d2 = cubic_d2(p0, p1, p2, p3);
+    // Wang's theorem: chord error <= 0.75 * d2 / n^2 <= 0.15 px => n >= sqrt(5.0 * d2).
+    let n_len = (len / 8.0).ceil();
+    let n_curve = (5.0 * d2).sqrt().ceil();
+    let raw = n_len.max(n_curve).clamp(4.0, 64.0) as usize;
+    raw.next_power_of_two().min(64)
+}
+
+/// Tessellation grid and per-edge canonical subdivision counts for a bicubic patch.
+/// When `grid_u == 0 && grid_v == 0`, the patch is a geometrically flat parallelogram.
+#[derive(Clone, Copy)]
+struct PatchGrid {
+    grid_u: usize,
+    grid_v: usize,
+    /// Canonical subdivision counts for `[v=0, v=1]` edges (always power-of-two divisors of `grid_u`).
+    edge_u: [usize; 2],
+    /// Canonical subdivision counts for `[u=0, u=1]` edges (always power-of-two divisors of `grid_v`).
+    edge_v: [usize; 2],
+}
+
+/// Computes watertight tessellation subdivisions for a tensor-product patch.
+/// Returns `grid_u = 0, grid_v = 0` when the patch is a geometrically flat parallelogram that
+/// can be rasterized directly with exact bilinear color interpolation.
+fn patch_subdivision(net: &[[Point; 4]; 4]) -> PatchGrid {
     let mut dev = 0.0f64;
     for (i, row) in net.iter().enumerate() {
-        let lu =
-            dist(net[0][i], net[1][i]) + dist(net[1][i], net[2][i]) + dist(net[2][i], net[3][i]);
-        let lv = dist(row[0], row[1]) + dist(row[1], row[2]) + dist(row[2], row[3]);
-        longest_u = longest_u.max(lu);
-        longest_v = longest_v.max(lv);
         dev = dev
             .max(cubic_flatness_err(
                 net[0][i], net[1][i], net[2][i], net[3][i],
@@ -2291,11 +2324,27 @@ fn patch_subdivision(net: &[[Point; 4]; 4]) -> (usize, usize) {
     let twist_x = (net[0][0].x - net[0][3].x - net[3][0].x + net[3][3].x).abs();
     let twist_y = (net[0][0].y - net[0][3].y - net[3][0].y + net[3][3].y).abs();
     if dev < 1e-3 && twist_x < 1e-3 && twist_y < 1e-3 {
-        return (0, 0);
+        return PatchGrid {
+            grid_u: 0,
+            grid_v: 0,
+            edge_u: [0, 0],
+            edge_v: [0, 0],
+        };
     }
-    let gu = (longest_u / 8.0).ceil().clamp(4.0, 64.0) as usize;
-    let gv = (longest_v / 8.0).ceil().clamp(4.0, 64.0) as usize;
-    (gu, gv)
+    let u0 = edge_subdivision(net[0][0], net[1][0], net[2][0], net[3][0]);
+    let u1 = edge_subdivision(net[0][1], net[1][1], net[2][1], net[3][1]);
+    let u2 = edge_subdivision(net[0][2], net[1][2], net[2][2], net[3][2]);
+    let u3 = edge_subdivision(net[0][3], net[1][3], net[2][3], net[3][3]);
+    let v0 = edge_subdivision(net[0][0], net[0][1], net[0][2], net[0][3]);
+    let v1 = edge_subdivision(net[1][0], net[1][1], net[1][2], net[1][3]);
+    let v2 = edge_subdivision(net[2][0], net[2][1], net[2][2], net[2][3]);
+    let v3 = edge_subdivision(net[3][0], net[3][1], net[3][2], net[3][3]);
+    PatchGrid {
+        grid_u: u0.max(u1).max(u2).max(u3),
+        grid_v: v0.max(v1).max(v2).max(v3),
+        edge_u: [u0, u3],
+        edge_v: [v0, v3],
+    }
 }
 
 /// Rasterizes a geometrically flat parallelogram patch directly with exact bilinear `(u, v)`
@@ -2458,8 +2507,7 @@ struct VisiblePatch {
     net: [[Point; 4]; 4],
     min_y: f64,
     max_y: f64,
-    grid_u: usize,
-    grid_v: usize,
+    grid: PatchGrid,
     col_offset: usize,
 }
 
@@ -2499,8 +2547,8 @@ fn rasterize_patch_band(
     budget: &Budget,
     scratch: &mut PatchScratch,
 ) -> NovaResult<u64> {
-    let gu = patch.grid_u;
-    let gv = patch.grid_v;
+    let gu = patch.grid.grid_u;
+    let gv = patch.grid.grid_v;
     let net = &patch.net;
 
     // Fast path for geometrically flat parallelogram patch: exact bilinear (u, v) evaluation.
@@ -2572,6 +2620,31 @@ fn rasterize_patch_band(
             }
         }
     }
+
+    // Snap intermediate boundary vertices onto each edge's canonical polyline when the interior
+    // grid is finer than that boundary edge's own canonical subdivision, eliminating T-junction
+    // cracks between adjacent curved patches with different interior subdivision densities.
+    let snap_edge = |pts: &mut [Point], start: usize, delta: usize, total: usize, canon: usize| {
+        if canon >= total || canon == 0 {
+            return;
+        }
+        let step = total / canon;
+        let inv_step = 1.0 / step as f64;
+        for m in 0..canon {
+            let i0 = start + m * step * delta;
+            let i1 = start + (m + 1) * step * delta;
+            let a = pts[i0];
+            let b = pts[i1];
+            for r in 1..step {
+                let t = r as f64 * inv_step;
+                pts[i0 + r * delta] = Point::new(a.x + (b.x - a.x) * t, a.y + (b.y - a.y) * t);
+            }
+        }
+    };
+    snap_edge(&mut scratch.pts, 0, stride, gu, patch.grid.edge_u[0]);
+    snap_edge(&mut scratch.pts, gv, stride, gu, patch.grid.edge_u[1]);
+    snap_edge(&mut scratch.pts, 0, 1, gv, patch.grid.edge_v[0]);
+    snap_edge(&mut scratch.pts, gu * stride, 1, gv, patch.grid.edge_v[1]);
 
     let mut local_work = 0u64;
     for iu in 0..gu {
@@ -2894,9 +2967,9 @@ fn render_patch_mesh(
             continue;
         }
 
-        let (grid_u, grid_v) = patch_subdivision(&net);
-        let vertices = (grid_u.max(1) as u64 + 1) * (grid_v.max(1) as u64 + 1);
-        let tris = (grid_u.max(1) as u64) * (grid_v.max(1) as u64) * 2;
+        let grid = patch_subdivision(&net);
+        let vertices = (grid.grid_u.max(1) as u64 + 1) * (grid.grid_v.max(1) as u64 + 1);
+        let tris = (grid.grid_u.max(1) as u64) * (grid.grid_v.max(1) as u64) * 2;
         decode_work = decode_work
             .saturating_add(vertices * (VERTEX_COST + n_comps as u64))
             .saturating_add(tris * 64);
@@ -2911,8 +2984,7 @@ fn render_patch_mesh(
             net,
             min_y,
             max_y,
-            grid_u,
-            grid_v,
+            grid,
             col_offset,
         });
         if chunk_patches.len() >= chunk_cap {
@@ -3522,5 +3594,120 @@ mod tests {
                 assert_eq!(px[3], 1.0);
             }
         }
+    }
+
+    #[test]
+    fn curved_coons_patch_seam_is_watertight() {
+        // Verify edge_subdivision is bit-for-bit symmetric under control-point reversal.
+        let c = [
+            Point::new(0.0, 40.0),
+            Point::new(26.0, 45.0),
+            Point::new(54.0, 35.0),
+            Point::new(80.0, 40.0),
+        ];
+        assert_eq!(
+            edge_subdivision(c[0], c[1], c[2], c[3]),
+            edge_subdivision(c[3], c[2], c[1], c[0])
+        );
+
+        // Two adjacent curved Coons patches sharing an S-shaped boundary curve `c`.
+        // Patch 1 has a straight bottom edge; Patch 2 has a strongly folded top edge so the two
+        // patches choose DIFFERENT interior subdivision counts (forcing canonical edge snapping).
+        let encode_pt = |p: Point, out: &mut Vec<u8>| {
+            let ux = (p.x / 80.0 * 65535.0).round().clamp(0.0, 65535.0) as u16;
+            let uy = (p.y / 80.0 * 65535.0).round().clamp(0.0, 65535.0) as u16;
+            out.extend_from_slice(&ux.to_be_bytes());
+            out.extend_from_slice(&uy.to_be_bytes());
+        };
+        let p1_pts = [
+            // C1 (left): (0,0) -> (0,40)
+            Point::new(0.0, 0.0),
+            Point::new(0.0, 13.0),
+            Point::new(0.0, 27.0),
+            c[0],
+            // D2 (shared top): c[0] -> c[3]
+            c[1],
+            c[2],
+            c[3],
+            // C2 reversed (right): (80,40) -> (80,0)
+            Point::new(80.0, 27.0),
+            Point::new(80.0, 13.0),
+            Point::new(80.0, 0.0),
+            // D1 reversed (straight bottom): (80,0) -> (0,0)
+            Point::new(53.0, 0.0),
+            Point::new(27.0, 0.0),
+        ];
+        let p2_pts = [
+            // C1 (left): (0,40) -> (0,80)
+            c[0],
+            Point::new(0.0, 53.0),
+            Point::new(0.0, 67.0),
+            Point::new(0.0, 80.0),
+            // D2 (strongly curved top to force a finer interior grid than Patch 1)
+            Point::new(75.0, 78.0),
+            Point::new(5.0, 78.0),
+            Point::new(80.0, 80.0),
+            // C2 reversed (right): (80,80) -> (80,40)
+            Point::new(80.0, 67.0),
+            Point::new(80.0, 53.0),
+            c[3],
+            // D1 reversed (shared bottom): c[3] -> c[0]
+            c[2],
+            c[1],
+        ];
+        let g1 = patch_subdivision(&coons_to_tensor(&p1_pts));
+        let g2 = patch_subdivision(&coons_to_tensor(&p2_pts));
+        assert_ne!(
+            g1.grid_u, g2.grid_u,
+            "test should exercise mismatched grid_u"
+        );
+        assert_eq!(
+            g1.edge_u[1], g2.edge_u[0],
+            "shared edge must have equal canonical count"
+        );
+
+        let mut data = Vec::new();
+        for pts in [&p1_pts, &p2_pts] {
+            data.push(0);
+            for &p in pts {
+                encode_pt(p, &mut data);
+            }
+            data.extend_from_slice(&[64, 96, 192, 64, 96, 192, 64, 96, 192, 64, 96, 192]);
+        }
+        let s = Shading {
+            kind: ShadingKind::CoonsPatch {
+                bits_per_coordinate: 16,
+                bits_per_component: 8,
+                bits_per_flag: 8,
+                decode: vec![0.0, 80.0, 0.0, 80.0, 0.0, 1.0, 0.0, 1.0, 0.0, 1.0],
+                functions: Vec::new(),
+                data,
+            },
+            ..shading(ColorSpace::DeviceRGB, Vec::new())
+        };
+        let region = IRect::new(0, 0, 80, 80);
+        let canvas = render_shading(
+            &s,
+            Matrix::IDENTITY,
+            region,
+            &[],
+            false,
+            &Budget::default(),
+            &WorkMeter::default(),
+        )
+        .unwrap();
+        // Every interior pixel across the curved seam [y in 15..65, x in 2..78] must be opaque.
+        let mut holes = 0usize;
+        for y in 15..65i32 {
+            for x in 2..78i32 {
+                if canvas.pixel(x, y)[3] < 1.0 {
+                    holes += 1;
+                }
+            }
+        }
+        assert_eq!(
+            holes, 0,
+            "found {holes} pinhole cracks along curved Coons patch seam"
+        );
     }
 }

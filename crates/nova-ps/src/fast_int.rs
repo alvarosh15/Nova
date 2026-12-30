@@ -2643,23 +2643,34 @@ fn exec_quad_mix_const_mod_add_n<const N: usize>(
     shift: u32,
     rounds: &[[u32; 2]],
 ) {
+    // A wide batch needs two sets of state registers plus temporaries
+    // for the widening products. Tile it to avoid spilling every round.
+    if N > 32 && N.is_multiple_of(32) {
+        for (x, y) in a
+            .as_chunks_mut::<32>()
+            .0
+            .iter_mut()
+            .zip(b.as_chunks_mut::<32>().0)
+        {
+            exec_quad_mix_const_mod_add_n(x, y, p, magic, shift, rounds);
+        }
+        return;
+    }
+    // Alternate the state registers in pairs. A single round per lane
+    // loop gives the vectorizer independent multiply/reduce chains.
+    let advance = |a: &mut [u32; N], b: &[u32; N], [c, k]: [u32; 2]| {
+        let square = ((c as i32) >> 31) as u32;
+        let coefficient = c & !square;
+        for l in 0..N {
+            let rhs = (b[l] & square) | coefficient;
+            let s = b[l].wrapping_mul(rhs).wrapping_add(k).wrapping_add(a[l]);
+            a[l] = barrett_rem_u32_fast(s, p, magic, shift);
+        }
+    };
     let mut chunks = rounds.chunks_exact(2);
     for pair in &mut chunks {
-        let [c0, k0] = pair[0];
-        let [c1, k1] = pair[1];
-        let qm0 = ((c0 as i32) >> 31) as u32;
-        let cv0 = c0 & !qm0;
-        let qm1 = ((c1 as i32) >> 31) as u32;
-        let cv1 = c1 & !qm1;
-        for l in 0..N {
-            let rhs0 = (b[l] & qm0) | cv0;
-            let s0 = b[l].wrapping_mul(rhs0).wrapping_add(k0).wrapping_add(a[l]);
-            let a_new = barrett_rem_u32_fast(s0, p, magic, shift);
-            let rhs1 = (a_new & qm1) | cv1;
-            let s1 = a_new.wrapping_mul(rhs1).wrapping_add(k1).wrapping_add(b[l]);
-            b[l] = barrett_rem_u32_fast(s1, p, magic, shift);
-            a[l] = a_new;
-        }
+        advance(a, b, pair[0]);
+        advance(b, a, pair[1]);
     }
     if let Some(&[c, k]) = chunks.remainder().first() {
         let qm = ((c as i32) >> 31) as u32;
@@ -2716,6 +2727,40 @@ fn exec_quad_mix_pow2_add_xor_n<const N: usize>(
     mask: u32,
     rounds: &[[u32; 2]],
 ) {
+    // Addition, multiplication and XOR commute with truncation to the low
+    // bits. Two rounds replace both input words, so no high input bit can
+    // survive. Keep the full-width path for a single round (a' = b).
+    if mask <= u32::from(u16::MAX) && rounds.len() >= 2 {
+        let mut x = a.map(|v| v as u16);
+        let mut y = b.map(|v| v as u16);
+        let advance = |a: &mut [u16; N], b: &[u16; N], [c, ke]: [u32; 2]| {
+            let square = ((c as i32) >> 31) as u16;
+            let coefficient = c as u16 & !square;
+            let xor = ((ke as i32) >> 31) as u16;
+            let k = ke as u16;
+            for l in 0..N {
+                let t = b[l]
+                    .wrapping_mul((b[l] & square) | coefficient)
+                    .wrapping_add(k);
+                a[l] = t.wrapping_add(a[l] & !xor) ^ (a[l] & xor);
+            }
+        };
+        let (pairs, tail) = rounds.as_chunks::<2>();
+        for &[first, second] in pairs {
+            advance(&mut x, &y, first);
+            advance(&mut y, &x, second);
+        }
+        if let [last] = tail {
+            advance(&mut x, &y, *last);
+            std::mem::swap(&mut x, &mut y);
+        }
+        // Intermediate masks may be deferred for the same reason.
+        for l in 0..N {
+            a[l] = u32::from(x[l]) & mask;
+            b[l] = u32::from(y[l]) & mask;
+        }
+        return;
+    }
     let mut chunks = rounds.chunks_exact(2);
     for pair in &mut chunks {
         let [c0, ke0] = pair[0];
@@ -3842,6 +3887,42 @@ pub(crate) fn exec_fast_int_plan_scalar(
             } else {
                 *s1 = a;
                 *s0 = b;
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn small_masks_preserve_wide_inputs_and_odd_tails() {
+        let rounds = [
+            [u32::MAX, 0x8001_0007],
+            [0x1_0009, 4],
+            [33, 0x8000_0005],
+            [u32::MAX, 123],
+        ];
+        for mask in [1, 255, 65535, 131071] {
+            for n in 0..=rounds.len() {
+                let mut a = [123456, 9876543, 4567, 89];
+                let mut b = [654321, 234567, 91234, 45678];
+                let (mut x, mut y) = (a, b);
+                exec_quad_mix_pow2_add_xor_n(&mut a, &mut b, mask, &rounds[..n]);
+                for &[c, k] in &rounds[..n] {
+                    for l in 0..x.len() {
+                        let rhs = if c == u32::MAX { y[l] } else { c };
+                        let t = y[l].wrapping_mul(rhs).wrapping_add(k & 0x7fff_ffff);
+                        let v = if k >> 31 == 0 {
+                            t.wrapping_add(x[l])
+                        } else {
+                            t ^ x[l]
+                        };
+                        (x[l], y[l]) = (y[l], v & mask);
+                    }
+                }
+                assert_eq!((a, b), (x, y));
             }
         }
     }

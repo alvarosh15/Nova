@@ -42,7 +42,7 @@ use crate::scan::{
 use crate::shape::{EdgeSink, covers};
 use crate::stamp::{Cells, Stamp};
 use crate::state::Clip;
-use crate::stroke::{Scratch, dash_load, stroke};
+use crate::stroke::{Scratch, dash_load, small_disc, stroke};
 use crate::tally::{Speck, Specks, stroke_apart};
 use crate::transparency::SoftMaskKind;
 use crate::work::WorkMeter;
@@ -402,6 +402,38 @@ impl<T: Copy> Bands<T> {
     }
 }
 
+/// A path can visit a distant contour and return along the same edges.
+/// Opposite traversals have zero net winding under either fill rule.
+/// A hash collision only loses an opportunity to cancel a pair.
+fn cancel_retraced(edges: &mut [Edge]) -> usize {
+    let size = edges.len().next_power_of_two().min(1 << 20);
+    let mut slots = vec![u32::MAX; size];
+    for i in 0..edges.len() {
+        let e = edges[i];
+        let hash = e.x0.to_bits()
+            ^ e.x1.to_bits().rotate_left(17)
+            ^ e.y0.to_bits().rotate_left(32)
+            ^ e.y1.to_bits().rotate_left(49);
+        let slot = (hash.wrapping_mul(0x9e3779b97f4a7c15) >> 32) as usize & (size - 1);
+        let other = slots[slot] as usize;
+        if other < i && edges[other] == (Edge { dir: -e.dir, ..e }) {
+            edges[i].dir = 0;
+            edges[other].dir = 0;
+            slots[slot] = u32::MAX;
+        } else {
+            slots[slot] = i as u32;
+        }
+    }
+    let mut kept = 0;
+    for i in 0..edges.len() {
+        if edges[i].dir != 0 {
+            edges[kept] = edges[i];
+            kept += 1;
+        }
+    }
+    kept
+}
+
 impl Ready {
     fn new(draft: Draft, budget: &Budget) -> NovaResult<Self> {
         let mut edges = Vec::new();
@@ -439,6 +471,10 @@ impl Ready {
                         Ok(Area::Pixels(speck.cover))
                     } else {
                         outline(&mut |sink| sink.path(verbs, *matrix))?;
+                        if edges.len() - from >= 1 << 16 {
+                            let kept = cancel_retraced(&mut edges[from..]);
+                            edges.truncate(from + kept);
+                        }
                         Err(*rule)
                     }
                 }
@@ -1159,6 +1195,20 @@ impl Batch {
         window: IRect,
         paint: Paint,
     ) -> usize {
+        if self.ink.is_none()
+            && self.twin.is_none()
+            && paint.mode == BlendMode::Normal
+            && let Some(disc) = small_disc(&verbs, style, matrix)
+            && let Some(speck) =
+                self.specks
+                    .get_or_insert_with(Box::default)
+                    .fill(&disc, Matrix::IDENTITY, window)
+        {
+            self.size.verbs += verbs.len();
+            self.segments += verbs.len();
+            self.pixels(&speck, clip, paint);
+            return 0;
+        }
         let dashes = dash_load(&verbs, style, matrix, window.to_rect());
         let cost = (verbs.len() + dashes) * 256;
         let hull = match paint.mode {
@@ -1562,7 +1612,13 @@ fn plan(chunks: &[Arc<Chunk>], rect: IRect, threads: usize) -> Vec<(IRect, usize
     let share = (total / (threads * 8)).max(1);
     let mut split = Vec::with_capacity(plan.len() * 2);
     for (area, cost) in plan {
-        let parts = (cost / share + 1).min(area.height());
+        // Each split repeats the setup of all paths in this band. Keep
+        // complete bands when there are enough independent jobs already.
+        let parts = if rect.height() >= threads * BAND_ROWS as usize * 4 {
+            (cost / share / 4 + 1).min(area.height())
+        } else {
+            (cost / share + 1).min(area.height())
+        };
         let row = |i: usize| area.y0 + (i * area.height() / parts) as i32;
         split.extend((0..parts).map(|i| {
             let rows = IRect {
@@ -2365,6 +2421,16 @@ impl Rows<'_> {
         if paint.mode == BlendMode::Normal && a >= 1.0 {
             if x1 - x0 < MIN_SPAN || self.spans[row].len() >= MAX_SPANS {
                 return self.write(row, x0, x1, paint.rgb);
+            }
+            // A succession of opaque fills through a nested clip often
+            // replaces the same span. Retain its slot in the sorted list.
+            if let [span] = self.spans[row].as_mut_slice()
+                && span.x0 == x0
+                && span.x1 == x1
+            {
+                span.rgb = paint.rgb;
+                self.clear(row, x0, x1);
+                return;
             }
             self.cut(row, x0, x1, false);
             self.clear(row, x0, x1);
@@ -3653,7 +3719,14 @@ impl<'c> Painter<'c> {
                 NONE => None,
                 parent => Some(&self.live[self.slots[parent as usize] as usize]),
             };
-            node.rows(above, is_fine, area, &mut self.scanner, &mut rows);
+            // The intersection with an empty parent is empty for the
+            // entire band. Let the node reset its row storage as usual.
+            let visible = if above.is_some_and(ClipRows::is_empty) {
+                IRect::EMPTY
+            } else {
+                area
+            };
+            node.rows(above, is_fine, visible, &mut self.scanner, &mut rows);
             rows.is_apart = is_apart;
             self.clip_bytes += rows.capacity() - before;
             self.live[to] = rows;
@@ -4042,6 +4115,21 @@ mod tests {
                 "scene {scene}, value {i}: {a} now and {b} later"
             );
         }
+    }
+
+    #[test]
+    fn only_opposite_traversals_cancel() {
+        let a = Edge {
+            x0: 1.0,
+            y0: 0.0,
+            x1: 2.0,
+            y1: 10.0,
+            dir: 1,
+        };
+        let b = Edge { x0: 2.0, ..a };
+        let mut edges = [a, b, a, Edge { dir: -1, ..a }];
+        let kept = cancel_retraced(&mut edges);
+        assert_eq!(&edges[..kept], &[a, b]);
     }
 
     #[test]

@@ -324,23 +324,34 @@ impl Level {
     }
 }
 
+/// Points that are looked after together: whether there is anything on them is known at once.
+pub(crate) const RUN: usize = 8;
+
+/// Some points of a row, with their colours multiplied by their alpha.
+pub(crate) type Run = [[f32; 4]; RUN];
+
 /// The texels of a [`Level`] to be taken by the thousand: half as large, and by blocks, so that those
 /// that are close in any direction are so in memory too.
 pub(crate) struct Compact {
     columns: u32,
     rows: u32,
-    texels: Vec<[u16; 4]>,
+    /// Each one with [`pack`].
+    texels: Vec<u64>,
+    /// For each square of `1 << NEAR` texels per side, whether there is something in it or in those
+    /// around it.
+    near: Vec<bool>,
 }
 
 impl Compact {
     /// Logarithm of the side of the blocks.
     const BLOCK: u32 = 3;
+    const NEAR: u32 = 4;
     const ONE: f32 = 65535.0;
 
     pub(crate) fn new(level: &Level) -> Self {
         let columns = level.columns.max(Self::BLOCK);
         let rows = level.rows.max(Self::BLOCK);
-        let mut texels = vec![[0u16; 4]; 1 << (columns + rows)];
+        let mut texels = vec![0u64; 1 << (columns + rows)];
         let band = 1 << (columns + Self::BLOCK);
         par_chunks_mut(
             &mut texels,
@@ -351,49 +362,175 @@ impl Compact {
                     // The same texel several times where there are not enough.
                     let row = level.row(((i << Self::BLOCK) | y) >> (rows - level.rows));
                     for x in 0..1usize << columns {
-                        out[Self::at(x, y, columns)] = row[x >> (columns - level.columns)]
-                            .map(|c| (c * Self::ONE).round() as u16);
+                        let texel = row[x >> (columns - level.columns)];
+                        out[Self::at(x as u32, y as u32, columns) as usize] =
+                            pack(texel.map(|c| (c * Self::ONE).round() as u16));
                     }
                 }
             },
         );
+        let near = Self::find_near(&texels, columns, rows);
         Self {
             columns,
             rows,
             texels,
+            near,
         }
     }
 
+    fn find_near(texels: &[u64], columns: u32, rows: u32) -> Vec<bool> {
+        let side = 1usize << (Self::NEAR - Self::BLOCK);
+        let blocks = 1usize << (columns - Self::BLOCK);
+        let across = blocks.div_ceil(side);
+        let down = (1usize << (rows - Self::BLOCK)).div_ceil(side);
+        let mut near = vec![false; across * down];
+        for (i, block) in texels.chunks_exact(1 << (2 * Self::BLOCK)).enumerate() {
+            if block.iter().any(|texel| *texel != 0) {
+                let (x, y) = (i % blocks / side, i / blocks / side);
+                for y in y.saturating_sub(1)..(y + 2).min(down) {
+                    near[y * across..][x.saturating_sub(1)..(x + 2).min(across)].fill(true);
+                }
+            }
+        }
+        near
+    }
+
     #[inline(always)]
-    fn at(column: usize, row: usize, columns: u32) -> usize {
-        const INSIDE: usize = (1 << Compact::BLOCK) - 1;
+    fn at(column: u32, row: u32, columns: u32) -> u32 {
+        const INSIDE: u32 = (1 << Compact::BLOCK) - 1;
         ((row >> Self::BLOCK) << (columns + Self::BLOCK))
             | ((column >> Self::BLOCK) << (2 * Self::BLOCK))
             | ((row & INSIDE) << Self::BLOCK)
             | (column & INSIDE)
     }
 
-    /// Puts in `out` the texels under the pixels of a row whose first one has its centre at `first`.
-    /// All of them have to be inside of the unit square.
-    pub(crate) fn take(&self, from_device: Matrix, first: Point, out: &mut [[f32; 4]]) {
+    /// The texels under the pixels of a row. The one whose centre is `first` has the place `skipped`
+    /// in the first run.
+    pub(crate) fn line(&self, from_device: Matrix, first: Point, skipped: usize) -> Line<'_> {
         let m = from_device;
         let first = m.transform_point(first);
-        let one = (1u64 << UNIT_BITS) as f64;
-        let units = |v: f64| (v.clamp(-FAR, FAR) * one) as i64;
-        let (mut u, mut v) = (units(first.x), units(first.y));
-        let (du, dv) = (units(m.a), units(m.b));
-        let (last_column, last_row) = ((1i64 << self.columns) - 1, (1i64 << self.rows) - 1);
-        let (to_column, to_row) = (UNIT_BITS - self.columns, UNIT_BITS - self.rows);
-        for out in out {
-            // Rounding may leave the points of the border out by a hair.
-            let column = (u >> to_column).clamp(0, last_column) as usize;
-            let row = (v >> to_row).clamp(0, last_row) as usize;
-            let texel = self.texels[Self::at(column, row, self.columns)];
-            *out = texel.map(|c| f32::from(c) * (1.0 / Self::ONE));
-            u = u.wrapping_add(du);
-            v = v.wrapping_add(dv);
+        // Texels, with a fraction. The rounding errors of each run start again.
+        let units = |v: f64, bits: u32| {
+            let one = f64::from(1u32 << bits) * f64::from(1u32 << Line::FRACTION);
+            (v.clamp(-FAR, FAR) * one * Line::PRECISE) as i64
+        };
+        let step = (units(m.a, self.columns), units(m.b, self.rows));
+        let back = |start: i64, step: i64| start.wrapping_sub(step.wrapping_mul(skipped as i64));
+        let start = (
+            back(units(first.x, self.columns), step.0),
+            back(units(first.y, self.rows), step.1),
+        );
+        // Whether all the texels of a run are, from the one in the middle, no further than the side
+        // of a square of `near`.
+        let most = (1u32 << (Self::NEAR + Line::FRACTION)) / (RUN / 2) as u32;
+        let is_dense = [step.0, step.1]
+            .iter()
+            .all(|s| Line::settle(*s).unsigned_abs() <= most);
+        Line {
+            of: self,
+            start,
+            step,
+            is_dense,
         }
     }
+}
+
+/// Texels under a row of points.
+pub(crate) struct Line<'a> {
+    of: &'a Compact,
+    start: (i64, i64),
+    step: (i64, i64),
+    is_dense: bool,
+}
+
+impl Line<'_> {
+    /// Bits of the fraction of the coordinates inside of a run, and what those of the runs have more.
+    const FRACTION: u32 = 12;
+    const PRECISE: f64 = (1u64 << 24) as f64;
+
+    #[inline(always)]
+    fn settle(v: i64) -> i32 {
+        (v >> 24).clamp(-(1 << 30), 1 << 30) as i32
+    }
+
+    /// Whether there may be something in a run.
+    #[inline(always)]
+    pub(crate) fn has_some(&self, run: usize) -> bool {
+        if !self.is_dense {
+            return true;
+        }
+        let middle = (run * RUN + RUN / 2) as i64;
+        let place = |start: i64, step: i64, bits: u32| {
+            let texel = Self::settle(start.wrapping_add(step.wrapping_mul(middle)));
+            (texel >> Self::FRACTION).clamp(0, (1 << bits) - 1) as usize >> Compact::NEAR
+        };
+        let column = place(self.start.0, self.step.0, self.of.columns);
+        let row = place(self.start.1, self.step.1, self.of.rows);
+        let across = (1usize << self.of.columns).div_ceil(1 << Compact::NEAR);
+        self.of.near.get(row * across + column) != Some(&false)
+    }
+
+    /// Puts in `out` the texels of a run, times `alpha`. Returns whether there is something in them.
+    #[inline(always)]
+    pub(crate) fn take(&self, run: usize, alpha: f32, out: &mut Run) -> bool {
+        let Compact { columns, rows, .. } = self.of;
+        let points = (run * RUN) as i64;
+        let place = |start: i64, step: i64, bits: u32| {
+            let first = Self::settle(start.wrapping_add(step.wrapping_mul(points)));
+            let step = Self::settle(step);
+            let end = first.wrapping_add(step.wrapping_mul(RUN as i32 - 1));
+            let most = (1u32 << (bits + Self::FRACTION)) - 1;
+            // Steps that are not so large cannot go round and come back.
+            let is_inside = step.unsigned_abs() < 1 << 27 && (first as u32).max(end as u32) <= most;
+            (first, step, is_inside, most)
+        };
+        let (x, dx, is_across, width) = place(self.start.0, self.step.0, *columns);
+        let (y, dy, is_down, height) = place(self.start.1, self.step.1, *rows);
+        let by = alpha / Compact::ONE;
+        if is_across && is_down {
+            return self.gather(by, out, |i| {
+                let (x, y) = (x + dx * i, y + dy * i);
+                (x as u32, y as u32)
+            });
+        }
+        // Rounding may leave the points of the border out by a hair, and those out of the box may be
+        // anywhere.
+        self.gather(by, out, |i| {
+            let x = x.wrapping_add(dx.wrapping_mul(i)).max(0) as u32;
+            let y = y.wrapping_add(dy.wrapping_mul(i)).max(0) as u32;
+            (x.min(width), y.min(height))
+        })
+    }
+
+    /// Puts in `out`, times `by`, the texels at the coordinates that `place` gives for each one.
+    #[inline(always)]
+    fn gather(&self, by: f32, out: &mut Run, place: impl Fn(i32) -> (u32, u32)) -> bool {
+        let mut any = 0;
+        for (i, out) in (0i32..).zip(out) {
+            let (x, y) = place(i);
+            let (column, row) = (x >> Self::FRACTION, y >> Self::FRACTION);
+            let texel = self.of.texels[Compact::at(column, row, self.of.columns) as usize];
+            any |= texel;
+            *out = unpack(texel).map(|c| f32::from(c) * by);
+        }
+        any != 0
+    }
+}
+
+/// Four components that are read at once.
+#[inline(always)]
+fn pack([a, b, c, d]: [u16; 4]) -> u64 {
+    u64::from(a) | u64::from(b) << 16 | u64::from(c) << 32 | u64::from(d) << 48
+}
+
+#[inline(always)]
+fn unpack(v: u64) -> [u16; 4] {
+    [
+        v as u16,
+        (v >> 16) as u16,
+        (v >> 32) as u16,
+        (v >> 48) as u16,
+    ]
 }
 
 /// Values of a soft mask on the unit square, interpolated between them.
@@ -1228,14 +1365,75 @@ mod tests {
             let m = Matrix::new(0.009, 0.004, -0.004, 0.009, 0.2, 0.1);
             for y in 0..60 {
                 let first = Point::new(3.5, f64::from(y) + 0.5);
-                let (mut a, mut b) = ([[0.0; 4]; 50], [[0.0; 4]; 50]);
+                let (mut a, mut b) = ([[0.0; 4]; 50], [[[0.0; 4]; RUN]; 7]);
                 level.take(m, first, 0..50, &mut a);
-                compact.take(m, first, &mut b);
+                let line = compact.line(m, first, 3);
+                for (i, run) in b.iter_mut().enumerate() {
+                    assert!(line.has_some(i));
+                    assert!(line.take(i, 0.5, run));
+                }
+                let b = &b.as_flattened()[3..];
                 for (a, b) in a.iter().flatten().zip(b.iter().flatten()) {
-                    assert!((a - b).abs() < 1e-5, "{width}x{height}: {a} {b}");
+                    assert!((a * 0.5 - b).abs() < 1e-5, "{width}x{height}: {a} {b}");
                 }
             }
         }
+    }
+
+    #[test]
+    fn extreme_lines_do_not_overflow() {
+        let compact = Compact::new(&board().level(usize::MAX, usize::MAX));
+        for scale in [
+            0.0,
+            1e-300,
+            1e4,
+            65536.0,
+            1e18,
+            -1e300,
+            f64::INFINITY,
+            f64::NAN,
+        ] {
+            let m = Matrix::new(scale, 1.0, -1.0, scale, scale, 0.0);
+            let line = compact.line(m, Point::new(1e6, -1e6), 7);
+            for i in [0, 1, 1000] {
+                line.has_some(i);
+                line.take(i, 1.0, &mut [[0.0; 4]; RUN]);
+            }
+        }
+    }
+
+    #[test]
+    fn empty_texels_are_told_without_taking_them() {
+        let mut canvas = Canvas::transparent(IRect::new(0, 0, 128, 256), 1 << 24).unwrap();
+        for (i, px) in canvas.data.chunks_exact_mut(4).enumerate() {
+            let (x, y) = (i % 128, i / 128);
+            if (x as i32 - 40).pow(2) + (y as i32 - 170).pow(2) < 60 {
+                px.fill(1.0);
+            }
+        }
+        let compact = Compact::new(&Texture::new(canvas).level(usize::MAX, usize::MAX));
+        let mut skipped = 0;
+        for scale in [0.3, 1.0, 3.9, 20.0] {
+            let across = scale / 128.0;
+            let m = Matrix::new(
+                across * 0.8,
+                across * 0.3,
+                -across * 0.6,
+                across * 0.4,
+                0.3,
+                0.2,
+            );
+            for y in -40..40 {
+                let line = compact.line(m, Point::new(0.5, f64::from(y) + 0.5), 2);
+                for i in 0..20 {
+                    let any = line.take(i, 1.0, &mut [[0.0; 4]; RUN]);
+                    let expected = line.has_some(i);
+                    assert!(expected || !any, "{scale} {y} {i}");
+                    skipped += usize::from(!expected);
+                }
+            }
+        }
+        assert!(skipped > 500, "{skipped}");
     }
 
     #[test]

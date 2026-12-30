@@ -267,6 +267,49 @@ pub(crate) fn dash_load(
     (count * weight) as usize
 }
 
+/// A solid, zero-length line has only its round cap. For small discs the
+/// ordinary outline is an octagon. Give its vertices directly to the
+/// small-polygon integrator, with the same area correction as `disc`.
+pub(crate) fn small_disc(
+    verbs: &[PathVerb],
+    style: &StrokeStyle,
+    matrix: Matrix,
+) -> Option<[PathVerb; 8]> {
+    let [PathVerb::MoveTo(a), PathVerb::LineTo(b)] = *verbs else {
+        return None;
+    };
+    if a != b || style.line_cap != LineCap::Round || !style.dash_array.is_empty() {
+        return None;
+    }
+    let (scale, after) = measured(matrix)?;
+    let half = measured_width(style, scale) * 0.5;
+    if !(half > 0.0 && half * (1.0 - (FRAC_PI_4 * 0.5).cos()) <= TOLERANCE) {
+        return None;
+    }
+    let center = Point::new(a.x * scale, a.y * scale);
+    let (center, after) = if style.line_width <= 0.0 {
+        (after.transform_point(center), Matrix::IDENTITY)
+    } else {
+        (center, after)
+    };
+    static UNIT: std::sync::OnceLock<[Point; 8]> = std::sync::OnceLock::new();
+    let unit = UNIT.get_or_init(|| {
+        std::array::from_fn(|i| {
+            let (sin, cos) = (FRAC_PI_4 * i as f64).sin_cos();
+            Point::new(cos, sin)
+        })
+    });
+    let radius = half * (FRAC_PI_4 / FRAC_PI_4.sin()).sqrt();
+    Some(std::array::from_fn(|i| {
+        let p = after.transform_point(along(center, unit[i], radius));
+        if i == 0 {
+            PathVerb::MoveTo(p)
+        } else {
+            PathVerb::LineTo(p)
+        }
+    }))
+}
+
 /// Adds to `out` the device-space polygons of a stroke, all with the same orientation. Returns the
 /// fraction of that area that is painted, which is 1 except for extremely fine dash patterns.
 ///
@@ -1775,6 +1818,26 @@ mod tests {
     use nova_core::path::{Path, expand_stroke};
 
     const SIZE: i32 = 64;
+
+    #[test]
+    fn small_round_point_matches_the_full_outline() {
+        let mut path = Path::new();
+        path.move_to(1.0, 2.0);
+        path.line_to(1.0, 2.0);
+        let ctm = Matrix::new(0.5, -0.1, 0.2, 0.3, 8.0, 12.0);
+        let mut style = StrokeStyle {
+            line_cap: LineCap::Round,
+            ..StrokeStyle::default()
+        };
+        let disc = small_disc(&path.verbs, &style, ctm).unwrap();
+        let (full, _) = outline(&path, &style, ctm);
+        assert_eq!(&full.verbs[..8], &disc);
+        style.dash_array = vec![2.0, 1.0];
+        assert!(small_disc(&path.verbs, &style, ctm).is_none());
+        style.dash_array.clear();
+        style.line_cap = LineCap::Square;
+        assert!(small_disc(&path.verbs, &style, ctm).is_none());
+    }
 
     fn mask(outline: &Path) -> CoverageMask {
         let area = IRect::new(0, 0, SIZE, SIZE);

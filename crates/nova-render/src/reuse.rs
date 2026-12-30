@@ -23,8 +23,8 @@ use crate::raster::{Canvas, IRect, Winding, rasterize_mask};
 use crate::resources::SoftMaskDict;
 use crate::state::{Clip, GraphicsState, SoftMask};
 use crate::texture::{
-    Compact, Placement, PointSource, Points, Resolution, SmoothMask, Texture, average, draw,
-    inside_unit, is_flat, settle, size_on_device, to_unit,
+    Compact, Line, Placement, PointSource, Points, RUN, Resolution, Run, SmoothMask, Texture,
+    average, draw, inside_unit, is_flat, settle, size_on_device, to_unit,
 };
 use crate::transparency::{GroupKind, Source, blend_multiplied};
 use crate::work::WorkMeter;
@@ -35,6 +35,7 @@ use nova_core::{Matrix, NovaResult, Point, Rect};
 use nova_parse::{Lexer, ObjRef, PdfDict, PdfObj, Token};
 use std::cell::{OnceCell, RefCell};
 use std::collections::HashMap;
+use std::ops::Range;
 use std::rc::Rc;
 use std::sync::Arc;
 
@@ -625,22 +626,15 @@ impl Renderer<'_> {
                 let share = MAX_POINT_WORK / area.area() as u64 * tile.area() as u64;
                 let limit = MAX_RECIPE_TILE_WORK.saturating_add(share.saturating_mul(4));
                 let own = WorkMeter::new(limit);
-                kitchen.follow(&recipe, (from_device, to_device), fine, &mut points, &own)?;
+                let matrices = (from_device, to_device);
+                let any = kitchen.follow(&recipe, matrices, fine, &mut points, &own)?;
                 work.charge(own.used())?;
-                // Nothing is seen out of its box.
-                for (y, row) in (fine.y0..fine.y1).zip(points.chunks_exact_mut(fine.width())) {
-                    let inside = inside_unit(from_device, y, fine.x0, row.len());
-                    row[..inside.start].fill([0.0; 4]);
-                    row[inside.end..].fill([0.0; 4]);
+                if any {
+                    points.finish(fine, from_device, 1.0, None, &mut Vec::new());
+                    let skipped = (tile.x0 - area.x0) as usize;
+                    let out = &mut out[skipped * 4..];
+                    points.average(grid, fine.x0, tile.width(), out, area.width());
                 }
-                let skipped = (tile.x0 - area.x0) as usize;
-                average_points(
-                    &points,
-                    grid,
-                    tile.width(),
-                    &mut out[skipped * 4..],
-                    area.width(),
-                );
                 kitchen.surfaces.push(points);
             }
             Ok(())
@@ -981,36 +975,165 @@ fn from_square(area: Rect) -> Matrix {
     Matrix::new(area.width(), 0.0, 0.0, area.height(), area.x0, area.y0)
 }
 
+/// Points of an area, by runs that start at multiples of their length in device space. That way those
+/// of an area that is inside of another one match some of its own.
+#[derive(Default)]
+struct Surface {
+    /// Where the first run starts, and how many there are in each row.
+    x0: i32,
+    y0: i32,
+    across: usize,
+    /// What there is in the runs that are not painted is left over from other areas.
+    runs: Vec<Run>,
+    painted: Vec<bool>,
+}
+
+impl Surface {
+    /// Leaves it transparent, with the points of `area`.
+    fn reset(&mut self, area: IRect) {
+        let run = RUN as i32;
+        self.x0 = area.x0.div_euclid(run) * run;
+        self.y0 = area.y0;
+        self.across = (area.x1 - self.x0).max(0) as usize;
+        self.across = self.across.div_ceil(RUN);
+        let count = self.across * area.height();
+        if self.runs.len() < count {
+            self.runs.resize(count, [[0.0; 4]; RUN]);
+        }
+        self.painted.clear();
+        self.painted.resize(count, false);
+    }
+
+    /// Run where the point `x` of the row `y` is, and its place there.
+    fn find(&self, x: i32, y: i32) -> (usize, usize) {
+        let (column, row) = ((x - self.x0) as usize, (y - self.y0) as usize);
+        (row * self.across + column / RUN, column % RUN)
+    }
+
+    /// Runs of the row `y` that have some point of `area`.
+    fn across(&self, area: IRect, y: i32) -> Range<usize> {
+        self.find(area.x0, y).0..self.find(area.x1 - 1, y).0 + 1
+    }
+
+    /// Whether there is nothing at all in the runs of `area`.
+    fn is_clear(&self, area: IRect) -> bool {
+        let mut rows = (area.y0..area.y1).map(|y| self.across(area, y));
+        rows.all(|runs| !self.painted[runs].contains(&true))
+    }
+
+    /// Makes what is painted in `area`, which is a group and nothing else, be seen only in the unit
+    /// square, with the opacity `alpha` and that of the mask. Both of them have their own space.
+    fn finish(
+        &mut self,
+        area: IRect,
+        from_device: Matrix,
+        alpha: f32,
+        mask: Option<(&SmoothMask, Matrix)>,
+        factor: &mut Vec<f32>,
+    ) {
+        for y in area.y0..area.y1 {
+            let runs = self.across(area, y);
+            if !self.painted[runs.clone()].contains(&true) {
+                continue;
+            }
+            let inside = inside_unit(from_device, y, area.x0, area.width());
+            if inside.is_empty() {
+                self.painted[runs].fill(false);
+                continue;
+            }
+            let (_, skipped) = self.find(area.x0, y);
+            let points = self.runs[runs.clone()].as_flattened_mut();
+            if inside.len() < area.width() {
+                points[..skipped + inside.start].fill([0.0; 4]);
+                points[skipped + inside.end..].fill([0.0; 4]);
+            }
+            if let Some((mask, from_device)) = mask {
+                let first = f64::from(area.x0) + inside.start as f64 + 0.5;
+                factor.clear();
+                factor.resize(inside.len(), alpha);
+                mask.multiply(from_device, Point::new(first, f64::from(y) + 0.5), factor);
+                let points = points[skipped + inside.start..].iter_mut();
+                for (point, factor) in points.zip(&*factor) {
+                    *point = point.map(|c| c * *factor);
+                }
+            } else if alpha < 1.0 {
+                let painted = &self.painted[runs.clone()];
+                for (run, _) in self.runs[runs].iter_mut().zip(painted).filter(|r| *r.1) {
+                    run.as_flattened_mut().iter_mut().for_each(|c| *c *= alpha);
+                }
+            }
+        }
+    }
+
+    /// Puts in the first `width` pixels of `out`, whose rows are `stride` apart, the averages of `grid`
+    /// by `grid` points in each one. The points start at `x`.
+    fn average(&self, grid: usize, x: i32, width: usize, out: &mut [f32], stride: usize) {
+        let skipped = (x - self.x0) as usize;
+        let mut sums = vec![[[0.0f32; 4]; RUN]; self.across];
+        let rows = self.painted.len() / self.across.max(1);
+        for (first, out) in (0..rows).step_by(grid).zip(out.chunks_mut(stride * 4)) {
+            sums.fill([[0.0; 4]; RUN]);
+            // Those of each column first, many at once.
+            for row in first..first + grid {
+                let row = row * self.across..(row + 1) * self.across;
+                let runs = self.runs[row.clone()].iter().zip(&self.painted[row]);
+                for (sums, (run, painted)) in sums.iter_mut().zip(runs) {
+                    if *painted {
+                        let points = sums.as_flattened_mut().iter_mut().zip(run.as_flattened());
+                        points.for_each(|(s, c)| *s += c);
+                    }
+                }
+            }
+            let columns = sums.as_flattened()[skipped..].chunks_exact(grid);
+            for (px, columns) in out.chunks_exact_mut(4).zip(columns.take(width)) {
+                let mut sum = [0.0f32; 4];
+                for column in columns {
+                    sum.iter_mut().zip(column).for_each(|(s, c)| *s += c);
+                }
+                px.copy_from_slice(&settle(sum, (grid * grid) as f32));
+            }
+        }
+    }
+}
+
+/// Where the points that a step paints in a row come from.
+enum Origin<'a> {
+    Texture(Line<'a>),
+    /// Runs of a surface and whether they are painted.
+    Surface(&'a [Run], &'a [bool]),
+}
+
 /// What a thread needs to follow recipes.
 #[derive(Default)]
 struct Kitchen {
-    /// Buffers that are free.
-    surfaces: Vec<Vec<[f32; 4]>>,
-    line: Vec<[f32; 4]>,
+    /// Surfaces that are free.
+    surfaces: Vec<Surface>,
+    /// What is about to be blended, and the values of its mask.
+    line: Vec<Run>,
     factor: Vec<f32>,
 }
 
 impl Kitchen {
     /// Transparent points for `area`.
-    fn surface(&mut self, area: IRect) -> Vec<[f32; 4]> {
+    fn surface(&mut self, area: IRect) -> Surface {
         let mut surface = self.surfaces.pop().unwrap_or_default();
-        surface.clear();
-        surface.resize(area.area(), [0.0; 4]);
+        surface.reset(area);
         surface
     }
 
     /// Paints on `out`, which has the points of `area`, what the recipe says. The matrices go from
-    /// the device to the unit square that the recipe takes, and the other way round. Colours are
-    /// multiplied by their alpha.
+    /// the device to the unit square that the recipe takes, and the other way round. Returns whether
+    /// there is anything.
     fn follow(
         &mut self,
         recipe: &Recipe,
         (from_device, to_device): (Matrix, Matrix),
         area: IRect,
-        out: &mut [[f32; 4]],
+        out: &mut Surface,
         work: &WorkMeter,
-    ) -> NovaResult<()> {
+    ) -> NovaResult<bool> {
         work.charge(recipe.steps.len() as u64 * STEP_COST)?;
+        let mut is_painted = false;
         for step in &recipe.steps {
             let from = from_device.concat(step.to_inside);
             let to = step.from_inside.concat(to_device);
@@ -1021,69 +1144,112 @@ impl Kitchen {
             }
             let units = part.area() / POINTS_PER_UNIT + part.height() * ROW_COST;
             work.charge(units as u64)?;
-            let width = part.width();
             let mut inside = None;
             if let Ingredient::Recipe(recipe) = &step.of {
+                if out.is_clear(part) {
+                    // There is nothing to blend the group with, so it needs no surface of its own.
+                    if self.follow(recipe, (from, to), part, out, work)? {
+                        let mask = step.mask.as_ref().map(|mask| (&**mask, from_device));
+                        out.finish(part, from, step.alpha, mask, &mut self.factor);
+                        is_painted = true;
+                    }
+                    continue;
+                }
                 let mut surface = self.surface(part);
-                self.follow(recipe, (from, to), part, &mut surface, work)?;
+                let any = self.follow(recipe, (from, to), part, &mut surface, work)?;
+                if !any {
+                    self.surfaces.push(surface);
+                    continue;
+                }
                 inside = Some(surface);
             }
-            self.line.resize(self.line.len().max(width), [0.0; 4]);
-            for (row, y) in (part.y0..part.y1).enumerate() {
-                let found = inside_unit(from, y, part.x0, width);
+            for y in part.y0..part.y1 {
+                let found = inside_unit(from, y, part.x0, part.width());
                 if found.is_empty() {
                     continue;
                 }
                 let (x, count) = (part.x0 + found.start as i32, found.len());
                 let first = Point::new(f64::from(x) + 0.5, f64::from(y) + 0.5);
-                let points = match (&step.of, &inside) {
+                let (at, skipped) = out.find(x, y);
+                // The first run and the last one may have points out of the box.
+                let ends = skipped..skipped + count;
+                let runs = ends.end.div_ceil(RUN);
+                let origin = match (&step.of, &inside) {
                     (Ingredient::Texture(texture), _) => {
-                        texture.take(from, first, &mut self.line[..count]);
-                        &self.line[..count]
+                        Origin::Texture(texture.line(from, first, skipped))
                     }
-                    (_, Some(surface)) => &surface[row * width..][found],
+                    (_, Some(surface)) => {
+                        let (at, _) = surface.find(x, y);
+                        Origin::Surface(&surface.runs[at..][..runs], &surface.painted[at..][..runs])
+                    }
                     (_, None) => continue,
                 };
                 let factor = step.mask.as_ref().map(|mask| {
                     self.factor.clear();
-                    self.factor.resize(count, 1.0);
-                    mask.multiply(from_device, first, &mut self.factor);
-                    &self.factor[..]
+                    self.factor.resize(runs * RUN, 1.0);
+                    mask.multiply(from_device, first, &mut self.factor[ends.clone()]);
+                    self.factor.as_chunks::<RUN>().0
                 });
-                let at = (y - area.y0) as usize * area.width() + (x - area.x0) as usize;
-                blend_multiplied(
-                    &mut out[at..][..count],
-                    points,
-                    factor,
-                    step.alpha,
-                    step.mode,
-                );
-            }
-            self.surfaces.extend(inside);
-        }
-        Ok(())
-    }
-}
-
-/// Puts in the first `width` pixels of each row of `out`, which are `stride` apart, the averages of
-/// `grid` by `grid` points in each one.
-fn average_points(points: &[[f32; 4]], grid: usize, width: usize, out: &mut [f32], stride: usize) {
-    let mut sums = vec![[0.0f32; 4]; width];
-    let rows = points.chunks_exact(width * grid * grid);
-    for (rows, out) in rows.zip(out.chunks_mut(stride * 4)) {
-        sums.fill([0.0; 4]);
-        for row in rows.chunks_exact(width * grid) {
-            for (sum, group) in sums.iter_mut().zip(row.chunks_exact(grid)) {
-                for point in group {
-                    for (s, c) in sum.iter_mut().zip(point) {
-                        *s += c;
+                self.line.resize(self.line.len().max(runs), [[0.0; 4]; RUN]);
+                let below = &mut out.runs[at..][..runs];
+                let painted = &mut out.painted[at..][..runs];
+                let line = &mut self.line[..runs];
+                // Runs before this one that wait to be blended, all together.
+                let mut waiting = 0;
+                for i in 0..=runs {
+                    let has_some = i < runs
+                        && match &origin {
+                            Origin::Texture(texels) => texels.has_some(i),
+                            Origin::Surface(_, painted) => painted[i],
+                        };
+                    if has_some {
+                        // Whatever the mode is, where nothing is painted there is nothing to blend
+                        // with.
+                        let own = if painted[i] {
+                            &mut line[i]
+                        } else {
+                            &mut below[i]
+                        };
+                        let any = match &origin {
+                            Origin::Texture(texels) => texels.take(i, step.alpha, own),
+                            Origin::Surface(runs, _) => {
+                                let points = own.as_flattened_mut().iter_mut();
+                                let points = points.zip(runs[i].as_flattened());
+                                points.for_each(|(own, c)| *own = c * step.alpha);
+                                true
+                            }
+                        };
+                        if any {
+                            if i == 0 {
+                                own[..skipped].fill([0.0; 4]);
+                            }
+                            if i + 1 == runs {
+                                own[ends.end - i * RUN..].fill([0.0; 4]);
+                            }
+                            if let Some(factor) = factor {
+                                for (point, factor) in own.iter_mut().zip(&factor[i]) {
+                                    *point = point.map(|c| c * factor);
+                                }
+                            }
+                            is_painted = true;
+                            if painted[i] {
+                                waiting += 1;
+                                continue;
+                            }
+                            painted[i] = true;
+                        }
+                    }
+                    if waiting > 0 {
+                        let ready = i - waiting..i;
+                        let below = below[ready.clone()].as_flattened_mut();
+                        blend_multiplied(below, line[ready].as_flattened(), None, 1.0, step.mode);
+                        waiting = 0;
                     }
                 }
             }
+            self.surfaces.extend(inside);
         }
-        for (px, sum) in out.chunks_exact_mut(4).zip(&sums) {
-            px.copy_from_slice(&settle(*sum, (grid * grid) as f32));
-        }
+        Ok(is_painted)
     }
 }
 
@@ -1240,7 +1406,8 @@ mod tests {
         let area = IRect::new(0, 0, 16, 16);
         let to_square = Matrix::new(1.0 / 16.0, 0.0, 0.0, 1.0 / 16.0, 0.0, 0.0);
         let from_square = Matrix::new(16.0, 0.0, 0.0, 16.0, 0.0, 0.0);
-        let mut points = vec![[0.0; 4]; area.area()];
+        let mut points = Surface::default();
+        points.reset(area);
         let work = WorkMeter::new(1 << 20);
         let matrices = (to_square, from_square);
         let mut kitchen = Kitchen::default();

@@ -557,15 +557,16 @@ impl OutlineFont {
         } else {
             encoding.base = standard_encoding(&value);
         }
-        // Embedded programs bring their own encoding (Table 114); non-embedded fonts use
-        // Standard/WinAnsi/Symbol/ZapfDingbats depending on BaseFont and Subtype.
+        // Embedded programs bring their own encoding (Table 114); non-embedded non-symbolic
+        // fonts default to StandardEncoding (ISO 32000-1 §9.6.6.1 / Table 114), while
+        // Symbol/ZapfDingbats and symbolic TrueType fonts keep their respective encodings.
         if encoding.base.is_none() && !has_embedded {
             let subtype = loader.doc.dict_get(dict, "Subtype")?;
             encoding.base = Some(if base_font.contains("Symbol") {
                 StandardEncodingKind::Symbol
             } else if base_font.contains("Dingbats") {
                 StandardEncodingKind::ZapfDingbats
-            } else if subtype.as_name() == Some(b"TrueType") {
+            } else if subtype.as_name() == Some(b"TrueType") && symbolic && !nonsymbolic {
                 StandardEncodingKind::WinAnsi
             } else {
                 StandardEncodingKind::Standard
@@ -1197,5 +1198,56 @@ mod tests {
                 "space CID 7716 drew unexpected ink in {family}"
             );
         }
+    }
+
+    #[test]
+    fn non_embedded_nonsymbolic_truetype_defaults_to_standard_encoding() {
+        use crate::codec_bridge::CodecStreamDecoder;
+        use nova_parse::PdfDoc;
+
+        let make_doc = |flags: i32| {
+            let body = format!(
+                "%PDF-1.7\n\
+                 1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj\n\
+                 2 0 obj << /Type /Pages /Kids [3 0 R] /Count 1 >> endobj\n\
+                 3 0 obj << /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] /Resources << /Font << /F1 4 0 R >> >> >> endobj\n\
+                 4 0 obj << /Type /Font /Subtype /TrueType /BaseFont /ArialMT /FontDescriptor 5 0 R >> endobj\n\
+                 5 0 obj << /Type /FontDescriptor /FontName /ArialMT /Flags {flags} >> endobj\n\
+                 trailer << /Root 1 0 R >>\n%%EOF\n"
+            );
+            PdfDoc::from_bytes(
+                body.into_bytes(),
+                Arc::new(CodecStreamDecoder),
+                Budget::default(),
+            )
+            .unwrap()
+        };
+
+        // Non-symbolic (/Flags 32) non-embedded TrueType without /Encoding uses StandardEncoding:
+        // 0xF1 (\361) -> 'æ' (U+00E6), 0xF9 (\371) -> 'ø' (U+00F8) per ISO 32000-1 Table 114 / Annex D.
+        let doc = make_doc(32);
+        let loader = ResourceLoader::new(&doc, Budget::default());
+        let font_obj = doc.get_object(nova_parse::ObjRef::new(4, 0)).unwrap();
+        let font = OutlineFont::load(&loader, font_obj.as_dict().unwrap())
+            .unwrap()
+            .unwrap();
+        let Codes::Simple(chars) = &font.codes else {
+            panic!("expected simple font");
+        };
+        assert_eq!(chars[0xF1].unicode, Some('æ'));
+        assert_eq!(chars[0xF9].unicode, Some('ø'));
+
+        // Symbolic (/Flags 4) non-embedded TrueType without /Encoding keeps WinAnsi fallback.
+        let sym_doc = make_doc(4);
+        let sym_loader = ResourceLoader::new(&sym_doc, Budget::default());
+        let sym_obj = sym_doc.get_object(nova_parse::ObjRef::new(4, 0)).unwrap();
+        let sym_font = OutlineFont::load(&sym_loader, sym_obj.as_dict().unwrap())
+            .unwrap()
+            .unwrap();
+        let Codes::Simple(sym_chars) = &sym_font.codes else {
+            panic!("expected simple font");
+        };
+        assert_eq!(sym_chars[0xF1].unicode, Some('ñ'));
+        assert_eq!(sym_chars[0xF9].unicode, Some('ù'));
     }
 }
