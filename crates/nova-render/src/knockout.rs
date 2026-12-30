@@ -115,7 +115,8 @@ pub(crate) fn may_change(content: &[u8]) -> bool {
                     at += 1;
                 }
             }
-            b'<' if content.get(at) != Some(&b'<') => {
+            b'<' if content.get(at) == Some(&b'<') => at += 1,
+            b'<' => {
                 while content.get(at).is_some_and(|b| *b != b'>') {
                     at += 1;
                 }
@@ -208,7 +209,13 @@ impl Element {
             _ => false,
         };
         // Where alpha is shape, what is below is only knocked out in part (§11.4.6).
-        (!a.alpha_is_shape || a.is_opaque(true)) && a.paints_like(b, stroke)
+        // A shading pattern's own ExtGState may also set alpha-is-shape.
+        let pattern = if stroke { &a.stroke } else { &a.fill };
+        let shading_gs = pattern
+            .pattern
+            .as_ref()
+            .is_some_and(|p| matches!(&*p.pattern, Pattern::Shading(s) if s.ext_gstate.is_some()));
+        !shading_gs && (!a.alpha_is_shape || a.is_opaque(true)) && a.paints_like(b, stroke)
     }
 }
 
@@ -349,37 +356,57 @@ impl Renderer<'_> {
         font: &Font,
         glyphs: &[Glyph],
     ) -> NovaResult<()> {
+        const MAX_WAITING_SHOWS: usize = 4_096;
         let is_seen = match font {
             Font::Outline(_) => painting(ctx.gs.text.render_mode) != (None, false),
             // The rendering mode does not affect them.
             Font::Type3(_) => true,
         };
-        let gs = (is_seen && ctx.hidden == 0 && !glyphs.is_empty()).then(|| ctx.gs.share());
-        let mut verbs = 0;
-        let result = self.place_glyphs(ctx, glyphs, |r, ctx, glyph, to_user| {
-            if let Font::Outline(font) = font
-                && let Some(outline) = font.outline(glyph, &r.budget)?
-            {
-                verbs += outline.path.verbs.len();
-                if ctx.gs.text.render_mode >= 4 {
-                    r.clip_outline(ctx, &outline.path.transform(to_user))?;
+        let keep = is_seen && ctx.hidden == 0 && !glyphs.is_empty();
+        let mut rest = glyphs;
+        while !rest.is_empty() {
+            let room = MAX_WAITING_GLYPHS.saturating_sub(ctx.text.glyphs).max(1);
+            let take = if keep {
+                rest.len().min(room)
+            } else {
+                rest.len()
+            };
+            let (chunk, tail) = rest.split_at(take);
+            rest = tail;
+
+            let gs = keep.then(|| ctx.gs.share());
+            let mut verbs: usize = gs
+                .as_ref()
+                .map_or(0, |s| s.stroke_style.dash_array.len().saturating_mul(2));
+            let result = self.place_glyphs(ctx, chunk, |r, ctx, glyph, to_user| {
+                if let Font::Outline(font) = font
+                    && let Some(outline) = font.outline(glyph, &r.budget)?
+                {
+                    verbs = verbs.saturating_add(outline.path.verbs.len());
+                    if ctx.gs.text.render_mode >= 4 {
+                        r.clip_outline(ctx, &outline.path.transform(to_user))?;
+                    }
                 }
+                Ok(())
+            });
+            if result.as_ref().is_err_and(is_fatal) {
+                return result;
             }
-            Ok(())
-        });
-        if result.as_ref().is_err_and(is_fatal) {
-            return result;
+            if let Some(gs) = gs {
+                let glyphs = chunk.to_vec();
+                ctx.text.glyphs = ctx.text.glyphs.saturating_add(glyphs.len());
+                ctx.text.verbs = ctx.text.verbs.saturating_add(verbs);
+                ctx.text.shows.push(Show { gs, glyphs });
+            }
+            if ctx.text.glyphs >= MAX_WAITING_GLYPHS
+                || ctx.text.verbs >= MAX_WAITING_VERBS
+                || ctx.text.shows.len() >= MAX_WAITING_SHOWS
+            {
+                self.paint_text(ctx)?;
+            }
+            result?;
         }
-        if let Some(gs) = gs {
-            let glyphs = glyphs.to_vec();
-            ctx.text.glyphs += glyphs.len();
-            ctx.text.verbs += verbs;
-            ctx.text.shows.push(Show { gs, glyphs });
-        }
-        if ctx.text.glyphs >= MAX_WAITING_GLYPHS || ctx.text.verbs >= MAX_WAITING_VERBS {
-            self.paint_text(ctx)?;
-        }
-        result
+        Ok(())
     }
 
     /// Paints the glyphs that are waiting. It has to be done before painting anything else.
@@ -577,7 +604,16 @@ impl Renderer<'_> {
                 _ => Ok(()),
             },
             Shape::Outline(_) => {
+                let total_verbs: usize = run
+                    .iter()
+                    .filter_map(|e| match &e.shape {
+                        Shape::Outline(outline) => Some(outline.path.verbs.len()),
+                        Shape::Type3(_) => None,
+                    })
+                    .sum();
+                self.work.charge(total_verbs as u64)?;
                 let mut path = Path::new();
+                path.verbs.reserve(total_verbs);
                 for element in run {
                     if let Shape::Outline(outline) = &element.shape {
                         let placed = outline.path.transform(element.to_user);
