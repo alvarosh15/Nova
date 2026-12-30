@@ -2682,7 +2682,8 @@ fn try_build_segmented_quad_mix(
 
 /// Maximum modulus `p` for exact centered `f32` modular reduction:
 /// for `|x|, |y| <= p/2 + 1 <= 2049`, `|y * rhs + x + k| <= 4_202_498 < 2^23 < 2^24`,
-/// so every intermediate value and quotient `q = round(s / p)` is an exact IEEE-754 `f32` integer.
+/// so `rhs`, `a + k`, `s`, `q = round(s * inv_p)`, `q * p`, and the remainder are exact IEEE-754
+/// `f32` integers (only `s * inv_p` rounds, by < 1.3e-4, keeping `|r| <= p/2 + 1`).
 const MAX_CENTERED_F32_MOD: u32 = 4096;
 
 #[inline]
@@ -2730,10 +2731,10 @@ fn advance_const_mod_add_f32<const N: usize>(
 ) {
     for l in 0..N {
         let bl = b[l];
-        let rhs = bl.mul_add(sq_f, c_f);
-        let s = bl.mul_add(rhs, a[l] + k_f);
+        let rhs = bl * sq_f + c_f;
+        let s = bl * rhs + (a[l] + k_f);
         let q = (s * inv_p).round_ties_even();
-        a[l] = q.mul_add(neg_p, s);
+        a[l] = s + q * neg_p;
     }
 }
 

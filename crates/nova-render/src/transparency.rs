@@ -755,11 +755,12 @@ pub(crate) fn blend_multiplied(
                 return;
             }
             BlendMode::Screen => {
-                // b*(1-sa) + s*(1-ba) + (b*sa + s*ba - b*s) = b + s - b*s for all 4 channels.
+                // b*(1-sa) + s*(1-ba) + (b*sa + s*ba - b*s) = b + s - b*s for RGB; keep alpha exact at 1.
                 for (b, s) in below.iter_mut().zip(points) {
-                    for c in 0..4 {
+                    for c in 0..3 {
                         b[c] = b[c] + s[c] - b[c] * s[c];
                     }
+                    b[3] = s[3] + b[3] * (1.0 - s[3]);
                 }
                 return;
             }
@@ -783,7 +784,7 @@ pub(crate) fn blend_multiplied(
                         let m = (b[c] * sa).min(s[c] * ba);
                         b[c] = b[c] + s[c] - 2.0 * m;
                     }
-                    b[3] = ba + sa - ba * sa;
+                    b[3] = sa + ba * (1.0 - sa);
                 }
                 return;
             }

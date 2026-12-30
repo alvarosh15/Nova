@@ -364,7 +364,7 @@ impl ClipNode {
                         None => area,
                     };
                     if !scan_area.is_empty() {
-                        match shape.band_constant_inside(scan_area) {
+                        match shape.band_constant_inside(scan_area, &mut scanner.work) {
                             Some(true) => match parent {
                                 Some(parent) => out.copy_from(parent, scan_area),
                                 None => {
@@ -913,20 +913,31 @@ mod tests {
             )
             .unwrap();
             // Strictly inside -> constant true even with multi-segment left boundary!
+            let mut w = 0u64;
             assert_eq!(
-                s.band_constant_inside(IRect::new(20, 0, 80, 16)),
+                s.band_constant_inside(IRect::new(20, 0, 80, 16), &mut w),
                 Some(true)
             );
+            assert!(w > 0);
             // Strictly to the left -> constant false.
-            assert_eq!(s.band_constant_inside(IRect::new(0, 0, 4, 16)), Some(false));
+            assert_eq!(
+                s.band_constant_inside(IRect::new(0, 0, 4, 16), &mut w),
+                Some(false)
+            );
             // Strictly to the right -> constant false.
             assert_eq!(
-                s.band_constant_inside(IRect::new(92, 0, 100, 16)),
+                s.band_constant_inside(IRect::new(92, 0, 100, 16), &mut w),
                 Some(false)
             );
             // Crossing the left or right boundary -> None (needs scan conversion).
-            assert_eq!(s.band_constant_inside(IRect::new(10, 0, 80, 16)), None);
-            assert_eq!(s.band_constant_inside(IRect::new(20, 0, 95, 16)), None);
+            assert_eq!(
+                s.band_constant_inside(IRect::new(10, 0, 80, 16), &mut w),
+                None
+            );
+            assert_eq!(
+                s.band_constant_inside(IRect::new(20, 0, 95, 16), &mut w),
+                None
+            );
         }
     }
 }

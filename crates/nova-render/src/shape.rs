@@ -341,7 +341,7 @@ impl Shape {
     /// winding number contributed by edges strictly to the left of `area` is constant across
     /// `(area.y0, area.y1)`, returns `Some(true)` if `area` is completely inside or `Some(false)`
     /// if completely outside. Returns `None` if scan conversion is required.
-    pub(crate) fn band_constant_inside(&self, area: IRect) -> Option<bool> {
+    pub(crate) fn band_constant_inside(&self, area: IRect, work: &mut u64) -> Option<bool> {
         const SLACK: f64 = 1e-9;
         const MAX_LEFT_EVENTS: usize = 64;
         if area.is_empty() || area.intersect(self.rect).is_empty() {
@@ -351,8 +351,10 @@ impl Shape {
         let mut winding = 0i32;
         let mut events = [(0.0f64, 0i32); MAX_LEFT_EVENTS];
         let mut n_events = 0usize;
+        let mut visited = 0u64;
 
         let mut visit = |e: &Edge| -> bool {
+            visited += 1;
             if e.y1 <= r.y0 + SLACK || e.y0 >= r.y1 - SLACK || e.x0.min(e.x1) >= r.x1 - SLACK {
                 return true;
             }
@@ -372,19 +374,26 @@ impl Shape {
             true
         };
 
+        let mut crossed = false;
         if let Some(index) = &self.index {
             for &id in index.band(band_of(area.y0)) {
                 if !visit(&self.edges[id as usize]) {
-                    return None;
+                    crossed = true;
+                    break;
                 }
             }
         } else if self.edges.len() <= 64 {
             for e in &self.edges {
                 if !visit(e) {
-                    return None;
+                    crossed = true;
+                    break;
                 }
             }
         } else {
+            return None;
+        }
+        *work += visited;
+        if crossed {
             return None;
         }
 
