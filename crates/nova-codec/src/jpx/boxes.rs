@@ -335,9 +335,48 @@ impl Mapping {
             }
             return;
         }
-        for (k, ch) in self.channels.iter().enumerate() {
-            let c = &tile.components[ch.source];
-            let samples = &planes[ch.source];
+        for (i, plane) in planes.iter().enumerate() {
+            self.write_plane(image, tile, i, plane, out);
+        }
+    }
+
+    pub(super) fn write_plane(
+        &self,
+        image: super::Rect,
+        tile: &Tile<'_>,
+        i: usize,
+        samples: &[f64],
+        out: &mut [u8],
+    ) {
+        let c = &tile.components[i];
+        if samples.is_empty() {
+            return;
+        }
+        for (k, ch) in self
+            .channels
+            .iter()
+            .enumerate()
+            .filter(|(_, ch)| ch.source == i)
+        {
+            if !self.indexed
+                && ch.column.is_none()
+                && c.source.precision.bits == 8
+                && c.bounds == tile.bounds
+                && c.source.dx == 1
+                && c.source.dy == 1
+            {
+                let w = c.bounds.width();
+                let start = (c.bounds.y0 - image.y0) as usize * image.width()
+                    + (c.bounds.x0 - image.x0) as usize;
+                let n = self.channels.len();
+                for (y, row) in samples.chunks_exact(w).enumerate() {
+                    let at = (start + y * image.width()) * n;
+                    for (dst, v) in out[at..at + w * n].chunks_exact_mut(n).zip(row) {
+                        dst[k] = (v.round() + 128.) as u8;
+                    }
+                }
+                continue;
+            }
             let p = c.source.precision;
             let bias = 1i64 << (p.bits - 1);
             let palette = ch.column.map(|i| &self.palette[i].values);

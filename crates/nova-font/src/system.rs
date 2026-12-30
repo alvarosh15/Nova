@@ -6,6 +6,8 @@
 //! `OnceLock<Mutex<HashMap<...>>>` so font files are parsed at most once per process.
 
 use crate::EmbeddedFont;
+use crate::cid::adobe_cid_to_unicode;
+use crate::cmap::CMap;
 use crate::truetype::{FontNames, TrueTypeFont};
 use std::collections::HashMap;
 use std::fs;
@@ -190,6 +192,23 @@ fn ttc_names_cache() -> &'static Mutex<HashMap<PathBuf, Vec<FontNames>>> {
     CACHE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
+/// Descriptor metadata hints for non-embedded PDF system font resolution.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct SystemFontQuery<'a> {
+    /// Raw PDF `/BaseFont` name bytes (before lossy UTF-8 conversion).
+    pub base_font_bytes: &'a [u8],
+    /// Whether the font is symbolic (or a composite CID font).
+    pub is_symbolic: bool,
+    /// PDF `/FontDescriptor /Flags` bitfield (ISO 32000-1 Table 123).
+    pub flags: u32,
+    /// Optional `/CIDSystemInfo /Ordering` (e.g. `"GB1"`, `"CNS1"`, `"Japan1"`, `"Korea1"`).
+    pub cid_ordering: Option<&'a str>,
+    /// Optional `/FontDescriptor /StemV` value (ISO 32000-1 Table 122).
+    pub stem_v: Option<f64>,
+    /// Optional `/FontDescriptor /FontWeight` value (ISO 32000-1 Table 122).
+    pub font_weight: Option<f64>,
+}
+
 /// Resolves a non-embedded PDF font (`/BaseFont`, symbolic flag, and `/FontDescriptor /Flags`)
 /// to a real OS system font, cached globally so each font file/face is parsed at most once per
 /// process.
@@ -201,24 +220,458 @@ pub fn resolve_system_font(
     is_symbolic: bool,
     flags: u32,
 ) -> Option<Arc<EmbeddedFont>> {
-    let trimmed = base_font.trim().trim_start_matches('/');
-    if trimmed.is_empty() {
+    resolve_system_font_with_query(&SystemFontQuery {
+        base_font_bytes: base_font.as_bytes(),
+        is_symbolic,
+        flags,
+        cid_ordering: None,
+        stem_v: None,
+        font_weight: None,
+    })
+}
+
+/// Resolves a non-embedded PDF font using raw `/BaseFont` bytes (supporting UTF-8, UTF-16BE,
+/// GBK/GB18030, Big5, Shift-JIS, and EUC-KR/UHC font names) together with `/CIDSystemInfo`
+/// ordering and `/FontDescriptor` weight metrics (`/StemV`, `/FontWeight`, `/Flags`).
+pub fn resolve_system_font_with_query(query: &SystemFontQuery<'_>) -> Option<Arc<EmbeddedFont>> {
+    let raw = trim_pdf_name_bytes(query.base_font_bytes);
+    if raw.is_empty() && query.cid_ordering.is_none() {
         return None;
     }
 
-    let cache_key = format!("{trimmed}\0{}\0{flags}", u8::from(is_symbolic));
+    let ordering = query.cid_ordering.map(str::trim).filter(|s| !s.is_empty());
+    let decoded = decode_pdf_font_name(raw, ordering);
+    let trimmed = decoded.trim().trim_start_matches('/');
+    if trimmed.is_empty() && ordering.is_none() {
+        return None;
+    }
+
+    let bold_metric = query
+        .font_weight
+        .is_some_and(|w| w.is_finite() && w >= 600.0)
+        || query.stem_v.is_some_and(|v| v.is_finite() && v >= 110.0);
+
+    let cache_key = format!(
+        "{trimmed}\0{}\0{}\0{}\0{}",
+        u8::from(query.is_symbolic),
+        query.flags,
+        ordering.unwrap_or(""),
+        u8::from(bold_metric),
+    );
     if let Ok(guard) = request_cache().lock()
         && let Some(cached) = guard.get(&cache_key)
     {
         return cached.clone();
     }
 
-    let resolved = resolve_system_font_uncached(trimmed, is_symbolic, flags);
+    let resolved = resolve_system_font_uncached(
+        trimmed,
+        query.is_symbolic,
+        query.flags,
+        ordering,
+        query.stem_v,
+        query.font_weight,
+    );
 
     if let Ok(mut guard) = request_cache().lock() {
         guard.insert(cache_key, resolved.clone());
     }
     resolved
+}
+
+fn trim_pdf_name_bytes(mut bytes: &[u8]) -> &[u8] {
+    while let Some(&b) = bytes.first() {
+        if b.is_ascii_whitespace() {
+            bytes = &bytes[1..];
+        } else {
+            break;
+        }
+    }
+    while let Some(&b) = bytes.last() {
+        if b.is_ascii_whitespace() {
+            bytes = &bytes[..bytes.len() - 1];
+        } else {
+            break;
+        }
+    }
+    while let Some(rest) = bytes.strip_prefix(b"/") {
+        bytes = rest;
+    }
+    bytes
+}
+
+struct LegacyCjkDecoders {
+    gbk: Option<CMap>,
+    sjis: Option<CMap>,
+}
+
+fn legacy_cjk_decoders() -> &'static LegacyCjkDecoders {
+    static DECODERS: OnceLock<LegacyCjkDecoders> = OnceLock::new();
+    DECODERS.get_or_init(|| LegacyCjkDecoders {
+        gbk: CMap::from_predefined("GBK-EUC-H"),
+        sjis: CMap::from_predefined("90ms-RKSJ-H"),
+    })
+}
+
+// Big5 (Traditional Chinese) font-name characters, sorted by 2-byte big-endian code.
+const BIG5_FONT_NAME_CHARS: &[(u16, char)] = &[
+    (0xA4A4, '中'),
+    (0xA4E5, '文'),
+    (0xA4E8, '方'),
+    (0xA5BF, '正'),
+    (0xA5E9, '仿'),
+    (0xA6E6, '行'),
+    (0xA7BA, '宋'),
+    (0xA9FA, '明'),
+    (0xAA6B, '法'),
+    (0xAAF7, '金'),
+    (0xAAF8, '長'),
+    (0xAB46, '亭'),
+    (0xACE3, '研'),
+    (0xAED1, '書'),
+    (0xAF53, '特'),
+    (0xAFC7, '納'),
+    (0xAFF3, '草'),
+    (0xB164, '康'),
+    (0xB1F6, '梅'),
+    (0xB2CA, '粗'),
+    (0xB2D3, '細'),
+    (0xB36E, '軟'),
+    (0xB5D8, '華'),
+    (0xB657, '超'),
+    (0xB6C2, '黑'),
+    (0xB6EA, '圓'),
+    (0xB74C, '微'),
+    (0xB773, '新'),
+    (0xB7A2, '楷'),
+    (0xB9A9, '鼎'),
+    (0xBA7E, '漢'),
+    (0xBB58, '蒙'),
+    (0xBBF6, '儀'),
+    (0xBCD0, '標'),
+    (0xBF41, '澤'),
+    (0xC163, '繁'),
+    (0xC1F5, '隸'),
+    (0xC2B2, '簡'),
+    (0xC452, '麗'),
+    (0xC4AB, '蘋'),
+    (0xC4D7, '儷'),
+    (0xC4F5, '蘭'),
+    (0xC5E9, '體'),
+];
+
+// EUC-KR / CP949 (Korean) font-name Hangul characters, sorted by 2-byte big-endian code.
+const EUCKR_FONT_NAME_CHARS: &[(u16, char)] = &[
+    (0xB0DF, '견'),
+    (0xB0ED, '고'),
+    (0xB1BC, '굴'),
+    (0xB1C3, '궁'),
+    (0xB1D7, '그'),
+    (0xB1DB, '글'),
+    (0xB3AA, '나'),
+    (0xB3CA, '너'),
+    (0xB4AE, '눔'),
+    (0xB4F8, '던'),
+    (0xB5B8, '돋'),
+    (0xB5B9, '돌'),
+    (0xB5E5, '드'),
+    (0xB5F0, '디'),
+    (0xB5F1, '딕'),
+    (0xB6F3, '라'),
+    (0xB7A1, '래'),
+    (0xB8B2, '림'),
+    (0xB8BC, '맑'),
+    (0xB8D5, '먼'),
+    (0xB8ED, '명'),
+    (0xB8F0, '모'),
+    (0xB9D9, '바'),
+    (0xBABB, '본'),
+    (0xBBEA, '산'),
+    (0xBBF5, '새'),
+    (0xBCAD, '서'),
+    (0xBDC5, '신'),
+    (0xBEE7, '양'),
+    (0xBFBE, '옛'),
+    (0xBFF2, '움'),
+    (0xC0B1, '윤'),
+    (0xC0BA, '은'),
+    (0xC0CC, '이'),
+    (0xC0CE, '인'),
+    (0xC0DA, '자'),
+    (0xC1B6, '조'),
+    (0xC1DF, '중'),
+    (0xC3BC, '체'),
+    (0xC5C1, '탕'),
+    (0xC5C2, '태'),
+    (0xC7C8, '픽'),
+    (0xC7D1, '한'),
+    (0xC7EC, '헤'),
+    (0xC8DE, '휴'),
+];
+
+/// Decodes raw PDF `/BaseFont` name bytes into a Unicode string.
+///
+/// PDF names are arbitrary byte sequences (ISO 32000-1 §7.3.5). Modern PDFs store UTF-8, while
+/// legacy CJK producers frequently embed raw GBK (`GB1`), Big5 (`CNS1`), Shift-JIS (`Japan1`),
+/// EUC-KR/UHC (`Korea1`), or UTF-16BE bytes (usually `#XX`-escaped in PDF syntax and already
+/// unescaped by the parser).
+pub fn decode_pdf_font_name(raw: &[u8], cid_ordering: Option<&str>) -> String {
+    if raw.is_empty() {
+        return String::new();
+    }
+
+    // 1. UTF-16BE with BOM (`0xFE 0xFF`).
+    if let Some(rest) = raw.strip_prefix(&[0xFE, 0xFF])
+        && rest.len() >= 2
+        && rest.len().is_multiple_of(2)
+    {
+        let units = rest
+            .chunks_exact(2)
+            .map(|pair| u16::from_be_bytes([pair[0], pair[1]]));
+        let decoded: String = char::decode_utf16(units)
+            .map(|r| r.unwrap_or('\u{FFFD}'))
+            .collect();
+        if !decoded.is_empty() {
+            return decoded;
+        }
+    }
+
+    // 2. Fast path for valid UTF-8 (includes all ASCII and modern UTF-8 CJK font names).
+    if let Ok(s) = std::str::from_utf8(raw) {
+        return s.to_owned();
+    }
+
+    // 3. Legacy CJK encodings (GBK, Shift-JIS, Big5, EUC-KR/UHC).
+    let decoders = legacy_cjk_decoders();
+    let explicit_ordering =
+        cid_ordering.filter(|o| matches!(*o, "GB1" | "CNS1" | "Japan1" | "Korea1"));
+    let ascii_hint = detect_ascii_encoding_hint(raw);
+    let has_consec_high = raw.windows(2).any(|w| w[0] >= 0x80 && w[1] >= 0x80);
+
+    let ordered_scripts: &[&str] = match explicit_ordering.or(ascii_hint) {
+        Some("GB1") => &["GB1", "CNS1", "Japan1", "Korea1"],
+        Some("CNS1") => &["CNS1", "GB1", "Japan1", "Korea1"],
+        Some("Japan1") => &["Japan1", "GB1", "CNS1", "Korea1"],
+        Some("Korea1") => &["Korea1", "GB1", "Japan1", "CNS1"],
+        _ => &["GB1", "Japan1", "CNS1", "Korea1"],
+    };
+
+    let mut best: Option<(i32, String)> = None;
+    for (priority, &ordering) in ordered_scripts.iter().enumerate() {
+        let decoded_opt = match ordering {
+            "GB1" => decoders
+                .gbk
+                .as_ref()
+                .and_then(|cm| try_decode_cmap_cjk(raw, cm, "GB1")),
+            "Japan1" => decoders
+                .sjis
+                .as_ref()
+                .and_then(|cm| try_decode_cmap_cjk(raw, cm, "Japan1")),
+            "CNS1" => try_decode_dbcs_table(raw, BIG5_FONT_NAME_CHARS, is_big5_pair),
+            "Korea1" => try_decode_dbcs_table(raw, EUCKR_FONT_NAME_CHARS, is_euckr_pair),
+            _ => None,
+        };
+        let Some((decoded, cjk_chars)) = decoded_opt else {
+            continue;
+        };
+
+        let kw_script = matched_cjk_keyword_script(&decoded);
+        let qualifies = explicit_ordering.is_some()
+            || kw_script.is_some()
+            || (has_consec_high && cjk_chars >= 2);
+        if !qualifies {
+            continue;
+        }
+
+        let mut score = 40 - (priority as i32) * 5;
+        if explicit_ordering == Some(ordering) {
+            score += 100;
+        } else if ascii_hint == Some(ordering) {
+            score += 60;
+        }
+        if let Some(script) = kw_script {
+            score += 50;
+            if script == ordering {
+                score += 30;
+            }
+        }
+        if best
+            .as_ref()
+            .is_none_or(|(best_score, _)| score > *best_score)
+        {
+            best = Some((score, decoded));
+        }
+    }
+
+    if let Some((_, decoded)) = best {
+        return decoded;
+    }
+
+    // 4. Fallback for non-CJK legacy single-byte names (e.g. Latin-1 `/Frutiger-Rom#E1n`).
+    String::from_utf8_lossy(raw).into_owned()
+}
+
+fn try_decode_cmap_cjk(raw: &[u8], cmap: &CMap, ordering: &str) -> Option<(String, usize)> {
+    let mut out = String::with_capacity(raw.len());
+    let mut i = 0usize;
+    let mut cjk_chars = 0usize;
+
+    while i < raw.len() {
+        let b = raw[i];
+        if b < 0x80 {
+            out.push(char::from(b));
+            i += 1;
+            continue;
+        }
+        let (code, len) = cmap.next_code(&raw[i..])?;
+        let step = usize::from(len);
+        if step == 0 || i + step > raw.len() {
+            return None;
+        }
+        let cid = cmap.lookup_cid(code, len)?;
+        let ch = adobe_cid_to_unicode(ordering, cid)?;
+        if is_cjk_char(ch) {
+            cjk_chars += 1;
+        }
+        out.push(ch);
+        i += step;
+    }
+
+    Some((out, cjk_chars))
+}
+
+#[inline]
+fn is_big5_pair(lead: u8, trail: u8) -> bool {
+    (0x81..=0xFE).contains(&lead)
+        && ((0x40..=0x7E).contains(&trail) || (0xA1..=0xFE).contains(&trail))
+}
+
+#[inline]
+fn is_euckr_pair(lead: u8, trail: u8) -> bool {
+    (0x81..=0xFE).contains(&lead)
+        && ((0x41..=0x5A).contains(&trail)
+            || (0x61..=0x7A).contains(&trail)
+            || (0x81..=0xFE).contains(&trail))
+}
+
+fn try_decode_dbcs_table(
+    raw: &[u8],
+    table: &[(u16, char)],
+    valid_pair: fn(u8, u8) -> bool,
+) -> Option<(String, usize)> {
+    let mut out = String::with_capacity(raw.len());
+    let mut i = 0usize;
+    let mut decoded_cjk = 0usize;
+
+    while i < raw.len() {
+        let b = raw[i];
+        if b < 0x80 {
+            out.push(char::from(b));
+            i += 1;
+            continue;
+        }
+        let trail = *raw.get(i + 1)?;
+        if !valid_pair(b, trail) {
+            return None;
+        }
+        let code = u16::from_be_bytes([b, trail]);
+        if let Ok(idx) = table.binary_search_by_key(&code, |&(k, _)| k) {
+            out.push(table[idx].1);
+            decoded_cjk += 1;
+        } else {
+            out.push('\u{FFFD}');
+        }
+        i += 2;
+    }
+
+    (decoded_cjk > 0).then_some((out, decoded_cjk))
+}
+
+fn detect_ascii_encoding_hint(raw: &[u8]) -> Option<&'static str> {
+    let ascii: String = raw
+        .iter()
+        .filter(|b| b.is_ascii_alphanumeric())
+        .map(|b| b.to_ascii_lowercase() as char)
+        .collect();
+    if contains_any(&ascii, &["gb2312", "gbk", "gb18030", "gb1", "gbkp"]) {
+        return Some("GB1");
+    }
+    if contains_any(&ascii, &["big5", "eten", "cns1", "hkscs"]) {
+        return Some("CNS1");
+    }
+    if contains_any(&ascii, &["sjis", "rksj", "jis", "japan1"]) {
+        return Some("Japan1");
+    }
+    if contains_any(&ascii, &["ksc", "uhc", "euckr", "korea1"]) {
+        return Some("Korea1");
+    }
+    None
+}
+
+fn matched_cjk_keyword_script(decoded: &str) -> Option<&'static str> {
+    if contains_any(
+        decoded,
+        &[
+            "黑体",
+            "宋体",
+            "新宋体",
+            "仿宋",
+            "楷体",
+            "微软雅黑",
+            "雅黑",
+            "苹方",
+            "华文",
+            "方正",
+        ],
+    ) {
+        return Some("GB1");
+    }
+    if contains_any(
+        decoded,
+        &[
+            "微軟正黑",
+            "正黑體",
+            "黑體",
+            "細明",
+            "明體",
+            "標楷",
+            "楷體",
+            "宋體",
+            "蘋方",
+        ],
+    ) {
+        return Some("CNS1");
+    }
+    if contains_any(
+        decoded,
+        &[
+            "ゴシック",
+            "明朝",
+            "メイリオ",
+            "角ゴ",
+            "丸ゴ",
+            "ヒラギノ",
+            "游",
+        ],
+    ) {
+        return Some("Japan1");
+    }
+    if contains_any(
+        decoded,
+        &["바탕", "명조", "굴림", "돋움", "고딕", "궁서", "맑은"],
+    ) {
+        return Some("Korea1");
+    }
+    None
+}
+
+#[inline]
+fn is_cjk_char(c: char) -> bool {
+    ('\u{3000}'..='\u{30FF}').contains(&c)
+        || ('\u{3400}'..='\u{9FFF}').contains(&c)
+        || ('\u{AC00}'..='\u{D7AF}').contains(&c)
+        || ('\u{F900}'..='\u{FAFF}').contains(&c)
+        || ('\u{FF00}'..='\u{FFEF}').contains(&c)
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -266,9 +719,12 @@ fn resolve_system_font_uncached(
     base_font: &str,
     is_symbolic: bool,
     flags: u32,
+    cid_ordering: Option<&str>,
+    stem_v: Option<f64>,
+    font_weight: Option<f64>,
 ) -> Option<Arc<EmbeddedFont>> {
     let stripped = strip_subset_prefix(base_font);
-    let style = detect_style(stripped, flags);
+    let style = detect_style_with_metrics(stripped, flags, stem_v, font_weight);
     let norm_full = normalize_key(stripped);
     let family_norm = strip_style_tokens(&norm_full);
 
@@ -280,7 +736,9 @@ fn resolve_system_font_uncached(
     let symbolic = is_symbolic || (flags & FLAG_SYMBOLIC) != 0;
 
     // 2. Non-embedded CJK font families (Japanese, Simplified/Traditional Chinese, Korean)
-    if let Some(font) = resolve_cjk_family(stripped, &norm_full, style, flags, symbolic) {
+    if let Some(font) =
+        resolve_cjk_family(stripped, &norm_full, style, flags, symbolic, cid_ordering)
+    {
         return Some(font);
     }
 
@@ -725,9 +1183,10 @@ fn resolve_cjk_family(
     style: RequestedStyle,
     flags: u32,
     is_symbolic: bool,
+    cid_ordering: Option<&str>,
 ) -> Option<Arc<EmbeddedFont>> {
-    // Korean
-    let is_korean = contains_any(
+    // 1. Korean (`Korea1` or Korean family names)
+    let is_korean_name = contains_any(
         norm_full,
         &[
             "batang",
@@ -747,29 +1206,45 @@ fn resolve_cjk_family(
             "smgothic",
             "smmyungjo",
         ],
-    ) || contains_any(raw_name, &["바탕", "명조", "굴림", "돋움", "고딕"]);
-    if is_korean {
-        let is_serif = contains_any(norm_full, &["batang", "myungjo", "myeongjo", "gungsuh"]);
-        let files: &[&str] = if is_serif {
-            &[
-                "AppleMyungjo.ttf",
-                "AppleSDGothicNeo.ttc",
-                "AppleGothic.ttf",
-                "Hiragino Sans GB.ttc",
-                "NotoSerifCJK-Regular.ttc",
-            ]
+    ) || contains_any(
+        raw_name,
+        &["바탕", "명조", "굴림", "돋움", "고딕", "궁서", "맑은"],
+    );
+    if is_korean_name || cid_ordering == Some("Korea1") {
+        let is_serif = contains_any(norm_full, &["batang", "myungjo", "myeongjo", "gungsuh"])
+            || contains_any(raw_name, &["바탕", "명조", "궁서"])
+            || (!is_korean_name && (flags & FLAG_SERIF) != 0);
+        if is_serif {
+            return load_first_available(
+                &[
+                    "AppleMyungjo.ttf",
+                    "AppleSDGothicNeo.ttc",
+                    "AppleGothic.ttf",
+                    "Hiragino Sans GB.ttc",
+                    "NotoSerifCJK-Regular.ttc",
+                ],
+                &[],
+                style,
+            );
+        }
+        let ps_targets: &[&str] = if style.bold {
+            &["AppleSDGothicNeo-Bold", "AppleSDGothicNeo-SemiBold"]
         } else {
+            &["AppleSDGothicNeo-Regular"]
+        };
+        return load_first_available(
             &[
                 "AppleSDGothicNeo.ttc",
                 "AppleGothic.ttf",
                 "Hiragino Sans GB.ttc",
                 "NotoSansCJK-Regular.ttc",
-            ]
-        };
-        return load_first_available(files, &[], style);
+            ],
+            ps_targets,
+            style,
+        );
     }
 
-    // Japanese Serif / Mincho (Ryumin, MS-Mincho, KozMin, HeiseiMin, HiraMin, YuMincho)
+    // 2. Japanese Serif / Mincho (Ryumin, MS-Mincho, KozMin, HeiseiMin, HiraMin, YuMincho)
     // Prefer native Adobe-Japan1 OpenType CFF Hiragino Mincho ProN on macOS.
     let is_jp_serif = contains_any(
         norm_full,
@@ -782,32 +1257,16 @@ fn resolve_cjk_family(
             "heiseimin",
             "hiramin",
             "yumincho",
+            "yumin",
             "notoserifjp",
             "sourcehanserifjp",
         ],
-    ) || raw_name.contains("明朝");
+    ) || contains_any(raw_name, &["明朝", "游明朝"]);
     if is_jp_serif {
-        let ps_targets: &[&str] = if style.bold {
-            &["HiraMinProN-W6", "HiraMinPro-W6"]
-        } else {
-            &["HiraMinProN-W3", "HiraMinPro-W3"]
-        };
-        return load_first_available(
-            &[
-                "ヒラキ\u{3099}ノ明朝 ProN.ttc",
-                "ヒラギノ明朝 ProN.ttc",
-                "Songti.ttc",
-                "Hiragino Sans GB.ttc",
-                "NotoSerifCJK-Regular.ttc",
-                "NotoSansCJK-Regular.ttc",
-                "Arial Unicode.ttf",
-            ],
-            ps_targets,
-            style,
-        );
+        return resolve_japanese_serif(style);
     }
 
-    // Japanese Sans / Gothic (GothicBBB, MS-Gothic, KozGo, HeiseiKakuGo, Hiragino Sans/Kaku, YuGothic, Meiryo)
+    // 3. Japanese Sans / Gothic (GothicBBB, MS-Gothic, KozGo, HeiseiKakuGo, Hiragino Sans/Kaku, YuGothic, Meiryo)
     // Prefer native Adobe-Japan1 OpenType CFF Hiragino Sans on macOS (keep `Hiragino Sans GB` in Chinese path).
     let is_jp_sans = !norm_full.contains("gb")
         && (contains_any(
@@ -819,84 +1278,153 @@ fn resolve_cjk_family(
                 "kozgo",
                 "heiseikakugo",
                 "yugothic",
+                "yugo",
                 "meiryo",
                 "hirakaku",
                 "hiramaru",
                 "hiragino",
+                "futogo",
+                "udshingo",
                 "notosansjp",
                 "sourcehansansjp",
             ],
-        ) || contains_any(raw_name, &["ゴシック", "メイリオ", "角ゴ", "丸ゴ"]));
+        ) || contains_any(
+            raw_name,
+            &["ゴシック", "メイリオ", "角ゴ", "丸ゴ", "游ゴシック"],
+        ));
     if is_jp_sans {
-        let files: &[&str] = if style.bold {
-            &[
-                "ヒラキ\u{3099}ノ角コ\u{3099}シック W6.ttc",
-                "ヒラギノ角ゴシック W6.ttc",
-                "ヒラキ\u{3099}ノ角コ\u{3099}シック W3.ttc",
-                "ヒラギノ角ゴシック W3.ttc",
-                "Hiragino Sans GB.ttc",
-                "NotoSansCJK-Regular.ttc",
-                "Arial Unicode.ttf",
-            ]
-        } else {
-            &[
-                "ヒラキ\u{3099}ノ角コ\u{3099}シック W3.ttc",
-                "ヒラギノ角ゴシック W3.ttc",
-                "Hiragino Sans GB.ttc",
-                "NotoSansCJK-Regular.ttc",
-                "Arial Unicode.ttf",
-            ]
-        };
-        let ps_targets: &[&str] = if style.bold {
-            &["HiraginoSans-W6", "HiraKakuProN-W6"]
-        } else {
-            &["HiraginoSans-W3", "HiraKakuProN-W3"]
-        };
-        return load_first_available(files, ps_targets, style);
+        return resolve_japanese_sans(style);
     }
 
-    // Chinese Serif / Song / Ming / Kai
-    let is_cjk_serif = contains_any(
+    // 4. Traditional Chinese (`CNS1` or explicit TC font names)
+    let is_tc_sans = contains_any(
+        norm_full,
+        &[
+            "jhenghei",
+            "microsoftjhenghei",
+            "pingfangtc",
+            "heititc",
+            "stheititc",
+            "lihei",
+            "mhei",
+            "notosanstc",
+            "sourcehansanstc",
+            "sourcehansanstw",
+            "sourcehansanshk",
+        ],
+    ) || contains_any(raw_name, &["微軟正黑", "正黑體", "黑體", "蘋方"]);
+    let is_tc_kai = contains_any(norm_full, &["dfkai", "biaukai", "kaititc", "stkaititc"])
+        || contains_any(raw_name, &["標楷", "楷體"]);
+    let is_tc_serif = contains_any(
+        norm_full,
+        &[
+            "mingliu",
+            "pmingliu",
+            "songtitc",
+            "stsongtitc",
+            "msung",
+            "lisong",
+            "notoseriftc",
+            "sourcehanseriftc",
+        ],
+    ) || contains_any(raw_name, &["細明", "明體", "宋體"]);
+
+    if is_tc_kai {
+        let ps_targets: &[&str] = if style.bold {
+            &["STKaitiTC-Bold", "STSongti-TC-Bold"]
+        } else {
+            &["STKaitiTC-Regular", "STSongti-TC-Regular"]
+        };
+        return load_first_available(
+            &[
+                "Kaiti.ttc",
+                "BiauKai.ttf",
+                "STKaiti.ttf",
+                "Songti.ttc",
+                "Hiragino Sans GB.ttc",
+                "STHeiti Light.ttc",
+                "Arial Unicode.ttf",
+            ],
+            ps_targets,
+            style,
+        );
+    }
+    if is_tc_serif {
+        return resolve_chinese_serif(style, true);
+    }
+    if is_tc_sans {
+        return resolve_chinese_sans(style, true, false);
+    }
+
+    // 5. Simplified Chinese Kai / FangSong / Song (Serif)
+    let is_sc_kai =
+        contains_any(norm_full, &["kaiti", "stkaiti", "fzkai"]) || raw_name.contains("楷体");
+    if is_sc_kai {
+        let ps_targets: &[&str] = if style.bold {
+            &["STKaitiSC-Bold", "STSongti-SC-Bold"]
+        } else {
+            &["STKaitiSC-Regular", "STSongti-SC-Regular"]
+        };
+        return load_first_available(
+            &[
+                "Kaiti.ttc",
+                "STKaiti.ttf",
+                "Songti.ttc",
+                "Hiragino Sans GB.ttc",
+                "STHeiti Light.ttc",
+                "Arial Unicode.ttf",
+            ],
+            ps_targets,
+            style,
+        );
+    }
+
+    let is_sc_fangsong = contains_any(norm_full, &["fangsong", "stfangsong", "fzfangsong"])
+        || raw_name.contains("仿宋");
+    if is_sc_fangsong {
+        let ps_targets: &[&str] = if style.bold {
+            &["STFangsong", "STSongti-SC-Bold"]
+        } else {
+            &["STFangsong", "STSongti-SC-Regular", "STSong"]
+        };
+        return load_first_available(
+            &[
+                "STFangsong.ttf",
+                "FangSong.ttf",
+                "Songti.ttc",
+                "Hiragino Sans GB.ttc",
+                "STHeiti Light.ttc",
+                "Arial Unicode.ttf",
+            ],
+            ps_targets,
+            style,
+        );
+    }
+
+    let is_sc_serif = contains_any(
         norm_full,
         &[
             "songti",
             "stsong",
             "simsun",
             "nsimsun",
-            "fangsong",
-            "stfangsong",
-            "kaiti",
-            "stkaiti",
-            "mingliu",
-            "pmingliu",
-            "dfkai",
-            "msung",
-            "lisong",
+            "adobesong",
+            "fzshusong",
+            "fzssk",
+            "xiaobiaosong",
+            "notoserifsc",
+            "notoserifcjk",
+            "sourcehanserif",
         ],
-    ) || contains_any(
-        raw_name,
-        &[
-            "宋体", "宋體", "仿宋", "楷体", "楷體", "細明", "明體", "標楷",
-        ],
-    );
-    if is_cjk_serif {
-        return load_first_available(
-            &[
-                "Songti.ttc",
-                "Hiragino Sans GB.ttc",
-                "STHeiti Light.ttc",
-                "STHeiti Medium.ttc",
-                "Arial Unicode.ttf",
-                "NotoSerifCJK-Regular.ttc",
-                "NotoSansCJK-Regular.ttc",
-            ],
-            &[],
-            style,
-        );
+    ) || contains_any(raw_name, &["宋体", "新宋体"])
+        || (cid_ordering == Some("GB1") && norm_full.contains("ming"));
+    if is_sc_serif {
+        let is_tc = cid_ordering == Some("CNS1");
+        return resolve_chinese_serif(style, is_tc);
     }
 
-    // Chinese Sans / Heiti / PingFang / Hiragino Sans GB / generic CJK sans
-    let is_cjk_sans = contains_any(
+    // 6. Simplified Chinese Sans / Heiti / PingFang / Hiragino Sans GB / generic CJK sans
+    let is_sc_sans = contains_any(
         norm_full,
         &[
             "hiraginosansgb",
@@ -904,61 +1432,53 @@ fn resolve_cjk_family(
             "stheiti",
             "heiti",
             "simhei",
+            "adobeheiti",
             "microsoftyahei",
             "msyahei",
             "yahei",
-            "mhei",
-            "lihei",
+            "fzhei",
             "notosanscjk",
             "notosanssc",
-            "notosanstc",
             "sourcehansans",
         ],
-    ) || contains_any(raw_name, &["黑体", "黑體", "雅黑", "苹方", "蘋方"]);
-    if is_cjk_sans {
-        let files: &[&str] = if norm_full.contains("stheiti") || norm_full.contains("heiti") {
-            if style.bold {
-                &[
-                    "STHeiti Medium.ttc",
-                    "STHeiti Light.ttc",
-                    "Hiragino Sans GB.ttc",
-                    "PingFang.ttc",
-                    "Arial Unicode.ttf",
-                ]
-            } else {
-                &[
-                    "STHeiti Light.ttc",
-                    "STHeiti Medium.ttc",
-                    "Hiragino Sans GB.ttc",
-                    "PingFang.ttc",
-                    "Arial Unicode.ttf",
-                ]
-            }
-        } else if norm_full.contains("pingfang") {
-            &[
-                "PingFang.ttc",
-                "Hiragino Sans GB.ttc",
-                "STHeiti Light.ttc",
-                "STHeiti Medium.ttc",
-                "Arial Unicode.ttf",
-            ]
-        } else {
-            &[
-                "Hiragino Sans GB.ttc",
-                "PingFang.ttc",
-                "STHeiti Light.ttc",
-                "STHeiti Medium.ttc",
-                "Arial Unicode.ttf",
-                "NotoSansCJK-Regular.ttc",
-                "DroidSansFallbackFull.ttf",
-            ]
-        };
-        return load_first_available(files, &[], style);
+    ) || contains_any(raw_name, &["黑体", "雅黑", "苹方"]);
+    if is_sc_sans {
+        let is_tc = cid_ordering == Some("CNS1");
+        let prefer_hiragino_gb = !is_tc
+            && (cid_ordering == Some("GB1") || norm_full.contains("hiraginosansgb"))
+            && !norm_full.contains("stheiti");
+        return resolve_chinese_sans(style, is_tc, prefer_hiragino_gb);
     }
 
-    // Legacy non-UTF-8 CJK PDF font names (e.g. raw GBK/Big5/Shift-JIS multi-byte bytes on
-    // symbolic/CID fonts decoded lossily to multiple `\u{FFFD}`) or unrecognized UTF-8 CJK
-    // ideographic font names: resolve to a broad-coverage system CJK face.
+    // 7. Ordering-driven fallback for unrecognized non-embedded CJK CIDFonts (ISO 32000-1 §9.7.3).
+    match cid_ordering {
+        Some("Japan1") => {
+            return if (flags & FLAG_SERIF) != 0 {
+                resolve_japanese_serif(style)
+            } else {
+                resolve_japanese_sans(style)
+            };
+        }
+        Some("GB1") => {
+            return if (flags & FLAG_SERIF) != 0 && !style.bold {
+                resolve_chinese_serif(style, false)
+            } else {
+                resolve_chinese_sans(style, false, true)
+            };
+        }
+        Some("CNS1") => {
+            return if (flags & FLAG_SERIF) != 0 && !style.bold {
+                resolve_chinese_serif(style, true)
+            } else {
+                resolve_chinese_sans(style, true, false)
+            };
+        }
+        _ => {}
+    }
+
+    // 8. Legacy non-UTF-8 CJK PDF font names (e.g. raw GBK/Big5/Shift-JIS multi-byte bytes
+    // decoded lossily to multiple `\u{FFFD}`) or unrecognized UTF-8 CJK ideographic font names:
+    // resolve to a broad-coverage system CJK face.
     // Requiring `is_symbolic` and at least two replacement characters prevents single-byte
     // Latin-1 accented Western font names (e.g. `/Frutiger-Rom#E1n`) from triggering CJK fallback.
     let fffd_count = raw_name.chars().filter(|&c| c == '\u{FFFD}').count();
@@ -970,40 +1490,156 @@ fn resolve_cjk_family(
         });
     if has_cjk_or_legacy_bytes {
         let prefer_sans = (flags & FLAG_SERIF) == 0 || style.bold;
-        let files: &[&str] = if prefer_sans {
-            if style.bold {
-                &[
-                    "STHeiti Medium.ttc",
-                    "Hiragino Sans GB.ttc",
-                    "STHeiti Light.ttc",
-                    "Songti.ttc",
-                    "Arial Unicode.ttf",
-                    "NotoSansCJK-Regular.ttc",
-                ]
-            } else {
-                &[
-                    "STHeiti Light.ttc",
-                    "Hiragino Sans GB.ttc",
-                    "STHeiti Medium.ttc",
-                    "Songti.ttc",
-                    "Arial Unicode.ttf",
-                    "NotoSansCJK-Regular.ttc",
-                ]
-            }
-        } else {
-            &[
-                "Songti.ttc",
-                "STHeiti Light.ttc",
-                "Hiragino Sans GB.ttc",
-                "Arial Unicode.ttf",
-                "NotoSerifCJK-Regular.ttc",
-                "NotoSansCJK-Regular.ttc",
-            ]
-        };
-        return load_first_available(files, &[], style);
+        if prefer_sans {
+            return resolve_chinese_sans(style, false, false);
+        }
+        return resolve_chinese_serif(style, false);
     }
 
     None
+}
+
+fn resolve_japanese_serif(style: RequestedStyle) -> Option<Arc<EmbeddedFont>> {
+    let ps_targets: &[&str] = if style.bold {
+        &["HiraMinProN-W6", "HiraMinPro-W6"]
+    } else {
+        &["HiraMinProN-W3", "HiraMinPro-W3"]
+    };
+    load_first_available(
+        &[
+            "ヒラキ\u{3099}ノ明朝 ProN.ttc",
+            "ヒラギノ明朝 ProN.ttc",
+            "Songti.ttc",
+            "Hiragino Sans GB.ttc",
+            "NotoSerifCJK-Regular.ttc",
+            "NotoSansCJK-Regular.ttc",
+            "Arial Unicode.ttf",
+        ],
+        ps_targets,
+        style,
+    )
+}
+
+fn resolve_japanese_sans(style: RequestedStyle) -> Option<Arc<EmbeddedFont>> {
+    let files: &[&str] = if style.bold {
+        &[
+            "ヒラキ\u{3099}ノ角コ\u{3099}シック W6.ttc",
+            "ヒラギノ角ゴシック W6.ttc",
+            "ヒラキ\u{3099}ノ角コ\u{3099}シック W3.ttc",
+            "ヒラギノ角ゴシック W3.ttc",
+            "Hiragino Sans GB.ttc",
+            "NotoSansCJK-Regular.ttc",
+            "Arial Unicode.ttf",
+        ]
+    } else {
+        &[
+            "ヒラキ\u{3099}ノ角コ\u{3099}シック W3.ttc",
+            "ヒラギノ角ゴシック W3.ttc",
+            "Hiragino Sans GB.ttc",
+            "NotoSansCJK-Regular.ttc",
+            "Arial Unicode.ttf",
+        ]
+    };
+    let ps_targets: &[&str] = if style.bold {
+        &["HiraginoSans-W6", "HiraKakuProN-W6"]
+    } else {
+        &["HiraginoSans-W3", "HiraKakuProN-W3"]
+    };
+    load_first_available(files, ps_targets, style)
+}
+
+fn resolve_chinese_serif(style: RequestedStyle, is_tc: bool) -> Option<Arc<EmbeddedFont>> {
+    let ps_targets: &[&str] = match (is_tc, style.black, style.bold) {
+        (true, _, true) => &["STSongti-TC-Bold", "STSongti-SC-Bold"],
+        (true, _, false) => &["STSongti-TC-Regular", "STSongti-SC-Regular", "STSong"],
+        (false, true, _) => &["STSongti-SC-Black", "STSongti-SC-Bold"],
+        (false, false, true) => &["STSongti-SC-Bold", "STSongti-SC-Black"],
+        (false, false, false) => &["STSongti-SC-Regular", "STSong"],
+    };
+    load_first_available(
+        &[
+            "Songti.ttc",
+            "STSong.ttf",
+            "Hiragino Sans GB.ttc",
+            "STHeiti Light.ttc",
+            "STHeiti Medium.ttc",
+            "Arial Unicode.ttf",
+            "NotoSerifCJK-Regular.ttc",
+            "NotoSansCJK-Regular.ttc",
+        ],
+        ps_targets,
+        style,
+    )
+}
+
+fn resolve_chinese_sans(
+    style: RequestedStyle,
+    is_tc: bool,
+    prefer_hiragino_gb: bool,
+) -> Option<Arc<EmbeddedFont>> {
+    let ps_targets: &[&str] = match (is_tc, style.bold) {
+        (true, true) => &[
+            "PingFangTC-Semibold",
+            "STHeitiTC-Medium",
+            "HiraginoSansGB-W6",
+        ],
+        (true, false) => &["PingFangTC-Regular", "STHeitiTC-Light", "HiraginoSansGB-W3"],
+        (false, true) => &[
+            "PingFangSC-Semibold",
+            "HiraginoSansGB-W6",
+            "STHeitiSC-Medium",
+        ],
+        (false, false) => &["PingFangSC-Regular", "HiraginoSansGB-W3", "STHeitiSC-Light"],
+    };
+
+    // For native Adobe-GB1 CIDFonts (or explicit Hiragino Sans GB), prefer `Hiragino Sans GB.ttc`
+    // (native Adobe-GB1 OpenType CFF with both W3 Regular and W6 Bold). For simple / WinAnsi or
+    // Traditional Chinese fonts, prefer `STHeiti` first because it provides full Latin-1 coverage.
+    let files: &[&str] = if prefer_hiragino_gb {
+        if style.bold {
+            &[
+                "PingFang.ttc",
+                "Hiragino Sans GB.ttc",
+                "STHeiti Medium.ttc",
+                "STHeiti Light.ttc",
+                "Arial Unicode.ttf",
+                "NotoSansCJK-Regular.ttc",
+                "DroidSansFallbackFull.ttf",
+            ]
+        } else {
+            &[
+                "PingFang.ttc",
+                "Hiragino Sans GB.ttc",
+                "STHeiti Light.ttc",
+                "STHeiti Medium.ttc",
+                "Arial Unicode.ttf",
+                "NotoSansCJK-Regular.ttc",
+                "DroidSansFallbackFull.ttf",
+            ]
+        }
+    } else if style.bold {
+        &[
+            "PingFang.ttc",
+            "STHeiti Medium.ttc",
+            "Hiragino Sans GB.ttc",
+            "STHeiti Light.ttc",
+            "Arial Unicode.ttf",
+            "NotoSansCJK-Regular.ttc",
+            "DroidSansFallbackFull.ttf",
+        ]
+    } else {
+        &[
+            "PingFang.ttc",
+            "STHeiti Light.ttc",
+            "STHeiti Medium.ttc",
+            "Hiragino Sans GB.ttc",
+            "Arial Unicode.ttf",
+            "NotoSansCJK-Regular.ttc",
+            "DroidSansFallbackFull.ttf",
+        ]
+    };
+
+    load_first_available(files, ps_targets, style)
 }
 
 fn load_first_available(
@@ -1123,25 +1759,24 @@ fn select_ttc_face_index(
         return 0;
     }
 
-    // 1. Exact PostScript name or full name match against `preferred_ps_names`
+    // 1. Exact PostScript name or full name match against `preferred_ps_names`,
+    // respecting the caller's priority order.
     let norm_prefs: Vec<String> = preferred_ps_names
         .iter()
         .map(|s| normalize_key(s))
         .filter(|s| !s.is_empty())
         .collect();
-    if !norm_prefs.is_empty() {
+    for pref in &norm_prefs {
         for (i, f) in faces.iter().enumerate() {
-            if let Some(ref ps) = f.postscript_name {
-                let n = normalize_key(ps);
-                if norm_prefs.iter().any(|p| p == &n) {
-                    return i;
-                }
+            if let Some(ref ps) = f.postscript_name
+                && &normalize_key(ps) == pref
+            {
+                return i;
             }
-            if let Some(ref full) = f.full_name {
-                let n = normalize_key(full);
-                if norm_prefs.iter().any(|p| p == &n) {
-                    return i;
-                }
+            if let Some(ref full) = f.full_name
+                && &normalize_key(full) == pref
+            {
+                return i;
             }
         }
     }
@@ -1154,12 +1789,13 @@ fn select_ttc_face_index(
         let ps = f.postscript_name.as_deref().unwrap_or("");
         let combined = format!("{sub} {ps}").to_ascii_lowercase();
 
-        let face_bold = contains_any(
+        let face_black = contains_any(
             &combined,
-            &[
-                "bold", "heavy", "black", "demi", "semibold", "w6", "w7", "w8",
-            ],
+            &["black", "heavy", "extrabold", "ultrabold", "w8", "w9"],
         );
+        let face_semibold = contains_any(&combined, &["semibold", "demibold", "demi"]);
+        let face_bold =
+            face_black || face_semibold || contains_any(&combined, &["bold", "w6", "w7"]);
         let face_italic = contains_any(&combined, &["italic", "oblique", "slanted", "inclined"]);
         let face_light = contains_any(
             &combined,
@@ -1172,6 +1808,17 @@ fn select_ttc_face_index(
         let mut score = 0i32;
         score += if face_bold == style.bold { 40 } else { -30 };
         score += if face_italic == style.italic { 40 } else { -30 };
+        if style.black {
+            score += if face_black { 15 } else { -5 };
+        } else if style.bold {
+            if face_black {
+                score -= 10;
+            } else if face_semibold {
+                score -= 5;
+            } else if face_bold {
+                score += 10;
+            }
+        }
         if !style.bold && !style.italic && face_regular {
             score += 15;
         }
@@ -1180,6 +1827,9 @@ fn select_ttc_face_index(
         }
         if face_narrow != style.narrow {
             score -= 15;
+        }
+        if ps.starts_with('.') {
+            score -= 10;
         }
         if score > best_score {
             best_score = score;
@@ -1239,18 +1889,60 @@ fn tokenize_font_name(name: &str) -> Vec<String> {
     tokens
 }
 
+fn detect_style_with_metrics(
+    name: &str,
+    flags: u32,
+    stem_v: Option<f64>,
+    font_weight: Option<f64>,
+) -> RequestedStyle {
+    let mut style = detect_style(name, flags);
+    if !style.bold {
+        let tokens = tokenize_font_name(name);
+        let explicit_non_bold = tokens.iter().any(|t| {
+            matches!(
+                t.as_str(),
+                "light"
+                    | "ultralight"
+                    | "extralight"
+                    | "thin"
+                    | "hairline"
+                    | "regular"
+                    | "book"
+                    | "normal"
+                    | "roman"
+            )
+        });
+        if !explicit_non_bold {
+            let bold_by_weight = font_weight.is_some_and(|w| w.is_finite() && w >= 600.0);
+            let bold_by_stem = stem_v.is_some_and(|v| v.is_finite() && v >= 110.0);
+            if bold_by_weight || bold_by_stem {
+                style.bold = true;
+            }
+        }
+    }
+    style
+}
+
 fn detect_style(name: &str, flags: u32) -> RequestedStyle {
     let tokens = tokenize_font_name(name);
 
-    let mut bold = (flags & FLAG_FORCE_BOLD) != 0;
+    let mut bold =
+        (flags & FLAG_FORCE_BOLD) != 0 || contains_any(name, &["粗体", "粗體", "太ゴ", "太明"]);
     let mut italic = (flags & FLAG_ITALIC) != 0;
     let mut narrow = false;
     let mut black = false;
 
     for (idx, tok) in tokens.iter().enumerate() {
+        let prev = idx
+            .checked_sub(1)
+            .and_then(|p| tokens.get(p))
+            .map(String::as_str);
         match tok.as_str() {
             "bold" | "heavy" | "demi" | "demibold" | "semibold" | "extrabold" | "ultrabold"
             | "boldmt" | "boldps" | "boldpsmt" => {
+                bold = true;
+            }
+            "w6" | "w7" | "w8" | "w9" if idx > 0 => {
                 bold = true;
             }
             "black" => {
@@ -1287,8 +1979,12 @@ fn detect_style(name: &str, flags: u32) -> RequestedStyle {
                 bold = true;
                 italic = true;
             }
-            // Short PostScript/style abbreviations are only matched after a family token (`idx > 0`).
-            "b" | "bd" if idx > 0 => {
+            // Short PostScript/style abbreviations are only matched after a family token (`idx > 0`),
+            // avoiding Unicode plane tags like `SimSun-ExtB`.
+            "b" if idx > 0 && prev != Some("ext") => {
+                bold = true;
+            }
+            "bd" if idx > 0 => {
                 bold = true;
             }
             "it" if idx > 0 => {
@@ -1687,6 +2383,262 @@ mod tests {
 
         let s = detect_style("ArialBlack", 0);
         assert!(s.bold && s.black && !s.italic);
+
+        // Unicode extension suffixes like `SimSun-ExtB` must not trigger false bold.
+        let s = detect_style("SimSun-ExtB", 0);
+        assert!(!s.bold && !s.italic);
+
+        // StemV / FontWeight descriptor metrics promote unmarked names to bold,
+        // without overriding explicit Regular/Light names.
+        assert!(detect_style_with_metrics("黑体", 0, Some(159.0), None).bold);
+        assert!(detect_style_with_metrics("SimHei", 0, None, Some(700.0)).bold);
+        assert!(!detect_style_with_metrics("SimHei", 0, Some(80.0), Some(400.0)).bold);
+        assert!(!detect_style_with_metrics("KozMinPr6N-Regular", 0, Some(150.0), None).bold);
+        assert!(!detect_style_with_metrics("STSong-Light", 0, Some(150.0), None).bold);
+    }
+
+    #[test]
+    fn decode_pdf_font_name_handles_gbk_big5_sjis_euckr_utf16_and_latin1() {
+        // GBK (Simplified Chinese)
+        assert_eq!(
+            decode_pdf_font_name(b"\xBA\xDA\xCC\xE5,Bold", Some("GB1")),
+            "黑体,Bold"
+        );
+        assert_eq!(decode_pdf_font_name(b"\xBA\xDA\xCC\xE5", None), "黑体");
+        assert_eq!(decode_pdf_font_name(b"\xCB\xCE\xCC\xE5", None), "宋体");
+        assert_eq!(
+            decode_pdf_font_name(b"\xB7\xC2\xCB\xCE_GB2312", None),
+            "仿宋_GB2312"
+        );
+        assert_eq!(
+            decode_pdf_font_name(b"\xBF\xAC\xCC\xE5", Some("GB1")),
+            "楷体"
+        );
+        assert_eq!(
+            decode_pdf_font_name(b"\xCE\xA2\xC8\xED\xD1\xC5\xBA\xDA", Some("GB1")),
+            "微软雅黑"
+        );
+
+        // Big5 (Traditional Chinese)
+        assert_eq!(
+            decode_pdf_font_name(b"\xB2\xD3\xA9\xFA\xC5\xE9", Some("CNS1")),
+            "細明體"
+        );
+        assert_eq!(
+            decode_pdf_font_name(b"\xBC\xD0\xB7\xA2\xC5\xE9", Some("CNS1")),
+            "標楷體"
+        );
+        assert_eq!(
+            decode_pdf_font_name(b"\xB7\x4C\xB3\x6E\xA5\xBF\xB6\xC2\xC5\xE9", Some("CNS1")),
+            "微軟正黑體"
+        );
+
+        // Shift-JIS (Japanese)
+        assert_eq!(
+            decode_pdf_font_name(
+                b"\x82\x6C\x82\x72 \x83\x53\x83\x56\x83\x62\x83\x4E",
+                Some("Japan1")
+            ),
+            "ＭＳ ゴシック"
+        );
+        assert_eq!(
+            decode_pdf_font_name(b"\x82\x6C\x82\x72 \x96\xBE\x92\xA9", Some("Japan1")),
+            "ＭＳ 明朝"
+        );
+        assert_eq!(
+            decode_pdf_font_name(b"\x83\x53\x83\x56\x83\x62\x83\x4E", None),
+            "ゴシック"
+        );
+
+        // EUC-KR (Korean)
+        assert_eq!(
+            decode_pdf_font_name(b"\xB9\xD9\xC5\xC1", Some("Korea1")),
+            "바탕"
+        );
+        assert_eq!(
+            decode_pdf_font_name(b"\xB1\xBC\xB8\xB2", Some("Korea1")),
+            "굴림"
+        );
+        assert_eq!(
+            decode_pdf_font_name(b"\xB5\xB8\xBF\xF2", Some("Korea1")),
+            "돋움"
+        );
+        assert_eq!(
+            decode_pdf_font_name(
+                b"UNIDOCS@@\xBB\xEA\xB5\xB9\xB8\xED\xC1\xB6-M",
+                Some("Korea1")
+            ),
+            "UNIDOCS@@산돌명조-M"
+        );
+
+        // UTF-16BE with BOM and UTF-8 pass-through
+        assert_eq!(
+            decode_pdf_font_name(b"\xFE\xFF\x9E\xD1\x4F\x53", None),
+            "黑体"
+        );
+        assert_eq!(
+            decode_pdf_font_name("黑体,Bold".as_bytes(), None),
+            "黑体,Bold"
+        );
+
+        // Isolated Latin-1 accented Western font name must NOT be mis-decoded as CJK.
+        let latin1 = decode_pdf_font_name(b"Frutiger-Rom\xE1n", None);
+        assert!(latin1.starts_with("Frutiger-Rom"));
+        assert!(!latin1.chars().any(is_cjk_char));
+    }
+
+    #[test]
+    fn resolves_legacy_encoded_cjk_fonts_with_script_and_weight_on_macos() {
+        if !Path::new("/System/Library/Fonts").exists() {
+            return;
+        }
+
+        // GBK `黑体,Bold` with GB1 + StemV 159 -> bold SC sans, distinct from regular `黑体`.
+        let sc_hei_bold = resolve_system_font_with_query(&SystemFontQuery {
+            base_font_bytes: b"\xBA\xDA\xCC\xE5,Bold",
+            is_symbolic: true,
+            flags: FLAG_SYMBOLIC,
+            cid_ordering: Some("GB1"),
+            stem_v: Some(159.0),
+            font_weight: None,
+        })
+        .expect("expected SC bold sans for GBK 黑体,Bold");
+        let sc_hei_reg = resolve_system_font_with_query(&SystemFontQuery {
+            base_font_bytes: b"\xBA\xDA\xCC\xE5",
+            is_symbolic: true,
+            flags: FLAG_SYMBOLIC,
+            cid_ordering: Some("GB1"),
+            stem_v: Some(80.0),
+            font_weight: None,
+        })
+        .expect("expected SC regular sans for GBK 黑体");
+        assert!(!Arc::ptr_eq(&sc_hei_bold, &sc_hei_reg));
+        // StemV >= 110 alone also selects the bold face.
+        let sc_hei_stem_bold = resolve_system_font_with_query(&SystemFontQuery {
+            base_font_bytes: b"\xBA\xDA\xCC\xE5",
+            is_symbolic: true,
+            flags: FLAG_SYMBOLIC,
+            cid_ordering: Some("GB1"),
+            stem_v: Some(159.0),
+            font_weight: None,
+        })
+        .expect("expected SC bold sans via StemV");
+        assert!(Arc::ptr_eq(&sc_hei_bold, &sc_hei_stem_bold));
+
+        if Path::new("/System/Library/Fonts/Hiragino Sans GB.ttc").exists() {
+            assert_eq!(sc_hei_bold.cid_ordering(), Some("GB1"));
+            assert_eq!(sc_hei_reg.cid_ordering(), Some("GB1"));
+            if let EmbeddedFont::TrueType(tt) = sc_hei_bold.as_ref() {
+                assert_eq!(tt.postscript_name(), Some("HiraginoSansGB-W6"));
+            }
+            if let EmbeddedFont::TrueType(tt) = sc_hei_reg.as_ref() {
+                assert_eq!(tt.postscript_name(), Some("HiraginoSansGB-W3"));
+            }
+        }
+
+        // Simple (non-CID) WinAnsi font with GBK `黑体` keeps full Latin-1 + CJK coverage.
+        let simple_hei = resolve_system_font_with_query(&SystemFontQuery {
+            base_font_bytes: b"\xBA\xDA\xCC\xE5",
+            is_symbolic: true,
+            flags: FLAG_SYMBOLIC,
+            cid_ordering: None,
+            stem_v: Some(100.0),
+            font_weight: None,
+        })
+        .expect("expected simple SC sans for GBK 黑体");
+        assert!(simple_hei.glyph_id_for_unicode('中').is_some());
+        assert!(simple_hei.glyph_id_for_unicode('È').is_some());
+
+        // GBK `宋体` Regular vs Bold vs Black distinct TTC faces in Songti.ttc.
+        if Path::new("/System/Library/Fonts/Supplemental/Songti.ttc").exists() {
+            let song_reg = resolve_system_font_with_query(&SystemFontQuery {
+                base_font_bytes: b"\xCB\xCE\xCC\xE5",
+                is_symbolic: true,
+                flags: FLAG_SYMBOLIC,
+                cid_ordering: Some("GB1"),
+                stem_v: Some(70.0),
+                font_weight: None,
+            })
+            .expect("expected Songti regular");
+            let song_bold = resolve_system_font_with_query(&SystemFontQuery {
+                base_font_bytes: b"\xCB\xCE\xCC\xE5,Bold",
+                is_symbolic: true,
+                flags: FLAG_SYMBOLIC,
+                cid_ordering: Some("GB1"),
+                stem_v: Some(140.0),
+                font_weight: None,
+            })
+            .expect("expected Songti bold");
+            let song_black = resolve_system_font("STSongti-SC-Black", true, FLAG_SYMBOLIC)
+                .expect("expected Songti black");
+            assert!(!Arc::ptr_eq(&song_reg, &song_bold));
+            assert!(!Arc::ptr_eq(&song_bold, &song_black));
+            if let EmbeddedFont::TrueType(tt) = song_reg.as_ref() {
+                assert_eq!(tt.postscript_name(), Some("STSongti-SC-Regular"));
+            }
+            if let EmbeddedFont::TrueType(tt) = song_bold.as_ref() {
+                assert_eq!(tt.postscript_name(), Some("STSongti-SC-Bold"));
+            }
+            if let EmbeddedFont::TrueType(tt) = song_black.as_ref() {
+                assert_eq!(tt.postscript_name(), Some("STSongti-SC-Black"));
+            }
+        }
+
+        // Big5 Traditional Chinese, Shift-JIS Japanese, and EUC-KR Korean.
+        let tc_ming = resolve_system_font_with_query(&SystemFontQuery {
+            base_font_bytes: b"\xB2\xD3\xA9\xFA\xC5\xE9",
+            is_symbolic: true,
+            flags: FLAG_SYMBOLIC,
+            cid_ordering: Some("CNS1"),
+            stem_v: None,
+            font_weight: None,
+        })
+        .expect("expected TC serif for Big5 細明體");
+        assert!(tc_ming.glyph_id_for_unicode('體').is_some());
+
+        let jp_gothic = resolve_system_font_with_query(&SystemFontQuery {
+            base_font_bytes: b"\x82\x6C\x82\x72 \x83\x53\x83\x56\x83\x62\x83\x4E",
+            is_symbolic: true,
+            flags: FLAG_SYMBOLIC,
+            cid_ordering: Some("Japan1"),
+            stem_v: None,
+            font_weight: None,
+        })
+        .expect("expected JP sans for Shift-JIS MS Gothic");
+        assert!(jp_gothic.glyph_id_for_unicode('あ').is_some());
+
+        let jp_mincho = resolve_system_font_with_query(&SystemFontQuery {
+            base_font_bytes: b"\x82\x6C\x82\x72 \x96\xBE\x92\xA9",
+            is_symbolic: true,
+            flags: FLAG_SYMBOLIC,
+            cid_ordering: Some("Japan1"),
+            stem_v: None,
+            font_weight: None,
+        })
+        .expect("expected JP serif for Shift-JIS MS Mincho");
+        assert!(!Arc::ptr_eq(&jp_gothic, &jp_mincho));
+
+        let kr_sans = resolve_system_font_with_query(&SystemFontQuery {
+            base_font_bytes: b"\xB5\xB8\xBF\xF2",
+            is_symbolic: true,
+            flags: FLAG_SYMBOLIC,
+            cid_ordering: Some("Korea1"),
+            stem_v: None,
+            font_weight: None,
+        })
+        .expect("expected KR sans for EUC-KR 돋움");
+        let kr_serif = resolve_system_font_with_query(&SystemFontQuery {
+            base_font_bytes: b"\xB9\xD9\xC5\xC1",
+            is_symbolic: true,
+            flags: FLAG_SYMBOLIC,
+            cid_ordering: Some("Korea1"),
+            stem_v: None,
+            font_weight: None,
+        })
+        .expect("expected KR serif for EUC-KR 바탕");
+        assert!(!Arc::ptr_eq(&kr_sans, &kr_serif));
+        assert!(kr_sans.glyph_id_for_unicode('한').is_some());
+        assert!(kr_serif.glyph_id_for_unicode('한').is_some());
     }
 
     #[test]

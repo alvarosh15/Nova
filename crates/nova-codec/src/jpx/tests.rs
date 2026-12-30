@@ -782,20 +782,24 @@ fn four_channel_tile_batches_match_serial_budget_and_reject_bad_packets() {
 }
 
 #[test]
-fn scaled_signed_detail_matches_box_average_and_full_budget() {
+fn scaled_signed_detail_matches_box_average_and_reduced_budget() {
     for filter in [0, 1] {
         let s = alternating_tiles(filter);
         let full = decode_jpx_image(&s, 10).unwrap();
-        let half = decode_jpx_image_scaled(&s, 10, 5, 1).unwrap();
+        let half = decode_jpx_image_scaled(&s, 1 << 20, 5, 1).unwrap();
         assert_eq!((half.width, half.height), (5, 1));
         for (pair, &v) in full.data.chunks_exact(2).zip(&half.data) {
             assert_eq!(u16::from(pair[0]) + u16::from(pair[1]), 2 * u16::from(v));
         }
         for (w, h) in [(0, 1), (1, 0), (6, 1), (1, 2), (usize::MAX, usize::MAX)] {
-            assert_eq!(decode_jpx_image_scaled(&s, 10, w, h).unwrap(), full);
+            assert_eq!(decode_jpx_image_scaled(&s, 1 << 20, w, h).unwrap(), full);
         }
+        assert_eq!(
+            decode_with_mapping(&s, 5, 10, 1 << 20, false, (1, 1)).unwrap(),
+            half
+        );
         assert!(matches!(
-            decode_jpx_image_scaled(&s, 9, 1, 1),
+            decode_with_mapping(&s, 4, 10, 1 << 20, false, (1, 1)),
             Err(NovaError::LimitExceeded(_))
         ));
     }
@@ -824,7 +828,7 @@ fn scaled_color_and_late_ll_packets() {
                 [ll.concat(), vec![0; 3]].concat()
             };
             let s = complete(grid(2, 2, 3), &cod, qcd, &packets);
-            let half = decode_jpx_image_scaled(&s, 12, 1, 1).unwrap();
+            let half = decode_jpx_image_scaled(&s, 1 << 20, 1, 1).unwrap();
             assert_eq!((half.width, half.height, half.components), (1, 1, 3));
             assert_eq!(half.data.repeat(4), decode_jpx(&s, 12).unwrap());
             assert_ne!(half.data, [128; 3]);
@@ -836,7 +840,10 @@ fn scaled_color_and_late_ll_packets() {
         cod[4] = 0;
         let packets = [vec![0], sample(4, true), sample(4, false), vec![0]].concat();
         let s = complete(grid(2, 1, 1), &cod, qcd, &packets);
-        assert_eq!(decode_jpx_image_scaled(&s, 2, 1, 1).unwrap().data, [140]);
+        assert_eq!(
+            decode_jpx_image_scaled(&s, 1 << 20, 1, 1).unwrap().data,
+            [140]
+        );
     }
 }
 
@@ -857,17 +864,20 @@ fn scaled_odd_tiles_and_retained_detail() {
         (1, 66, (257, 129)),
         (258, 1, (513, 257)),
     ] {
-        let result = decode_jpx_image_scaled(&s, 513 * 257, w, h).unwrap();
+        let result = decode_jpx_image_scaled(&s, 1 << 20, w, h).unwrap();
         assert_eq!((result.width, result.height), expected);
         assert_eq!(result.data, vec![128; (expected.0 * expected.1) as usize]);
     }
     let packets = [vec![0], sample(4, false), vec![0]].concat();
     let s = complete(grid(4, 1, 1), &cod, q, &packets);
     assert_eq!(
-        decode_jpx_image_scaled(&s, 4, 2, 1).unwrap().data,
+        decode_jpx_image_scaled(&s, 1 << 20, 2, 1).unwrap().data,
         [122, 134]
     );
-    assert_eq!(decode_jpx_image_scaled(&s, 4, 1, 1).unwrap().data, [128]);
+    assert_eq!(
+        decode_jpx_image_scaled(&s, 1 << 20, 1, 1).unwrap().data,
+        [128]
+    );
 }
 
 #[test]
@@ -878,7 +888,7 @@ fn scaled_fallback_for_palette_subsampling_and_unequal_levels() {
     let check = |s: &[u8]| {
         let full = decode_jpx_image(s, 64).unwrap();
         assert_eq!(full.width, 4);
-        assert_eq!(decode_jpx_image_scaled(s, 64, 1, 1).unwrap(), full);
+        assert_eq!(decode_jpx_image_scaled(s, 1 << 20, 1, 1).unwrap(), full);
     };
     let mut extra = jpbox(b"pclr", &[0, 2, 1, 7, 10, 20]);
     extra.extend(jpbox(b"cmap", &[0, 0, 1, 0]));
@@ -917,10 +927,37 @@ fn scaled_empty_edge_tiles_and_missing_detail_body() {
         s
     };
     assert_eq!(
-        decode_jpx_image_scaled(&stream(false), 4, 2, 1)
+        decode_jpx_image_scaled(&stream(false), 1 << 20, 2, 1)
             .unwrap()
             .data,
         [140, 116]
     );
-    assert!(decode_jpx_image_scaled(&stream(true), 4, 2, 1).is_err());
+    assert!(decode_jpx_image_scaled(&stream(true), 1 << 20, 2, 1).is_err());
+}
+
+#[test]
+fn scaled_workspace_counts_full_headers_and_only_retained_planes() {
+    let mut cod = LOSSLESS.to_vec();
+    cod[5] = 3;
+    let qcd = [32, 64, 72, 72, 80, 72, 72, 80, 72, 72, 80];
+    let stream = complete(grid(4096, 4096, 3), &cod, &qcd, &[]);
+    // The full output alone is 48 MiB. At 1/8 the output fits in a
+    // MiB but the retained planes and full block metadata do not.
+    let scaled = decode_jpx_image_scaled(&stream, 16 << 20, 512, 512).unwrap();
+    assert_eq!((scaled.width, scaled.height), (512, 512));
+    assert!(scaled.data.iter().all(|&b| b == 128));
+    for (cap, minimum) in [(1 << 20, 512), (16 << 20, 2048)] {
+        assert!(matches!(
+            decode_jpx_image_scaled(&stream, cap, minimum, minimum),
+            Err(NovaError::LimitExceeded(_))
+        ));
+    }
+    // A reduced grid must never excuse excessive blocks in omitted detail.
+    cod[6] = 0;
+    cod[7] = 0;
+    let tiny_blocks = complete(grid(4096, 4096, 3), &cod, &qcd, &[]);
+    assert!(matches!(
+        decode_jpx_image_scaled(&tiny_blocks, usize::MAX, 1, 1),
+        Err(NovaError::LimitExceeded(_))
+    ));
 }

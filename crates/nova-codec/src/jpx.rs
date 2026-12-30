@@ -40,8 +40,9 @@ pub fn decode_jpx_image(input: &[u8], max_output: usize) -> NovaResult<DecodedJp
 }
 
 /// Decode at the coarsest JPEG 2000 resolution meeting both minima.
-/// A zero minimum requests full resolution. The output budget always
-/// applies to the full image, including any JP2 palette expansion.
+/// A zero minimum requests full resolution. The limit covers returned
+/// samples and decoder workspace, including the full-grid packet headers.
+/// The source grid, block count and work have independent hard caps.
 pub fn decode_jpx_image_scaled(
     data: &[u8],
     max_output: usize,
@@ -52,7 +53,7 @@ pub fn decode_jpx_image_scaled(
         data,
         max_output,
         u64::MAX,
-        usize::MAX,
+        max_output,
         false,
         (min_width, min_height),
     )
@@ -75,6 +76,9 @@ const MAX_COMPONENTS: usize = 16;
 const MAX_TILES: usize = 4096;
 const MAX_BLOCKS: u64 = 262_144;
 const MAX_PACKETS: u64 = 4_194_304;
+// A code-block contains at most 4096 samples. Also cap the expanded
+// geometry even if a component is subsampled or omitted by a JP2 mapping.
+const MAX_SOURCE_SAMPLES: u64 = MAX_BLOCKS * 4096;
 const MAX_MEMORY: usize = 1024 * 1024 * 1024;
 
 #[derive(Clone, Copy)]
@@ -169,18 +173,17 @@ fn decode_with_mapping(
     }
     let area = grid.image.area();
     let channels = mapping.channels.len();
-    let size = area.checked_mul(channels as u64).ok_or_else(limit)?;
-    // Bound the expanded source as well, even if a cmap elides most channels.
-    if area > pixels || size > max as u64 || area > (max / grid.components.len()) as u64 {
+    // Bound the source grid independently of the output. This also
+    // bounds full-resolution offsets used while parsing the packet headers.
+    let components = grid.components.len().max(channels);
+    let full = explicit_mapping || minimum.0 == 0 || minimum.1 == 0;
+    if area > pixels
+        || area > MAX_SOURCE_SAMPLES / components as u64
+        || (full && area > (max / components) as u64)
+    {
         return Err(limit());
     }
-    limits.charge(size as usize)?;
     let mut tiles = markers::headers(stream, &grid, &mut limits)?;
-    // Count aligned partitions across *all* tiles before materializing any
-    // precincts, code-blocks, wavelet planes or output samples.
-    for tile in &tiles {
-        packet::preflight(tile, &mut limits)?;
-    }
     let reduce = if explicit_mapping {
         0
     } else {
@@ -188,7 +191,17 @@ fn decode_with_mapping(
     };
     let factor = 1u64 << reduce;
     grid.image = grid.image.scale(factor, factor);
-    let mut data = filled(grid.image.area() as usize * channels, 0u8)?;
+    let output = grid.image.area() as usize;
+    if output > max / components {
+        return Err(limit());
+    }
+    limits.charge(output * channels)?;
+    // Count aligned partitions across *all* tiles before materializing any
+    // precincts, code-blocks, wavelet planes or output samples.
+    for tile in &tiles {
+        packet::preflight(tile, reduce, &mut limits)?;
+    }
+    let mut data = filled(output * channels, 0u8)?;
     let threads = if tiles.len() > 1 && area >= 131072 {
         nova_core::pool::default_threads().min(8)
     } else {
@@ -215,6 +228,13 @@ fn decode_with_mapping(
         let (tile, rest) = remaining.split_first_mut().ok_or_else(limit)?;
         remaining = rest;
         let prepared = packet::prepare(tile, reduce, &mut limits)?;
+        if packet::separate_planes(tile, 0) {
+            packet::reconstruct_separately(tile, prepared, |i, plane| {
+                mapping.write_plane(grid.image, tile, i, plane, &mut data);
+            })?;
+            limits.memory = available;
+            continue;
+        }
         let mut planes = packet::reconstruct(tile, prepared, Some(&mut limits))?;
         // Each component needs one lifting row or column. Packet
         // scratch has been released, and independent planes can run
@@ -308,11 +328,12 @@ fn lift_tiles(
     let channels = mapping.channels.len();
     let mut batch = 0;
     for (slot, tile) in allowances.iter_mut().zip(tiles.iter()).take(threads * 8) {
-        let Some(bytes) = packet::batch_bytes(tile) else {
+        let Some(bytes) = packet::batch_bytes(tile, reduce) else {
             break;
         };
         let pixels = if packed {
-            tile.bounds.area() as usize * channels
+            let factor = 1u64 << reduce;
+            tile.bounds.scale(factor, factor).area() as usize * channels
         } else {
             0
         };

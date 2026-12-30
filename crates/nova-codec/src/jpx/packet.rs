@@ -55,6 +55,13 @@ fn counts(rect: Rect, w: u64, h: u64) -> (u64, u64) {
     }
 }
 
+// A large tile without a multiple-component transform can reuse a
+// single wavelet plane. Smaller tiles benefit from block parallelism.
+pub(super) fn separate_planes(tile: &Tile<'_>, reduce: u8) -> bool {
+    let factor = 1u64 << reduce;
+    !tile.mct && tile.bounds.scale(factor, factor).area() >= 1 << 20
+}
+
 #[derive(Default)]
 struct Layout {
     precincts: u64,
@@ -64,14 +71,22 @@ struct Layout {
     max_block: u64,
 }
 impl Layout {
-    fn measure(tile: &Tile<'_>) -> NovaResult<Self> {
+    fn measure(tile: &Tile<'_>, reduce: u8) -> NovaResult<Self> {
         let mut layout = Self::default();
         for c in &tile.components {
-            layout.samples += c.bounds.area();
-            if c.coding.levels != 0 && c.bounds.area() != 0 {
+            // Only retained planes undergo synthesis. Headers and tag
+            // trees below still span every resolution of the codestream.
+            let factor = 1u64 << reduce;
+            let bounds = c.bounds.scale(factor, factor);
+            if separate_planes(tile, reduce) {
+                layout.samples = layout.samples.max(bounds.area());
+            } else {
+                layout.samples += bounds.area();
+            }
+            if c.coding.levels > reduce && bounds.area() != 0 {
                 layout.longest = layout
                     .longest
-                    .max(c.bounds.width().max(c.bounds.height()) as u64);
+                    .max(bounds.width().max(bounds.height()) as u64);
             }
             for res in resolutions(c) {
                 let (nx, ny) = counts(res.rect, res.pw, res.ph);
@@ -102,18 +117,21 @@ impl Layout {
 // Upper bound for retaining a tile through synthesis. Without BYPASS
 // or TERMALL no segment-end vectors are built. Packet contributions
 // consume disjoint parts of the bodies and are charged twice their size.
-pub(super) fn batch_bytes(tile: &Tile<'_>) -> Option<usize> {
-    if tile.components.iter().any(|c| c.coding.style & 5 != 0) {
+pub(super) fn batch_bytes(tile: &Tile<'_>, reduce: u8) -> Option<usize> {
+    if separate_planes(tile, reduce) || tile.components.iter().any(|c| c.coding.style & 5 != 0) {
         return None;
     }
-    let base = Layout::measure(tile).ok()?.bytes(tile.layers).ok()?;
+    let base = Layout::measure(tile, reduce)
+        .ok()?
+        .bytes(tile.layers)
+        .ok()?;
     tile.parts.iter().try_fold(base, |n, part| {
         n.checked_add(part.body.len().checked_mul(2)?)
     })
 }
 
-pub(super) fn preflight(tile: &Tile<'_>, limits: &mut Limits) -> NovaResult<()> {
-    let l = Layout::measure(tile)?;
+pub(super) fn preflight(tile: &Tile<'_>, reduce: u8, limits: &mut Limits) -> NovaResult<()> {
+    let l = Layout::measure(tile, reduce)?;
     limits.blocks = limits.blocks.checked_sub(l.blocks).ok_or_else(limit)?;
     limits.packets = limits
         .packets
@@ -502,8 +520,8 @@ fn read_part(
             for b in q.groups.iter_mut().flat_map(|g| &mut g.blocks) {
                 if b.pending != 0 {
                     let bytes = body.take(b.pending)?;
-                    limits.charge(b.pending.checked_mul(2).ok_or_else(limit)?)?;
                     if q.r <= tile.components[q.c].coding.levels - reduce {
+                        limits.charge(b.pending.checked_mul(2).ok_or_else(limit)?)?;
                         b.bytes.try_reserve(b.pending).map_err(|_| limit())?;
                         b.bytes.extend_from_slice(bytes);
                     }
@@ -528,7 +546,7 @@ pub(super) fn prepare(
     reduce: u8,
     limits: &mut Limits,
 ) -> NovaResult<Prepared> {
-    let layout = Layout::measure(tile)?;
+    let layout = Layout::measure(tile, reduce)?;
     limits.charge(layout.bytes(tile.layers)?)?;
     let mut list = precincts(tile, layout.precincts as usize)?;
     let schedule = schedule(tile, &mut list)?;
@@ -583,6 +601,44 @@ pub(super) fn prepare(
         samples,
         workspace,
     })
+}
+
+/// Synthesize independent components in turn, writing each to its
+/// output channels before recycling the plane. Omitted packets are zero.
+pub(super) fn reconstruct_separately(
+    tile: &Tile<'_>,
+    prepared: Prepared,
+    mut write: impl FnMut(usize, &[f64]),
+) -> NovaResult<()> {
+    let mut plane = Vec::new();
+    for (i, c) in tile.components.iter().enumerate() {
+        plane.clear();
+        let size = c.bounds.area() as usize;
+        plane.try_reserve_exact(size).map_err(|_| limit())?;
+        plane.resize(size, 0.);
+        let mut populated = false;
+        for q in prepared.list.iter().filter(|q| q.c == i) {
+            for g in &q.groups {
+                for b in g.blocks.iter().filter(|b| b.passes != 0) {
+                    populated = true;
+                    tier1::decode(
+                        b,
+                        g.orientation,
+                        g.step,
+                        c.coding.style,
+                        &mut plane,
+                        c.bounds.width(),
+                        b.offset,
+                    )?;
+                }
+            }
+        }
+        if populated {
+            super::wavelet::inverse(&mut plane, c)?;
+        }
+        write(i, &plane);
+    }
+    Ok(())
 }
 
 // A tile in a batch owns its worker and decodes directly into its planes.

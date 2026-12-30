@@ -23,7 +23,9 @@ pub use encoding::{
 };
 pub use fallback::{fallback_advance_width, fallback_glyph_outline};
 pub use nova_core::{Budget, Matrix, NovaError, NovaResult};
-pub use system::resolve_system_font;
+pub use system::{
+    SystemFontQuery, decode_pdf_font_name, resolve_system_font, resolve_system_font_with_query,
+};
 pub use truetype::{FontNames, TrueTypeFont};
 pub use type1::Type1Font;
 

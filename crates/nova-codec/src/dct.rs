@@ -34,8 +34,8 @@ pub fn decode_dct_image(
 /// Decode at 1/1, 1/2, 1/4 or 1/8 resolution, rounding dimensions up.
 /// Shifts above three select 1/8. Sequential scans use a low-frequency
 /// approximation. Progressive or unusual sampling falls back to a box
-/// average of full-resolution pixels. The same full-size storage budget
-/// as [`decode_dct_image`] is enforced even when less memory is used.
+/// average of full-resolution pixels. Charge the retained coefficients
+/// and output, including full-size storage for that fallback.
 pub fn decode_dct_image_scaled(
     input: &[u8],
     params: &DctParams,
@@ -187,6 +187,7 @@ struct Frame {
     mcus_x: usize,
     mcus_y: usize,
     output_len: usize,
+    coefficient_budget: usize,
     shift: u8,
     scan_work: u64,
     max_scan_work: u64,
@@ -194,7 +195,13 @@ struct Frame {
 }
 
 impl Frame {
-    fn read(marker: u8, mut s: Reader<'_>, max: usize, pixel_limit: u64) -> NovaResult<Self> {
+    fn read(
+        marker: u8,
+        mut s: Reader<'_>,
+        max: usize,
+        pixel_limit: u64,
+        shift: u8,
+    ) -> NovaResult<Self> {
         let precision = s.byte()?;
         let height = s.word()?;
         let width = s.word()?;
@@ -209,11 +216,6 @@ impl Frame {
         if width as u64 * height as u64 > pixel_limit {
             return Err(limit());
         }
-        let output_len = width
-            .checked_mul(height)
-            .and_then(|n| n.checked_mul(count))
-            .filter(|&n| n <= max)
-            .ok_or_else(limit)?;
         let mut planes: Vec<Plane> = Vec::with_capacity(count);
         let (mut max_h, mut max_v) = (1, 1);
         for _ in 0..count {
@@ -247,7 +249,20 @@ impl Frame {
         s.end()?;
         let mcus_x = width.div_ceil(8 * max_h);
         let mcus_y = height.div_ceil(8 * max_v);
-        let mut remaining = max - output_len;
+        let shift = if marker != 0xc2 && max_h <= 2 && max_v <= 2 {
+            shift
+        } else {
+            0
+        };
+        let factor = 1 << shift;
+        let output_len = width
+            .div_ceil(factor)
+            .checked_mul(height.div_ceil(factor))
+            .and_then(|n| n.checked_mul(count))
+            .filter(|&n| n <= max)
+            .ok_or_else(limit)?;
+        let coefficient_budget = max - output_len;
+        let mut remaining = coefficient_budget;
         let mut total_blocks = 0u64;
         for plane in &mut planes {
             plane.stride = mcus_x * plane.h;
@@ -260,7 +275,7 @@ impl Frame {
                 .ok_or_else(limit)?;
             let bytes = plane
                 .block_count
-                .checked_mul(size_of::<Block>())
+                .checked_mul(size_of::<Block>() >> (2 * shift))
                 .ok_or_else(limit)?;
             remaining = remaining.checked_sub(bytes).ok_or_else(limit)?;
         }
@@ -275,7 +290,8 @@ impl Frame {
             mcus_x,
             mcus_y,
             output_len,
-            shift: 0,
+            coefficient_budget,
+            shift,
             scan_work: 0,
             max_scan_work,
             planes,
@@ -311,10 +327,7 @@ fn decode_scaled(
         let marker = r.marker()?;
         match marker {
             0xc0..=0xc2 if frame.is_none() => {
-                let mut f = Frame::read(marker, r.segment()?, max, pixel_limit)?;
-                if !f.progressive && f.max_h <= 2 && f.max_v <= 2 {
-                    f.shift = shift;
-                }
+                let f = Frame::read(marker, r.segment()?, max, pixel_limit, shift)?;
                 frame = Some(f);
             }
             0xc4 | 0xdb => tables.define(marker, r.segment()?)?,

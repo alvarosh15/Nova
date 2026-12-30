@@ -131,6 +131,17 @@ impl SoftMaskValues {
     }
 }
 
+impl SoftMaskValues {
+    /// The values of all the pixels of `area`, by rows.
+    pub(crate) fn dense(&self, area: IRect) -> Vec<f32> {
+        let mut values = vec![1.0; area.area()];
+        for (y, row) in (area.y0..area.y1).zip(values.chunks_exact_mut(area.width().max(1))) {
+            multiply_soft(row, self, y, area.x0);
+        }
+        values
+    }
+}
+
 fn apply_transfer(f: &PdfFunction, value: f64, budget: &Budget) -> NovaResult<f64> {
     let mut out = [0.0];
     f.eval(&[value], &mut out, budget)?;
@@ -713,28 +724,155 @@ fn blend_points(
     alpha: f32,
     mode: BlendMode,
 ) {
-    // The functions of Tables 136 and 137 take here colours times their alpha, and give the result
-    // times both alphas, `both`. That way there is nothing to divide.
-    let lum = |c: [f32; 4]| 0.3 * c[0] + 0.59 * c[1] + 0.11 * c[2];
-    let set_lum = |c: [f32; 4], l: f32, both: f32| {
-        let d = l - lum(c);
-        let mut c = [c[0] + d, c[1] + d, c[2] + d];
-        let (low, high) = (c[0].min(c[1]).min(c[2]), c[0].max(c[1]).max(c[2]));
-        if low < 0.0 && l > low {
-            c = c.map(|c| l + (c - l) * l / (l - low));
-        }
-        if high > both && high > l {
-            c = c.map(|c| l + (c - l) * (both - l) / (high - l));
-        }
-        c.map(|c| c.clamp(0.0, both))
-    };
-    let times = |c: [f32; 4], by: f32| c.map(|c| c * by);
     let run = PointRun {
         colors,
         points,
         factor,
         alpha,
     };
+    blend_in_mode(run, mode);
+}
+
+/// The same when the colours below are multiplied by their alpha too. There can be some more colour
+/// than alpha in the result because of rounding errors.
+pub(crate) fn blend_multiplied(
+    below: &mut [[f32; 4]],
+    points: &[[f32; 4]],
+    factor: Option<&[f32]>,
+    alpha: f32,
+    mode: BlendMode,
+) {
+    let (mut below, mut points, mut factor) = (below, points, factor);
+    if matches!(mode, BlendMode::Color | BlendMode::Luminosity) {
+        // The most expensive ones are done by several points at once.
+        let count = below.len().min(points.len()) / LANES * LANES;
+        let (head, tail) = below.split_at_mut(count);
+        let (own, rest) = points.split_at(count);
+        let factors = factor.map(|f| f.split_at(count));
+        for (i, (below, own)) in head
+            .as_chunks_mut::<LANES>()
+            .0
+            .iter_mut()
+            .zip(own.as_chunks::<LANES>().0)
+            .enumerate()
+        {
+            let mut alphas = [alpha; LANES];
+            if let Some((factors, _)) = factors {
+                let own = &factors[i * LANES..][..LANES];
+                alphas.iter_mut().zip(own).for_each(|(a, f)| *a *= f);
+            }
+            blend_lanes(below, own, alphas, mode == BlendMode::Color);
+        }
+        (below, points, factor) = (tail, rest, factors.map(|f| f.1));
+    }
+    let run = MultipliedRun {
+        below,
+        points,
+        factor,
+        alpha,
+    };
+    blend_in_mode(run, mode);
+}
+
+/// Points that [`blend_lanes`] does at once.
+const LANES: usize = 8;
+
+/// The mode Color, or else Luminosity, for some points whose colours are multiplied by their alpha.
+/// It is the same that [`blend_in_mode`] does, one component after another.
+#[inline]
+fn blend_lanes(
+    below: &mut [[f32; 4]; LANES],
+    points: &[[f32; 4]; LANES],
+    alpha: [f32; LANES],
+    is_color: bool,
+) {
+    type Lanes = [f32; LANES];
+    let mut b = [[0.0f32; LANES]; 4];
+    let mut s = [[0.0f32; LANES]; 4];
+    for i in 0..LANES {
+        for c in 0..4 {
+            b[c][i] = below[i][c];
+            s[c][i] = points[i][c] * alpha[i];
+        }
+    }
+    // Who the colour comes from, and who gives the luminosity.
+    let (from, light) = if is_color { (&s, &b) } else { (&b, &s) };
+    let lum = |c: &[Lanes; 4], i: usize| 0.3 * c[0][i] + 0.59 * c[1][i] + 0.11 * c[2][i];
+    let (mut l, mut low, mut high) = ([0.0f32; LANES], [0.0f32; LANES], [0.0f32; LANES]);
+    let mut mixed = [[0.0f32; LANES]; 3];
+    for i in 0..LANES {
+        l[i] = lum(light, i) * from[3][i];
+        let d = l[i] - lum(from, i) * light[3][i];
+        for c in 0..3 {
+            mixed[c][i] = from[c][i] * light[3][i] + d;
+        }
+    }
+    for i in 0..LANES {
+        low[i] = mixed[0][i].min(mixed[1][i]).min(mixed[2][i]);
+    }
+    let mut by = [1.0f32; LANES];
+    for i in 0..LANES {
+        let applies = (low[i] < 0.0) & (l[i] > low[i]);
+        by[i] = if applies { l[i] } else { 1.0 } / if applies { l[i] - low[i] } else { 1.0 };
+    }
+    for mixed in &mut mixed {
+        for i in 0..LANES {
+            mixed[i] = l[i] + (mixed[i] - l[i]) * by[i];
+        }
+    }
+    for i in 0..LANES {
+        high[i] = mixed[0][i].max(mixed[1][i]).max(mixed[2][i]);
+    }
+    for i in 0..LANES {
+        let both = b[3][i] * s[3][i];
+        let applies = (high[i] > both) & (high[i] > l[i]);
+        by[i] =
+            if applies { both - l[i] } else { 1.0 } / if applies { high[i] - l[i] } else { 1.0 };
+    }
+    let mut out = [[0.0f32; LANES]; 4];
+    for c in 0..3 {
+        for i in 0..LANES {
+            let both = b[3][i] * s[3][i];
+            let blended = (l[i] + (mixed[c][i] - l[i]) * by[i]).max(0.0).min(both);
+            out[c][i] = b[c][i] * (1.0 - s[3][i]) + s[c][i] * (1.0 - b[3][i]) + blended;
+        }
+    }
+    for i in 0..LANES {
+        out[3][i] = b[3][i] + s[3][i] * (1.0 - b[3][i]);
+    }
+    for (i, px) in below.iter_mut().enumerate() {
+        *px = [out[0][i], out[1][i], out[2][i], out[3][i]];
+    }
+}
+
+/// Points to be composited over others.
+trait Run {
+    /// Composites them with a function that takes the backdrop, the source and the product of their
+    /// alphas.
+    fn blend(self, function: impl Fn([f32; 4], [f32; 4], f32) -> [f32; 3]);
+}
+
+#[inline(always)]
+fn blend_in_mode(run: impl Run, mode: BlendMode) {
+    // The functions of Tables 136 and 137 take here colours times their alpha, and give the result
+    // times both alphas, `both`. That way there is nothing to divide.
+    let lum = |c: [f32; 4]| 0.3 * c[0] + 0.59 * c[1] + 0.11 * c[2];
+    let set_lum = |c: [f32; 4], l: f32, both: f32| {
+        let d = l - lum(c);
+        let c = [c[0] + d, c[1] + d, c[2] + d];
+        // Without branches, so that several points can be done at once.
+        let ratio = |applies: bool, a: f32, b: f32| {
+            let (a, b) = if applies { (a, b) } else { (1.0, 1.0) };
+            a / b
+        };
+        let low = c[0].min(c[1]).min(c[2]);
+        let by = ratio(low < 0.0 && l > low, l, l - low);
+        let c = c.map(|c| l + (c - l) * by);
+        let high = c[0].max(c[1]).max(c[2]);
+        let by = ratio(high > both && high > l, both - l, high - l);
+        c.map(|c| (l + (c - l) * by).max(0.0).min(both))
+    };
+    let times = |c: [f32; 4], by: f32| c.map(|c| c * by);
     match mode {
         BlendMode::Normal => run.blend(|b, s, _| [s[0] * b[3], s[1] * b[3], s[2] * b[3]]),
         BlendMode::Multiply => run.blend(|b, s, _| [b[0] * s[0], b[1] * s[1], b[2] * s[2]]),
@@ -749,7 +887,10 @@ fn blend_points(
             run.blend(|b, s, both| set_lum(times(b, s[3]), lum(s) * b[3], both))
         }
         _ => run.blend(|b, s, both| {
-            let color = |c: [f32; 4]| [0, 1, 2].map(|i| f64::from(c[i]) / f64::from(c[3]));
+            if both <= 0.0 {
+                return [0.0; 3];
+            }
+            let color = |c: [f32; 4]| [0, 1, 2].map(|i| f64::from((c[i] / c[3]).min(1.0)));
             blend_rgb(color(b), color(s), mode).map(|c| c as f32 * both)
         }),
     }
@@ -763,7 +904,14 @@ struct PointRun<'a> {
     alpha: f32,
 }
 
-impl PointRun<'_> {
+/// Result of a blend function added to what is left of the backdrop and the source.
+#[inline(always)]
+fn add_blended(b: [f32; 4], s: [f32; 4], [x, y, z]: [f32; 3]) -> [f32; 4] {
+    let blended = [x, y, z, b[3] * s[3]];
+    [0, 1, 2, 3].map(|i| b[i] * (1.0 - s[3]) + s[i] * (1.0 - b[3]) + blended[i])
+}
+
+impl Run for PointRun<'_> {
     #[inline(always)]
     fn blend(self, function: impl Fn([f32; 4], [f32; 4], f32) -> [f32; 3]) {
         let pixels = self.colors.chunks_exact_mut(4).zip(self.points);
@@ -776,15 +924,38 @@ impl PointRun<'_> {
             let sum = if b[3] <= 0.0 {
                 s
             } else {
-                let both = b[3] * s[3];
-                let [x, y, z] = function(b, s, both);
-                let blended = [x, y, z, both];
-                [0, 1, 2, 3].map(|i| b[i] * (1.0 - s[3]) + s[i] * (1.0 - b[3]) + blended[i])
+                add_blended(b, s, function(b, s, b[3] * s[3]))
             };
             let over = 1.0 / sum[3];
             let color = |c: f32| (c * over).min(1.0);
             let alpha = sum[3].min(1.0);
             px.copy_from_slice(&[color(sum[0]), color(sum[1]), color(sum[2]), alpha]);
+        }
+    }
+}
+
+/// What [`blend_multiplied`] works on.
+struct MultipliedRun<'a> {
+    below: &'a mut [[f32; 4]],
+    points: &'a [[f32; 4]],
+    factor: Option<&'a [f32]>,
+    alpha: f32,
+}
+
+impl Run for MultipliedRun<'_> {
+    #[inline(always)]
+    fn blend(self, function: impl Fn([f32; 4], [f32; 4], f32) -> [f32; 3]) {
+        // Where either of them is transparent the general case gives the other one.
+        let paint = |b: &mut [f32; 4], point: &[f32; 4], alpha: f32| {
+            let s = point.map(|c| c * alpha);
+            *b = add_blended(*b, s, function(*b, s, b[3] * s[3]));
+        };
+        let pixels = self.below.iter_mut().zip(self.points);
+        match self.factor {
+            Some(factor) => pixels
+                .zip(factor)
+                .for_each(|((b, point), f)| paint(b, point, f * self.alpha)),
+            None => pixels.for_each(|(b, point)| paint(b, point, self.alpha)),
         }
     }
 }
@@ -1022,6 +1193,48 @@ mod tests {
                         .max(differ(2))
                         .max((a[3] - b[3]).abs());
                     assert!(worst < 2e-4, "{mode:?} {isolated}: {a:?} != {b:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn multiplied_colours_blend_in_the_same_way() {
+        use nova_color::BlendMode::*;
+        let modes = [
+            Normal, Multiply, Screen, Overlay, Darken, Lighten, ColorDodge, ColorBurn, HardLight,
+            SoftLight, Difference, Exclusion, Hue, Saturation, Color, Luminosity,
+        ];
+        let mut seed = 11u64;
+        let mut noise = || {
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (seed >> 40) as f32 / (1u64 << 24) as f32
+        };
+        let mut multiplied = || {
+            // Some of them are transparent, and some opaque.
+            let a = (noise() * 1.6 - 0.3).clamp(0.0, 1.0);
+            [noise() * a, noise() * a, noise() * a, a]
+        };
+        // Not all of them fit in the lanes.
+        let below: Vec<_> = (0..LANES * 40 + 3).map(|_| multiplied()).collect();
+        let points: Vec<_> = below.iter().map(|_| multiplied()).collect();
+        let factor: Vec<f32> = (0..below.len()).map(|i| (i % 5) as f32 / 4.0).collect();
+        for mode in modes {
+            for factor in [None, Some(&factor[..])] {
+                let mut found = below.clone();
+                blend_multiplied(&mut found, &points, factor, 0.8, mode);
+                let mut colors = Vec::new();
+                for px in &below {
+                    let over = if px[3] > 0.0 { 1.0 / px[3] } else { 0.0 };
+                    colors.extend([px[0] * over, px[1] * over, px[2] * over, px[3]]);
+                }
+                blend_points(&mut colors, &points, factor, 0.8, mode);
+                for (a, b) in found.iter().zip(colors.chunks_exact(4)) {
+                    let b = [b[0] * b[3], b[1] * b[3], b[2] * b[3], b[3]];
+                    let worst = (0..4).fold(0.0f32, |w, i| w.max((a[i] - b[i]).abs()));
+                    assert!(worst < 2e-4, "{mode:?}: {a:?} != {b:?}");
                 }
             }
         }

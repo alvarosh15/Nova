@@ -263,7 +263,7 @@ mod tests {
         (*seed >> 40) as f64 / (1u64 << 24) as f64
     }
 
-    fn level(columns: usize, rows: usize, seed: &mut u64) -> std::rc::Rc<Level> {
+    fn level(columns: usize, rows: usize, seed: &mut u64) -> std::sync::Arc<Level> {
         let rect = IRect::new(0, 0, columns as i32, rows as i32);
         let mut canvas = Canvas::transparent(rect, 1 << 24).unwrap();
         canvas.data.fill_with(|| noise(seed) as f32);

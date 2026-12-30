@@ -182,15 +182,15 @@ impl Page {
         }
         self.extend(end, limits)?;
         // Some fixed-height striped streams give the first row of the
-        // next stripe instead of the last row of the previous stripe.
-        // Permit that boundary only if still blank. The EOS markers
-        // themselves must continue to advance monotonically.
-        self.region_floor =
-            if self.striped && !self.dynamic && end > self.stripe + 1 && self.region_end < end {
-                end - 1
-            } else {
-                end
-            };
+        // next stripe instead of the last row of the previous stripe
+        // (including y = 0 before the first region). Permit that boundary
+        // only if still blank. The EOS markers themselves must continue
+        // to advance monotonically.
+        self.region_floor = if self.striped && !self.dynamic && self.region_end < end {
+            end - 1
+        } else {
+            end
+        };
         self.stripe = end;
         Ok(())
     }

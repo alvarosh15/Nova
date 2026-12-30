@@ -11,8 +11,9 @@ use crate::stamp;
 use nova_core::path::{FillRule, Path};
 use nova_core::{Budget, Matrix, NovaError, NovaResult, Point, Rect};
 use nova_font::{
-    CMap, CffFont, EmbeddedFont, Encoding, StandardEncodingKind, TrueTypeFont, Type1Font,
-    fallback_advance_width, fallback_glyph_outline, glyph_name_to_char, resolve_system_font,
+    CMap, CffFont, EmbeddedFont, Encoding, StandardEncodingKind, SystemFontQuery, TrueTypeFont,
+    Type1Font, decode_pdf_font_name, fallback_advance_width, fallback_glyph_outline,
+    glyph_name_to_char, resolve_system_font_with_query,
 };
 use nova_parse::{ObjRef, PdfDict, PdfObj};
 use std::cell::{Ref, RefCell, RefMut};
@@ -523,12 +524,22 @@ impl OutlineFont {
         let has_embedded = embedded.is_some();
         let flags = loader.integer(descriptor, "Flags").unwrap_or(0);
         let (symbolic, nonsymbolic) = (flags & 4 != 0, flags & 32 != 0);
-        let base_font = loader.doc.dict_get(dict, "BaseFont")?;
-        let base_font = text_of(base_font.as_name().unwrap_or_default());
+        let base_font_obj = loader.doc.dict_get(dict, "BaseFont")?;
+        let raw_base_font = base_font_obj.as_name().unwrap_or_default();
+        let base_font = decode_pdf_font_name(raw_base_font, None);
+        let stem_v = loader.number(descriptor, "StemV");
+        let font_weight = loader.number(descriptor, "FontWeight");
 
         let (program, substituted) = match embedded {
             Some(font) => (Some(Arc::new(font)), false),
-            None => match resolve_system_font(&base_font, symbolic && !nonsymbolic, flags as u32) {
+            None => match resolve_system_font_with_query(&SystemFontQuery {
+                base_font_bytes: raw_base_font,
+                is_symbolic: symbolic && !nonsymbolic,
+                flags: flags as u32,
+                cid_ordering: None,
+                stem_v,
+                font_weight,
+            }) {
                 Some(sys) => (Some(sys), true),
                 None => (None, false),
             },
@@ -626,23 +637,43 @@ impl OutlineFont {
         let descriptor = descriptor.as_dict().unwrap_or(&empty);
         let (embedded, mut note) = embedded_program(loader, descriptor, true);
         let flags = loader.integer(descriptor, "Flags").unwrap_or(0);
-        let base_font = loader
+        let system = loader.doc.dict_get(descendant, "CIDSystemInfo")?;
+        let ordering = system.as_dict().and_then(|d| d.get("Ordering"));
+        let ordering = ordering.map(|o| loader.doc.resolve(o)).transpose()?;
+        let ordering_str = match &ordering {
+            Some(PdfObj::String(name)) => Some(String::from_utf8_lossy(name).into_owned()),
+            _ => None,
+        };
+        let is_cjk = matches!(
+            ordering_str.as_deref(),
+            Some("GB1" | "CNS1" | "Japan1" | "Korea1")
+        );
+        let raw_base_font = loader
             .doc
             .dict_get(descendant, "BaseFont")
             .ok()
-            .and_then(|v| v.as_name().map(text_of))
-            .filter(|s| !s.is_empty())
+            .and_then(|v| v.as_name().map(<[u8]>::to_vec))
+            .filter(|b| !b.is_empty())
             .unwrap_or_else(|| {
                 loader
                     .doc
                     .dict_get(dict, "BaseFont")
                     .ok()
-                    .and_then(|v| v.as_name().map(text_of))
+                    .and_then(|v| v.as_name().map(<[u8]>::to_vec))
                     .unwrap_or_default()
             });
+        let stem_v = loader.number(descriptor, "StemV");
+        let font_weight = loader.number(descriptor, "FontWeight");
         let (program, substituted) = match embedded {
             Some(font) => (Some(Arc::new(font)), false),
-            None => match resolve_system_font(&base_font, true, flags as u32) {
+            None => match resolve_system_font_with_query(&SystemFontQuery {
+                base_font_bytes: &raw_base_font,
+                is_symbolic: true,
+                flags: flags as u32,
+                cid_ordering: ordering_str.as_deref(),
+                stem_v,
+                font_weight,
+            }) {
                 Some(sys) => (Some(sys), true),
                 None => (None, false),
             },
@@ -664,17 +695,6 @@ impl OutlineFont {
             Some(name) => first_latin_cid(name),
             None => None,
         };
-        let system = loader.doc.dict_get(descendant, "CIDSystemInfo")?;
-        let ordering = system.as_dict().and_then(|d| d.get("Ordering"));
-        let ordering = ordering.map(|o| loader.doc.resolve(o)).transpose()?;
-        let ordering_str = match &ordering {
-            Some(PdfObj::String(name)) => Some(String::from_utf8_lossy(name).into_owned()),
-            _ => None,
-        };
-        let is_cjk = matches!(
-            ordering_str.as_deref(),
-            Some("GB1" | "CNS1" | "Japan1" | "Korea1")
-        );
         let to_unicode = dict.get("ToUnicode");
         let to_unicode = to_unicode.and_then(|t| read_cmap(loader, t, 0).ok());
         let cid_to_gid = match loader.doc.dict_get(descendant, "CIDToGIDMap")? {
@@ -783,24 +803,33 @@ impl OutlineFont {
                 let u = c.unicode(glyph);
                 let g = self.program.as_deref().and_then(|p| {
                     if self.substituted {
-                        // If the substituted font has a matching CID ROS (e.g. Adobe-Japan1),
-                        // use direct CID->GID lookup before Unicode fallback.
+                        // Whitespace and control characters must never fall back to raw GIDs
+                        // in a substituted OS font (e.g. Adobe-GB1 CID 7716 = U+2002 EN SPACE
+                        // when a system font omits U+2002 from its cmap).
+                        if u.is_some_and(|ch| ch.is_whitespace() || ch.is_control()) {
+                            return None;
+                        }
+                        // If the substituted font has a matching CID ROS (e.g. Adobe-Japan1 or
+                        // Adobe-GB1), use direct CID->GID lookup, ignoring any PDF /CIDToGIDMap
+                        // stream meant for a missing embedded font.
                         if c.latin.is_none()
                             && c.ordering.is_some()
                             && p.cid_ordering() == c.ordering.as_deref()
-                            && let Some(gid) = c.glyph_id(p, glyph.id)
+                            && let Ok(cid) = u16::try_from(glyph.id)
+                            && let Some(gid) = p.glyph_id_for_cid(cid)
                         {
                             return Some(gid);
                         }
-                        // Substituted composite CJK/Unicode fonts map via Unicode first.
-                        u.and_then(|ch| p.glyph_id_for_unicode(ch))
-                            .or_else(|| {
-                                (!c.is_cjk)
-                                    .then(|| char::from_u32(glyph.id))
-                                    .flatten()
-                                    .and_then(|ch| p.glyph_id_for_unicode(ch))
-                            })
-                            .or_else(|| c.glyph_id(p, glyph.id))
+                        // Substituted composite CJK/Unicode fonts map via Unicode. Never fall
+                        // back to raw `c.glyph_id(p, glyph.id)` on an unrelated TrueType system
+                        // font whose glyph indices do not correspond to PDF CIDs.
+                        u.and_then(|ch| p.glyph_id_for_unicode(ch)).or_else(|| {
+                            (!c.is_cjk)
+                                .then(|| char::from_u32(glyph.id))
+                                .flatten()
+                                .filter(|ch| !ch.is_whitespace() && !ch.is_control())
+                                .and_then(|ch| p.glyph_id_for_unicode(ch))
+                        })
                     } else {
                         c.glyph_id(p, glyph.id)
                     }
@@ -1103,4 +1132,70 @@ impl<const N: usize> CidTable<N> {
 
 fn cid(obj: &PdfObj) -> Option<u32> {
     u32::try_from(obj.as_i64()?).ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use nova_font::resolve_system_font;
+
+    fn make_substituted_gbk_font(program: Arc<EmbeddedFont>) -> OutlineFont {
+        let mut widths = BTreeMap::new();
+        widths.insert(7716, (7716, [500.0]));
+        OutlineFont {
+            program: Some(program),
+            substituted: true,
+            codes: Codes::Composite(Box::new(CompositeCodes {
+                cmap: CMap::from_predefined("GBK-EUC-H").expect("GBK-EUC-H"),
+                latin: None,
+                is_cjk: true,
+                ordering: Some("GB1".into()),
+                to_unicode: None,
+                widths: CidTable(widths),
+                default_width: 1000.0,
+                vertical: CidTable(BTreeMap::new()),
+                default_vertical: [880.0, -1000.0],
+                cid_to_gid: None,
+            })),
+            outlines: RefCell::default(),
+            placed: RefCell::default(),
+            note: None,
+        }
+    }
+
+    #[test]
+    fn substituted_composite_cjk_space_cid_never_draws_raw_gid() {
+        let budget = Budget::default();
+        // Test both a TrueType system font (`STHeiti`, where U+2002 may be absent and raw GID
+        // 7716 is a Hanzi glyph) and a Serif TrueType font (`Songti`), plus CFF (`Hiragino Sans GB`).
+        for family in ["STHeiti-Bold", "Songti", "Hiragino Sans GB"] {
+            let Some(sys) = resolve_system_font(family, true, 4) else {
+                continue;
+            };
+            let font = make_substituted_gbk_font(sys);
+            let mut glyphs = Vec::new();
+            // `<C7B3>` = '浅', `0x20` = ASCII space -> GB1 CID 7716 (U+2002 EN SPACE).
+            match &font.codes {
+                Codes::Composite(c) => c.decode(&[0xC7, 0xB3, 0x20], &mut glyphs),
+                Codes::Simple(_) => unreachable!(),
+            }
+            assert_eq!(glyphs.len(), 2);
+            assert_eq!(glyphs[1].id, 7716);
+            assert!((glyphs[1].advance - 0.5).abs() < 1e-9);
+
+            // Printable Hanzi draws a real outline.
+            let hanzi = font.outline(glyphs[0], &budget).unwrap();
+            assert!(
+                hanzi.is_some(),
+                "expected visible outline for '浅' in {family}"
+            );
+
+            // Space CID 7716 must produce NO ink (never raw GID 7716 or tofu box).
+            let space = font.outline(glyphs[1], &budget).unwrap();
+            assert!(
+                space.is_none(),
+                "space CID 7716 drew unexpected ink in {family}"
+            );
+        }
+    }
 }

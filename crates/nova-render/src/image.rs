@@ -191,7 +191,12 @@ impl Samples {
         let jpx = if indexed {
             decode_jpx_indexed(encoded, max)?
         } else if let Some((min_w, min_h)) = min_dims.filter(|_| halvings > 0) {
-            decode_jpx_image_scaled(encoded, max, min_w, min_h)?
+            decode_jpx_image_scaled(
+                encoded,
+                max.min(budget.max_stream_output_bytes),
+                min_w,
+                min_h,
+            )?
         } else {
             decode_jpx_image(encoded, max)?
         };
@@ -214,9 +219,17 @@ impl Samples {
         if colors > channels {
             return Err(bad("JPEG 2000 data with too few channels"));
         }
-        let pixels = jpx.data.chunks_exact(channels);
-        let alpha = pixels.clone().map(|p| p[colors]).collect();
-        let data = pixels.flat_map(|p| &p[..colors]).copied().collect();
+        // Compact colour channels in place to avoid holding another
+        // interleaved image while extracting the opacity plane.
+        let mut data = jpx.data;
+        let alpha = data.chunks_exact(channels).map(|p| p[colors]).collect();
+        let pixels = data.len() / channels;
+        for i in 0..pixels {
+            let at = i * channels;
+            data.copy_within(at..at + colors, i * colors);
+        }
+        data.truncate(pixels * colors);
+        data.shrink_to_fit();
         Ok(Self {
             layout: layout(jpx.width, jpx.height, colors),
             data: Data::Memory(data),
@@ -362,12 +375,12 @@ impl Image {
         size_of::<Self>() + own + self.mask.as_ref().map_or(0, |m| m.image.byte_size())
     }
 
-    /// Bytes needed to have in memory what is decoded each time that the image is drawn. `None` if
-    /// everything is already there.
+    /// Bytes needed to cache the reusable parts of a streamed image.
+    /// `None` when nothing more should be materialized on repeated draws.
     pub(crate) fn streamed_bytes(&self) -> Option<usize> {
         let own = match &self.data {
             Data::Memory(_) => None,
-            Data::Stream(rows) => Some(rows.len()),
+            Data::Stream(rows) => rows.cacheable_stream().map(|_| rows.len()),
         };
         let mask = self.mask.as_ref().and_then(|m| m.image.streamed_bytes());
         match (own, mask) {
@@ -376,11 +389,14 @@ impl Image {
         }
     }
 
-    /// The same image, decoded.
+    /// Decode cacheable streams, preserving the others for row-wise replay.
     pub(crate) fn in_memory(&self, doc: &PdfDoc) -> NovaResult<Self> {
-        let data = match &self.data {
-            Data::Memory(data) => data.clone(),
-            Data::Stream(rows) => doc.stream_decoded_bytes(rows.stream())?,
+        let data = if let Data::Stream(rows) = &self.data
+            && let Some(stream) = rows.cacheable_stream()
+        {
+            Data::Memory(doc.stream_decoded_bytes(stream)?)
+        } else {
+            self.data.clone()
         };
         let mask = match &self.mask {
             Some(mask) if mask.image.streamed_bytes().is_some() => Some(Mask {
@@ -390,7 +406,7 @@ impl Image {
             other => other.clone(),
         };
         Ok(Self {
-            data: Data::Memory(data),
+            data,
             mask,
             colors: self.colors.clone(),
             key: self.key.clone(),
@@ -418,14 +434,21 @@ impl Image {
                 Some(ImageFilter::Dct | ImageFilter::Jpx)
             )
         });
-        // Masks (color-key, explicit image mask, or soft mask) require sample-accurate alignment
-        // with the unreduced color plane so transparent and opaque samples are never mixed.
-        let get = |key: &str| loader.doc.dict_get(dict, key).unwrap_or(PdfObj::Null);
-        let has_mask =
-            !matches!(get("Mask"), PdfObj::Null) || !matches!(get("SMask"), PdfObj::Null);
-        match is_scalable && !has_mask {
-            true => times,
-            false => 0,
+        // A colour key or a matte needs the original paired samples.
+        // Picture can resample an independent soft mask on its own grid.
+        if !is_scalable || !matches!(loader.doc.dict_get(dict, "Mask"), Ok(PdfObj::Null)) {
+            return 0;
+        }
+        match loader.doc.dict_get(dict, "SMask") {
+            Ok(PdfObj::Null) => times,
+            Ok(PdfObj::Stream(mask)) if !mask.dict.contains_key("Matte") => {
+                // Keep at least two colour samples per device pixel.
+                (1..=times)
+                    .rev()
+                    .find(|r| f64::from(1u32 << r) * 2.0 <= most)
+                    .unwrap_or(0)
+            }
+            _ => 0,
         }
     }
 
@@ -1075,7 +1098,14 @@ impl<'a> Source<'a> {
     fn rows_at_once(self) -> usize {
         let parts = self.parts().into_iter().flatten();
         let row_bytes = parts.fold(0, |n: usize, image| n.saturating_add(image.row_bytes));
-        (BLOCK_BYTES / row_bytes.max(1)).max(1)
+        // Single-channel coverage is cheap to process. Keep a smaller
+        // queue of these rows alongside the already decoded colour plane.
+        let bytes = if matches!(self, Self::Values(_)) {
+            BLOCK_BYTES / 8
+        } else {
+            BLOCK_BYTES
+        };
+        (bytes / row_bytes.max(1)).max(1)
     }
 
     /// Memory that it takes to decode the image with some threads, of which `needed` rows are used.
@@ -1246,7 +1276,8 @@ pub(crate) mod tests {
             let decoded = mask.image.in_memory(doc).unwrap();
             mask.image = Arc::new(Image { data, ..decoded });
         }
-        assert!(image.streamed_bytes().is_none() && other.streamed_bytes().is_some());
+        assert!(image.streamed_bytes().is_none());
+        assert!(Source::Image(&other).is_streamed());
         (image, other)
     }
 
@@ -1266,6 +1297,82 @@ pub(crate) mod tests {
         };
         let picture = Picture::new(&Arc::new(image), &place)?;
         picture.expect("it is seen").draw(doc.budget())
+    }
+
+    fn literal_runs(data: &[u8]) -> Vec<u8> {
+        let mut encoded = Vec::new();
+        for run in data.chunks(128) {
+            encoded.push((run.len() - 1) as u8);
+            encoded.extend(run);
+        }
+        encoded.push(128);
+        encoded
+    }
+
+    #[test]
+    fn scaled_jpx_with_independent_run_length_mask() {
+        // A 4096-square single tile with one decomposition, no nonzero
+        // coefficients. The grayscale soft mask exceeds the streaming threshold.
+        let mut jpx = vec![255, 79, 255, 81, 0, 41, 0, 0];
+        for n in [4096u32, 4096, 0, 0, 4096, 4096, 0, 0] {
+            jpx.extend(n.to_be_bytes());
+        }
+        jpx.extend([
+            0, 1, 7, 1, 1, 255, 82, 0, 12, 0, 0, 0, 1, 0, 1, 4, 4, 0, 1, 255, 92, 0, 7, 32, 64, 72,
+            72, 80, 255, 144, 0, 10, 0, 0, 0, 0, 0, 14, 0, 1, 255, 147, 255, 217,
+        ]);
+        let common =
+            "/Subtype /Image /Width 4096 /Height 4096 /BitsPerComponent 8 /ColorSpace /DeviceGray";
+        let color = format!("{common} /Filter /JPXDecode /SMask 3 0 R");
+        let mask = format!("{common} /Filter /RunLengthDecode");
+        let mut runs = [129, 64].repeat(4096 * 4096 / 128);
+        runs.push(128);
+        let doc = document(&[(color, jpx), (mask, runs)]);
+        let loader = ResourceLoader::new(&doc, *doc.budget());
+        let obj = doc
+            .resolve(&PdfObj::Ref(nova_parse::ObjRef::new(2, 0)))
+            .unwrap();
+        let stream = obj.as_stream().unwrap();
+        let ctm = Matrix::new(32., 0., 0., -32., 0., 32.);
+        let halves = Image::halvings(&loader, &stream.dict, ctm);
+        assert_eq!(halves, 3);
+        let image = Image::load(&loader, ImageData::Stream(stream), None, halves).unwrap();
+        assert_eq!(image.size(), (2048, 2048));
+        let mask = &image.mask.as_ref().unwrap().image;
+        assert!(matches!(&mask.data, Data::Stream(rows) if rows.len() == 4096 * 4096));
+        assert_eq!(image.streamed_bytes(), None);
+        let cached = image.in_memory(&doc).unwrap();
+        assert!(matches!(cached.mask.unwrap().image.data, Data::Stream(_)));
+        let drawn = draw(image, ctm, IRect::new(0, 0, 32, 32), &doc).unwrap();
+        assert!(
+            drawn
+                .colors
+                .data
+                .chunks_exact(4)
+                .all(|p| (p[3] - 64. / 255.).abs() < 0.001)
+        );
+    }
+
+    #[test]
+    fn scaling_respects_mask_alignment_and_sampling() {
+        for (extra, matte, expected) in [
+            ("/SMask 3 0 R", "", 2),
+            ("/SMask 3 0 R", "/Matte [0]", 0),
+            ("/Mask [0 0]", "", 0),
+            ("/Mask 3 0 R", "", 0),
+        ] {
+            let dict = format!("/Width 80 /Height 80 /Filter /DCTDecode {extra}");
+            let doc = document(&[(dict, vec![]), (matte.into(), vec![])]);
+            let loader = ResourceLoader::new(&doc, *doc.budget());
+            let obj = doc
+                .resolve(&PdfObj::Ref(nova_parse::ObjRef::new(2, 0)))
+                .unwrap();
+            let ctm = Matrix::new(10., 0., 0., 10., 0., 0.);
+            assert_eq!(
+                Image::halvings(&loader, &obj.as_stream().unwrap().dict, ctm),
+                expected
+            );
+        }
     }
 
     #[test]
@@ -1307,6 +1414,24 @@ pub(crate) mod tests {
             ("/Filter /ASCII85Decode".into(), "/DeviceRGB", 3, 8),
             (encoded(3), "/DeviceRGB", 3, 8),
             (encoded(1) + " /SMask 3 0 R", "/DeviceGray", 1, 8),
+            (
+                "/Filter /RunLengthDecode /SMask 3 0 R".into(),
+                "/DeviceRGB",
+                3,
+                8,
+            ),
+            (
+                "/Filter [/ASCII85Decode /RunLengthDecode]".into(),
+                "/DeviceGray",
+                1,
+                8,
+            ),
+            (
+                "/Filter [/FlateDecode /RunLengthDecode]".into(),
+                "/DeviceRGB",
+                3,
+                8,
+            ),
         ];
         let matrices = [
             Matrix::new(40.0, 0.0, 0.0, -40.0, 3.3, 44.6),
@@ -1327,6 +1452,8 @@ pub(crate) mod tests {
                 }
                 data.extend(samples);
             }
+            let rle = extra.contains("/RunLengthDecode");
+            let data = if rle { literal_runs(&data) } else { data };
             let data = match extra.contains("/FlateDecode") {
                 true => stored(&data),
                 false => data,
@@ -1343,7 +1470,13 @@ pub(crate) mod tests {
                 "/Subtype /Image /Width {W} /Height {H} /BitsPerComponent 8 /ColorSpace \
                  /DeviceGray /Matte [0.1 0.2 0.3]"
             );
-            let doc = document(&[(image, data), (mask, noise(W * H, 99))]);
+            let alpha = noise(W * H, 99);
+            let mask = if rle {
+                (mask + " /Filter /RunLengthDecode", literal_runs(&alpha))
+            } else {
+                (mask, alpha)
+            };
+            let doc = document(&[(image, data), mask]);
             for ctm in matrices {
                 let (whole, pieces) = both(&doc);
                 let [a, b] = [whole, pieces].map(|i| draw(i, ctm, bounds, &doc).unwrap());

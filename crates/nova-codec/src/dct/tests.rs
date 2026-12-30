@@ -424,8 +424,13 @@ fn scaled_low_frequencies_match_box_and_clamp() {
             if shift >= 3 {
                 assert_eq!(got.data, [122]);
             }
+            let storage = 192 >> (2 * shift.min(3));
+            assert_eq!(
+                decode_dct_image_scaled(&j.finish(), &p, storage, shift).unwrap(),
+                got
+            );
             assert!(matches!(
-                decode_dct_image_scaled(&j.finish(), &p, 191, shift),
+                decode_dct_image_scaled(&j.finish(), &p, storage - 1, shift),
                 Err(NovaError::LimitExceeded(_))
             ));
         }

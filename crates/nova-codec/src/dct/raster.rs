@@ -654,8 +654,7 @@ impl Frame {
         let threads = threads.min(1 + width * height / 100_000);
         let (basis, tables) = reduced_tables::<N>(full, quant, self.shift);
         let mut data = Vec::new();
-        // Full interleaved size was checked against the budget in Frame::read.
-        let len = width * height * count;
+        let len = self.output_len;
         data.try_reserve_exact(len).map_err(|_| limit())?;
         data.resize(len, 0);
         // A band spans one MCU row. Reconstruct only visible blocks,

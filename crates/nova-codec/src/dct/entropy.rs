@@ -252,9 +252,17 @@ impl Frame {
         let width = self.width.div_ceil(factor);
         let height = self.height.div_ceil(factor);
         let bytes = (8 * count / factor) * width * self.max_v;
-        // Keep at most half the block count in flight. This leaves room
-        // for the prefix lengths within the original coefficient budget.
+        // Stripes hold whole blocks even for a reduced IDCT. Fall back
+        // to the compact coefficient planes when the queue would not fit.
         let slots = (self.mcus_y / (2 * rows)).min(workers + 2);
+        let live_blocks = if interval_rows == 0 {
+            stripe * slots
+        } else {
+            blocks * (workers + 1).min(self.mcus_y.div_ceil(interval_rows))
+        };
+        if live_blocks > self.coefficient_budget / size_of::<(Block, usize)>() {
+            return Ok(None);
+        }
         let mut data = Vec::new();
         data.try_reserve_exact(width * height * count)
             .map_err(|_| limit())?;
@@ -674,7 +682,7 @@ impl Frame {
                             let side = 8 >> self.shift;
                             let area = side * side;
                             if p.reduced.capacity() == 0 {
-                                // Frame::read already charged the full 8x8 blocks.
+                                // Frame::read already charged the retained coefficients.
                                 p.reduced
                                     .try_reserve_exact(p.block_count * area)
                                     .map_err(|_| limit())?;

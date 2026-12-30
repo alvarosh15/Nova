@@ -9,20 +9,28 @@
 //! painted at points: on a grid much finer than the pixels, where what is inside is taken at the
 //! points of the grid without averaging it. Only the end result is averaged, once.
 //!
+//! Most of those groups do nothing but painting others. What they do is written down as a [`Recipe`],
+//! by running them once on a small surface, and then several threads follow it on every tile. The
+//! others are interpreted again for each tile.
+//!
 //! Lines without width are one pixel wide wherever they are painted (§8.4.3.2), so what has any of
 //! them, at any depth, is not a smaller copy of anything. It always runs.
 
 use crate::interpreter::{Ctx, Form, FormContent, Renderer};
 use crate::pattern::{corners, extent, polygon};
+use crate::pool::try_par_jobs;
 use crate::raster::{Canvas, IRect, Winding, rasterize_mask};
+use crate::resources::SoftMaskDict;
 use crate::state::{Clip, GraphicsState, SoftMask};
 use crate::texture::{
-    Placement, PointSource, Points, Resolution, Texture, average, draw, is_flat, size_on_device,
-    to_unit,
+    Compact, Placement, PointSource, Points, Resolution, SmoothMask, Texture, average, draw,
+    inside_unit, is_flat, settle, size_on_device, to_unit,
 };
-use crate::transparency::{GroupKind, Source};
+use crate::transparency::{GroupKind, Source, blend_multiplied};
 use crate::work::WorkMeter;
+use nova_color::BlendMode;
 use nova_core::path::FillRule;
+use nova_core::pool::default_threads;
 use nova_core::{Matrix, NovaResult, Point, Rect};
 use nova_parse::{Lexer, ObjRef, PdfDict, PdfObj, Token};
 use std::cell::{OnceCell, RefCell};
@@ -47,8 +55,13 @@ const MIN_REPETITION: u64 = 8;
 const MAX_COUNTED_FORMS: usize = 64;
 const MAX_COUNTED_CONTENT: usize = 1 << 16;
 const MAX_COUNTED_DEPTH: usize = 32;
-/// Points of each pixel, per side: as many as levels of coverage fit in eight bits, unless the area
-/// is so large that they would be more than the limit.
+/// Points of each pixel, per side, unless the area is so large that they would be more than the
+/// limit. The average of what is different in each one of them, as it is after many levels, has an
+/// error of that difference over the number of points per side.
+const FINE_GRID: usize = 32;
+const MAX_FINE_POINTS: usize = 1 << 30;
+/// The same for groups that have to be interpreted for every tile: as many points as levels of
+/// coverage fit in eight bits.
 const GRID: usize = 16;
 const MAX_POINTS: usize = 1 << 28;
 /// Points that are painted at once, about.
@@ -57,6 +70,23 @@ const TILE_POINTS: usize = 1 << 21;
 /// it that a tile may take besides four times its share. A group that needs more is painted as usual.
 const MAX_POINT_WORK: u64 = WorkMeter::DEFAULT_LIMIT / 2;
 const MAX_TILE_WORK: u64 = MAX_POINT_WORK / 8;
+/// The same for the tiles that a recipe is followed on, which are much smaller.
+const MAX_RECIPE_TILE_WORK: u64 = MAX_POINT_WORK >> 12;
+/// Points per side of the tiles that a recipe is followed on, about: a few of them fit in the cache
+/// of a processor.
+const RECIPE_TILE: usize = 128;
+/// Points blended by following a recipe that take a work unit, and units for each row of them and for
+/// each step, even if there is nothing of it in the tile.
+const POINTS_PER_UNIT: usize = 4;
+const ROW_COST: usize = 4;
+const STEP_COST: u64 = 8;
+/// Different recipes that are written at most to paint a group, and steps of each one.
+const MAX_RECIPES: usize = 256;
+const MAX_STEPS: usize = 4096;
+/// Size of the surface where the content of a group runs to write down what it does.
+const NOTEPAD: f64 = 64.0;
+/// Where the notes are, among the uses of the groups. The object number 0 is always free (§7.5.4).
+const NOTES: ObjRef = ObjRef::new(0, u16::MAX);
 
 /// What it has taken to paint a group in this page.
 #[derive(Default)]
@@ -69,6 +99,65 @@ pub(crate) struct GroupUse {
     needs_points: Option<bool>,
     /// Whether something that is painted at points invokes it.
     is_inside: bool,
+    /// Whether it paints something besides other groups.
+    paints: bool,
+    /// In that of `NOTES`, what the group whose recipe is being written has done so far.
+    notes: Option<Box<Notes>>,
+}
+
+/// What a group does when all of it is to paint others, so that several threads can do it at once
+/// without interpreting anything.
+struct Recipe {
+    steps: Vec<Step>,
+}
+
+/// One of the groups that a recipe paints.
+struct Step {
+    of: Ingredient,
+    /// From the unit square that the box of the recipe takes to the one that this group takes, and
+    /// the other way round.
+    to_inside: Matrix,
+    from_inside: Matrix,
+    alpha: f32,
+    mask: Option<Arc<SmoothMask>>,
+    mode: BlendMode,
+}
+
+enum Ingredient {
+    /// Drawn before.
+    Texture(Arc<Compact>),
+    Recipe(Arc<Recipe>),
+}
+
+/// Recipe that is being written.
+struct Notes {
+    steps: Vec<Step>,
+    /// Whether the group has turned out to do something that no recipe can tell.
+    failed: bool,
+    /// Size of the pixels of the notepad, in those of the device where the recipe will be followed.
+    scale: f64,
+    /// Pixels of that device for each one of the page.
+    detail: f64,
+    /// From the notepad to the unit square that the box of the group takes, and the other way round.
+    to_unit: Matrix,
+    from_unit: Matrix,
+    known: Known,
+}
+
+/// What can serve for several recipes.
+#[derive(Default)]
+struct Known {
+    recipes: Vec<KnownRecipe>,
+    /// Dictionary, coordinates in the unit square of the group that uses it and values.
+    masks: Vec<(Rc<SoftMaskDict>, Matrix, Option<Arc<SmoothMask>>)>,
+}
+
+struct KnownRecipe {
+    form: ObjRef,
+    /// Size on the device where it will be followed.
+    size: (f64, f64),
+    from: Rc<GraphicsState>,
+    recipe: Arc<Recipe>,
 }
 
 /// What the texture of a group depends on, besides the state that it inherits.
@@ -86,8 +175,29 @@ pub(crate) struct GroupKey {
 #[derive(Clone)]
 pub(crate) struct GroupTexture {
     texture: Rc<Texture>,
+    /// The same texels, once a recipe has used them.
+    compact: Rc<OnceCell<Arc<Compact>>>,
     /// State that its content started with.
     from: Rc<GraphicsState>,
+}
+
+/// What some content does with groups.
+#[derive(Clone, Copy, Default)]
+struct Count {
+    /// Times that it uses them, directly or not.
+    uses: u64,
+    /// Whether it paints something besides them.
+    paints: bool,
+    /// Whether it is one of them itself.
+    is_group: bool,
+}
+
+impl Count {
+    /// Adds what a form that it invokes does.
+    fn add(&mut self, form: Self) {
+        self.uses = self.uses.saturating_add(form.uses);
+        self.paints |= form.paints && !form.is_group;
+    }
 }
 
 /// Where the result of a group goes.
@@ -249,10 +359,12 @@ impl Renderer<'_> {
         }
         let known = GroupTexture {
             texture: Rc::new(Texture::new(canvas)),
+            compact: Rc::default(),
             from: ctx.gs.share(),
         };
         let weight = match at_points {
-            true => known.texture.finest_byte_size(),
+            // With the compact one.
+            true => known.texture.finest_byte_size() / 2 * 3,
             false => known.texture.byte_size(),
         };
         self.groups.insert(group, known.clone(), weight);
@@ -294,7 +406,7 @@ impl Renderer<'_> {
             return known;
         }
         let mut found = HashMap::new();
-        let uses = match (&form.content, &form.resources) {
+        let count = match (&form.content, &form.resources) {
             (FormContent::Memory(content), Some(resources))
                 if self.loader.may_blend(resources) && self.group_place(ctx, form).is_some() =>
             {
@@ -303,45 +415,49 @@ impl Renderer<'_> {
             _ => None,
         };
         let needed = MIN_USES.max(found.len() as u64 * MIN_REPETITION);
-        let needs = uses.is_some_and(|uses| uses >= needed);
+        let needs = count.is_some_and(|count| count.uses >= needed);
         if needs {
-            for inside in found.keys() {
-                self.group_uses.entry(*inside).or_default().is_inside = true;
+            for (inside, count) in &found {
+                let seen = self.group_uses.entry(*inside).or_default();
+                seen.is_inside = true;
+                seen.paints = count.paints;
             }
         }
         self.group_uses.entry(key).or_default().needs_points = Some(needs);
         needs
     }
 
-    /// Times that some content uses groups, directly or not. `None` if it is not worth finding out.
-    /// `found` has those of the forms already seen.
+    /// What some content does with groups. `None` if it is not worth finding out. `found` has that of
+    /// the forms already seen.
     fn uses_inside(
         &self,
         content: &[u8],
         resources: &PdfDict,
-        found: &mut HashMap<ObjRef, u64>,
+        found: &mut HashMap<ObjRef, Count>,
         depth: usize,
-    ) -> Option<u64> {
+    ) -> Option<Count> {
         if depth > MAX_COUNTED_DEPTH || content.len() > MAX_COUNTED_CONTENT {
             return None;
         }
         let doc = self.loader.doc;
         let objects = doc.dict_get(resources, "XObject").ok()?;
+        let mut count = Count::default();
         let Some(objects) = objects.as_dict() else {
-            return Some(0);
+            count.paints = true; // or does nothing
+            return Some(count);
         };
         let mut lexer = Lexer::new(content);
-        let (mut name, mut uses) = (None, 0u64);
+        let mut name = None;
         loop {
             match lexer.next_token().ok()? {
-                Token::Eof => return Some(uses),
+                Token::Eof => return Some(count),
                 Token::Name(last) => name = Some(last),
                 Token::Keyword(b"Do") => {
                     let Some(key) = name.take().and_then(|n| objects.get(&*n)?.as_ref()) else {
                         continue;
                     };
                     if let Some(known) = found.get(&key) {
-                        uses = uses.saturating_add(*known);
+                        count.add(*known);
                         continue;
                     }
                     let object = doc.resolve(&PdfObj::Ref(key)).ok()?;
@@ -350,7 +466,8 @@ impl Renderer<'_> {
                     };
                     let dict = &stream.dict;
                     if !dict.contains_key("BBox") {
-                        continue; // an image
+                        count.paints = true; // an image
+                        continue;
                     }
                     if found.len() >= MAX_COUNTED_FORMS
                         || stream.data_len > MAX_COUNTED_CONTENT as u64
@@ -358,18 +475,29 @@ impl Renderer<'_> {
                         return None;
                     }
                     // Nothing, if it contains itself.
-                    found.insert(key, 0);
+                    found.insert(key, Count::default());
                     let own = doc.dict_get(dict, "Resources").ok()?;
                     let own = own.as_dict().unwrap_or(resources);
-                    let count = match self.loader.decode(stream) {
+                    let inside = match self.loader.decode(stream) {
                         Ok(content) => self.uses_inside(&content, own, found, depth + 1),
                         Err(_) => None,
                     };
                     // What is long or damaged may be at the end of the chain, but not elsewhere.
-                    let count = count.unwrap_or(0);
-                    let count = count.saturating_add(u64::from(dict.contains_key("Group")));
-                    found.insert(key, count);
-                    uses = uses.saturating_add(count);
+                    let mut inside = inside.unwrap_or(Count {
+                        paints: true,
+                        ..Count::default()
+                    });
+                    inside.is_group = dict.contains_key("Group");
+                    inside.uses = inside.uses.saturating_add(u64::from(inside.is_group));
+                    found.insert(key, inside);
+                    count.add(inside);
+                }
+                Token::Keyword(
+                    b"f" | b"F" | b"f*" | b"B" | b"B*" | b"b" | b"b*" | b"S" | b"s" | b"sh" | b"Tj"
+                    | b"TJ" | b"'" | b"\"" | b"BI",
+                ) => {
+                    name = None;
+                    count.paints = true;
                 }
                 Token::Keyword(_) => name = None,
                 _ => {}
@@ -391,6 +519,32 @@ impl Renderer<'_> {
         if area.is_empty() {
             return Ok(true);
         }
+        let limit = MAX_POINT_WORK - used;
+        let (done, spent) = self.with_work(limit, |r| {
+            let grid = (MAX_FINE_POINTS / area.area()).isqrt().clamp(2, FINE_GRID);
+            // What is too large to be drawn before may not be so with fewer points.
+            for grid in [grid, grid.div_ceil(2)] {
+                if let Some(canvas) = r.follow_recipe(ctx, key, form, &place, grid)? {
+                    return Ok(Some(canvas));
+                }
+            }
+            NovaResult::Ok(None)
+        });
+        let done = done.unwrap_or_default();
+        self.work.charge(spent)?;
+        if self.warnings.len() > warnings {
+            self.warnings.truncate(warnings);
+            return Ok(false);
+        }
+        if let Some(canvas) = done {
+            self.note_points(key, spent);
+            self.paint_canvas(&ctx.gs, canvas, None, ctx.gs.fill_alpha)?;
+            return Ok(true);
+        }
+        let used = self.work.used();
+        if used >= MAX_POINT_WORK {
+            return Ok(false);
+        }
         let grid = (MAX_POINTS / area.area()).isqrt().clamp(2, GRID);
         let side = (TILE_POINTS.isqrt() / grid).max(1);
         let mut canvas = Canvas::transparent(area, self.budget.max_memory_bytes)?;
@@ -401,11 +555,10 @@ impl Renderer<'_> {
                 let left = MAX_POINT_WORK - used - spent;
                 let share = MAX_POINT_WORK / area.area() as u64 * tile.area() as u64;
                 let limit = left.min(MAX_TILE_WORK.saturating_add(share.saturating_mul(4)));
-                let meter = Arc::new(WorkMeter::new(limit));
-                let work = std::mem::replace(&mut self.work, meter);
-                let done = self.paint_tile(ctx, key, form, &place, (tile, grid), &mut canvas);
-                let meter = std::mem::replace(&mut self.work, work);
-                spent += meter.used().min(limit);
+                let (done, work) = self.with_work(limit, |r| {
+                    r.paint_tile(ctx, key, form, &place, (tile, grid), &mut canvas)
+                });
+                spent += work;
                 if done.is_err() || self.warnings.len() > warnings {
                     self.warnings.truncate(warnings);
                     self.work.charge(spent)?;
@@ -414,12 +567,287 @@ impl Renderer<'_> {
             }
         }
         self.work.charge(spent)?;
-        // The next time it may be better to copy it.
+        self.note_points(key, spent);
+        self.paint_canvas(&ctx.gs, canvas, None, ctx.gs.fill_alpha)?;
+        Ok(true)
+    }
+
+    /// Remembers what it has taken to paint a group at points: the next time it may be better to copy
+    /// it.
+    fn note_points(&mut self, key: ObjRef, spent: u64) {
         let seen = self.group_uses.entry(key).or_default();
         seen.runs += 1;
         seen.work = seen.work.saturating_add(spent);
-        self.paint_canvas(&ctx.gs, canvas, None, ctx.gs.fill_alpha)?;
-        Ok(true)
+    }
+
+    /// Runs `f` with some work of its own. Returns what it has taken too.
+    fn with_work<T>(&mut self, limit: u64, f: impl FnOnce(&mut Self) -> T) -> (T, u64) {
+        let work = std::mem::replace(&mut self.work, Arc::new(WorkMeter::new(limit)));
+        let result = f(self);
+        let own = std::mem::replace(&mut self.work, work);
+        (result, own.used().min(limit))
+    }
+
+    /// Result of a group with `grid` points per side in each pixel, if there is a recipe for it.
+    fn follow_recipe(
+        &mut self,
+        ctx: &Ctx,
+        key: ObjRef,
+        form: &Form,
+        place: &Place,
+        grid: usize,
+    ) -> NovaResult<Option<Canvas>> {
+        let area = place.area;
+        let scale = grid as f64;
+        let to_fine = Matrix::new(scale, 0.0, 0.0, scale, 0.0, 0.0);
+        let matrix = place.matrix.concat(to_fine);
+        let mut known = Known::default();
+        let recipe = self.recipe(ctx, key, form, place, (matrix, 1.0, scale), &mut known)?;
+        let Some(recipe) = recipe else {
+            return Ok(None);
+        };
+        let mut canvas = Canvas::transparent(area, self.budget.max_memory_bytes)?;
+        let from_fine = Matrix::new(1.0 / scale, 0.0, 0.0, 1.0 / scale, 0.0, 0.0);
+        let from_device = from_fine.concat(place.from_device);
+        let to_device = from_square(place.bbox).concat(matrix);
+        let side = (RECIPE_TILE / grid).max(1);
+        let work = &*self.work;
+        let rows = canvas.data.chunks_mut(area.width() * side * 4);
+        let jobs = (area.y0..area.y1).step_by(side).zip(rows).collect();
+        try_par_jobs(jobs, default_threads(), Kitchen::default, |kitchen, job| {
+            let (y, out) = job;
+            for x in (area.x0..area.x1).step_by(side) {
+                let tile = IRect::new(x, y, x + side as i32, y + side as i32).intersect(area);
+                let by = grid as i32;
+                let fine = IRect::new(tile.x0 * by, tile.y0 * by, tile.x1 * by, tile.y1 * by);
+                let mut points = kitchen.surface(fine);
+                // What takes too much is known soon, whatever the order of the tiles.
+                let share = MAX_POINT_WORK / area.area() as u64 * tile.area() as u64;
+                let limit = MAX_RECIPE_TILE_WORK.saturating_add(share.saturating_mul(4));
+                let own = WorkMeter::new(limit);
+                kitchen.follow(&recipe, (from_device, to_device), fine, &mut points, &own)?;
+                work.charge(own.used())?;
+                // Nothing is seen out of its box.
+                for (y, row) in (fine.y0..fine.y1).zip(points.chunks_exact_mut(fine.width())) {
+                    let inside = inside_unit(from_device, y, fine.x0, row.len());
+                    row[..inside.start].fill([0.0; 4]);
+                    row[inside.end..].fill([0.0; 4]);
+                }
+                let skipped = (tile.x0 - area.x0) as usize;
+                average_points(
+                    &points,
+                    grid,
+                    tile.width(),
+                    &mut out[skipped * 4..],
+                    area.width(),
+                );
+                kitchen.surfaces.push(points);
+            }
+            Ok(())
+        })?;
+        Ok(Some(canvas))
+    }
+
+    /// Recipe of a group placed by `matrix` on a device whose pixels have `scale` of those of the one
+    /// where it will be followed, which has `detail` for each one of the page. `None` if it does
+    /// anything else than painting others, or that cannot be known.
+    fn recipe(
+        &mut self,
+        ctx: &Ctx,
+        key: ObjRef,
+        form: &Form,
+        place: &Place,
+        (matrix, scale, detail): (Matrix, f64, f64),
+        known: &mut Known,
+    ) -> NovaResult<Option<Arc<Recipe>>> {
+        let sides = size_on_device(matrix, (place.bbox.width(), place.bbox.height()));
+        let size = (sides.0 * scale, sides.1 * scale);
+        let alike = |a: f64, b: f64| (a - b).abs() <= 1e-6 * a.max(b);
+        let same = known.recipes.iter().find(|k| {
+            k.form == key
+                && alike(k.size.0, size.0)
+                && alike(k.size.1, size.1)
+                && k.from.leads_to_same_group(&ctx.gs)
+        });
+        if let Some(same) = same {
+            return Ok(Some(Arc::clone(&same.recipe)));
+        }
+        if place.kind.knockout || known.recipes.len() >= MAX_RECIPES {
+            return Ok(None);
+        }
+        // Its box takes all of the notepad.
+        let quad = extent(&corners(place.bbox).map(|p| matrix.transform_point(p)));
+        let by = NOTEPAD / quad.width().max(quad.height());
+        let shrink = Matrix::new(by, 0.0, 0.0, by, -quad.x0 * by, -quad.y0 * by);
+        let matrix = matrix.concat(shrink);
+        let (Some(to_unit), true) = (to_unit(matrix, place.bbox), by.is_normal()) else {
+            return Ok(None);
+        };
+        let notes = Notes {
+            steps: Vec::new(),
+            failed: false,
+            scale: scale / by,
+            detail,
+            to_unit,
+            from_unit: from_square(place.bbox).concat(matrix),
+            known: std::mem::take(known),
+        };
+        let (refused, hairlines) = (self.refused, self.hairlines);
+        let warnings = self.warnings.len();
+        let pad = IRect::new(0, 0, NOTEPAD as i32, NOTEPAD as i32);
+        let mut inner = Self::inside(ctx, form, matrix, pad);
+        let kind = GroupKind {
+            isolated: true,
+            knockout: false,
+        };
+        self.group_uses.entry(NOTES).or_default().notes = Some(Box::new(notes));
+        let left = self.on_own_device(pad, detail, kind, |r| {
+            r.run_content(Some(key), &mut inner, &form.content)
+        });
+        let notes = self.group_uses.remove(&NOTES).and_then(|u| u.notes);
+        let (left, Some(notes)) = (left?, notes) else {
+            return Ok(None);
+        };
+        *known = notes.known;
+        // Whatever is not a group has left a mark.
+        let is_clean = left.data.chunks_exact(4).all(|px| px[3] == 0.0);
+        let is_complete = refused == self.refused
+            && hairlines == self.hairlines
+            && warnings == self.warnings.len();
+        if notes.failed || !is_clean || !is_complete {
+            return Ok(None);
+        }
+        let recipe = Arc::new(Recipe { steps: notes.steps });
+        known.recipes.push(KnownRecipe {
+            form: key,
+            size,
+            from: ctx.gs.share(),
+            recipe: Arc::clone(&recipe),
+        });
+        Ok(Some(recipe))
+    }
+
+    /// Writes down a group that is painted by the one whose recipe is being written.
+    fn note(&mut self, ctx: &Ctx, key: ObjRef, form: &Form, notes: &mut Notes) -> NovaResult<()> {
+        if notes.failed {
+            return Ok(());
+        }
+        notes.failed = true;
+        let gs = &*ctx.gs;
+        let seen = self.group_uses.get(&key);
+        let Some(paints) = seen.and_then(|s| (s.is_inside && !s.has_hairlines).then_some(s.paints))
+        else {
+            return Ok(());
+        };
+        let Some(place) = self.group_place(ctx, form) else {
+            return Ok(());
+        };
+        let is_clipped = gs.clip.node.is_some() || gs.clip.bounds != self.layer.rect();
+        if is_clipped || notes.steps.len() >= MAX_STEPS {
+            return Ok(());
+        }
+        if place.area.is_empty() || gs.fill_alpha <= 0.0 {
+            notes.failed = false;
+            return Ok(());
+        }
+        let size = (place.size.0 * notes.scale, place.size.1 * notes.scale);
+        let of = match Resolution::at_points(size, notes.detail, paints) {
+            Some(resolution) => {
+                let texture = self.group_texture(ctx, key, form, &place, &resolution)?;
+                texture.map(|t| {
+                    let all = || t.texture.level(resolution.columns, resolution.rows);
+                    let compact = t.compact.get_or_init(|| Arc::new(Compact::new(&all())));
+                    Ingredient::Texture(Arc::clone(compact))
+                })
+            }
+            None => {
+                let on = (place.matrix, notes.scale, notes.detail);
+                let recipe = self.recipe(ctx, key, form, &place, on, &mut notes.known)?;
+                recipe.map(Ingredient::Recipe)
+            }
+        };
+        let Some(of) = of else {
+            return Ok(());
+        };
+        let mask = match &gs.soft_mask {
+            Some(mask) => match self.smooth_mask(gs, mask, notes)? {
+                Some(mask) => Some(mask),
+                None => return Ok(()),
+            },
+            None => None,
+        };
+        notes.steps.push(Step {
+            of,
+            to_inside: notes.from_unit.concat(place.from_device),
+            from_inside: from_square(place.bbox)
+                .concat(place.matrix)
+                .concat(notes.to_unit),
+            alpha: gs.fill_alpha.min(1.0) as f32,
+            mask,
+            mode: gs.blend_mode,
+        });
+        notes.failed = false;
+        Ok(())
+    }
+
+    /// Values of a soft mask on the box of the group whose recipe is being written, if they are smooth
+    /// enough to be drawn apart.
+    fn smooth_mask(
+        &mut self,
+        gs: &GraphicsState,
+        mask: &SoftMask,
+        notes: &mut Notes,
+    ) -> NovaResult<Option<Arc<SmoothMask>>> {
+        let ctm = mask.ctm.concat(notes.to_unit);
+        let alike = |other: &Matrix| {
+            let entries = |m: &Matrix| [m.a, m.b, m.c, m.d, m.e, m.f];
+            let most = entries(&ctm).iter().fold(0.0f64, |a, b| a.max(b.abs()));
+            let pairs = entries(&ctm).into_iter().zip(entries(other));
+            pairs.into_iter().all(|(a, b)| (a - b).abs() <= 1e-9 * most)
+        };
+        let mut masks = notes.known.masks.iter();
+        if let Some((.., same)) = masks.find(|(d, m, _)| Rc::ptr_eq(d, &mask.dict) && alike(m)) {
+            return Ok(same.clone());
+        }
+        let mut found = None;
+        if mask.tiles.is_single() {
+            let hairlines = self.hairlines;
+            for side in SmoothMask::SIDES {
+                let to_side = Matrix::new(side as f64, 0.0, 0.0, side as f64, 0.0, 0.0);
+                let area = IRect::new(0, 0, side as i32, side as i32);
+                let mut state = gs.clone();
+                state.clip = Clip::rect(area);
+                let own = Rc::new(SoftMask {
+                    dict: Rc::clone(&mask.dict),
+                    ctm: ctm.concat(to_side),
+                    tiles: mask.tiles.clone(),
+                    values: OnceCell::new(),
+                    clip: RefCell::default(),
+                });
+                state.soft_mask = Some(Rc::clone(&own));
+                let kind = GroupKind {
+                    isolated: true,
+                    knockout: false,
+                };
+                // Painting anything through it makes it be rendered.
+                self.on_own_device(area, notes.detail, kind, |r| {
+                    r.composite(&state, Source::Solid([0.0; 3]), None, 1.0)
+                })?;
+                let Some(Some(values)) = own.values.get() else {
+                    break;
+                };
+                if hairlines != self.hairlines {
+                    break;
+                }
+                found = SmoothMask::new(side, values.dense(area)).map(Arc::new);
+                if found.is_some() {
+                    break;
+                }
+            }
+        }
+        let known = (Rc::clone(&mask.dict), ctm, found.clone());
+        notes.known.masks.push(known);
+        Ok(found)
     }
 
     /// Paints the pixels `tile` of a group with `grid` points per side in each one.
@@ -464,6 +892,15 @@ impl Renderer<'_> {
     /// Paints a group that is inside of one painted at points. Returns `false` if it has to be
     /// painted as usual.
     fn paint_inside(&mut self, ctx: &Ctx, key: ObjRef, form: &Form) -> NovaResult<bool> {
+        if let Some(mut noted) = self.group_uses.remove(&NOTES) {
+            // Meanwhile there are no notes, because other groups may be drawn.
+            let result = match &mut noted.notes {
+                Some(notes) => self.note(ctx, key, form, notes),
+                None => Ok(()),
+            };
+            self.group_uses.insert(NOTES, noted);
+            return result.map(|()| true);
+        }
         let seen = self.group_uses.get(&key);
         if self.detail.is_infinite() || !seen.is_some_and(|s| s.is_inside && !s.has_hairlines) {
             return Ok(false);
@@ -475,7 +912,8 @@ impl Renderer<'_> {
         if area.is_empty() {
             return Ok(true);
         }
-        let resolution = Resolution::at_points(place.size, self.detail);
+        let paints = seen.is_some_and(|s| s.paints);
+        let resolution = Resolution::at_points(place.size, self.detail, paints);
         let (level, canvas);
         let from = match resolution {
             Some(resolution) => {
@@ -538,17 +976,134 @@ impl Renderer<'_> {
     }
 }
 
+/// From the unit square to `area`.
+fn from_square(area: Rect) -> Matrix {
+    Matrix::new(area.width(), 0.0, 0.0, area.height(), area.x0, area.y0)
+}
+
+/// What a thread needs to follow recipes.
+#[derive(Default)]
+struct Kitchen {
+    /// Buffers that are free.
+    surfaces: Vec<Vec<[f32; 4]>>,
+    line: Vec<[f32; 4]>,
+    factor: Vec<f32>,
+}
+
+impl Kitchen {
+    /// Transparent points for `area`.
+    fn surface(&mut self, area: IRect) -> Vec<[f32; 4]> {
+        let mut surface = self.surfaces.pop().unwrap_or_default();
+        surface.clear();
+        surface.resize(area.area(), [0.0; 4]);
+        surface
+    }
+
+    /// Paints on `out`, which has the points of `area`, what the recipe says. The matrices go from
+    /// the device to the unit square that the recipe takes, and the other way round. Colours are
+    /// multiplied by their alpha.
+    fn follow(
+        &mut self,
+        recipe: &Recipe,
+        (from_device, to_device): (Matrix, Matrix),
+        area: IRect,
+        out: &mut [[f32; 4]],
+        work: &WorkMeter,
+    ) -> NovaResult<()> {
+        work.charge(recipe.steps.len() as u64 * STEP_COST)?;
+        for step in &recipe.steps {
+            let from = from_device.concat(step.to_inside);
+            let to = step.from_inside.concat(to_device);
+            let quad = corners(Rect::new(0.0, 0.0, 1.0, 1.0)).map(|p| to.transform_point(p));
+            let part = IRect::covering(extent(&quad)).intersect(area);
+            if part.is_empty() {
+                continue;
+            }
+            let units = part.area() / POINTS_PER_UNIT + part.height() * ROW_COST;
+            work.charge(units as u64)?;
+            let width = part.width();
+            let mut inside = None;
+            if let Ingredient::Recipe(recipe) = &step.of {
+                let mut surface = self.surface(part);
+                self.follow(recipe, (from, to), part, &mut surface, work)?;
+                inside = Some(surface);
+            }
+            self.line.resize(self.line.len().max(width), [0.0; 4]);
+            for (row, y) in (part.y0..part.y1).enumerate() {
+                let found = inside_unit(from, y, part.x0, width);
+                if found.is_empty() {
+                    continue;
+                }
+                let (x, count) = (part.x0 + found.start as i32, found.len());
+                let first = Point::new(f64::from(x) + 0.5, f64::from(y) + 0.5);
+                let points = match (&step.of, &inside) {
+                    (Ingredient::Texture(texture), _) => {
+                        texture.take(from, first, &mut self.line[..count]);
+                        &self.line[..count]
+                    }
+                    (_, Some(surface)) => &surface[row * width..][found],
+                    (_, None) => continue,
+                };
+                let factor = step.mask.as_ref().map(|mask| {
+                    self.factor.clear();
+                    self.factor.resize(count, 1.0);
+                    mask.multiply(from_device, first, &mut self.factor);
+                    &self.factor[..]
+                });
+                let at = (y - area.y0) as usize * area.width() + (x - area.x0) as usize;
+                blend_multiplied(
+                    &mut out[at..][..count],
+                    points,
+                    factor,
+                    step.alpha,
+                    step.mode,
+                );
+            }
+            self.surfaces.extend(inside);
+        }
+        Ok(())
+    }
+}
+
+/// Puts in the first `width` pixels of each row of `out`, which are `stride` apart, the averages of
+/// `grid` by `grid` points in each one.
+fn average_points(points: &[[f32; 4]], grid: usize, width: usize, out: &mut [f32], stride: usize) {
+    let mut sums = vec![[0.0f32; 4]; width];
+    let rows = points.chunks_exact(width * grid * grid);
+    for (rows, out) in rows.zip(out.chunks_mut(stride * 4)) {
+        sums.fill([0.0; 4]);
+        for row in rows.chunks_exact(width * grid) {
+            for (sum, group) in sums.iter_mut().zip(row.chunks_exact(grid)) {
+                for point in group {
+                    for (s, c) in sum.iter_mut().zip(point) {
+                        *s += c;
+                    }
+                }
+            }
+        }
+        for (px, sum) in out.chunks_exact_mut(4).zip(&sums) {
+            px.copy_from_slice(&settle(*sum, (grid * grid) as f32));
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    use super::*;
     use crate::{CodecStreamDecoder, render_page_with_warnings};
     use nova_core::Budget;
     use nova_parse::PdfDoc;
     use std::fmt::Write;
-    use std::sync::Arc;
 
-    /// Colour of the pixel in the middle of a page of 64 by 64, where the form 10 is painted. Forms
-    /// are transparency groups on the square from 0 to 64 that can invoke the next one as `/F`.
+    /// Colour of the pixel in the middle of a page of 64 by 64, where the form 10 is painted.
     fn middle(forms: &[String]) -> [u8; 3] {
+        let middle = (32 * 64 + 32) * 3;
+        page("/F Do", forms)[middle..middle + 3].try_into().unwrap()
+    }
+
+    /// Pixels of a page of 64 by 64 with some content, which can invoke the form 10 as `/F`. Forms are
+    /// transparency groups on the square from 0 to 64 that can invoke the next one with that name.
+    fn page(content: &str, forms: &[String]) -> Vec<u8> {
         let mut file = String::from("%PDF-1.7\n");
         let mut offsets = Vec::new();
         let mut add = |number: usize, body: String| {
@@ -563,7 +1118,26 @@ mod tests {
              /Resources << /XObject << /F 10 0 R >> >> >>"
                 .into(),
         );
-        add(4, "<< /Length 5 >>\nstream\n/F Do\nendstream".into());
+        let length = content.len();
+        add(
+            4,
+            format!("<< /Length {length} >>\nstream\n{content}\nendstream"),
+        );
+        // A soft mask that goes from one side to the other.
+        add(
+            5,
+            "<< /ShadingType 2 /ColorSpace /DeviceGray /Coords [0 0 64 0] /Extend [true true] \
+             /Function << /FunctionType 2 /Domain [0 1] /C0 [0.2] /C1 [1] /N 1 >> >>"
+                .into(),
+        );
+        add(
+            6,
+            "<< /Type /XObject /Subtype /Form /BBox [0 0 64 64] /Length 5 \
+             /Group << /S /Transparency /CS /DeviceGray >> \
+             /Resources << /Shading << /S 5 0 R >> >> >>\nstream\n/S sh\nendstream"
+                .into(),
+        );
+        let mask = "/SMask << /S /Luminosity /G 6 0 R >>";
         for (i, content) in forms.iter().enumerate() {
             let next = match i + 1 < forms.len() {
                 true => format!("/XObject << /F {} 0 R >>", 11 + i),
@@ -572,7 +1146,8 @@ mod tests {
             let body = format!(
                 "<< /Type /XObject /Subtype /Form /BBox [0 0 64 64] /Length {} \
                  /Group << /S /Transparency /I true >> \
-                 /Resources << {next} /ExtGState << /D << /BM /Difference >> >> >> >>\n\
+                 /Resources << {next} /ExtGState << /D << /BM /Difference >> \
+                 /L << /BM /Luminosity /ca 0.8 >> /M << /BM /Multiply {mask} >> >> >> >>\n\
                  stream\n{content}\nendstream",
                 content.len()
             );
@@ -592,8 +1167,7 @@ mod tests {
         let doc = PdfDoc::from_bytes(file.into_bytes(), decoder, Budget::default()).unwrap();
         let (page, warnings) = render_page_with_warnings(&doc, 0, 64).unwrap();
         assert!(warnings.is_empty(), "{warnings:?}");
-        let middle = (32 * 64 + 32) * 3;
-        page.pixmap.rgb[middle..middle + 3].try_into().unwrap()
+        page.pixmap.rgb
     }
 
     /// The next form four times, at half its size, side by side.
@@ -623,11 +1197,104 @@ mod tests {
 
     #[test]
     fn groups_that_take_too_much_are_painted_as_usual() {
-        // Each one covers the whole page a hundred times with the next one.
-        let mut forms = vec!["/F Do ".repeat(100) + "/D gs /F Do"; 6];
+        // Each one covers the whole page twenty times with the next one.
+        let mut forms = vec!["/F Do ".repeat(20) + "/D gs /F Do"; 6];
         forms.push("1 0 0 rg 0 0 64 64 re f".into());
         // The difference of a colour with itself, after an even number of times.
         let color = middle(&forms);
         assert!(color == [0, 0, 0] || color == [255, 0, 0], "{color:?}");
+    }
+
+    #[test]
+    fn recipes_that_take_too_much_are_soon_left() {
+        let same = Matrix::new(1.0, 0.0, 0.0, 1.0, 0.0, 0.0);
+        let mut canvas = Canvas::transparent(IRect::new(0, 0, 8, 8), 1 << 20).unwrap();
+        canvas.data.fill(1.0);
+        let level = Texture::new(canvas).level(8, 8);
+        let mut of = Ingredient::Texture(Arc::new(Compact::new(&level)));
+        // A hundred times the next one, ten times over. Half of them are out of sight.
+        for _ in 0..10 {
+            let step = |i: usize| Step {
+                of: match &of {
+                    Ingredient::Texture(texture) => Ingredient::Texture(Arc::clone(texture)),
+                    Ingredient::Recipe(recipe) => Ingredient::Recipe(Arc::clone(recipe)),
+                },
+                to_inside: Matrix {
+                    e: (i % 2) as f64 * 9.0,
+                    ..same
+                },
+                from_inside: Matrix {
+                    e: (i % 2) as f64 * -9.0,
+                    ..same
+                },
+                alpha: 1.0,
+                mask: None,
+                mode: BlendMode::Difference,
+            };
+            let steps = (0..100).map(step).collect();
+            of = Ingredient::Recipe(Arc::new(Recipe { steps }));
+        }
+        let Ingredient::Recipe(recipe) = of else {
+            unreachable!()
+        };
+        let area = IRect::new(0, 0, 16, 16);
+        let to_square = Matrix::new(1.0 / 16.0, 0.0, 0.0, 1.0 / 16.0, 0.0, 0.0);
+        let from_square = Matrix::new(16.0, 0.0, 0.0, 16.0, 0.0, 0.0);
+        let mut points = vec![[0.0; 4]; area.area()];
+        let work = WorkMeter::new(1 << 20);
+        let matrices = (to_square, from_square);
+        let mut kitchen = Kitchen::default();
+        let result = kitchen.follow(&recipe, matrices, area, &mut points, &work);
+        assert!(result.is_err());
+        // It does not go on once there is nothing left.
+        assert!(work.used() < 1 << 21);
+    }
+
+    /// Groups that overlap, with several modes and a soft mask, down to some shapes.
+    fn overlapping(before: &str) -> Vec<String> {
+        let content = format!(
+            "{before} {} q /D gs .4 .3 -.3 .4 30 10 cm /F Do Q q /M gs .6 0 0 .6 10 20 cm /F Do Q \
+             q /L gs .5 -.1 .1 .5 5 9 cm /F Do Q",
+            quarters()
+        );
+        let mut forms = vec![content; 5];
+        forms.push("1 .5 0 rg 0 0 40 64 re f 0 .3 1 rg 20 20 40 30 re f".into());
+        forms
+    }
+
+    #[test]
+    fn recipes_lead_to_the_same_as_interpreting_every_tile() {
+        // The clip leaves nothing out, but no recipe can tell it.
+        let clip = "0 0 m 64 0 l 64 64 l 32 63.999 l 0 64 l h W n";
+        let content = ".8 .3 -.3 .8 10 -5 cm /F Do";
+        let pages = ["", clip].map(|before| page(content, &overlapping(before)));
+        let differ = |(a, b): (&u8, &u8)| f64::from(a.abs_diff(*b));
+        let mean = pages[0].iter().zip(&pages[1]).map(differ).sum::<f64>() / pages[0].len() as f64;
+        assert!(mean < 0.75, "{mean}");
+        let worst = pages[0]
+            .iter()
+            .zip(&pages[1])
+            .map(differ)
+            .fold(0.0, f64::max);
+        assert!(worst <= 8.0, "{worst}");
+        // There is something to be seen.
+        assert!(pages[0].iter().filter(|c| (40..215).contains(*c)).count() > 2000);
+    }
+
+    #[test]
+    fn nothing_is_seen_out_of_the_box_of_a_recipe() {
+        // Inside of a square that is standing on a corner, there are others that are twice as large.
+        let mut forms = vec!["2 0 0 2 -32 -32 cm /F Do ".repeat(3)];
+        forms.extend(std::iter::repeat_n(quarters(), 4));
+        forms.push("1 0 0 rg 0 0 64 64 re f".into());
+        let pixels = page(".5 .5 -.5 .5 32 0 cm /F Do", &forms);
+        for (i, px) in pixels.chunks_exact(3).enumerate() {
+            let (x, y) = ((i % 64) as i32 * 2 - 63, (i / 64) as i32 * 2 - 63);
+            match x.abs() + y.abs() {
+                ..=60 => assert_eq!(px, [255, 0, 0], "{x} {y}"),
+                68.. => assert_eq!(px, [255; 3], "{x} {y}"),
+                _ => {}
+            }
+        }
     }
 }

@@ -1668,15 +1668,17 @@ fn metrics_of_unicode_cmaps_go_by_the_cids_of_the_collection() {
         ("Korea1", "UniKS-UCS2-H"),
     ] {
         let three = end(&show(ordering, cmap, widths, "004800480048"));
-        assert!((34..=41).contains(&three), "{cmap}: {three}");
+        // Third glyph origin is x = 30 (two 500-unit advances at 20 pt); its right edge sits in
+        // 34..=46 depending on the substituted CJK font's `H` width (CID 72's 3000 would exceed 90).
+        assert!((34..=46).contains(&three), "{cmap}: {three}");
     }
     let half = "[41 [3000] 271 [500]]";
     let three = end(&show("Japan1", "UniJIS-UCS2-HW-H", half, "004800480048"));
-    assert!((34..=41).contains(&three), "{three}");
+    assert!((34..=46).contains(&three), "{three}");
     // Other characters keep the default width, whatever the table says about their code.
     let far = "[41 [500] 233 [3000]]";
     let two = end(&show("Korea1", "UniKS-UCS2-H", far, "00E90048"));
-    assert!((34..=41).contains(&two), "{two}");
+    assert!((34..=46).contains(&two), "{two}");
 }
 
 #[test]

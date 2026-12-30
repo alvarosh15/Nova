@@ -33,7 +33,7 @@ pub use predictor::{apply_predictor, unfilter_png_row};
 pub use prefix::{
     DecodedPrefix, decode_filter_chain_prefix, decode_filter_prefix, encoded_prefix_len,
 };
-pub use rle::decode_run_length;
+pub use rle::{RleReader, decode_run_length};
 pub use streaming_image::{StreamingImageSpec, stream_flate_downsample};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

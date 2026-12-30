@@ -681,4 +681,10 @@ fn fixed_stripes_can_report_exclusive_boundary_but_cannot_repaint() {
             );
         }
     }
+    // Fixed-height striped encoders may also emit an empty initial EndOfStripe
+    // at y = 0 before the first region starting at y = 0.
+    let mut initial_eos = segment(1, 48, 1, &[], &header);
+    initial_eos.extend(segment(2, 50, 1, &[], &0u32.to_be_bytes()));
+    initial_eos.extend(black(3, 0));
+    assert_eq!(decode_jbig2(&initial_eos, None, 3).unwrap(), [0, 255, 255]);
 }

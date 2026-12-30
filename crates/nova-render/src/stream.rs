@@ -8,7 +8,9 @@
 use crate::image::Filters;
 use crate::interpreter::is_fatal;
 use crate::resources::ResourceLoader;
-use nova_codec::{FilterSpec, FlateDecoder, FlateParams, ParallelFlateReader, unfilter_png_row};
+use nova_codec::{
+    FilterSpec, FlateDecoder, FlateParams, ParallelFlateReader, RleReader, unfilter_png_row,
+};
 use nova_core::{NovaError, NovaResult};
 use nova_parse::{PdfDoc, PdfStream};
 use std::collections::BTreeMap;
@@ -452,6 +454,7 @@ enum Prediction {
 pub(crate) struct StreamedRows {
     stream: PdfStream,
     coding: Coding,
+    run_length: bool,
     prediction: Prediction,
     row_bytes: usize,
     /// Bytes per pixel, one at least.
@@ -469,10 +472,17 @@ impl StreamedRows {
         row_bytes: usize,
         rows: usize,
     ) -> Option<Self> {
+        let (filters, run_length) = match filters {
+            [prefix @ .., FilterSpec::RunLength] => (prefix, true),
+            _ => (filters, false),
+        };
         let coding = Coding::new(doc, stream, filters)?;
         let predictor = coding.flate.and_then(|params| params.predictor);
         let (prediction, pixel_bytes) = match predictor.filter(|p| p.predictor != 1) {
             None => (Prediction::None, 1),
+            // A predictor on an intermediate Flate stage operates on
+            // encoded runs, not on the final image rows.
+            Some(_) if run_length => return None,
             Some(p) => {
                 let pixel_bits = (p.colors as usize).checked_mul(p.bits_per_component as usize)?;
                 let bits = pixel_bits.checked_mul(p.columns as usize)?;
@@ -492,6 +502,7 @@ impl StreamedRows {
         Some(Self {
             stream: stream.clone(),
             coding,
+            run_length,
             prediction,
             row_bytes,
             pixel_bytes,
@@ -499,8 +510,10 @@ impl StreamedRows {
         })
     }
 
-    pub(crate) fn stream(&self) -> &PdfStream {
-        &self.stream
+    /// Large runs are cheap to replay, and caching their expansion can
+    /// consume hundreds of MiB even for a small compressed mask.
+    pub(crate) fn cacheable_stream(&self) -> Option<&PdfStream> {
+        (!self.run_length).then_some(&self.stream)
     }
 
     /// Size of the samples once decoded.
@@ -525,9 +538,16 @@ impl StreamedRows {
     /// Starts to decode the rows in a thread of `scope`.
     pub(crate) fn open<'s>(&self, doc: &'s PdfDoc, scope: &'s Scope<'s, '_>) -> RowReader {
         let tag = usize::from(self.prediction == Prediction::Png);
-        let total = (self.row_bytes + tag).saturating_mul(self.rows);
+        let total = self.row_bytes.saturating_add(tag).saturating_mul(self.rows);
         let max = total.saturating_add(MAX_EXCESS);
-        let samples = self.coding.open(doc, &self.stream, max, true);
+        // Worst case: one length byte per literal, followed by EOD.
+        let samples: Box<dyn Read + Send> = if self.run_length {
+            let encoded = max.saturating_mul(2).saturating_add(1);
+            let runs = self.coding.open(doc, &self.stream, encoded, true);
+            Box::new(RleReader::new(runs, max))
+        } else {
+            self.coding.open(doc, &self.stream, max, true)
+        };
         RowReader {
             input: read_ahead(scope, samples, CHUNK_BYTES, CHUNKS_AHEAD),
             prediction: self.prediction,
@@ -645,7 +665,9 @@ impl RowReader {
     /// Checks that the rows not read are in good order, and that little follows them.
     pub(crate) fn finish(mut self) -> NovaResult<()> {
         self.skip(self.left)?;
-        let mut rest = self.input.take(MAX_EXCESS as u64);
+        // Probe through the limit so a missing EOD or an oversized
+        // run immediately after the allowed excess is still reported.
+        let mut rest = self.input.take(MAX_EXCESS as u64 + 1);
         let mut buffer = [0u8; 4096];
         while rest.read(&mut buffer).map_err(damaged)? > 0 {}
         Ok(())
@@ -1000,6 +1022,27 @@ mod tests {
                 block.complete();
                 assert_eq!(block.samples(), expected[count..].concat());
             }
+        }
+    }
+
+    #[test]
+    fn run_length_checks_the_terminator_after_the_last_row() {
+        for tail in [&[][..], &[0, 3], &[128, 99]] {
+            let mut data = [129, 7].repeat(1 + MAX_EXCESS / 128);
+            data.extend(tail);
+            let doc = crate::image::tests::document(&[(String::new(), data)]);
+            let obj = doc
+                .resolve(&nova_parse::PdfObj::Ref(nova_parse::ObjRef::new(2, 0)))
+                .unwrap();
+            let stream = obj.as_stream().unwrap();
+            let rows = StreamedRows::new(&doc, stream, &[FilterSpec::RunLength], 16, 8).unwrap();
+            std::thread::scope(|scope| {
+                let mut reader = rows.open(&doc, scope);
+                let mut block = RowBlock::default();
+                reader.read(3, &mut block).unwrap();
+                assert_eq!(block.samples(), &[7; 48]);
+                assert_eq!(reader.finish().is_ok(), tail.first() == Some(&128));
+            });
         }
     }
 
