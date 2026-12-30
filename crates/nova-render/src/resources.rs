@@ -123,6 +123,7 @@ pub struct ExtGState {
     pub stroke_alpha: Option<f64>,
     pub fill_alpha: Option<f64>,
     pub alpha_is_shape: Option<bool>,
+    pub text_knockout: Option<bool>,
     pub blend_mode: Option<BlendMode>,
     /// `Some(None)` is `/SMask /None`, which removes the current mask.
     pub soft_mask: Option<Option<Rc<SoftMaskDict>>>,
@@ -1110,6 +1111,7 @@ impl<'a> ResourceLoader<'a> {
             stroke_alpha: alpha("CA"),
             fill_alpha: alpha("ca"),
             alpha_is_shape: self.boolean(dict, "AIS"),
+            text_knockout: self.boolean(dict, "TK"),
             blend_mode: self.blend_mode(&array("BM")),
             soft_mask: self.soft_mask(dict, resources)?,
         })

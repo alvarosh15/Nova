@@ -197,6 +197,9 @@ pub(crate) struct Done {
     /// State at the end, and which fields have to be changed.
     pub(crate) look: Look,
     pub(crate) set: Fields,
+    /// Whether it ends inside of a text object that it has started, or outside after having ended
+    /// one. `None` if it does neither.
+    pub(crate) in_text: Option<bool>,
     pub(crate) work: u64,
 }
 
@@ -373,6 +376,7 @@ struct Run<'a> {
     used: Fields,
     inherits_fill: bool,
     batch: Batch,
+    in_text: Option<bool>,
     work: u64,
 }
 
@@ -403,6 +407,7 @@ impl Runner {
             used: Fields::default(),
             inherits_fill: false,
             batch: Batch::unhurried(),
+            in_text: None,
             work: 0,
         };
         let mut steps = tape.steps[steps].iter();
@@ -436,6 +441,7 @@ impl Runner {
             inherits_fill: run.inherits_fill,
             look: run.look,
             set: run.set,
+            in_text: run.in_text,
             work: run.work,
         })
     }
@@ -585,8 +591,11 @@ impl Run<'_> {
             Op::Hint => {}
 
             // Text.
-            Op::BeginText => self.look.text = Some((Matrix::IDENTITY, Matrix::IDENTITY)),
-            Op::EndText => {}
+            Op::BeginText => {
+                self.look.text = Some((Matrix::IDENTITY, Matrix::IDENTITY));
+                self.in_text = Some(true);
+            }
+            Op::EndText => self.in_text = Some(false),
             Op::CharSpace | Op::WordSpace | Op::HorizontalScale | Op::Leading | Op::Rise => {
                 (self.used.spacing, self.set.spacing) = (true, true);
                 let [value] = args.numbers()?;

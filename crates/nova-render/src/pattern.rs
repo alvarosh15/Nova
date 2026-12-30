@@ -205,7 +205,7 @@ pub(crate) struct TilingPattern {
     step: (f64, f64),
     matrix: Matrix,
     /// Without its own resources, the cell uses those of the content that selects the pattern.
-    resources: Option<Rc<Resources>>,
+    pub(crate) resources: Option<Rc<Resources>>,
     stream: PdfStream,
     content: OnceCell<Vec<u8>>,
 }

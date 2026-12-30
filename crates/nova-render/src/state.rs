@@ -190,6 +190,19 @@ impl Color {
             && (Arc::ptr_eq(space, &other.space) || device(space) && *space == other.space)
     }
 
+    /// Whether both paint the same, known patterns included.
+    fn paints_like(&self, other: &Self) -> bool {
+        match (&self.pattern, &other.pattern) {
+            (Some(a), Some(b)) => {
+                Rc::ptr_eq(&a.pattern, &b.pattern)
+                    && a.matrix == b.matrix
+                    && self.rgb == other.rgb
+                    && self.marks == other.marks
+            }
+            _ => self.is_same(other),
+        }
+    }
+
     pub fn black() -> Self {
         Self {
             space: Arc::new(ColorSpace::DeviceGray),
@@ -290,6 +303,8 @@ pub struct GraphicsState {
     pub alpha_is_shape: bool,
     pub blend_mode: BlendMode,
     pub soft_mask: Option<Rc<SoftMask>>,
+    /// Whether the glyphs of a text object knock each other out (`/TK`, §9.3.8).
+    pub text_knockout: bool,
     pub stroke_adjust: bool,
     pub stroke_style: StrokeStyle,
     pub text: TextState,
@@ -307,6 +322,7 @@ impl GraphicsState {
             alpha_is_shape: false,
             blend_mode: BlendMode::Normal,
             soft_mask: None,
+            text_knockout: true,
             stroke_adjust: false,
             stroke_style: StrokeStyle::default(),
             text: TextState::default(),
@@ -335,6 +351,7 @@ impl GraphicsState {
             alpha_is_shape,
             blend_mode,
             soft_mask,
+            text_knockout,
             stroke_adjust,
             stroke_style,
             text,
@@ -348,10 +365,36 @@ impl GraphicsState {
             && *stroke_alpha == other.stroke_alpha
             && *alpha_is_shape == other.alpha_is_shape
             && *blend_mode == other.blend_mode
+            && *text_knockout == other.text_knockout
             && *stroke_adjust == other.stroke_adjust
             && *stroke_style == other.stroke_style
             && text.is_same(&other.text)
             && clip.is_same(&other.clip)
+    }
+
+    /// Whether filling, or else stroking, the same path with both states gives the same result. Like
+    /// [`Self::is_same`], but the text state does not matter and it knows some more cases.
+    pub(crate) fn paints_like(&self, other: &Self, stroke: bool) -> bool {
+        let same_mask = match (&self.soft_mask, &other.soft_mask) {
+            (None, None) => true,
+            (Some(a), Some(b)) => Rc::ptr_eq(a, b),
+            _ => false,
+        };
+        let same_paint = match stroke {
+            true => {
+                self.stroke_alpha == other.stroke_alpha
+                    && self.stroke_adjust == other.stroke_adjust
+                    && self.stroke_style == other.stroke_style
+                    && self.stroke.paints_like(&other.stroke)
+            }
+            false => self.fill_alpha == other.fill_alpha && self.fill.paints_like(&other.fill),
+        };
+        same_paint
+            && same_mask
+            && self.ctm == other.ctm
+            && self.alpha_is_shape == other.alpha_is_shape
+            && self.blend_mode == other.blend_mode
+            && self.clip.is_same(&other.clip)
     }
 
     /// Whether an isolated group whose content starts with either state is the same, apart from where
@@ -417,6 +460,11 @@ impl StateStack {
 
     pub fn depth(&self) -> usize {
         self.saved.len()
+    }
+
+    /// Changes the current state for another one.
+    pub(crate) fn replace(&mut self, state: Rc<GraphicsState>) {
+        self.current = state;
     }
 
     /// Current state for modification.

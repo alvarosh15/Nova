@@ -12,6 +12,7 @@ use crate::gallery::{Content, Gallery, ImageKey, Search, Watched};
 use crate::gradient::Gradient;
 use crate::image::{Image, ImageData};
 use crate::ink::Ink;
+use crate::knockout::{TextObject, may_change, steps_may_change};
 use crate::ocg::OptionalContent;
 use crate::pattern::{
     CellKey, CellTexture, Pattern, ShadingPattern, Tiles, corners, extent, polygon,
@@ -67,8 +68,6 @@ const HUGE_PATH: usize = 1 << 12;
 const BIG_PATH: usize = 1 << 18;
 /// Segments from which the edges of a clip are counted before making them.
 const MIN_COUNTED_PATH: usize = 1 << 16;
-/// Segments of the glyphs of one string that are filled together.
-const MAX_TEXT_VERBS: usize = 1 << 20;
 const FORM_CACHE_BYTES: usize = 256 << 20;
 const IMAGE_CACHE_BYTES: usize = 512 << 20;
 /// Most bytes of the content of a form that is decoded before running it.
@@ -147,9 +146,10 @@ pub(crate) struct Ctx {
     pending_clip: Option<FillRule>,
     /// Open marked-content sequences, and whether each one hides its content.
     marked: Vec<bool>,
-    hidden: usize,
+    pub(crate) hidden: usize,
     /// Glyphs added to the clipping path since `BT`, in device space.
     text_clip: Option<Path>,
+    pub(crate) text: TextObject,
     /// Depth of `BX`.
     compatibility: usize,
 }
@@ -170,6 +170,7 @@ impl Ctx {
             marked: Vec::new(),
             hidden: 0,
             text_clip: None,
+            text: TextObject::default(),
             compatibility: 0,
         }
     }
@@ -1007,8 +1008,9 @@ impl<'a> Renderer<'a> {
         }
     }
 
-    /// Whether the state in which a segment ran ahead is the current one.
-    fn is_right(&mut self, ctx: &Ctx, done: &Done) -> bool {
+    /// Whether the state in which a segment ran ahead is the current one. The step `end` of `tape`
+    /// comes after it.
+    fn is_right(&mut self, ctx: &Ctx, done: &Done, tape: &Tape, end: usize) -> bool {
         let gs = &*ctx.gs;
         let (scene, used) = (&done.scene, done.used);
         let look = &scene.look;
@@ -1021,6 +1023,12 @@ impl<'a> Renderer<'a> {
             && ctx.path.is_empty()
             && ctx.pending_clip.is_none()
             && ctx.text_clip.is_none()
+            // Strings that wait for the end of their text object are not for segments.
+            && !ctx.text.waits()
+            && !(done.in_text == Some(true)
+                && gs.text_knockout
+                && self.loader.may_show_through(&ctx.resources)
+                && steps_may_change(tape, end))
             && scene.surface == self.layer.rect()
             && look.ctm == gs.ctm
             && scene.clip.is(&gs.clip)
@@ -1064,6 +1072,11 @@ impl<'a> Renderer<'a> {
         if let Some((tm, tlm)) = look.text {
             (text.tm, text.tlm) = (tm, tlm);
         }
+        match done.in_text {
+            Some(true) => ctx.text = TextObject::opaque(ctx.gs.text_knockout),
+            Some(false) => ctx.text = TextObject::default(),
+            None => {}
+        }
         if let Some(batch) = self.layer.batch() {
             batch.append(done.batch, inherited.unwrap_or_default());
         }
@@ -1091,7 +1104,7 @@ impl<'a> Renderer<'a> {
             if let Some(batch) = self.layer.batch() {
                 batch.close();
             }
-            match done.filter(|done| self.is_right(ctx, done)) {
+            match done.filter(|done| self.is_right(ctx, done, tape, steps.end)) {
                 Some(done) => self.accept(ctx, done, fonts)?,
                 None => {
                     missed = true;
@@ -1126,6 +1139,7 @@ impl<'a> Renderer<'a> {
         args: &mut Vec<Operand<'t>>,
         work: &mut u64,
     ) -> NovaResult<()> {
+        let end = steps.end;
         let mut steps = tape.steps[steps].iter().peekable();
         while let Some(step) = steps.next() {
             let (at, length, range) = match step {
@@ -1155,6 +1169,7 @@ impl<'a> Renderer<'a> {
                         steps.next();
                         self.charge_operator(operator, work)?;
                         if ctx.hidden == 0 {
+                            self.paint_text(ctx)?;
                             let result = self.paint_shape(ctx, verbs, fill, stroke);
                             self.report(operator, result)?;
                         }
@@ -1174,6 +1189,9 @@ impl<'a> Renderer<'a> {
             self.charge_operator(operator, work)?;
             let result = self.operator(ctx, operator, args);
             self.report(operator, result)?;
+            if ctx.text.is_undecided() {
+                ctx.text.decide(steps_may_change(tape, end - steps.len()));
+            }
             args.clear();
         }
         Ok(())
@@ -1196,6 +1214,10 @@ impl<'a> Renderer<'a> {
         let result = self.run_operators(ctx, content, &mut args, more, &mut work);
         operands.extend(args.into_iter().map(Operand::into_owned));
         self.work.charge(work)?;
+        if !more && result.is_ok() {
+            // The text object may lack its end.
+            self.paint_text(ctx)?;
+        }
         result
     }
 
@@ -1219,6 +1241,9 @@ impl<'a> Renderer<'a> {
                         self.charge_operator(operator, work)?;
                         let result = self.operator(ctx, operator, operands);
                         self.report(operator, result)?;
+                        if ctx.text.is_undecided() {
+                            ctx.text.decide(may_change(&content[next..]));
+                        }
                         operands.clear();
                     }
                 }
@@ -1255,6 +1280,7 @@ impl<'a> Renderer<'a> {
                 Token::Keyword(operator) => {
                     self.charge_operator(operator, work)?;
                     let result = if operator == b"BI" {
+                        self.paint_text(ctx)?;
                         match self.inline_image(ctx, &mut lexer, more) {
                             Ok(false) => return Ok(start),
                             result => result.map(|_| ()),
@@ -1263,6 +1289,9 @@ impl<'a> Renderer<'a> {
                         self.operator(ctx, operator, operands)
                     };
                     self.report(operator, result)?;
+                    if ctx.text.is_undecided() {
+                        ctx.text.decide(may_change(lexer.rest()));
+                    }
                     operands.clear();
                     continue;
                 }
@@ -1296,7 +1325,7 @@ impl<'a> Renderer<'a> {
     }
 
     /// Turns the error of an operator into a warning unless it is fatal.
-    fn report(&mut self, operator: &[u8], result: NovaResult<()>) -> NovaResult<()> {
+    pub(crate) fn report(&mut self, operator: &[u8], result: NovaResult<()>) -> NovaResult<()> {
         match result {
             Err(e) if !is_fatal(&e) => {
                 self.warn(format!("{}: {e}", String::from_utf8_lossy(operator)));
@@ -1697,8 +1726,14 @@ impl<'a> Renderer<'a> {
             }
 
             // Shadings, images and forms.
-            b"sh" => self.shade(ctx, name(args)?)?,
-            b"Do" => self.external_object(ctx, name(args)?)?,
+            b"sh" => {
+                self.paint_text(ctx)?;
+                self.shade(ctx, name(args)?)?;
+            }
+            b"Do" => {
+                self.paint_text(ctx)?;
+                self.external_object(ctx, name(args)?)?;
+            }
 
             // Text.
             b"BT" => {
@@ -1706,8 +1741,11 @@ impl<'a> Renderer<'a> {
                 text.tm = Matrix::IDENTITY;
                 text.tlm = Matrix::IDENTITY;
                 ctx.text_clip = None;
+                self.begin_text(ctx)?;
             }
             b"ET" => {
+                self.paint_text(ctx)?;
+                ctx.text = TextObject::default();
                 if let Some(path) = ctx.text_clip.take() {
                     self.clip(ctx, &path, Winding::Fill(FillRule::NonZero))?;
                 }
@@ -1741,10 +1779,10 @@ impl<'a> Renderer<'a> {
                 text.tlm = text.tm;
             }
             b"T*" => next_line(ctx, 0.0, -ctx.gs.text.leading),
-            b"Tj" => self.show_text(ctx, string(args)?)?,
+            b"Tj" => self.show_items(ctx, [ShownText::Text(string(args)?)])?,
             b"'" => {
                 next_line(ctx, 0.0, -ctx.gs.text.leading);
-                self.show_text(ctx, string(args)?)?;
+                self.show_items(ctx, [ShownText::Text(string(args)?)])?;
             }
             b"\"" => {
                 let text = string(args)?;
@@ -1753,16 +1791,12 @@ impl<'a> Renderer<'a> {
                 state.word_space = word_space;
                 state.char_space = char_space;
                 next_line(ctx, 0.0, -ctx.gs.text.leading);
-                self.show_text(ctx, text)?;
+                self.show_items(ctx, [ShownText::Text(text)])?;
             }
             b"TJ" => {
                 let items = args.last().and_then(Operand::shown);
-                for item in items.ok_or_else(|| bad("operator needs an array"))? {
-                    match item {
-                        ShownText::Text(bytes) => self.show_text(ctx, bytes)?,
-                        ShownText::Gap(gap) => advance_text(ctx, -gap / 1000.0, 0.0),
-                    }
-                }
+                let items = items.ok_or_else(|| bad("operator needs an array"))?;
+                self.show_items(ctx, items)?;
             }
             b"d0" | b"d1" if !ctx.is_glyph => return Err(bad("only allowed in Type 3 glyphs")),
             b"d0" => {}
@@ -1840,6 +1874,7 @@ impl<'a> Renderer<'a> {
         let gs = ctx.gs.edit();
         let style = &mut gs.stroke_style;
         gs.stroke_adjust = params.stroke_adjust.unwrap_or(gs.stroke_adjust);
+        gs.text_knockout = params.text_knockout.unwrap_or(gs.text_knockout);
         if let Some(v) = params.line_width {
             style.line_width = v.abs();
         }
@@ -1977,6 +2012,9 @@ impl<'a> Renderer<'a> {
         fill: Option<FillRule>,
         stroke: bool,
     ) -> NovaResult<()> {
+        if fill.is_some() || stroke {
+            self.paint_text(ctx)?;
+        }
         if ctx.pending_clip.is_some() && ctx.tiles.is_single() {
             ctx.check_clip(&self.budget)?;
         }
@@ -2097,7 +2135,7 @@ impl<'a> Renderer<'a> {
     }
 
     /// Fills and strokes a path given in user space.
-    fn paint_shape(
+    pub(crate) fn paint_shape(
         &mut self,
         ctx: &Ctx,
         verbs: &[PathVerb],
@@ -2211,7 +2249,7 @@ impl<'a> Renderer<'a> {
 
     /// Style of the strokes. The thinnest line of the page takes more than a pixel of what is drawn
     /// apart to be copied smaller (§8.4.3.2).
-    fn line_style<'s>(&self, gs: &'s GraphicsState) -> Cow<'s, StrokeStyle> {
+    pub(crate) fn line_style<'s>(&self, gs: &'s GraphicsState) -> Cow<'s, StrokeStyle> {
         let mut style = Cow::Borrowed(&gs.stroke_style);
         let scale = gs.ctm.a.hypot(gs.ctm.b).max(gs.ctm.c.hypot(gs.ctm.d));
         // Automatic stroke adjustment (§10.6.5): if even the widest
@@ -3038,6 +3076,25 @@ impl<'a> Renderer<'a> {
 
     // ---- Text ---------------------------------------------------------------------------------
 
+    /// Shows the strings of an operator. Outside of a text object, they are one on their own.
+    fn show_items<'t>(
+        &mut self,
+        ctx: &mut Ctx,
+        items: impl IntoIterator<Item = ShownText<'t>>,
+    ) -> NovaResult<()> {
+        let result = items.into_iter().try_for_each(|item| match item {
+            ShownText::Text(bytes) => self.show_text(ctx, bytes),
+            ShownText::Gap(gap) => {
+                advance_text(ctx, -gap / 1000.0, 0.0);
+                Ok(())
+            }
+        });
+        if !ctx.text.is_open() {
+            self.paint_text(ctx)?;
+        }
+        result
+    }
+
     fn show_text(&mut self, ctx: &mut Ctx, bytes: &[u8]) -> NovaResult<()> {
         let font = ctx.gs.text.font.clone();
         let font = font.ok_or_else(|| bad("no usable font selected"))?;
@@ -3045,20 +3102,57 @@ impl<'a> Renderer<'a> {
         let mut glyphs = std::mem::take(&mut self.glyphs);
         glyphs.clear();
         font.decode(bytes, &mut glyphs);
-        let result = self.show_glyphs(ctx, &font, &glyphs);
+        let result = self.work.charge(glyphs.len() as u64 * OPERATOR_COST);
+        let result = result.and_then(|()| match self.text_waits(ctx) {
+            true => self.keep_glyphs(ctx, &font, &glyphs),
+            false => self.show_glyphs(ctx, &font, &glyphs, false),
+        });
         self.glyphs = glyphs;
         result
     }
 
-    fn show_glyphs(&mut self, ctx: &mut Ctx, font: &Font, glyphs: &[Glyph]) -> NovaResult<()> {
-        self.work.charge(glyphs.len() as u64 * OPERATOR_COST)?;
+    /// Paints glyphs, or adds them to the clip, one by one. With `is_again` they already are in the
+    /// clip.
+    pub(crate) fn show_glyphs(
+        &mut self,
+        ctx: &mut Ctx,
+        font: &Font,
+        glyphs: &[Glyph],
+        is_again: bool,
+    ) -> NovaResult<()> {
         if let Font::Outline(font) = font
             && self.is_plain_text(ctx)
         {
             return self.show_plain(ctx, font, glyphs);
         }
-        // Outlines not painted yet, in user space.
-        let mut pending = Path::new();
+        self.place_glyphs(ctx, glyphs, |r, ctx, glyph, to_user| match font {
+            Font::Type3(f) => r.show_type3(ctx, f, glyph, to_user),
+            Font::Outline(f) => {
+                let Some(glyph) = f.outline(glyph, &r.budget)? else {
+                    return Ok(());
+                };
+                if r.show_dot(ctx, &glyph, to_user)? {
+                    return Ok(());
+                }
+                let path = glyph.path.transform(to_user);
+                if !is_again {
+                    r.clip_outline(ctx, &path)?;
+                }
+                let (fill, stroke) = painting(ctx.gs.text.render_mode);
+                r.paint_shape(ctx, &path.verbs, fill, stroke)
+            }
+        })
+    }
+
+    /// Moves the text position after each glyph, once `f` has got it with the matrix that takes it to
+    /// user space. Hidden ones are left out. If some fail the others go on, and the first error is
+    /// returned.
+    pub(crate) fn place_glyphs(
+        &mut self,
+        ctx: &mut Ctx,
+        glyphs: &[Glyph],
+        mut f: impl FnMut(&mut Self, &mut Ctx, Glyph, Matrix) -> NovaResult<()>,
+    ) -> NovaResult<()> {
         let mut result = Ok(());
         for &glyph in glyphs {
             let text = &ctx.gs.text;
@@ -3074,35 +3168,13 @@ impl<'a> Renderer<'a> {
             let to_user = origin.concat(size).concat(text.tm);
             let extra = text.char_space + if glyph.is_space { text.word_space } else { 0.0 };
             if ctx.hidden == 0 {
-                let drawn = match font {
-                    Font::Type3(f) => self.show_type3(ctx, f, glyph, to_user),
-                    Font::Outline(f) => match f.outline(glyph, &self.budget) {
-                        Ok(None) => Ok(()),
-                        Ok(Some(glyph)) if self.show_dot(ctx, &glyph, to_user)? => Ok(()),
-                        Ok(Some(glyph)) => {
-                            pending.verbs.extend(glyph.path.transform(to_user).verbs);
-                            // Overlapping glyphs count once when they are not opaque (§9.3.8).
-                            if ctx.gs.is_opaque(true) || pending.verbs.len() > MAX_TEXT_VERBS {
-                                let glyphs = std::mem::take(&mut pending);
-                                self.show_outlines(ctx, &glyphs)
-                            } else {
-                                Ok(())
-                            }
-                        }
-                        Err(e) => Err(e),
-                    },
-                };
-                match drawn {
+                match f(self, ctx, glyph, to_user) {
                     Err(e) if is_fatal(&e) => return Err(e),
-                    // The remaining glyphs are shown and the first error is reported.
                     Err(e) if result.is_ok() => result = Err(e),
                     _ => {}
                 }
             }
             advance_text(ctx, glyph.advance, extra);
-        }
-        if !pending.is_empty() {
-            self.show_outlines(ctx, &pending)?;
         }
         result
     }
@@ -3195,23 +3267,21 @@ impl<'a> Renderer<'a> {
         Ok(true)
     }
 
-    /// Paints glyph outlines, or adds them to the clip, according to the rendering mode (§9.3.6).
-    fn show_outlines(&mut self, ctx: &mut Ctx, path: &Path) -> NovaResult<()> {
-        let mode = ctx.gs.text.render_mode;
-        let fill = matches!(mode, 0 | 2 | 4 | 6).then_some(FillRule::NonZero);
-        let stroke = matches!(mode, 1 | 2 | 5 | 6);
-        if mode >= 4 {
-            let device = path.transform(ctx.gs.ctm);
-            let clip = ctx.text_clip.get_or_insert_with(Path::new);
-            clip.verbs.extend(device.verbs);
-            if clip.verbs.len() > MAX_PATH_VERBS {
-                return Err(NovaError::LimitExceeded("text clip too complex".into()));
-            }
+    /// Adds a glyph outline to the clip, if the rendering mode asks for it (§9.3.6).
+    pub(crate) fn clip_outline(&mut self, ctx: &mut Ctx, path: &Path) -> NovaResult<()> {
+        if ctx.gs.text.render_mode < 4 {
+            return Ok(());
         }
-        self.paint_shape(ctx, &path.verbs, fill, stroke)
+        let device = path.transform(ctx.gs.ctm);
+        let clip = ctx.text_clip.get_or_insert_with(Path::new);
+        clip.verbs.extend(device.verbs);
+        if clip.verbs.len() > MAX_PATH_VERBS {
+            return Err(NovaError::LimitExceeded("text clip too complex".into()));
+        }
+        Ok(())
     }
 
-    fn show_type3(
+    pub(crate) fn show_type3(
         &mut self,
         ctx: &Ctx,
         font: &Type3Font,
@@ -3246,6 +3316,12 @@ fn set_points(path: &mut Path, start: Point, current: Point) {
     path.move_to(start.x, start.y);
     path.line_to(current.x, current.y);
     path.verbs.truncate(path.verbs.len() - 2);
+}
+
+/// How to fill the glyphs shown with a rendering mode, and whether to stroke them (§9.3.6).
+pub(crate) fn painting(render_mode: u8) -> (Option<FillRule>, bool) {
+    let fill = matches!(render_mode, 0 | 2 | 4 | 6).then_some(FillRule::NonZero);
+    (fill, matches!(render_mode, 1 | 2 | 5 | 6))
 }
 
 /// Parameters of the text state that change where glyphs are.
@@ -3409,8 +3485,17 @@ mod tests {
     /// Pixels, warnings and work.
     fn picture(content: &[u8], way: Way) -> (Vec<u8>, Vec<String>, u64) {
         let doc = document("", &chain(1, 1));
-        let mut renderer = Renderer::new(&doc, IRect::new(0, 0, 40, 40)).unwrap();
         let resources = doc.page(0).unwrap().resources.clone();
+        picture_with(&doc, resources, content, way)
+    }
+
+    fn picture_with(
+        doc: &PdfDoc,
+        resources: PdfDict,
+        content: &[u8],
+        way: Way,
+    ) -> (Vec<u8>, Vec<String>, u64) {
+        let mut renderer = Renderer::new(doc, IRect::new(0, 0, 40, 40)).unwrap();
         let gs = GraphicsState::new(
             Matrix::new(4.0, 0.0, 0.0, 4.0, 0.0, 0.0),
             Clip::rect(renderer.device),
@@ -3510,6 +3595,51 @@ mod tests {
                     let has_images = content.windows(2).any(|w| w == b"BI");
                     assert!(cut.2 == whole.2 || has_images, "work of case {i}, {way:?}");
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn text_that_may_wait_can_be_cut_anywhere() {
+        let fonts = "<< /F << /Type /Font /Subtype /Type1 /BaseFont /Helvetica >> >>";
+        let states = "<< /T << /ca 0.5 >> /O << /ca 1 >> /N << /TK false >> /K << /TK true >> >>";
+        let doc = document("", &[fonts.to_owned(), states.to_owned()]);
+        let mut resources = PdfDict::new();
+        for (category, number) in [("Font", 5), ("ExtGState", 6)] {
+            resources.insert(category, PdfObj::Ref(ObjRef::new(number, 0)));
+        }
+        // Many things that can run ahead, some of them inside of a text object that goes on.
+        let dots = "0 9 .1 .1 re f ".repeat(40);
+        let one = |inside: &str| {
+            format!(
+                "{dots}BT /F 9 Tf 1 1 Td 1 0 0 rg (WW) Tj {inside} -3 0 Td 0 0 1 rg (WW) Tj ET \
+                 {dots}/O gs /K gs 1 1 1 rg 0 0 10 10 re f "
+            )
+        };
+        let last = "BT /F 9 Tf 1 1 Td 1 0 0 rg (WW) Tj /T gs 1 0 Td 0 1 0 rg (WW) Tj";
+        for inside in ["", "/O gs", "/T gs", "q /T gs (W) Tj Q", "/N gs /T gs"] {
+            let content = [&one(inside).repeat(12), last].concat();
+            let last = [&one(inside), last].concat();
+            let content = content.as_bytes();
+            let picture = |content: &[u8], way| picture_with(&doc, resources.clone(), content, way);
+            let whole = picture(content, Way::Whole);
+            assert!(
+                whole.0 == picture(last.as_bytes(), Way::Whole).0,
+                "{inside}"
+            );
+            let text = one(inside).len();
+            for way in [500, 1300, text / 3, text / 2 + 20, 4 * text].map(Way::Tapes) {
+                let cut = picture(content, way);
+                assert_eq!(cut.1, whole.1, "{inside}, {way:?}");
+                assert!(cut.0 == whole.0, "{inside}, {way:?}");
+                assert_eq!(cut.2, whole.2, "work of {inside}, {way:?}");
+            }
+            for at in 0..last.len().min(80) {
+                let way = Way::Long(last.len() - at);
+                assert!(
+                    picture(last.as_bytes(), way).0 == whole.0,
+                    "{inside}, {way:?}"
+                );
             }
         }
     }

@@ -3,6 +3,7 @@
 //! Every font other than Type 3 ends up as an [`OutlineFont`], which draws with the embedded font
 //! program or, without a usable one, with the substitution glyphs of `nova-font`.
 
+use crate::content::{Operand, Scanned, scan};
 use crate::dots::{GlyphSource, Placed, PlacedGlyphs};
 use crate::interpreter::is_fatal;
 use crate::raster::{IRect, Winding, orient_polygons, rasterize_mask};
@@ -66,7 +67,7 @@ impl Glyph {
 }
 
 pub(crate) enum Font {
-    Type3(Type3Font),
+    Type3(Box<Type3Font>),
     Outline(Box<OutlineFont>),
 }
 
@@ -78,7 +79,7 @@ impl Font {
             .ok_or_else(|| bad("font is not a dictionary"))?;
         Ok(match OutlineFont::load(loader, dict)? {
             Some(font) => Self::Outline(Box::new(font)),
-            None => Self::Type3(Type3Font::load(loader, dict)?),
+            None => Self::Type3(Box::new(Type3Font::load(loader, dict)?)),
         })
     }
 
@@ -180,9 +181,25 @@ pub(crate) struct Type3Font {
     pub(crate) matrix: Matrix,
     /// Without its own resources, the glyphs use those of the content that shows them.
     pub(crate) resources: Option<Rc<Resources>>,
+    /// `/FontBBox`, if it has some area.
+    bbox: Option<Rect>,
     procedures: HashMap<u8, PdfObj>,
     widths: Vec<f64>,
     decoded: RefCell<WeightedCache<u8, Rc<Vec<u8>>>>,
+}
+
+/// Rectangle given by two corners, if it has some area.
+fn some_box(corners: &[f64]) -> Option<Rect> {
+    let &[x0, y0, x1, y1] = corners else {
+        return None;
+    };
+    let r = Rect {
+        x0: x0.min(x1),
+        y0: y0.min(y1),
+        x1: x0.max(x1),
+        y1: y0.max(y1),
+    };
+    (r.x1 > r.x0 && r.y1 > r.y0).then_some(r)
 }
 
 /// Content stream that draws a glyph of a Type 3 font.
@@ -215,8 +232,10 @@ impl Type3Font {
             .collect();
         let widths = read_widths(loader, dict)?.unwrap_or_else(|| vec![None; 256]);
         let resources = loader.doc.dict_get(dict, "Resources")?;
+        let bbox = loader.numbers(dict, "FontBBox");
         Ok(Self {
             matrix,
+            bbox: bbox.as_deref().and_then(some_box),
             resources: resources
                 .as_dict()
                 .map(|r| Rc::new(Resources::new(r.clone()))),
@@ -225,6 +244,24 @@ impl Type3Font {
             widths: widths.iter().map(|w| w.unwrap_or(0.0) * matrix.a).collect(),
             decoded: RefCell::new(WeightedCache::new(PROCEDURE_CACHE_BYTES)),
         })
+    }
+
+    /// Box that should have all the marks of a glyph, in glyph space: the one that it declares with
+    /// `d1`, or else that of the font.
+    pub(crate) fn declared_box(&self, procedure: &Procedure) -> Option<Rect> {
+        let mut values = Vec::with_capacity(6);
+        let mut at = 0;
+        let own = loop {
+            match scan(&procedure.content, at) {
+                Some((Scanned::Operand(Operand::Number(v)), next)) if values.len() < 6 => {
+                    values.push(v);
+                    at = next;
+                }
+                Some((Scanned::Operator(b"d1"), _)) => break values.get(2..).and_then(some_box),
+                _ => break None,
+            }
+        };
+        own.or(self.bbox)
     }
 
     /// `None` for codes without a glyph.

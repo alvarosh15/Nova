@@ -36,6 +36,7 @@ mod ink;
 mod inline_scan;
 pub mod inspect;
 mod interpreter;
+mod knockout;
 mod mix;
 mod mosaic;
 pub mod ocg;

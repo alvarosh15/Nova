@@ -1516,49 +1516,6 @@ fn missing_width_does_not_stretch_glyphs() {
     assert!(wide.ink() > natural.ink() * 1.2);
 }
 
-/// Font program with a single glyph, a square of 600 by 600 units, called `zz` or `H`.
-fn compact_font(standard_name: bool) -> Vec<u8> {
-    let index = |items: &[&[u8]]| {
-        let mut out = vec![0, items.len() as u8];
-        if items.is_empty() {
-            return out;
-        }
-        out.push(1);
-        let mut end = 1;
-        out.push(end);
-        for item in items {
-            end += item.len() as u8;
-            out.push(end);
-        }
-        out.extend(items.concat());
-        out
-    };
-    let number = |v: i16| [&[28][..], &v.to_be_bytes()].concat();
-    let start = [&[1, 0, 4, 1][..], &index(&[b"T"])].concat();
-    let names = [index(&[b"zz"]), index(&[])].concat();
-    // `/charset` and `/CharStrings`, with offsets of fixed size.
-    let top = |charset: i16, glyphs: i16| {
-        index(&[&[&number(charset)[..], &[15], &number(glyphs), &[17]].concat()])
-    };
-    let charset = start.len() + top(0, 0).len() + names.len();
-    let top = top(charset as i16, charset as i16 + 3);
-    let sid: u16 = if standard_name { 41 } else { 391 };
-    let square = [
-        &number(0)[..],
-        &number(0),
-        &[21],
-        &number(600),
-        &[6],
-        &number(600),
-        &[7],
-        &number(-600),
-        &[6, 14],
-    ]
-    .concat();
-    let glyphs = index(&[&[14], &square]);
-    [&start[..], &top, &names, &[0], &sid.to_be_bytes(), &glyphs].concat()
-}
-
 #[test]
 fn embedded_fonts_without_the_glyphs_are_replaced() {
     let doc = |program: Option<Vec<u8>>| {

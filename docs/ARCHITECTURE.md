@@ -60,6 +60,7 @@ Designed for strict separation of concerns, zero external dependencies, `#![forb
    - Zero-length stroked subpaths with round caps (`1 J`) render exact disks per ISO 32000-1 §8.4.3.3.
    - Extreme edge-overlap or subpixel-dash scenes transition deterministically (based on geometric/work thresholds, never wall-clock timers) to bounded supersampling or phase-aware duty-cycle coverage to prevent unbounded work or OOM.
    - Transparency groups and soft masks render in horizontal bands with cycle detection on recursive Form XObjects.
+   - Text knockout (`/TK`, ISO 32000-1 §9.3.8): opaque text is painted at once; translucent text of a `BT`…`ET` object waits until the object ends, and then only the glyphs that overlap others need a knockout group.
 5. **Deferred/merged clipping chains (`nova-render`)**:
    - Consecutive clips at the same `q`/`Q` nesting level collapse cleanly instead of allocating a full-page mask per clip operator.
 6. **General Type 4 PostScript compiler (`nova-ps`)**:
