@@ -14,7 +14,11 @@ if [[ "${1:-}" != "--skip-cargo" ]]; then
   (cd "$REPO_ROOT" && cargo build --release --locked)
 fi
 
-echo "==> Packaging Nova.app..."
+# Extract workspace version dynamically from Cargo.toml
+NOVA_VERSION="$(awk -F'"' '/^\[workspace\.package\]/{in_pkg=1; next} /^\[/{in_pkg=0} in_pkg && /^version[[:space:]]*=/{print $2; exit}' "$REPO_ROOT/Cargo.toml")"
+NOVA_VERSION="${NOVA_VERSION:-0.4.0}"
+
+echo "==> Packaging Nova.app (v$NOVA_VERSION)..."
 rm -rf "$APP_DIR" "$BUILD_TMP"
 mkdir -p "$MACOS_DIR" "$RES_DIR" "$BUILD_TMP"
 
@@ -24,8 +28,9 @@ echo "==> Compiling native Swift AppKit viewer..."
 swiftc -O \
   -framework AppKit \
   -framework CoreGraphics \
+  -framework CoreImage \
   -framework UniformTypeIdentifiers \
-  "$SCRIPT_DIR/Sources/main.swift" \
+  "$SCRIPT_DIR/Sources/"*.swift \
   -o "$MACOS_DIR/NovaViewer"
 
 echo "==> Generating app icon..."
@@ -92,7 +97,7 @@ mkdir -p "$ICONSET"
 swift "$BUILD_TMP/gen_icon.swift" "$ICONSET"
 iconutil -c icns "$ICONSET" -o "$RES_DIR/AppIcon.icns"
 
-cat > "$CONTENTS/Info.plist" <<'EOF'
+cat > "$CONTENTS/Info.plist" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
@@ -104,9 +109,9 @@ cat > "$CONTENTS/Info.plist" <<'EOF'
     <key>CFBundleIdentifier</key>
     <string>dev.alvarosh15.nova</string>
     <key>CFBundleVersion</key>
-    <string>0.2.1</string>
+    <string>${NOVA_VERSION}</string>
     <key>CFBundleShortVersionString</key>
-    <string>0.2.1</string>
+    <string>${NOVA_VERSION}</string>
     <key>CFBundleExecutable</key>
     <string>NovaViewer</string>
     <key>CFBundleIconFile</key>

@@ -9,7 +9,7 @@ Built from the ISO 32000-1 specification and open codec/font standards, targetin
 - **Zero external dependencies**: `Cargo.lock` contains only the 8 internal `nova-*` workspace crates — pure Rust `std`, no `build.rs`, no proc-macros, no FFI, and no wrappers around MuPDF, PDFium, Poppler, FreeType, or any C/C++ library.
 - **100% safe Rust**: `#![forbid(unsafe_code)]` enforced workspace-wide across every crate.
 - **Bounded resource usage**: explicit memory, recursion-depth, work, and TrueType VM instruction budgets protect against malformed and adversarial PDFs.
-- **Native macOS viewer**: lightweight Swift + AppKit app (`apps/macos/`) driving `nova --serve` with Retina 2× rendering, thumbnail sidebar, drag & drop, and live frame telemetry.
+- **Native macOS viewer**: Swift + AppKit reader (`apps/macos/`) powered 100% by `nova --serve` (zero PDFKit) with Retina 2× rendering, text selection & copy, full-document search (`⌘F`) with highlights, thumbnails/outline/search sidebar, clickable links with Back/Forward history, two-page spread, pinch-to-zoom, Sepia/Smart Dark reading modes, native tabs, printing, PNG export, and live frame telemetry.
 - **Open standards & transparent attribution**: implemented from ISO 32000-1/2, RFC 1950/1951/2083, ITU-T T.4/T.6/T.81/T.88/T.800, OpenType/TrueType/CFF/Type 1, ICC.1, and FIPS 197. Bundled third-party mapping tables (Adobe Glyph List, Adobe CJK CMap/CID-to-Unicode resources) are documented with full license notices in [NOTICE](NOTICE).
 
 ## Requirements & Quick Start

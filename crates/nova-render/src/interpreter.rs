@@ -1027,7 +1027,8 @@ impl<'a> Renderer<'a> {
             && (!used.fill || has_same_space(&look.fill))
             && (!done.inherits_fill || fill.is_some_and(|fill| fill.visible().is_some()))
             && (!used.stroke || look.stroke.is_some() && look.stroke == Tint::of(&gs.stroke))
-            && (!used.style || look.style == gs.stroke_style)
+            // Segments do not apply device-dependent stroke adjustment.
+            && (!used.style || !gs.stroke_adjust && look.style == gs.stroke_style)
             && (!used.spacing
                 || look.spacing == spacing(&gs.text) && look.leading == gs.text.leading)
     }
@@ -1838,6 +1839,7 @@ impl<'a> Renderer<'a> {
         let tiles = ctx.tiles.clone();
         let gs = ctx.gs.edit();
         let style = &mut gs.stroke_style;
+        gs.stroke_adjust = params.stroke_adjust.unwrap_or(gs.stroke_adjust);
         if let Some(v) = params.line_width {
             style.line_width = v.abs();
         }
@@ -2204,7 +2206,7 @@ impl<'a> Renderer<'a> {
 
     /// Remembers whether there are lines whose width depends on the device.
     fn note_stroke(&mut self, gs: &GraphicsState) {
-        self.hairlines += u64::from(gs.stroke_style.line_width <= 0.0);
+        self.hairlines += u64::from(gs.stroke_adjust || gs.stroke_style.line_width <= 0.0);
     }
 
     /// Style of the strokes. The thinnest line of the page takes more than a pixel of what is drawn
@@ -2212,6 +2214,15 @@ impl<'a> Renderer<'a> {
     fn line_style<'s>(&self, gs: &'s GraphicsState) -> Cow<'s, StrokeStyle> {
         let mut style = Cow::Borrowed(&gs.stroke_style);
         let scale = gs.ctm.a.hypot(gs.ctm.b).max(gs.ctm.c.hypot(gs.ctm.d));
+        // Automatic stroke adjustment (§10.6.5): if even the widest
+        // direction is below one page pixel, use a device hairline.
+        // Leave wider strokes to the area-coverage rasterizer.
+        if gs.stroke_adjust
+            && style.line_width > 0.0
+            && style.line_width * crate::stroke::stretch(gs.ctm) < self.detail
+        {
+            style.to_mut().line_width = 0.0;
+        }
         if self.detail > 1.0 && style.line_width <= 0.0 && scale > 0.0 {
             let side = self.device.width().max(self.device.height());
             let width = self.detail.min(2.0 * side as f64);
@@ -3428,6 +3439,30 @@ mod tests {
             .print(paper, &renderer.budget, &renderer.work)
             .unwrap();
         (pixmap.rgb, renderer.warnings, work)
+    }
+
+    #[test]
+    fn stroke_adjustment_follows_the_saved_state_and_paint_matrix() {
+        let doc = document("", &[]);
+        let mut renderer = Renderer::new(&doc, IRect::new(0, 0, 40, 40)).unwrap();
+        let gs = GraphicsState::new(Matrix::IDENTITY, Clip::rect(renderer.device));
+        let resources = Resources::new(doc.page(0).unwrap().resources.clone());
+        let mut ctx = Ctx::new(gs, Rc::new(resources), Tiles::single());
+        ctx.gs.edit().stroke_style.line_width = 0.25;
+        ctx.gs.save().unwrap();
+        let mut dict = PdfDict::new();
+        dict.insert("SA", PdfObj::Bool(true));
+        let params = renderer.loader.ext_gstate(&dict, None).unwrap();
+        renderer.set_parameters(&mut ctx, &params).unwrap();
+        renderer
+            .set_parameters(&mut ctx, &ExtGState::default())
+            .unwrap();
+        assert_eq!(renderer.line_style(&ctx.gs).line_width, 0.0);
+        // The stored width still applies when the CTM enlarges it.
+        ctx.gs.edit().ctm = Matrix::new(0.0, -8.0, 8.0, 0.0, 0.0, 0.0);
+        assert_eq!(renderer.line_style(&ctx.gs).line_width, 0.25);
+        assert!(ctx.gs.restore());
+        assert_eq!(renderer.line_style(&ctx.gs).line_width, 0.25);
     }
 
     #[test]

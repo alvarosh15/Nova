@@ -132,7 +132,7 @@ impl Dashing {
 }
 
 /// Length of the longest image of a unit vector.
-fn stretch(m: Matrix) -> f64 {
+pub(crate) fn stretch(m: Matrix) -> f64 {
     let squares = m.a * m.a + m.b * m.b + m.c * m.c + m.d * m.d;
     let det = m.a * m.d - m.b * m.c;
     let root = (squares * squares - 4.0 * det * det).max(0.0).sqrt();

@@ -7,6 +7,7 @@
 //! | Module | Contents |
 //! |---|---|
 //! | [`codec_bridge`] | Stream filters, on top of `nova-codec` |
+//! | [`inspect`] | Outline, links, words and search |
 //! | [`resources`] | Functions, colour spaces, shadings and graphics state dictionaries |
 //! | [`ocg`] | Visibility of optional content |
 //! | [`state`] | Graphics state, its stack and the clip |
@@ -33,6 +34,7 @@ mod icc;
 mod image;
 mod ink;
 mod inline_scan;
+pub mod inspect;
 mod interpreter;
 mod mix;
 mod mosaic;
@@ -66,6 +68,7 @@ pub mod work;
 pub use codec_bridge::CodecStreamDecoder;
 pub use nova_core::{Budget, NovaError, NovaResult, Pixmap};
 
+use inspect::{Inspector, OutlineItem, PageLink, SearchMatch, TextSpan};
 use interpreter::Renderer;
 use nova_core::{Matrix, Rect, fit_dimensions};
 use nova_parse::{PageInfo, PdfDoc};
@@ -115,6 +118,8 @@ pub struct RenderSession<'a> {
     doc: &'a PdfDoc,
     /// `None` until the first page, and after an internal error.
     renderer: Option<Renderer<'a>>,
+    /// `None` until something other than pixels is asked for, and after an internal error.
+    inspector: Option<Inspector<'a>>,
 }
 
 impl<'a> RenderSession<'a> {
@@ -132,6 +137,7 @@ impl<'a> RenderSession<'a> {
                     f(&mut RenderSession {
                         doc,
                         renderer: None,
+                        inspector: None,
                     })
                 })?
                 .join()
@@ -151,6 +157,40 @@ impl<'a> RenderSession<'a> {
         let (renderer, result) = catch_unwind(AssertUnwindSafe(render))
             .unwrap_or_else(|_| (None, Err(internal_error())));
         self.renderer = renderer;
+        result
+    }
+
+    /// Entries of the outline of the document, in reading order.
+    pub fn outline(&mut self) -> NovaResult<Vec<OutlineItem>> {
+        self.inspect(|inspector| Ok(inspector.outline()))
+    }
+
+    /// Links of a page to other pages and to URIs.
+    pub fn links(&mut self, page_index_0_based: usize) -> NovaResult<Vec<PageLink>> {
+        self.inspect(|inspector| inspector.links(page_index_0_based))
+    }
+
+    /// Words of a page, in reading order.
+    pub fn text(&mut self, page_index_0_based: usize) -> NovaResult<Vec<TextSpan>> {
+        self.inspect(|inspector| inspector.text(page_index_0_based))
+    }
+
+    /// Pages that contain `query`, whatever its case, among the first ones of the document.
+    pub fn search(&mut self, query: &str) -> NovaResult<Vec<SearchMatch>> {
+        self.inspect(|inspector| Ok(inspector.search(query)))
+    }
+
+    fn inspect<T>(&mut self, f: impl FnOnce(&Inspector<'a>) -> NovaResult<T>) -> NovaResult<T> {
+        // Like the renderer, it only comes back if it is in good order.
+        let inspector = self.inspector.take();
+        let answer = || {
+            let inspector = inspector.unwrap_or_else(|| Inspector::new(self.doc));
+            let result = f(&inspector);
+            (Some(inspector), result)
+        };
+        let (inspector, result) = catch_unwind(AssertUnwindSafe(answer))
+            .unwrap_or_else(|_| (None, Err(internal_error())));
+        self.inspector = inspector;
         result
     }
 }

@@ -110,6 +110,7 @@ pub struct SoftMaskDict {
 /// Graphics state parameter dictionary (Table 58). Absent parameters are `None`.
 #[derive(Debug, Clone, Default)]
 pub struct ExtGState {
+    pub stroke_adjust: Option<bool>,
     pub line_width: Option<f64>,
     pub line_cap: Option<LineCap>,
     pub line_join: Option<LineJoin>,
@@ -1095,6 +1096,7 @@ impl<'a> ResourceLoader<'a> {
         });
         let overprint_stroke = self.boolean(dict, "OP");
         Ok(ExtGState {
+            stroke_adjust: self.boolean(dict, "SA"),
             line_width: self.number(dict, "LW"),
             line_cap: self.integer(dict, "LC").map(LineCap::from_pdf),
             line_join: self.integer(dict, "LJ").map(LineJoin::from_pdf),

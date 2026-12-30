@@ -290,6 +290,7 @@ pub struct GraphicsState {
     pub alpha_is_shape: bool,
     pub blend_mode: BlendMode,
     pub soft_mask: Option<Rc<SoftMask>>,
+    pub stroke_adjust: bool,
     pub stroke_style: StrokeStyle,
     pub text: TextState,
 }
@@ -306,6 +307,7 @@ impl GraphicsState {
             alpha_is_shape: false,
             blend_mode: BlendMode::Normal,
             soft_mask: None,
+            stroke_adjust: false,
             stroke_style: StrokeStyle::default(),
             text: TextState::default(),
         }
@@ -333,6 +335,7 @@ impl GraphicsState {
             alpha_is_shape,
             blend_mode,
             soft_mask,
+            stroke_adjust,
             stroke_style,
             text,
         } = self;
@@ -345,6 +348,7 @@ impl GraphicsState {
             && *stroke_alpha == other.stroke_alpha
             && *alpha_is_shape == other.alpha_is_shape
             && *blend_mode == other.blend_mode
+            && *stroke_adjust == other.stroke_adjust
             && *stroke_style == other.stroke_style
             && text.is_same(&other.text)
             && clip.is_same(&other.clip)

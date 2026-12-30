@@ -104,25 +104,44 @@ impl Placement {
         ctm.invert().map(|inv| Self::Free(inv, extent))
     }
 
-    /// Pixels to paint. Thin aligned strips and tiled image copies snap to whole pixels whose
-    /// centre lies inside (§10.6.5), so abutting tiles or strips leave no seams between them.
-    /// Standalone aligned images, stencils, and rotated images include every touched pixel with
-    /// fractional edge coverage.
-    fn pixels(&self, snap: bool) -> IRect {
-        match self {
-            Self::Aligned { extent, .. } if snap => {
-                let span = |lo: f64, hi: f64| {
-                    let (a, b) = ((lo - 0.5).ceil(), (hi - 0.5).ceil());
-                    if a < b {
-                        (a, b)
-                    } else {
-                        let middle = (0.5 * (lo + hi)).floor();
-                        (middle, middle + 1.0)
-                    }
-                };
-                let ((x0, x1), (y0, y1)) = (span(extent.x0, extent.x1), span(extent.y0, extent.y1));
-                IRect::covering(Rect { x0, y0, x1, y1 })
+    /// Choose whole pixels by centre for abutting strips and pattern tiles (§10.6.4).
+    /// As a visibility fallback for subpixel strips that contain no centre, keep
+    /// both sides of a crossed boundary instead of arbitrarily favouring one.
+    fn snap(&mut self, tiled: bool) -> bool {
+        let Self::Aligned { swap, u, v, extent } = self else {
+            return false;
+        };
+        if !tiled && extent.width() >= 4.0 && extent.height() >= 4.0 {
+            return false;
+        }
+        let axis = |lo: &mut f64, hi: &mut f64, map: &mut Linear| {
+            let (a, b) = ((*lo - 0.5).ceil(), (*hi - 0.5).ceil());
+            if a < b {
+                (*lo, *hi) = (a, b);
+            } else {
+                (*lo, *hi) = (lo.floor(), hi.ceil());
             }
+            // A repeated tile must map its entire sample range onto the snapped
+            // footprint, before clipping. Otherwise the first or last samples can
+            // be lost on each copy. Separate strips share the original sample grid.
+            if tiled && *hi > *lo {
+                let (start, end) = if map.step < 0.0 {
+                    (*hi, *lo)
+                } else {
+                    (*lo, *hi)
+                };
+                map.step = 1.0 / (end - start);
+                map.origin = -start * map.step;
+            }
+        };
+        let (x, y) = if *swap { (v, u) } else { (u, v) };
+        axis(&mut extent.x0, &mut extent.x1, x);
+        axis(&mut extent.y0, &mut extent.y1, y);
+        true
+    }
+
+    fn pixels(&self) -> IRect {
+        match self {
             Self::Aligned { extent, .. } | Self::Free(_, extent) => IRect::covering(*extent),
         }
     }
@@ -1253,17 +1272,11 @@ pub(crate) struct Place<'a> {
 impl Picture {
     /// `None` if nothing of the image is seen.
     pub(crate) fn new(image: &Arc<Image>, at: &Place<'_>) -> NovaResult<Option<Self>> {
-        let Some(placement) = Placement::new(at.ctm) else {
+        let Some(mut placement) = Placement::new(at.ctm) else {
             return Ok(None);
         };
-        let snap = !image.stencil
-            && match placement {
-                Placement::Aligned { extent, .. } => {
-                    at.tiled || extent.width() < 4.0 || extent.height() < 4.0
-                }
-                Placement::Free(..) => false,
-            };
-        let rect = placement.pixels(snap).intersect(at.bounds);
+        let snap = !image.stencil && placement.snap(at.tiled);
+        let rect = placement.pixels().intersect(at.bounds);
         if rect.is_empty() {
             return Ok(None);
         }
@@ -2052,6 +2065,47 @@ mod tests {
         }
         // Those without alpha and with integer-aligned bounds.
         assert_eq!(opaque, 4 * 3 * 4);
+    }
+
+    #[test]
+    fn subpixel_strips_without_a_pixel_centre_keep_both_sides_of_a_boundary() {
+        let dict = "/Subtype /Image /Width 1 /Height 2 /ColorSpace /DeviceGray /BitsPerComponent 8";
+        let doc = document(&[
+            (format!("{dict} /SMask 3 0 R"), vec![0; 2]),
+            (dict.into(), vec![255, 0]),
+        ]);
+        for (x, width, left, right) in [(2.8, 0.4, 2, 4), (3.2, -0.4, 2, 4), (3.1, 0.2, 3, 4)] {
+            let ctm = Matrix::new(width, 0.0, 0.0, 6.0, x, 7.0);
+            let drawn = draw(load(&doc), ctm, BOUNDS, &doc).unwrap();
+            assert_eq!(drawn.colors.rect, IRect::new(left, 7, right, 13));
+            assert!(drawn.coverage.alpha.iter().all(|&a| a == 1.0));
+            let row = drawn.colors.rect.width();
+            for (i, px) in drawn.colors.data.chunks_exact(4).enumerate() {
+                assert_eq!(px[3], if i / row < 3 { 0.0 } else { 1.0 });
+            }
+        }
+    }
+
+    #[test]
+    fn clipped_and_turned_tiles_sample_the_whole_snapped_grid() {
+        let dict = "/Subtype /Image /Width 3 /Height 1 /ColorSpace /DeviceGray /BitsPerComponent 8";
+        let doc = document(&[(dict.into(), vec![0, 128, 255])]);
+        let image = Arc::new(load(&doc));
+        for (length, y, last) in [(2.6, 1.2, 1.0), (-2.6, 3.8, 0.0)] {
+            let place = Place {
+                ctm: Matrix::new(0.0, length, 2.0, 0.0, 0.0, y),
+                bounds: IRect::new(0, 2, 1, 4),
+                tiled: true,
+                doc: &doc,
+                budget: doc.budget(),
+                work: &WorkMeter::default(),
+            };
+            let picture = Picture::new(&image, &place).unwrap().unwrap();
+            let drawn = picture.draw(doc.budget()).unwrap();
+            assert_eq!(drawn.colors.rect, place.bounds);
+            assert!((drawn.colors.data[0] - 128.0 / 255.0).abs() < 1e-5);
+            assert!((drawn.colors.data[4] - last).abs() < 1e-5);
+        }
     }
 
     #[test]

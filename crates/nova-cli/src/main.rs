@@ -9,11 +9,27 @@
 //! Emits one flushed JSON line per step on standard output and writes `<PREFIX>_p<N>.ppm` (binary
 //! P6) for each page. Pages count from 1. Objects that could not be painted are reported on
 //! standard error. It ends as soon as a line cannot be written, since nobody would know the rest.
+//!
+//! With `--serve`, requests are read from standard input, one per line and with their fields
+//! separated by tabs, and each one is answered with one line:
+//!
+//! | Request | Answer |
+//! |---|---|
+//! | `<page> <side_px> <output.ppm>` | `pagina`, after writing the image |
+//! | `outline` | `outline`: titles, pages and levels of the table of contents |
+//! | `links <page>` | `links`: rectangles that lead to a page or to a URI |
+//! | `text <page>` | `text`: words, their rectangles and the lines that they are in |
+//! | `search <query>` | `search`: pages that contain some text, whatever its case |
+//! | `quit` | none |
+//!
+//! Rectangles are `[x, y, width, height]` as fractions of the image of the page, from its top left
+//! corner.
 
 #![forbid(unsafe_code)]
 
 use nova_core::{Budget, NovaResult};
 use nova_parse::PdfDoc;
+use nova_render::inspect::{OutlineItem, PageLink, SearchMatch, TextSpan};
 use nova_render::{CodecStreamDecoder, RenderSession, RenderedPage};
 use std::ffi::{OsStr, OsString};
 use std::io::{self, BufRead, BufReader, Read, Write};
@@ -77,6 +93,71 @@ fn page_error_line(n: usize, message: &str) -> String {
     format!(
         "{{\"paso\":\"pagina\",\"n\":{n},\"error\":{}}}",
         json_escape(message)
+    )
+}
+
+/// Items of a JSON array.
+fn json_list<T>(items: &[T], item: impl Fn(&T) -> String) -> String {
+    items.iter().map(item).collect::<Vec<_>>().join(",")
+}
+
+fn json_page(page: Option<usize>) -> String {
+    page.map_or_else(|| "null".into(), |n| n.to_string())
+}
+
+fn json_rect([x, y, w, h]: [f64; 4]) -> String {
+    format!("[{x:.4},{y:.4},{w:.4},{h:.4}]")
+}
+
+fn outline_line(items: &[OutlineItem]) -> String {
+    let items = json_list(items, |item| {
+        format!(
+            "{{\"title\":{},\"page\":{},\"level\":{}}}",
+            json_escape(&item.title),
+            json_page(item.page),
+            item.level
+        )
+    });
+    format!("{{\"paso\":\"outline\",\"items\":[{items}]}}")
+}
+
+fn links_line(n: usize, links: &[PageLink]) -> String {
+    let items = json_list(links, |link| {
+        let uri = link.uri.as_deref().map(json_escape);
+        format!(
+            "{{\"rect\":{},\"page\":{},\"uri\":{}}}",
+            json_rect(link.rect),
+            json_page(link.page),
+            uri.as_deref().unwrap_or("null")
+        )
+    });
+    format!("{{\"paso\":\"links\",\"n\":{n},\"items\":[{items}]}}")
+}
+
+fn text_line(n: usize, spans: &[TextSpan]) -> String {
+    let spans = json_list(spans, |span| {
+        format!(
+            "{{\"text\":{},\"rect\":{},\"line\":{}}}",
+            json_escape(&span.text),
+            json_rect(span.rect),
+            span.line
+        )
+    });
+    format!("{{\"paso\":\"text\",\"n\":{n},\"spans\":[{spans}]}}")
+}
+
+fn search_line(query: &str, matches: &[SearchMatch]) -> String {
+    let matches = json_list(matches, |found| {
+        format!(
+            "{{\"n\":{},\"count\":{},\"snippet\":{}}}",
+            found.page,
+            found.count,
+            json_escape(&found.snippet)
+        )
+    });
+    format!(
+        "{{\"paso\":\"search\",\"query\":{},\"matches\":[{matches}]}}",
+        json_escape(query)
     )
 }
 
@@ -146,11 +227,45 @@ fn path_from_bytes(bytes: &[u8]) -> Option<&Path> {
     std::str::from_utf8(bytes).ok().map(Path::new)
 }
 
+fn number<T: std::str::FromStr>(field: &[u8]) -> Option<T> {
+    std::str::from_utf8(field).ok()?.trim().parse().ok()
+}
+
+/// Answer to a request for something other than an image. `None` if it is not one of those.
+fn inspect(session: &mut RenderSession<'_>, line: &[u8], count: usize) -> Option<String> {
+    let tab = line.iter().position(|b| *b == b'\t');
+    let (command, argument) = match tab {
+        Some(tab) => (&line[..tab], &line[tab + 1..]),
+        None => (line, &[][..]),
+    };
+    let page = |answer: &mut dyn FnMut(usize) -> NovaResult<String>| match number(argument) {
+        Some(n) if (1..=count).contains(&n) => {
+            answer(n).unwrap_or_else(|e| page_error_line(n, &e.to_string()))
+        }
+        Some(n) => page_error_line(n, "page out of range"),
+        None => page_error_line(0, "invalid page number"),
+    };
+    Some(match command.trim_ascii() {
+        b"outline" => match session.outline() {
+            Ok(items) => outline_line(&items),
+            Err(e) => page_error_line(0, &e.to_string()),
+        },
+        b"links" => page(&mut |n| Ok(links_line(n, &session.links(n - 1)?))),
+        b"text" => page(&mut |n| Ok(text_line(n, &session.text(n - 1)?))),
+        b"search" => {
+            // Tabs may be part of what is searched for.
+            let query = String::from_utf8_lossy(argument);
+            match session.search(&query) {
+                Ok(matches) => search_line(&query, &matches),
+                Err(e) => page_error_line(0, &e.to_string()),
+            }
+        }
+        _ => return None,
+    })
+}
+
 /// Page, side and output of a request. Numbers that are not valid are `None`.
 fn parse_request(line: &[u8]) -> Option<(Option<usize>, Option<u32>, &Path)> {
-    fn number<T: std::str::FromStr>(field: &[u8]) -> Option<T> {
-        std::str::from_utf8(field).ok()?.trim().parse().ok()
-    }
     let mut fields = line.splitn(3, |b| *b == b'\t');
     let (page, side) = (fields.next()?, fields.next()?);
     let output = path_from_bytes(fields.next()?)?;
@@ -158,7 +273,8 @@ fn parse_request(line: &[u8]) -> Option<(Option<usize>, Option<u32>, &Path)> {
 }
 
 /// Interactive session mode (`nova --serve FILE.pdf`): keeps one `RenderSession` alive across
-/// requests read from `input` (`<page>\t<side_px>\t<output.ppm>`), emitting one JSON line per step.
+/// requests read from `input` (`<page>\t<side_px>\t<output.ppm>` or those of [`inspect`]), emitting
+/// one JSON line per step.
 fn serve(
     file: &OsStr,
     mut input: impl BufRead + Send,
@@ -192,6 +308,10 @@ fn serve(
                 b"" => continue,
                 b"quit" => return Ok(true),
                 _ => {}
+            }
+            if let Some(answer) = inspect(session, line, count) {
+                emit(out, &answer)?;
+                continue;
             }
             let answer = match parse_request(line) {
                 None => page_error_line(0, "invalid request"),
@@ -325,14 +445,19 @@ mod tests {
 
     fn document() -> Vec<u8> {
         let page = "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 50] >>";
-        let objects = [
+        file(&[
             "<< /Type /Catalog /Pages 2 0 R >>",
             "<< /Type /Pages /Kids [3 0 R 4 0 R] /Count 2 >>",
             page,
             page,
-        ];
+        ])
+    }
+
+    /// File with these objects, numbered from 1. The first one is the catalog.
+    fn file(objects: &[&str]) -> Vec<u8> {
+        let size = objects.len() + 1;
         let mut out = String::from("%PDF-1.7\n");
-        let mut table = String::from("xref\n0 5\n0000000000 65535 f \n");
+        let mut table = format!("xref\n0 {size}\n0000000000 65535 f \n");
         for (i, body) in objects.iter().enumerate() {
             table.push_str(&format!("{:010} 00000 n \n", out.len()));
             out.push_str(&format!("{} 0 obj\n{body}\nendobj\n", i + 1));
@@ -340,7 +465,7 @@ mod tests {
         let start = out.len();
         out.push_str(&table);
         out.push_str(&format!(
-            "trailer\n<< /Size 5 /Root 1 0 R >>\nstartxref\n{start}\n%%EOF\n"
+            "trailer\n<< /Size {size} /Root 1 0 R >>\nstartxref\n{start}\n%%EOF\n"
         ));
         out.into_bytes()
     }
@@ -465,6 +590,108 @@ mod tests {
             page_error_line(0, "invalid page or side"),
         ];
         assert_eq!(answers, expected);
+    }
+
+    /// Like `document`, with an outline, two links and a word in each page.
+    fn rich_document() -> Vec<u8> {
+        file(&[
+            "<< /Type /Catalog /Pages 2 0 R /Outlines 8 0 R >>",
+            "<< /Type /Pages /Kids [3 0 R 4 0 R] /Count 2 /MediaBox [0 0 100 50] \
+             /Resources << /Font << /F 5 0 R >> >> >>",
+            "<< /Type /Page /Parent 2 0 R /Contents 6 0 R /Annots [\
+             << /Subtype /Link /Rect [10 20 30 30] /Dest [4 0 R /Fit] >> \
+             << /Subtype /Link /Rect [50 0 100 25] /A << /S /URI /URI (https://a.b/\"c\") >> >>] >>",
+            "<< /Type /Page /Parent 2 0 R /Contents 7 0 R >>",
+            "<< /Type /Font /Subtype /TrueType /BaseFont /Arial /Encoding /WinAnsiEncoding \
+             /FirstChar 97 /LastChar 100 /Widths [500 500 500 500] >>",
+            "<< /Length 41 >> stream\nBT /F 10 Tf 10 20 Td (ab c) Tj (\"d) Tj ET\nendstream",
+            "<< /Length 31 >> stream\nBT /F 10 Tf 10 20 Td (ab) Tj ET\nendstream",
+            "<< /First 9 0 R /Last 10 0 R >>",
+            "<< /Title (One \\\\ \"1\") /Dest [3 0 R /Fit] /First 11 0 R /Next 10 0 R >>",
+            "<< /Title <FEFF65E5672C> >>",
+            "<< /Title (Two) /A << /S /GoTo /D [4 0 R /Fit] >> >>",
+        ])
+    }
+
+    /// Answers to some requests about a file of the folder, without the lines about the engine and
+    /// the file.
+    fn answers(folder: &Folder, name: &str, requests: &[u8]) -> Vec<String> {
+        let mut out = Vec::new();
+        assert!(serve(&folder.file(name), requests, &mut out).unwrap());
+        let out = String::from_utf8(out).unwrap();
+        out.lines().skip(2).map(str::to_owned).collect()
+    }
+
+    #[test]
+    fn documents_are_inspected_between_pages() {
+        let folder = Folder::new("inspect");
+        std::fs::write(folder.0.join("rich.pdf"), rich_document()).unwrap();
+        let output = folder.file("page.ppm");
+        let mut input = b"outline\nlinks\t1\r\n1\t10\t".to_vec();
+        input.extend(output.as_encoded_bytes());
+        input.extend(b"\ntext\t1\nlinks\t2\nsearch\tAB\nsearch\tc\n2\t10\t");
+        input.extend(output.as_encoded_bytes());
+        input.extend(b"\ntext\t2\nquit\noutline\n");
+        let answers = answers(&folder, "rich.pdf", &input);
+        let expected = [
+            r#"{"paso":"outline","items":[{"title":"One \\ \"1\"","page":1,"level":0},{"title":"Two","page":2,"level":1},{"title":"日本","page":null,"level":0}]}"#,
+            r#"{"paso":"links","n":1,"items":[{"rect":[0.1000,0.4000,0.2000,0.2000],"page":2,"uri":null},{"rect":[0.5000,0.5000,0.5000,0.5000],"page":null,"uri":"https://a.b/\"c\""}]}"#,
+            "",
+            r#"{"paso":"text","n":1,"spans":[{"text":"ab","rect":[0.1000,0.4400,0.1000,0.2000],"line":0},{"text":"c\"d","rect":[0.2000,0.4400,0.1000,0.2000],"line":0}]}"#,
+            r#"{"paso":"links","n":2,"items":[]}"#,
+            r#"{"paso":"search","query":"AB","matches":[{"n":1,"count":1,"snippet":"ab c\"d"},{"n":2,"count":1,"snippet":"ab"}]}"#,
+            r#"{"paso":"search","query":"c","matches":[{"n":1,"count":1,"snippet":"ab c\"d"}]}"#,
+            "",
+            r#"{"paso":"text","n":2,"spans":[{"text":"ab","rect":[0.1000,0.4400,0.1000,0.2000],"line":0}]}"#,
+        ];
+        assert_eq!(answers.len(), expected.len(), "{answers:#?}");
+        for (answer, expected) in answers.iter().zip(expected) {
+            match expected {
+                "" => assert!(
+                    answer.ends_with(r#""pt":[100.000,50.000],"px":[10,5]}"#),
+                    "{answer}"
+                ),
+                _ => assert_eq!(answer, expected),
+            }
+        }
+        assert!(Path::new(&output).exists());
+    }
+
+    #[test]
+    fn documents_without_anything_to_inspect_have_empty_answers() {
+        let folder = Folder::new("nothing");
+        let input =
+            b"outline\nlinks\t1\ntext\t2\nsearch\tfoo\nsearch\t\nsearch\nsearch\t\xFF\t\"\nquit\n";
+        let expected = [
+            r#"{"paso":"outline","items":[]}"#,
+            r#"{"paso":"links","n":1,"items":[]}"#,
+            r#"{"paso":"text","n":2,"spans":[]}"#,
+            r#"{"paso":"search","query":"foo","matches":[]}"#,
+            r#"{"paso":"search","query":"","matches":[]}"#,
+            r#"{"paso":"search","query":"","matches":[]}"#,
+            "{\"paso\":\"search\",\"query\":\"\u{FFFD}\\u0009\\\"\",\"matches\":[]}",
+        ];
+        assert_eq!(answers(&folder, "a.pdf", input), expected);
+    }
+
+    #[test]
+    fn wrong_pages_cannot_be_inspected() {
+        let folder = Folder::new("wrong");
+        let input = b"links\t0\ntext\t3\nlinks\t99999999999999999999999\ntext\tx\ntext\nlinks\t\n\
+                      outlines\ntexts\t1\ntext\t1\n";
+        let expected = [
+            page_error_line(0, "page out of range"),
+            page_error_line(3, "page out of range"),
+            page_error_line(0, "invalid page number"),
+            page_error_line(0, "invalid page number"),
+            page_error_line(0, "invalid page number"),
+            page_error_line(0, "invalid page number"),
+            // They are not commands, and pages need three fields.
+            page_error_line(0, "invalid request"),
+            page_error_line(0, "invalid request"),
+            r#"{"paso":"text","n":1,"spans":[]}"#.to_owned(),
+        ];
+        assert_eq!(answers(&folder, "a.pdf", input), expected);
     }
 
     #[cfg(unix)]
