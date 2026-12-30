@@ -1023,9 +1023,10 @@ impl CompositeCodes {
                     cid = if present(substitute) { substitute } else { 0 };
                 }
             }
-            let width = self.width(cid);
+            let metric_cid = if cid & NOT_IN_COLLECTION != 0 { 0 } else { cid };
+            let width = self.width(metric_cid);
             let (advance, origin) = if self.cmap.is_vertical() {
-                let [advance, x, y] = self.vertical.get(cid).unwrap_or([
+                let [advance, x, y] = self.vertical.get(metric_cid).unwrap_or([
                     self.default_vertical[1],
                     width * 500.0,
                     self.default_vertical[0],
@@ -1056,6 +1057,7 @@ impl CompositeCodes {
     }
 
     fn width(&self, cid: u32) -> f64 {
+        let cid = if cid & NOT_IN_COLLECTION != 0 { 0 } else { cid };
         let given = self.widths.get(cid);
         given.map_or(self.default_width, |[w]| w) / 1000.0
     }

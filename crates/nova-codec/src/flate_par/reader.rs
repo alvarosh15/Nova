@@ -307,17 +307,26 @@ enum PrefixKind {
 }
 
 fn classify_prefix(input: &[u8], mut bit: usize) -> PrefixKind {
+    let start_bit = bit;
     loop {
         let byte = bit / 8;
         let shift = bit % 8;
         let Some(&b0) = input.get(byte) else {
-            return PrefixKind::Sequential;
+            return if bit > start_bit {
+                PrefixKind::LongStored
+            } else {
+                PrefixKind::Sequential
+            };
         };
         let header = if shift <= 5 {
             (b0 >> shift) & 7
         } else {
             let Some(&b1) = input.get(byte + 1) else {
-                return PrefixKind::Sequential;
+                return if bit > start_bit {
+                    PrefixKind::LongStored
+                } else {
+                    PrefixKind::Sequential
+                };
             };
             (((u16::from(b1) << 8) | u16::from(b0)) >> shift) as u8 & 7
         };
@@ -328,7 +337,11 @@ fn classify_prefix(input: &[u8], mut bit: usize) -> PrefixKind {
             0 => {
                 let aligned = (bit + 3).div_ceil(8);
                 let Some(len_bytes) = input.get(aligned..aligned + 4) else {
-                    return PrefixKind::Sequential;
+                    return if bit > start_bit {
+                        PrefixKind::LongStored
+                    } else {
+                        PrefixKind::Sequential
+                    };
                 };
                 let len = u16::from_le_bytes([len_bytes[0], len_bytes[1]]);
                 let nlen = u16::from_le_bytes([len_bytes[2], len_bytes[3]]);
