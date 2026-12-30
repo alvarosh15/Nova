@@ -52,16 +52,29 @@ fn possible_alphabet(header: u128) -> bool {
     part(0) + part(12) + part(24) + part(36) + part(48) == 128
 }
 
+// Stricter screening for speculative dynamic headers: distance codes 30..=31
+// are reserved in RFC 1951, and encoders trim trailing zero code-length entries
+// when HCLEN > 0.
+fn possible_dynamic(header: u128) -> bool {
+    if (header >> 8) & 31 > 29 {
+        return false;
+    }
+    let hclen = (header >> 13) & 15;
+    if hclen != 0 && ((header >> (17 + (3 + hclen) * 3)) & 7) == 0 {
+        return false;
+    }
+    possible_alphabet(header)
+}
+
 pub(crate) struct Prediction<'a> {
     pub(crate) bit: usize,
-    // Stored blocks wait for verified history and decode directly.
     decoder: Option<Deflate<&'a [u8]>>,
 }
 
-// Guess a boundary for streaming speculation. Check 32 alignments at
-// once for the common cases of full-window and run-length compression
-// (25+ or 1–2 distance codes respectively). Other headers use the
-// reader's verified retry, without an expensive second scan.
+// Guess a boundary for streaming speculation. Checks all 32 bit alignments
+// per 4-byte step for non-final byte-aligned stored blocks and non-final
+// dynamic headers for full-window (25+ distance codes) and short/RLE/Huffman
+// (1–2 distance codes) blocks. Other headers use the reader's verified retry.
 pub(crate) fn predict(input: &[u8], stop: usize) -> Option<Prediction<'_>> {
     let mut attempts = 0;
     for i in (0..SEARCH_BYTES).step_by(4) {
@@ -70,25 +83,35 @@ pub(crate) fn predict(input: &[u8], stop: usize) -> Option<Prediction<'_>> {
         let bits = word as u64;
         // Byte-aligned stored blocks may precede the next dynamic header.
         // Screen all four positions for LEN ^ NLEN == 0xffff together.
-        // A candidate has zero BTYPE/padding bits and both complement
-        // bytes match. Only the first zero byte matters (later lanes
-        // may see a borrow from the subtraction).
+        // A candidate has zero BFINAL/BTYPE/padding bits and both complement
+        // bytes match.
         let mismatch = !(bits ^ (bits >> 16));
         let check = ((mismatch >> 8) | (mismatch >> 16) | bits) as u32;
         let stored = check.wrapping_sub(0x01010101) & !check & 0x80808080;
         if stored != 0 {
             let bit = i * 8 + (stored.trailing_zeros() as usize & !7);
-            return Some(Prediction { bit, decoder: None });
+            let byte = bit / 8;
+            let len = u16::from_le_bytes([input[byte + 1], input[byte + 2]]) as usize;
+            let next_ok = input.get(byte + 5 + len).is_none_or(|&b| (b & 6) != 6);
+            if next_ok
+                && let Ok(mut machine) = Deflate::segment(input, bit, stop, WINDOW)
+                && machine.begin_block().is_ok()
+            {
+                return Some(Prediction {
+                    bit,
+                    decoder: Some(machine),
+                });
+            }
         }
         let full = (bits >> 12) & (bits >> 11);
         let short = !((bits >> 9) | (bits >> 10) | (bits >> 11) | (bits >> 12));
         let mut phases =
-            ((bits >> 2) & !(bits >> 1) & (bits >> 16) & (full | (short & (bits >> 15)))) as u32;
+            ((!bits) & (bits >> 2) & !(bits >> 1) & (bits >> 16) & (full | short)) as u32;
 
         while phases != 0 {
             let shift = phases.trailing_zeros() as usize;
             phases &= phases - 1;
-            if possible_alphabet(word >> shift) {
+            if possible_dynamic(word >> shift) {
                 attempts += 1;
                 if attempts > 512 {
                     return None;

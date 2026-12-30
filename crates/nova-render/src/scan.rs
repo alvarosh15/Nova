@@ -350,7 +350,9 @@ pub(crate) struct Scanner {
     line_crossings: Vec<Vec<u32>>,
     pixel_order: Vec<u64>,
     samples: Vec<[u64; WORDS + 1]>,
+    deltas: Vec<[i16; BINS + 1]>,
     wide: Vec<[i32; BINS + 1]>,
+    columns: Vec<Vec<Span>>,
     runs: Vec<Run>,
     /// Room to separate some of them.
     split: Vec<Run>,
@@ -444,9 +446,47 @@ impl Scanner {
         let mut heights = [[0.0; MAX_EXACT_CUTS + 1]; BAND_ROWS as usize];
         let mut counts = [0; BAND_ROWS as usize];
         let mut full = 0;
+        // Measure shallow-edge fraction in the band so bands with nearly
+        // horizontal edges get finer vertical sampling while steeper bands
+        // avoid redundant scanlines (mirroring `dense_row`).
+        let (first_f, last_f) = (f64::from(first), f64::from(last));
+        let (mut height_sum, mut dx10, mut dx25, mut dx50) = (0.0, 0.0, 0.0, 0.0);
+        for &id in ids {
+            let e = edges[id as usize];
+            if e.x0.min(e.x1) < left || e.x0.max(e.x1) > right {
+                return false;
+            }
+            let edy = e.y1 - e.y0;
+            let edx = (e.x1 - e.x0).abs();
+            let band_dy = (e.y1.min(last_f) - e.y0.max(first_f)).max(0.0);
+            height_sum += band_dy;
+            if edx > 10.0 * edy {
+                let slope = edx / edy;
+                if !slope.is_finite() {
+                    return false;
+                }
+                let band_dx = slope * band_dy;
+                dx10 += band_dx;
+                if edx > 25.0 * edy {
+                    dx25 += band_dx;
+                    if edx > 50.0 * edy {
+                        dx50 += band_dx;
+                    }
+                }
+            }
+        }
+        let desired = if dx50 > 0.06 * height_sum {
+            128
+        } else if dx25 > 0.06 * height_sum {
+            96
+        } else if dx10 > 0.06 * height_sum {
+            80
+        } else {
+            64
+        };
         let mut fronts = [0i32; 128];
         let density = ids.len().div_ceil(area.width());
-        let n = fronts.len().min((LINE_BUDGET / density).max(LINES.0));
+        let n = desired.min((LINE_BUDGET / density).max(LINES.0));
         let fronts = &mut fronts[..n];
         let scale = n as f64;
         let mut lines: Vec<SampleLine> = Vec::with_capacity(ids.len());
@@ -472,29 +512,6 @@ impl Scanner {
             if !x.is_finite() {
                 return false;
             }
-            let hash = x.to_bits() ^ step.to_bits().rotate_left(17);
-            let slot = (hash.wrapping_mul(0x9e3779b97f4a7c15) >> 32) as usize & (size - 1);
-            if let Some(other) = lines.get_mut(slots[slot] as usize)
-                && x == other.x
-                && step == other.step
-                && start == other.start
-                && end == other.end
-                && e.dir.signum() == other.dir.signum()
-                && other.dir.abs() < 64
-            {
-                other.dir += e.dir;
-                continue;
-            }
-            if start != end {
-                slots[slot] = lines.len() as u32;
-                lines.push(SampleLine {
-                    x,
-                    step,
-                    start,
-                    end,
-                    dir: e.dir,
-                });
-            }
             if e.y0 <= f64::from(first) && e.y1 >= f64::from(last) && e.x0.max(e.x1) < right {
                 full += 1;
             } else {
@@ -510,15 +527,45 @@ impl Scanner {
                     }
                 }
             }
+            if start == end {
+                continue;
+            }
+            let hash = x.to_bits() ^ step.to_bits().rotate_left(17);
+            let slot = (hash.wrapping_mul(0x9e3779b97f4a7c15) >> 32) as usize & (size - 1);
+            if let Some(other) = lines.get_mut(slots[slot] as usize)
+                && x == other.x
+                && step == other.step
+                && start == other.start
+                && end == other.end
+                && (other.dir + e.dir).abs() <= 64
+            {
+                other.dir += e.dir;
+                continue;
+            }
+            slots[slot] = lines.len() as u32;
+            lines.push(SampleLine {
+                x,
+                step,
+                inv_step: if step != 0.0 { 1.0 / step } else { 0.0 },
+                start,
+                end,
+                dir: e.dir,
+            });
         }
         if full <= DENSE_ROW * area.width() || counts.iter().any(|&n| n <= MAX_EXACT_CUTS) {
             return false;
         }
         drop(slots);
-        let mut columns = vec![Vec::new(); area.width()];
+        lines.retain(|e| e.dir != 0);
+        let width = area.width();
+        let mut columns = std::mem::take(&mut self.columns);
+        if columns.len() < width {
+            columns.resize_with(width, Vec::new);
+        }
+        let width_f = width as f64;
         for y in area.y0..area.y1 {
             let offset = (y - first) as usize * n;
-            for column in &mut columns {
+            for column in &mut columns[..width] {
                 column.clear();
             }
             for e in &lines {
@@ -530,35 +577,56 @@ impl Scanner {
                 }
                 let step = e.step;
                 let x = e.x + (offset + start - from) as f64 * step;
+                let step_fp = (step * Span::SCALE) as i32;
+                let dir = e.dir as i8;
+                // Fast path: entire row segment stays inside a single pixel column.
+                let col0 = x.floor().max(0.0);
+                let x_last = x + (end - 1 - start) as f64 * step;
+                if x_last.floor().max(0.0) == col0 {
+                    if let Some(bucket) = columns[..width].get_mut(col0 as usize) {
+                        if bucket.len() == bucket.capacity() {
+                            bucket.reserve_exact((bucket.len() / 2).max(32));
+                        }
+                        bucket.push(Span {
+                            at: ((x - col0) * Span::SCALE) as i32,
+                            step: step_fp,
+                            start: start as u8,
+                            end: end as u8,
+                            dir,
+                        });
+                    }
+                    continue;
+                }
                 let origin = start;
                 let mut at = x;
+                let inv_step = e.inv_step;
                 while start < end {
                     let col = at.floor().max(0.0);
                     let stop = if step > 0.0 {
-                        if col >= columns.len() as f64 {
+                        if col >= width_f {
                             break;
                         }
-                        ((col + 1.0 - at) / step).ceil() as usize
+                        ((col + 1.0 - at) * inv_step).ceil() as usize
                     } else if step < 0.0 {
                         if col == 0.0 {
                             end
                         } else {
-                            (((col - at) / step).floor() as usize).saturating_add(1)
+                            (((col - at) * inv_step).floor() as usize).saturating_add(1)
                         }
                     } else {
                         end
                     };
                     let next = start + stop.clamp(1, end - start);
-                    if let Some(bucket) = columns.get_mut(col as usize) {
+                    if let Some(bucket) = columns[..width].get_mut(col as usize) {
                         if bucket.len() == bucket.capacity() {
                             bucket.reserve_exact((bucket.len() / 2).max(32));
                         }
                         bucket.push(Span {
                             at: ((at - col) * Span::SCALE) as i32,
-                            step: (step * Span::SCALE) as i32,
+                            step: step_fp,
                             start: start as u8,
                             end: next as u8,
-                            dir: e.dir as i8,
+                            dir,
                         });
                     }
                     start = next;
@@ -568,7 +636,7 @@ impl Scanner {
             self.work += ids.len() as u64;
             fronts.fill(0);
             self.runs.clear();
-            for (x, spans) in columns.iter().enumerate() {
+            for (x, spans) in columns[..width].iter().enumerate() {
                 let x = area.x0 + x as i32;
                 let cover = if spans.is_empty() {
                     fronts.iter().filter(|&&w| inside(rule, w)).count() as f64
@@ -581,27 +649,139 @@ impl Scanner {
                 emit(y, &self.runs, &[]);
             }
         }
+        self.columns = columns;
         true
     }
 
     fn span_grid(&mut self, spans: &[Span], rule: FillRule, fronts: &mut [i32]) -> f64 {
-        self.samples.resize(fronts.len(), [BIAS; WORDS + 1]);
-        self.samples.as_flattened_mut().fill(BIAS);
-        let mut overflow = 0;
-        let total = Span::scatter(spans, &mut self.samples, |row, bin, dir| {
-            let word = &mut row[bin / 8];
-            let change = (i64::from(dir) as u64).wrapping_mul(ONES);
-            *word = word.wrapping_add(change << (8 * (bin % 8)));
-            overflow |= *word;
-        });
-        self.work += spans.len() as u64 + total as u64 / 8;
-        if overflow & HIGH == 0 {
-            return self.sum_grid(rule, fronts);
+        let n = fronts.len();
+        let max_front = fronts.iter().fold(0i32, |m, &f| m.max(f.abs()));
+        let max_delta: i32 = spans.iter().map(|s| i32::from(s.dir.unsigned_abs())).sum();
+        if max_front.saturating_add(max_delta) < i32::from(i16::MAX) {
+            self.deltas.resize(n, [0i16; BINS + 1]);
+            self.deltas[..n].as_flattened_mut().fill(0);
+            let mut total = 0usize;
+            const SAFE_MAX_AT: i32 = ((BINS - 1) as i32) << 20;
+            for span in spans {
+                let mut at = span.at;
+                let mut phase = (u32::from(span.start).wrapping_mul(159) << 24) | (1 << 23);
+                let dir = i16::from(span.dir);
+                let slice = &mut self.deltas[span.start as usize..span.end as usize];
+                total += slice.len();
+                let last_at =
+                    at.wrapping_add(span.step.wrapping_mul(slice.len().saturating_sub(1) as i32));
+                // When both endpoints stay below (BINS - 1), adding phase < 1 keeps
+                // every bin strictly in 0..BINS, so `& (BINS - 1)` is exact and
+                // compiles to a single bitfield-extract without bounds checks.
+                if (0..SAFE_MAX_AT).contains(&at) && (0..SAFE_MAX_AT).contains(&last_at) {
+                    let mut visit = |row: &mut [i16; BINS + 1]| {
+                        let bin =
+                            (((at.wrapping_add((phase >> 12) as i32) as u32) >> 20) as usize)
+                                & (BINS - 1);
+                        row[bin] += dir;
+                        phase = phase.wrapping_add(159 << 24);
+                        at = at.wrapping_add(span.step);
+                    };
+                    let (groups, tail) = slice.as_chunks_mut::<4>();
+                    for [a, b, c, d] in groups {
+                        visit(a);
+                        visit(b);
+                        visit(c);
+                        visit(d);
+                    }
+                    for row in tail {
+                        visit(row);
+                    }
+                } else {
+                    for row in slice {
+                        let bin = (at.wrapping_add((phase >> 12) as i32) >> 20)
+                            .clamp(0, BINS as i32) as usize;
+                        row[bin] += dir;
+                        phase = phase.wrapping_add(159 << 24);
+                        at = at.wrapping_add(span.step);
+                    }
+                }
+            }
+            self.work += spans.len() as u64 + total as u64 / 8;
+            return self.sum_deltas(rule, fronts);
         }
-        self.wide.resize(fronts.len(), [0; BINS + 1]);
-        self.wide.fill([0; BINS + 1]);
-        Span::scatter(spans, &mut self.wide, |row, bin, dir| row[bin] += dir);
+        self.wide.resize(n, [0; BINS + 1]);
+        self.wide[..n].fill([0; BINS + 1]);
+        let total = Span::scatter(spans, &mut self.wide[..n], |row, bin, dir| row[bin] += dir);
+        self.work += spans.len() as u64 + total as u64 / 8;
         self.sum_wide(rule, fronts)
+    }
+
+    fn sum_deltas(&self, rule: FillRule, fronts: &mut [i32]) -> f64 {
+        let mut covered = 0u32;
+        match rule {
+            FillRule::NonZero => {
+                for (row, front) in self.deltas.iter().zip(fronts) {
+                    let mut w = *front as i16;
+                    let mut zeros = [0u16; 8];
+                    let (chunks, _) = row[..BINS].as_chunks::<8>();
+                    for chunk in chunks {
+                        let mut p = *chunk;
+                        let s1 = [0, p[0], p[1], p[2], p[3], p[4], p[5], p[6]];
+                        for i in 0..8 {
+                            p[i] = p[i].wrapping_add(s1[i]);
+                        }
+                        let s2 = [0, 0, p[0], p[1], p[2], p[3], p[4], p[5]];
+                        for i in 0..8 {
+                            p[i] = p[i].wrapping_add(s2[i]);
+                        }
+                        let s4 = [0, 0, 0, 0, p[0], p[1], p[2], p[3]];
+                        for i in 0..8 {
+                            p[i] = p[i].wrapping_add(s4[i]);
+                        }
+                        let base = [w; 8];
+                        for i in 0..8 {
+                            p[i] = p[i].wrapping_add(base[i]);
+                        }
+                        for i in 0..8 {
+                            zeros[i] += u16::from(p[i] == 0);
+                        }
+                        w = p[7];
+                    }
+                    *front = i32::from(w) + i32::from(row[BINS]);
+                    let z: u32 = zeros.into_iter().map(u32::from).sum();
+                    covered += BINS as u32 - z;
+                }
+            }
+            FillRule::EvenOdd => {
+                for (row, front) in self.deltas.iter().zip(fronts) {
+                    let mut w = *front as i16;
+                    let mut ones = [0u16; 8];
+                    let (chunks, _) = row[..BINS].as_chunks::<8>();
+                    for chunk in chunks {
+                        let mut p = *chunk;
+                        let s1 = [0, p[0], p[1], p[2], p[3], p[4], p[5], p[6]];
+                        for i in 0..8 {
+                            p[i] = p[i].wrapping_add(s1[i]);
+                        }
+                        let s2 = [0, 0, p[0], p[1], p[2], p[3], p[4], p[5]];
+                        for i in 0..8 {
+                            p[i] = p[i].wrapping_add(s2[i]);
+                        }
+                        let s4 = [0, 0, 0, 0, p[0], p[1], p[2], p[3]];
+                        for i in 0..8 {
+                            p[i] = p[i].wrapping_add(s4[i]);
+                        }
+                        let base = [w; 8];
+                        for i in 0..8 {
+                            p[i] = p[i].wrapping_add(base[i]);
+                        }
+                        for i in 0..8 {
+                            ones[i] += (p[i] & 1) as u16;
+                        }
+                        w = p[7];
+                    }
+                    *front = i32::from(w) + i32::from(row[BINS]);
+                    covered += ones.into_iter().map(u32::from).sum::<u32>();
+                }
+            }
+        }
+        covered as f64 / BINS as f64
     }
 
     /// Does what is left of `scan` when the sides have been found.
@@ -1501,25 +1681,40 @@ impl Scanner {
     }
 
     fn sum_grid(&self, rule: FillRule, fronts: &mut [i32]) -> f64 {
-        let mut covered = 0;
-        for (row, front) in self.samples.iter().zip(fronts) {
-            let mut w = *front;
-            let mut hits = 0u64;
-            for &word in &row[..WORDS] {
-                hits += match rule {
-                    FillRule::NonZero => {
+        const LO: u64 = 0x00ff_00ff_00ff_00ff;
+        const PAIR_SUM: u64 = 0x0001_0001_0001_0001;
+        let mut covered = 0u32;
+        match rule {
+            FillRule::NonZero => {
+                for (row, front) in self.samples.iter().zip(fronts) {
+                    let mut w = *front;
+                    let mut hits = 0u64;
+                    for &word in &row[..WORDS] {
                         // A byte represents zero iff it equals the bias minus the
                         // incoming winding. 128 cannot occur in a valid word.
                         let target = ((64 - w) as u32).min(128);
                         let diff = word ^ (u64::from(target) * ONES);
-                        (((diff & !HIGH) + !HIGH) | diff) >> 7 & ONES
+                        hits += (((diff & !HIGH) + !HIGH) | diff) >> 7 & ONES;
+                        w += (word >> 56) as i32 - 64;
                     }
-                    FillRule::EvenOdd => (word ^ ((w as u64 & 1) * ONES)) & ONES,
-                };
-                w += (word >> 56) as i32 - 64;
+                    *front = w + (row[WORDS] >> 56) as i32 - 64;
+                    let pairs = (hits & LO) + ((hits >> 8) & LO);
+                    covered += (pairs.wrapping_mul(PAIR_SUM) >> 48) as u32;
+                }
             }
-            *front = w + (row[WORDS] >> 56) as i32 - 64;
-            covered += hits.to_le_bytes().map(u32::from).iter().sum::<u32>();
+            FillRule::EvenOdd => {
+                for (row, front) in self.samples.iter().zip(fronts) {
+                    let mut w = *front;
+                    let mut hits = 0u64;
+                    for &word in &row[..WORDS] {
+                        hits += (word ^ ((w as u64 & 1) * ONES)) & ONES;
+                        w += (word >> 56) as i32 - 64;
+                    }
+                    *front = w + (row[WORDS] >> 56) as i32 - 64;
+                    let pairs = (hits & LO) + ((hits >> 8) & LO);
+                    covered += (pairs.wrapping_mul(PAIR_SUM) >> 48) as u32;
+                }
+            }
         }
         covered as f64 / BINS as f64
     }
@@ -1631,6 +1826,7 @@ impl Scanner {
 struct SampleLine {
     x: f64,
     step: f64,
+    inv_step: f64,
     start: u16,
     end: u16,
     dir: i32,
@@ -1688,7 +1884,7 @@ impl Span {
 const ONES: u64 = 0x0101_0101_0101_0101;
 const HIGH: u64 = ONES * 128;
 const BIAS: u64 = ONES * 64;
-const WORDS: usize = 128;
+const WORDS: usize = 64;
 const BINS: usize = WORDS * 8;
 
 #[inline(always)]

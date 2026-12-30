@@ -1087,6 +1087,10 @@ impl<R: Read> FlateDecoder<R> {
         matches!(self.decoder.block, Block::Paused)
     }
 
+    pub(crate) fn wrapped(&self) -> bool {
+        self.decoder.wrapped
+    }
+
     /// None for raw DEFLATE or when no complete trailer has been read.
     pub fn checksum_valid(&self) -> Option<bool> {
         self.checksum

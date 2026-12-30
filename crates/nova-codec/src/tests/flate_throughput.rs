@@ -814,3 +814,47 @@ fn long_fixed_block_between_dynamic_and_stored_runs() {
     assert!(reader.read_to_end(&mut out).is_err());
     assert!(out == expected[..expected.len() - 1]);
 }
+
+#[test]
+fn long_stored_prefix_resumes_parallel_dynamic_decoding() {
+    use crate::ParallelFlateReader;
+    use std::io::Read;
+    // Start with >512 KiB of stored blocks (exceeding the initial prefetch window)
+    // followed by >2 MiB of dynamic blocks in a zlib-wrapped stream.
+    let (dyn_wrapped, dyn_plain) = dynamic_stream_with_distance(150, true);
+    let mut stream = vec![0x78, 0x01];
+    let mut expected = Vec::new();
+    for i in 0u8..10 {
+        let block = vec![i.wrapping_mul(37).wrapping_add(11); 65535];
+        expected.extend_from_slice(&block);
+        stream.extend_from_slice(&super::stored(&block, false));
+    }
+    // Strip the 2-byte zlib header and 4-byte adler trailer from dyn_wrapped,
+    // then append a fresh combined zlib Adler-32 trailer.
+    stream.extend_from_slice(&dyn_wrapped[2..dyn_wrapped.len() - 4]);
+    expected.extend_from_slice(&dyn_plain);
+    let mut adler = crate::flate::Adler::new();
+    adler.update(&expected);
+    stream.extend_from_slice(&adler.value().to_be_bytes());
+
+    let mut out = Vec::new();
+    let mut reader = ParallelFlateReader::new(&stream[..], stream.len() as u64, expected.len());
+    reader.read_to_end(&mut out).unwrap();
+    assert!(out == expected);
+    // Verify pure stored multi-MiB streams also stay lossless and fast.
+    let mut pure_stored = Vec::new();
+    let mut stored_expected = Vec::new();
+    for i in 0u8..40 {
+        let block = vec![i; 65535];
+        stored_expected.extend_from_slice(&block);
+        pure_stored.extend_from_slice(&super::stored(&block, i == 39));
+    }
+    let mut out2 = Vec::new();
+    let mut reader2 = ParallelFlateReader::new(
+        &pure_stored[..],
+        pure_stored.len() as u64,
+        stored_expected.len(),
+    );
+    reader2.read_to_end(&mut out2).unwrap();
+    assert!(out2 == stored_expected);
+}

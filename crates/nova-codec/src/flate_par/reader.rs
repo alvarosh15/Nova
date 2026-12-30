@@ -43,6 +43,7 @@ struct Job {
     buffers: Buffers,
     previous: mpsc::Receiver<Boundary>,
     next: mpsc::Sender<Boundary>,
+    batch_cancel: Arc<AtomicBool>,
     max: usize,
     cap: usize,
     send: mpsc::Sender<Chunk>,
@@ -94,13 +95,32 @@ fn expand<T: crate::flate::Sample>(
 }
 
 fn resolve(out: &mut [u8], symbols: &[u16], lookup: &Lookup) {
-    let (groups, tail) = symbols.as_chunks::<8>();
-    let (lanes, rest) = out.as_chunks_mut::<8>();
+    let (groups, tail) = symbols.as_chunks::<16>();
+    let (lanes, rest) = out.as_chunks_mut::<16>();
     for (dst, src) in lanes.iter_mut().zip(groups) {
-        *dst = src.map(|v| lookup[usize::from(v)]);
+        let mut or = 0u16;
+        for &v in src {
+            or |= v;
+        }
+        if or < 256 {
+            *dst = src.map(|v| v as u8);
+        } else {
+            *dst = src.map(|v| lookup[usize::from(v)]);
+        }
     }
     for (byte, &symbol) in rest.iter_mut().zip(tail) {
         *byte = lookup[usize::from(symbol)];
+    }
+}
+
+fn narrow(out: &mut [u8], symbols: &[u16]) {
+    let (groups, tail) = symbols.as_chunks::<8>();
+    let (lanes, rest) = out.as_chunks_mut::<8>();
+    for (dst, src) in lanes.iter_mut().zip(groups) {
+        *dst = src.map(|v| v as u8);
+    }
+    for (byte, &symbol) in rest.iter_mut().zip(tail) {
+        *byte = symbol as u8;
     }
 }
 
@@ -111,6 +131,9 @@ impl Job {
         seed: &[u16],
         cancel: &AtomicBool,
     ) -> Option<(usize, Arc<Lookup>)> {
+        if cancel.load(Ordering::Relaxed) || self.batch_cancel.load(Ordering::Relaxed) {
+            return None;
+        }
         // Decode speculatively, but never trust a candidate until the
         // preceding worker proves its exact bit position. On a false
         // positive retry this window only, from the verified boundary.
@@ -127,6 +150,9 @@ impl Job {
         } else {
             None
         };
+        if cancel.load(Ordering::Relaxed) || self.batch_cancel.load(Ordering::Relaxed) {
+            return None;
+        }
         let (guess, result) = match candidate {
             Some(super::Prediction {
                 bit,
@@ -135,7 +161,7 @@ impl Job {
             _ => (None, None),
         };
         let prior = known.or_else(|| self.previous.recv().ok())?;
-        if cancel.load(Ordering::Relaxed) {
+        if cancel.load(Ordering::Relaxed) || self.batch_cancel.load(Ordering::Relaxed) {
             return None;
         }
         let direct = guess != Some(prior.bit);
@@ -170,9 +196,7 @@ impl Job {
         next[256..256 + WINDOW - n].copy_from_slice(&prior.lookup[256 + n..256 + WINDOW]);
         let convert = |dst: &mut [u8], src: &[u16]| {
             if required == 0 {
-                for (b, &v) in dst.iter_mut().zip(src) {
-                    *b = v as u8;
-                }
+                narrow(dst, src);
             } else {
                 resolve(dst, src, &prior.lookup);
             }
@@ -272,15 +296,69 @@ impl<R: Read> Read for Input<R> {
 }
 type Tail<R> = FlateDecoder<io::Chain<VecDeque<u8>, Input<R>>>;
 
+enum PrefixKind {
+    /// Non-final fixed or dynamic block reached within `input`.
+    Compressible,
+    /// Valid non-final stored block(s) extend past `input`: stay sequential
+    /// through the stored run without spawning a pool yet, then re-check.
+    LongStored,
+    /// Final block, invalid header, or truncated input: stay sequential.
+    Sequential,
+}
+
+fn classify_prefix(input: &[u8], mut bit: usize) -> PrefixKind {
+    loop {
+        let byte = bit / 8;
+        let shift = bit % 8;
+        let Some(&b0) = input.get(byte) else {
+            return PrefixKind::Sequential;
+        };
+        let header = if shift <= 5 {
+            (b0 >> shift) & 7
+        } else {
+            let Some(&b1) = input.get(byte + 1) else {
+                return PrefixKind::Sequential;
+            };
+            (((u16::from(b1) << 8) | u16::from(b0)) >> shift) as u8 & 7
+        };
+        if header & 1 != 0 {
+            return PrefixKind::Sequential;
+        }
+        match (header >> 1) & 3 {
+            0 => {
+                let aligned = (bit + 3).div_ceil(8);
+                let Some(len_bytes) = input.get(aligned..aligned + 4) else {
+                    return PrefixKind::Sequential;
+                };
+                let len = u16::from_le_bytes([len_bytes[0], len_bytes[1]]);
+                let nlen = u16::from_le_bytes([len_bytes[2], len_bytes[3]]);
+                if len != !nlen {
+                    return PrefixKind::Sequential;
+                }
+                let next_byte = aligned + 4 + usize::from(len);
+                if next_byte >= input.len() {
+                    return PrefixKind::LongStored;
+                }
+                bit = next_byte * 8;
+            }
+            1 | 2 => return PrefixKind::Compressible,
+            _ => return PrefixKind::Sequential,
+        }
+    }
+}
+
 struct Pipeline<R> {
     pool: Option<Pool>,
     input: Input<R>,
     // Keep uncommitted input for lossless fallback on a non-seekable source.
     replay: VecDeque<u8>,
     pending: VecDeque<mpsc::Receiver<Chunk>>,
+    batch_cancel: Arc<AtomicBool>,
     history: Option<Arc<Lookup>>,
     boundary: Option<mpsc::Receiver<Boundary>>,
     next_bit: usize,
+    started: bool,
+    may_restart: bool,
     wrapped: bool,
     produced: usize,
     max: usize,
@@ -321,39 +399,36 @@ impl<R: Read> Pipeline<R> {
                 Ok(n) => at += n,
             }
         }
-        let first = self.pool.is_none();
         self.replay.extend(&input[overlap..]);
-        if first {
+        if !self.started {
             let Ok(wrapped) = Deflate::wrapper(input) else {
                 return false;
             };
             self.wrapped = wrapped;
             self.next_bit = if wrapped { 16 } else { 0 };
-            // Skip a stored prefix, e.g. after a sync flush. Pure stored
-            // streams copy faster without a pool. A non-final fixed block
-            // may also be followed by predictable dynamic blocks.
-            let mut prefix = &input[self.next_bit / 8..];
-            while let Some(header) = prefix.first_chunk::<5>() {
-                if header[0] & 6 != 0 {
-                    break;
+            self.started = true;
+        }
+        if self.pool.is_none() {
+            // Skip stored prefixes without spawning a pool so pure stored
+            // streams stay sequential, while mixed streams starting with a
+            // long stored run still resume parallel decoding once compressed
+            // blocks begin.
+            match classify_prefix(input, self.next_bit) {
+                PrefixKind::Compressible => {
+                    let workers = nova_core::pool::default_threads().min(8);
+                    if workers > 1 {
+                        self.pool = Pool::new(workers).ok();
+                        self.may_restart = self.pool.is_some();
+                    }
                 }
-                let len = u16::from_le_bytes([header[1], header[2]]);
-                if header[0] & 1 != 0 || len != !u16::from_le_bytes([header[3], header[4]]) {
+                PrefixKind::LongStored => {
+                    self.may_restart = true;
                     return false;
                 }
-                let Some(rest) = prefix.get(5 + usize::from(len)..) else {
+                PrefixKind::Sequential => {
+                    self.may_restart = false;
                     return false;
-                };
-                prefix = rest;
-            }
-            if !matches!(prefix.first(), Some(b) if matches!(b & 7, 2 | 4)) {
-                return false;
-            }
-            // Avoid spawning and immediately joining a whole pool for
-            // stored-heavy streams and overestimated short inputs.
-            let workers = nova_core::pool::default_threads().min(8);
-            if workers > 1 {
-                self.pool = Pool::new(workers).ok();
+                }
             }
         }
         let Some(queue) = self.pool.as_ref().and_then(|pool| pool.send.as_ref()) else {
@@ -374,6 +449,7 @@ impl<R: Read> Pipeline<R> {
             buffers,
             previous,
             next,
+            batch_cancel: Arc::clone(&self.batch_cancel),
             max: self.max,
             cap: OUTPUT.min(self.max - self.produced),
             send,
@@ -419,26 +495,25 @@ impl<R: Read> Pipeline<R> {
 }
 
 struct Restart {
-    pool: Pool,
-    wrapped: bool,
+    pool: Option<Pool>,
     max: usize,
     spare: Vec<Buffers>,
     pending: VecDeque<mpsc::Receiver<Chunk>>,
 }
 
-// Keep the pool while an oversized segment streams directly into the
-// caller's buffer. Outstanding speculative results are no longer usable,
-// but we can reclaim their allocations when the reader reaches the next
-// boundary. At EOF or on error there is no restart.
+// Keep the pool (or deferred-pool state) while an oversized or stored segment
+// streams directly into the caller's buffer. Cancel any queued speculative
+// jobs immediately so workers do not burn CPU on discarded work.
 impl Restart {
     fn suspend<R: Read>(pipeline: &mut Pipeline<R>) -> Option<Self> {
-        if pipeline.replay.len() >= STRIDE
+        pipeline.batch_cancel.store(true, Ordering::Relaxed);
+        if (pipeline.pool.is_some() || pipeline.may_restart)
+            && pipeline.replay.len() >= STRIDE
             && pipeline.input.source.limit() > 0
             && pipeline.produced < pipeline.max
         {
-            return pipeline.pool.take().map(|pool| Restart {
-                pool,
-                wrapped: pipeline.wrapped,
+            return Some(Restart {
+                pool: pipeline.pool.take(),
                 max: pipeline.max,
                 spare: std::mem::take(&mut pipeline.spare),
                 pending: std::mem::take(&mut pipeline.pending),
@@ -450,7 +525,6 @@ impl Restart {
     fn resume<R: Read>(self, tail: Tail<R>) -> Pipeline<R> {
         let Self {
             pool,
-            wrapped,
             max,
             mut spare,
             pending,
@@ -460,17 +534,22 @@ impl Restart {
                 spare.push(chunk.buffers);
             }
         }
+        let wrapped = tail.wrapped();
         let (replay, input, window, produced, next_bit) = tail.into_paused();
         let mut history = new_lookup();
         Arc::get_mut(&mut history).unwrap()[256..256 + WINDOW].copy_from_slice(&window);
+        let has_pool = pool.is_some();
         Pipeline {
-            pool: Some(pool),
+            pool,
             input,
             replay,
             pending: VecDeque::new(),
+            batch_cancel: Arc::new(AtomicBool::new(false)),
             history: Some(history),
             boundary: None,
             next_bit,
+            started: true,
+            may_restart: has_pool,
             wrapped,
             produced,
             max,
@@ -537,9 +616,12 @@ impl<R: Read> ParallelFlateReader<R> {
                         input,
                         replay: VecDeque::with_capacity(AHEAD * STRIDE + SEARCH_BYTES),
                         pending: VecDeque::new(),
+                        batch_cancel: Arc::new(AtomicBool::new(false)),
                         history: None,
                         boundary: None,
                         next_bit: 0,
+                        started: false,
+                        may_restart: false,
                         wrapped: false,
                         produced: 0,
                         max: max_output,
