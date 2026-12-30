@@ -2416,7 +2416,14 @@ pub(crate) fn exec_fast_int_plan_batch<const N: usize>(
                         {
                             exec_quad_mix_const_mod_add_f32_n(a, b, *p, &rf[..take]);
                         } else {
-                            exec_quad_mix_const_mod_add_n(a, b, *p, *magic, *shift, &rounds[..take]);
+                            exec_quad_mix_const_mod_add_n(
+                                a,
+                                b,
+                                *p,
+                                *magic,
+                                *shift,
+                                &rounds[..take],
+                            );
                         }
                     }
                     QuadMixSegment::Pow2MaskAddOnly { mask, rounds } => {

@@ -633,7 +633,14 @@ impl Renderer<'_> {
                     points.finish(fine, from_device, 1.0, None, &mut kitchen.factor);
                     let skipped = (tile.x0 - area.x0) as usize;
                     let out = &mut out[skipped * 4..];
-                    points.average(grid, fine.x0, tile.width(), out, area.width(), &mut kitchen.sums);
+                    points.average(
+                        grid,
+                        fine.x0,
+                        tile.width(),
+                        out,
+                        area.width(),
+                        &mut kitchen.sums,
+                    );
                 }
                 kitchen.surfaces.push(points);
             }
@@ -1034,10 +1041,12 @@ impl Surface {
         let all_inside = !area.is_empty() && {
             let (x0, x1) = (f64::from(area.x0) + 0.5, f64::from(area.x1 - 1) + 0.5);
             let (y0, y1) = (f64::from(area.y0) + 0.5, f64::from(area.y1 - 1) + 0.5);
-            [(x0, y0), (x1, y0), (x0, y1), (x1, y1)].iter().all(|&(x, y)| {
-                let p = from_device.transform_point(Point::new(x, y));
-                p.x >= 0.0 && p.x < 1.0 && p.y >= 0.0 && p.y < 1.0
-            })
+            [(x0, y0), (x1, y0), (x0, y1), (x1, y1)]
+                .iter()
+                .all(|&(x, y)| {
+                    let p = from_device.transform_point(Point::new(x, y));
+                    p.x >= 0.0 && p.x < 1.0 && p.y >= 0.0 && p.y < 1.0
+                })
         };
         if all_inside && alpha >= 1.0 && mask.is_none() {
             return;

@@ -116,7 +116,10 @@ impl BandIndex {
     }
 
     pub(crate) fn band(&self, band: i32) -> &[u32] {
-        let Some(i) = band.checked_sub(self.first).and_then(|d| usize::try_from(d).ok()) else {
+        let Some(i) = band
+            .checked_sub(self.first)
+            .and_then(|d| usize::try_from(d).ok())
+        else {
             return &[];
         };
         match (self.starts.get(i), self.starts.get(i + 1)) {
@@ -677,9 +680,8 @@ impl Scanner {
                 // compiles to a single bitfield-extract without bounds checks.
                 if (0..SAFE_MAX_AT).contains(&at) && (0..SAFE_MAX_AT).contains(&last_at) {
                     let mut visit = |row: &mut [i16; BINS + 1]| {
-                        let bin =
-                            (((at.wrapping_add((phase >> 12) as i32) as u32) >> 20) as usize)
-                                & (BINS - 1);
+                        let bin = (((at.wrapping_add((phase >> 12) as i32) as u32) >> 20) as usize)
+                            & (BINS - 1);
                         row[bin] += dir;
                         phase = phase.wrapping_add(159 << 24);
                         at = at.wrapping_add(span.step);

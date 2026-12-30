@@ -1991,7 +1991,10 @@ impl Blocks {
                 let ones = shifted.trailing_ones() as usize;
                 let start_block = word_idx * 64 + tz;
                 let end_block = start_block + ones;
-                f((start_block * Self::SIZE).max(x0), (end_block * Self::SIZE).min(x1));
+                f(
+                    (start_block * Self::SIZE).max(x0),
+                    (end_block * Self::SIZE).min(x1),
+                );
                 let run_mask = if ones >= 64 {
                     u64::MAX
                 } else {

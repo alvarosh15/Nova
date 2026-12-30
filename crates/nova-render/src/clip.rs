@@ -904,14 +904,26 @@ mod tests {
         path.close();
         let origin = [Point::new(0.0, 0.0)];
         for rule in [FillRule::NonZero, FillRule::EvenOdd] {
-            let s = Shape::new(&path, &origin, Winding::Fill(rule), window, &Budget::default())
-                .unwrap();
+            let s = Shape::new(
+                &path,
+                &origin,
+                Winding::Fill(rule),
+                window,
+                &Budget::default(),
+            )
+            .unwrap();
             // Strictly inside -> constant true even with multi-segment left boundary!
-            assert_eq!(s.band_constant_inside(IRect::new(20, 0, 80, 16)), Some(true));
+            assert_eq!(
+                s.band_constant_inside(IRect::new(20, 0, 80, 16)),
+                Some(true)
+            );
             // Strictly to the left -> constant false.
             assert_eq!(s.band_constant_inside(IRect::new(0, 0, 4, 16)), Some(false));
             // Strictly to the right -> constant false.
-            assert_eq!(s.band_constant_inside(IRect::new(92, 0, 100, 16)), Some(false));
+            assert_eq!(
+                s.band_constant_inside(IRect::new(92, 0, 100, 16)),
+                Some(false)
+            );
             // Crossing the left or right boundary -> None (needs scan conversion).
             assert_eq!(s.band_constant_inside(IRect::new(10, 0, 80, 16)), None);
             assert_eq!(s.band_constant_inside(IRect::new(20, 0, 95, 16)), None);
