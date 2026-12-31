@@ -255,6 +255,40 @@ pub(crate) fn forget_used(content: &mut Vec<u8>, used: usize) {
     content.drain(..used);
     if content.first() == Some(&b'%') {
         content.truncate(1);
+    } else if (content.starts_with(b"[") || content.starts_with(b"<<")) && content.contains(&b'%') {
+        // Only walk the unfinished composite. In particular BI and its binary payload
+        // must stay opaque. Let the ordinary lexer handle strings and their escapes.
+        let (mut read, mut write, mut depth) = (0, 0, 0usize);
+        while read < content.len() {
+            let next = skip_blank(content, read);
+            if next > read {
+                content[write] = b' ';
+                write += 1;
+                read = next;
+            }
+            if content.get(read) == Some(&b'%') {
+                content[write] = b'%';
+                write += 1;
+                read = content.len();
+                break;
+            }
+            let mut lexer = Lexer::new(&content[read..]);
+            match lexer.next_token() {
+                Ok(Token::ArrayStart | Token::DictStart) => depth += 1,
+                Ok(Token::ArrayEnd | Token::DictEnd) => depth -= 1,
+                Ok(Token::Eof) | Err(_) => break,
+                _ => {}
+            }
+            let len = lexer.pos();
+            content.copy_within(read..read + len, write);
+            write += len;
+            read += len;
+            if depth == 0 {
+                break;
+            }
+        }
+        content.copy_within(read.., write);
+        content.truncate(write + content.len() - read);
     }
 }
 
@@ -715,6 +749,13 @@ mod tests {
             (b"%abc", 0, b"%"),
             (b"q 1.5", 2, b"1.5"),
             (b"q (%", 2, b"(%"),
+            (
+                br"[(foo%bar)(a(b%c)d)(a\)%z)<25>%bomb",
+                0,
+                br"[(foo%bar)(a(b%c)d)(a\)%z)<25>%",
+            ),
+            (b"<< /K %abc\r 1 >>", 0, b"<< /K 1 >>"),
+            (b"BI /W 1 ID %data EI", 0, b"BI /W 1 ID %data EI"),
             (b"q", 1, b""),
         ] {
             let mut content = content.to_vec();

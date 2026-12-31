@@ -253,10 +253,13 @@ impl ClipNode {
         /// What rounding may move a side, in pixels. It is much less than a level of eight bits.
         const SLACK: f64 = 1.0 / 1024.0;
         self.frame.is_some_and(|frame| {
-            bounds.x0 >= frame.x0 - SLACK
-                && bounds.y0 >= frame.y0 - SLACK
-                && bounds.x1 <= frame.x1 + SLACK
-                && bounds.y1 <= frame.y1 + SLACK
+            // Bound the allowance separately on each axis for thin frames.
+            let dx = SLACK.min((frame.x1 - frame.x0) / 4096.0);
+            let dy = SLACK.min((frame.y1 - frame.y0) / 4096.0);
+            bounds.x0 >= frame.x0 - dx
+                && bounds.y0 >= frame.y0 - dy
+                && bounds.x1 <= frame.x1 + dx
+                && bounds.y1 <= frame.y1 + dy
         })
     }
 
@@ -773,6 +776,14 @@ mod tests {
         let origin = [Point::new(0.0, 0.0)];
         let rule = Winding::Fill(FillRule::NonZero);
         Shape::new(&path, &origin, rule, window, &Budget::default()).unwrap()
+    }
+
+    #[test]
+    fn thin_clips_reject_relative_overflow() {
+        let window = IRect::new(0, 0, 20, 20);
+        let node = ClipNode::new(None, shape([1.0, 1.0, 0.001, 10.0], window), window);
+        assert!(node.holds(Rect::new(1.0, 2.0, 1.001, 3.0)));
+        assert!(!node.holds(Rect::new(0.9991, 2.0, 1.0019, 3.0)));
     }
 
     #[test]

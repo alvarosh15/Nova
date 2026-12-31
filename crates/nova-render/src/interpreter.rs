@@ -987,11 +987,10 @@ impl<'a> Renderer<'a> {
             if !more {
                 return Ok(());
             }
-            let is_stuck = used == 0 && window.first() != Some(&b'%');
             forget_used(&mut window, used);
             // A token longer than the window needs a larger one. The start of a comment has to leave
             // some room.
-            size = if is_stuck { size * 2 } else { usual.max(2) };
+            size = usual.max(2).max(window.len() * 2);
             if size > self.budget.max_stream_output_bytes {
                 return Err(NovaError::LimitExceeded("page content too long".into()));
             }
@@ -1027,9 +1026,13 @@ impl<'a> Renderer<'a> {
                 continue;
             }
             let used = self.run(ctx, &rest, &mut operands, true)?;
-            let is_stuck = used == 0 && rest.first() != Some(&b'%');
+            let before = rest.len();
             forget_used(&mut rest, used);
-            needed = if is_stuck { rest.len() * 2 } else { 0 };
+            needed = if rest.len() == before {
+                rest.len() * 2
+            } else {
+                0
+            };
             if needed > self.budget.max_stream_output_bytes {
                 return Err(NovaError::LimitExceeded("page content too long".into()));
             }
@@ -3659,7 +3662,9 @@ mod tests {
 
     #[test]
     fn content_can_be_cut_anywhere() {
-        let cases: [&[u8]; 18] = [
+        let cases: [&[u8]; 19] = [
+            b"/Tag << /K %ignore\n [(foo%bar)(a(b%c)d)<25>%x\r 1] >> BDC 1 1 3 3 re f EMC \
+              q 5 0 0 5 1 1 cm BI /W 4 /H 1 /BPC 8 /CS /G ID [%() EI Q",
             b"q 1 0 0 rg 0 0 5 5 re f Q % a comment ( with < things\n0 0 1 rg 5.25 5 +4 -.5 re\nf",
             // Strings and arrays with every kind of delimiter and escape.
             b"/Tag <</A [1 (a\\)(b\\051)) <41 4>] /B<<>>>> BDC 0 1 0 rg 1 1 3 3 re f* EMC\r",
@@ -3809,6 +3814,9 @@ mod tests {
         // A comment is not a token, whatever its length, and neither are many of them.
         for length in [500, 5000, 100_000] {
             run(&comment(length)).unwrap();
+            let bomb = "x".repeat(length);
+            run(format!("[(A) %{bomb}\n (B)] TJ").as_bytes()).unwrap();
+            run(format!("<< /Key %{bomb}\r 1 >> /Tag BDC EMC").as_bytes()).unwrap();
         }
         run(&b"% short\n".repeat(5000)).unwrap();
         let string = |n: usize| {

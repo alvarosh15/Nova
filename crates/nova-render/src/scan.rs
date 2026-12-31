@@ -707,7 +707,13 @@ impl Scanner {
     fn span_grid(&mut self, spans: &[Span], rule: FillRule, fronts: &mut [i32], area: f64) -> f64 {
         let n = fronts.len();
         let max_front = fronts.iter().fold(0i32, |m, &f| m.max(f.abs()));
-        let max_delta: i32 = spans.iter().map(|s| i32::from(s.dir.unsigned_abs())).sum();
+        // Count crossings while bounding the winding, before the tile sweeps
+        // displace the spans from cache.
+        let (mut max_delta, mut total) = (0i32, 0usize);
+        for span in spans {
+            max_delta += i32::from(span.dir.unsigned_abs());
+            total += span.lines().len();
+        }
         if max_front.saturating_add(max_delta) >= i32::from(i16::MAX) {
             self.wide_band.resize(n, [0; BAND_BINS + 1]);
             self.wide_band[..n].fill([0; BAND_BINS + 1]);
@@ -738,7 +744,6 @@ impl Scanner {
         for (front, change) in fronts.iter_mut().zip(carry) {
             *front += change;
         }
-        let total: usize = spans.iter().map(|span| span.lines().len()).sum();
         // A crossing takes about half as long as in the other integrators.
         self.work += spans.len() as u64 + total as u64 / 16;
         correct(sums, area)
