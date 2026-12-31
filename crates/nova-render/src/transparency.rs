@@ -6,7 +6,7 @@
 //! together.
 
 use crate::background::{Background, Surface};
-use crate::batch::{Batch, Kept, Target};
+use crate::batch::{Batch, Kept, PaintPool, Target};
 use crate::mosaic::Mosaic;
 use crate::paper::Paper;
 use crate::raster::{Canvas, CoverageMask, IRect, threads_for};
@@ -331,6 +331,7 @@ impl Layer {
     }
 
     /// Result of the page over white paper, which has its size.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn print(
         mut self,
         paper: Paper,
@@ -349,6 +350,30 @@ impl Layer {
         let rgb = &mut pixmap.rgb[..];
         let target = Target::Paper { rgb, white };
         self.batch.paint(rect, target, budget, work)?;
+        Ok(pixmap)
+    }
+
+    /// Like [`Layer::print`], using a persistent session [`PaintPool`].
+    pub(crate) fn print_with_pool(
+        mut self,
+        paper: Paper,
+        budget: &Budget,
+        work: &Arc<WorkMeter>,
+        pool: &PaintPool,
+    ) -> NovaResult<Pixmap> {
+        self.settle()?;
+        if !self.canvas.data.is_empty() {
+            self.flush(budget, work)?;
+            let (mut pixmap, _) = paper.take(budget.max_memory_bytes)?;
+            self.finish().0.print(&mut pixmap.rgb);
+            return Ok(pixmap);
+        }
+        let rect = self.canvas.rect;
+        let (mut pixmap, white) = paper.take(budget.max_memory_bytes)?;
+        let rgb = &mut pixmap.rgb[..];
+        let target = Target::Paper { rgb, white };
+        self.batch
+            .paint_with_pool(rect, target, budget, work, pool)?;
         Ok(pixmap)
     }
 

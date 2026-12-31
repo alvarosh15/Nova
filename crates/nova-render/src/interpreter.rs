@@ -4,7 +4,7 @@
 //! [`Budget`] or failing to read the file abort the page: its result would not be reliable.
 
 use crate::ahead::{DASH_COST, Done, Look, MAX_DASHES, Scene, Segment, Tint};
-use crate::batch::{Chunk, Paint, SIMPLE};
+use crate::batch::{Chunk, Paint, PaintPool, SIMPLE};
 use crate::clip::{EdgeCount, check_shape};
 use crate::content::{Operand, Scanned, ShownText, name, numbers, parse_operand, scan, string};
 use crate::dots::{Line, Spacing, bounds_on, dot_rect, is_small, share_dot};
@@ -40,7 +40,7 @@ use nova_parse::{
     Lexer, ObjRef, PageInfo, PdfDict, PdfDoc, PdfObj, PdfStream, RefMode, Token, parse_object_from,
 };
 use std::borrow::Cow;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::Read;
 use std::ops::Range;
 use std::rc::Rc;
@@ -51,6 +51,12 @@ use std::thread::Scope;
 const STREAM_COST: u64 = 2048;
 /// Pages whose content takes more bytes than these in the file are run while they are decoded.
 const MAX_STORED_CONTENT: u64 = 8 << 10;
+/// Medium pages up to this stored size are decoded synchronously if their decoded size stays small,
+/// avoiding spawning a reader thread and copying windows for ordinary pages.
+const MAX_SYNC_STORED_CONTENT: u64 = 64 << 10;
+const MAX_SYNC_DECODED_CONTENT: usize = 512 << 10;
+/// Maximum indirect `/Resources` dictionaries cached by `ObjRef` in a session.
+const MAX_CACHED_RESOURCES: usize = 512;
 /// From this size the content is long, and it is better to take large pieces.
 const LONG_CONTENT: u64 = 256 << 10;
 /// Bytes of decoded content examined at once, when it is long and when it is not.
@@ -293,7 +299,7 @@ impl FormContent {
             .then(|| ContentPart::new(loader, stream))
             .filter(ContentPart::is_streamed);
         let Some(part) = part else {
-            return loader.decode(stream).map(Self::Memory);
+            return loader.doc.stream_decoded_bytes(stream).map(Self::Memory);
         };
         if stream.data_len > LONG_CONTENT {
             return Ok(Self::Stream(part));
@@ -305,10 +311,9 @@ impl FormContent {
         if content.len() > most {
             return Ok(Self::Stream(part));
         }
-        match result {
-            Ok(_) => loader.add_decoded(content.len()),
+        if result.is_err() {
             // The usual way decides what to do with damaged data.
-            Err(_) => content = loader.decode(stream)?,
+            content = loader.doc.stream_decoded_bytes(stream)?;
         }
         Ok(Self::Memory(content))
     }
@@ -449,6 +454,10 @@ pub(crate) struct Renderer<'a> {
     contents_ahead: usize,
     forms: WeightedCache<ObjRef, Rc<Form>>,
     images: WeightedCache<ImageKey, KnownImage>,
+    /// Object references of images currently or recently cached, for fast gallery checks.
+    known_image_refs: HashSet<ObjRef>,
+    /// Persistent session worker pool and reusable rasterization buffers.
+    pub(crate) pool: PaintPool,
     /// Images that are being decoded in other threads.
     gallery: Option<Arc<Gallery>>,
     masks: Vec<CachedMask>,
@@ -463,6 +472,8 @@ pub(crate) struct Renderer<'a> {
     pub(crate) work_waiting: u64,
     /// Resources of the last page, which usually serve for the next one too.
     page_resources: Option<Rc<Resources>>,
+    /// Indirect `/Resources` dictionaries cached by reference across pages.
+    resources_by_ref: HashMap<ObjRef, Rc<Resources>>,
     /// Buffer for the glyphs of a string.
     glyphs: Vec<Glyph>,
     /// Whether the batch is not going to be painted until the end of the segment that is running.
@@ -507,6 +518,8 @@ impl<'a> Renderer<'a> {
             contents_ahead: 0,
             forms: WeightedCache::new(FORM_CACHE_BYTES),
             images: WeightedCache::new(IMAGE_CACHE_BYTES),
+            known_image_refs: HashSet::new(),
+            pool: PaintPool::new(),
             gallery: None,
             masks: Vec::new(),
             replays: WeightedCache::new(REPLAY_CACHE_BYTES),
@@ -516,6 +529,7 @@ impl<'a> Renderer<'a> {
             work_avoided: 0,
             work_waiting: 0,
             page_resources: None,
+            resources_by_ref: HashMap::new(),
             glyphs: Vec::new(),
             is_in_segment: false,
             dashes: 0,
@@ -528,7 +542,9 @@ impl<'a> Renderer<'a> {
     pub(crate) fn start_page(&mut self, device: IRect) -> NovaResult<()> {
         let retained = self.loader.retained();
         if retained > MAX_RETAINED_BYTES {
-            *self = Self::new(self.loader.doc, device)?;
+            let mut fresh = Self::new(self.loader.doc, device)?;
+            std::mem::swap(&mut self.pool, &mut fresh.pool);
+            *self = fresh;
             return Ok(());
         }
         self.layer = Layer::isolated(device, &self.budget)?;
@@ -580,9 +596,22 @@ impl<'a> Renderer<'a> {
         let knockout = group.as_dict().and_then(|g| self.loader.boolean(g, "K"));
         let gs = GraphicsState::new(ctm, Clip::rect(self.device));
         let known = self.page_resources.take();
-        let resources = match known.filter(|r| r.is_for(&page.resources)) {
-            Some(known) => known,
-            None => Rc::new(Resources::new(page.resources.clone())),
+        let resources = if let Some(r) = page.resources_ref
+            && let Some(cached) = self.resources_by_ref.get(&r)
+        {
+            Rc::clone(cached)
+        } else {
+            let res = match known.filter(|r| r.is_for(&page.resources)) {
+                Some(known) => known,
+                None => Rc::new(Resources::new(page.resources.clone())),
+            };
+            if let Some(r) = page.resources_ref {
+                if self.resources_by_ref.len() >= MAX_CACHED_RESOURCES {
+                    self.resources_by_ref.clear();
+                }
+                self.resources_by_ref.insert(r, Rc::clone(&res));
+            }
+            res
         };
         self.page_resources = Some(Rc::clone(&resources));
         let mut ctx = Ctx::new(gs, resources, Tiles::single());
@@ -620,12 +649,40 @@ impl<'a> Renderer<'a> {
             .iter()
             .fold(0u64, |n, s| n.saturating_add(s.data_len));
         if stored > MAX_STORED_CONTENT {
-            let parts = streams.iter().map(|s| ContentPart::new(&self.loader, s));
+            let parts: Vec<ContentPart> = streams
+                .iter()
+                .map(|s| ContentPart::new(&self.loader, s))
+                .collect();
+            // Medium streams (8..64 KB compressed) almost always expand to <512 KB.
+            // Try decoding them synchronously within a hard cap to avoid spawning a reader thread
+            // and copying sliding windows; fall back to streaming on large or damaged streams.
+            if stored <= MAX_SYNC_STORED_CONTENT && parts.iter().all(ContentPart::is_streamed) {
+                let limit = MAX_SYNC_DECODED_CONTENT.min(self.budget.max_stream_output_bytes);
+                let mut content = Vec::new();
+                let mut ok = true;
+                for part in &parts {
+                    let Ok(reader) = part.open(self.loader.doc, false) else {
+                        ok = false;
+                        break;
+                    };
+                    let remaining = limit.saturating_sub(content.len()) as u64 + 1;
+                    if reader.take(remaining).read_to_end(&mut content).is_err()
+                        || content.len() > limit
+                    {
+                        ok = false;
+                        break;
+                    }
+                    content.push(b' ');
+                }
+                if ok {
+                    return Ok(PageContent::Whole(content));
+                }
+            }
             let window = match stored {
                 LONG_CONTENT.. => LONG_WINDOW,
                 _ => SHORT_WINDOW,
             };
-            return Ok(PageContent::Parts(parts.collect(), window));
+            return Ok(PageContent::Parts(parts, window));
         }
         let mut content = Vec::new();
         let mut first_error = None;
@@ -660,6 +717,41 @@ impl<'a> Renderer<'a> {
 
     fn run_page(&mut self, ctx: &mut Ctx, content: PageContent) -> NovaResult<()> {
         let doc = self.loader.doc;
+        let want_gallery = Gallery::is_worthwhile(
+            doc,
+            ctx.resources.dict(),
+            |r| self.loader.has_font(r),
+            |r| self.forms.contains_key(&r) || self.known_image_refs.contains(&r),
+        );
+        let (parts, window) = match content {
+            PageContent::Whole(content) => {
+                if !want_gallery {
+                    return self.run_nested(None, ctx, &content);
+                }
+                let resources = ctx.resources.dict().clone();
+                let fonts = self.loader.known_fonts();
+                let search = Search {
+                    doc,
+                    resources: &resources,
+                    ctm: ctx.gs.ctm,
+                    budget: self.budget,
+                    fonts: &fonts,
+                };
+                let copy = Content::Whole(&content);
+                return std::thread::scope(|scope| {
+                    self.with_gallery(scope, search, copy, |r| r.run_nested(None, ctx, &content))
+                });
+            }
+            PageContent::Parts(parts, window) => (parts, window),
+        };
+        let outcome = Mutex::new(ContentOutcome::default());
+        if !want_gallery {
+            std::thread::scope(|scope| {
+                let reader = ContentReader::new(doc, parts, true, &outcome);
+                self.nested(None, |r| r.run_ahead(scope, ctx, reader, window))
+            })?;
+            return self.report_content("page content", outcome);
+        }
         let resources = ctx.resources.dict().clone();
         let fonts = self.loader.known_fonts();
         let search = Search {
@@ -669,16 +761,6 @@ impl<'a> Renderer<'a> {
             budget: self.budget,
             fonts: &fonts,
         };
-        let (parts, window) = match content {
-            PageContent::Whole(content) => {
-                let copy = Content::Whole(&content);
-                return std::thread::scope(|scope| {
-                    self.with_gallery(scope, search, copy, |r| r.run_nested(None, ctx, &content))
-                });
-            }
-            PageContent::Parts(parts, window) => (parts, window),
-        };
-        let outcome = Mutex::new(ContentOutcome::default());
         std::thread::scope(|scope| {
             let reader = ContentReader::new(doc, parts, true, &outcome);
             let (reader, copy) = Watched::new(reader, &search);
@@ -2358,7 +2440,7 @@ impl<'a> Renderer<'a> {
                 self.layer.paint_ahead(&self.budget, &self.work)
             }
             Some(batch) => {
-                batch.prepare_ahead(&self.budget);
+                batch.prepare_ahead_with_pool(&self.budget, &self.pool);
                 Ok(())
             }
             None => Ok(()),
@@ -2659,10 +2741,7 @@ impl<'a> Renderer<'a> {
                 };
                 let mut image = match (known, loaded) {
                     (Some(known), _) => self.settled(known.image)?,
-                    (None, Some((image, decoded))) => {
-                        self.loader.add_decoded(decoded);
-                        image
-                    }
+                    (None, Some((image, _decoded))) => image,
                     (None, None) => {
                         let data = ImageData::Stream(stream);
                         let resources = Some(&*ctx.resources);
@@ -2674,6 +2753,7 @@ impl<'a> Renderer<'a> {
                     let weight = image.byte_size();
                     let resources = image.needs_resources.then(|| Rc::clone(&ctx.resources));
                     let known = KnownImage { image, resources };
+                    self.known_image_refs.insert(key.0);
                     self.images.insert(key, known, weight);
                 }
                 result
@@ -2700,14 +2780,29 @@ impl<'a> Renderer<'a> {
             isolated: self.loader.boolean(g, "I") == Some(true),
             knockout: self.loader.boolean(g, "K") == Some(true),
         });
-        let resources = doc.dict_get(dict, "Resources")?;
+        let res_ref = dict.get("Resources").and_then(PdfObj::as_ref);
+        let resources = if let Some(r) = res_ref
+            && let Some(cached) = self.resources_by_ref.get(&r)
+        {
+            Some(Rc::clone(cached))
+        } else {
+            let res = doc
+                .dict_get(dict, "Resources")?
+                .as_dict()
+                .map(|r| Rc::new(Resources::new(r.clone())));
+            if let (Some(r), Some(cached)) = (res_ref, &res) {
+                if self.resources_by_ref.len() >= MAX_CACHED_RESOURCES {
+                    self.resources_by_ref.clear();
+                }
+                self.resources_by_ref.insert(r, Rc::clone(cached));
+            }
+            res
+        };
         let form = Rc::new(Form {
             matrix: self.loader.matrix(dict, "Matrix"),
             bbox: self.loader.rect(dict, "BBox"),
             group,
-            resources: resources
-                .as_dict()
-                .map(|r| Rc::new(Resources::new(r.clone()))),
+            resources,
             content: FormContent::read(&self.loader, stream)?,
         });
         if let Some(key) = key {

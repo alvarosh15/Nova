@@ -102,23 +102,31 @@ pub(crate) struct Search<'a> {
     pub(crate) fonts: &'a HashSet<ObjRef>,
 }
 
+/// Resolves a sub-dictionary of `resources` without cloning it when indirect.
+fn resolve_category<'a>(
+    doc: &PdfDoc,
+    resources: &'a PdfDict,
+    category: &str,
+    slot: &'a mut Option<Arc<PdfObj>>,
+) -> Option<&'a PdfDict> {
+    match resources.get(category)? {
+        PdfObj::Ref(r) => {
+            *slot = doc.resolve_ref(*r).ok();
+            slot.as_deref().and_then(PdfObj::as_dict)
+        }
+        direct => direct.as_dict(),
+    }
+}
+
 impl Search<'_> {
     /// Whether the content may use something that takes time to load, and there is who does it.
     fn is_worthwhile(&self) -> bool {
-        let entries = |category| self.doc.dict_get(self.resources, category).ok();
-        let objects = entries("XObject");
-        let objects = objects.as_ref().and_then(PdfObj::as_dict);
-        let has_objects = objects.is_some_and(|objects| !objects.is_empty());
-        let has_fonts = || {
-            let fonts = entries("Font");
-            let fonts = fonts.as_ref().and_then(PdfObj::as_dict);
-            // One can only be loaded when it is needed.
-            fonts.is_some_and(|fonts| {
-                let new = fonts.iter().filter_map(|(_, font)| font.as_ref());
-                new.filter(|key| !self.fonts.contains(key)).nth(1).is_some()
-            })
-        };
-        default_threads() > 1 && (has_objects || has_fonts())
+        Gallery::is_worthwhile(
+            self.doc,
+            self.resources,
+            |r| self.fonts.contains(&r),
+            |_| false,
+        )
     }
 }
 
@@ -130,6 +138,40 @@ pub(crate) enum Content<'a> {
 }
 
 impl Gallery {
+    /// Fast, allocation-free check for whether prefetching XObjects or fonts in other threads is
+    /// worthwhile for a page with `resources`.
+    pub(crate) fn is_worthwhile(
+        doc: &PdfDoc,
+        resources: &PdfDict,
+        has_font: impl Fn(ObjRef) -> bool,
+        has_xobject: impl Fn(ObjRef) -> bool,
+    ) -> bool {
+        if default_threads() <= 1 {
+            return false;
+        }
+        let mut slot = None;
+        let has_objects =
+            resolve_category(doc, resources, "XObject", &mut slot).is_some_and(|objects| {
+                objects.iter().any(|(_, obj)| match obj.as_ref() {
+                    Some(r) => !has_xobject(r),
+                    None => true,
+                })
+            });
+        if has_objects {
+            return true;
+        }
+        let mut slot = None;
+        // One uncached font can only be loaded when it is needed.
+        resolve_category(doc, resources, "Font", &mut slot).is_some_and(|fonts| {
+            fonts
+                .iter()
+                .filter_map(|(_, font)| font.as_ref())
+                .filter(|key| !has_font(*key))
+                .nth(1)
+                .is_some()
+        })
+    }
+
     /// Starts to load the fonts that `content` uses and the images that it draws, except those in
     /// `known`. It has to be closed for the threads of `scope` to end soon.
     pub(crate) fn open<'scope, 'env: 'scope>(
@@ -305,10 +347,11 @@ struct Look<'a, 'scope, 'env> {
 impl<'scope, 'env: 'scope> Look<'_, 'scope, 'env> {
     /// Puts what a content uses in the queue, and what the forms among it use.
     fn look(&mut self, content: Content<'_>, resources: &PdfDict, ctm: Matrix, depth: usize) {
-        let entries = |category| self.search.doc.dict_get(resources, category).ok();
-        let (objects, fonts) = (entries("XObject"), entries("Font"));
-        let find = |entries: &Option<PdfObj>, name: &[u8]| {
-            let entries = entries.as_ref().and_then(PdfObj::as_dict);
+        let mut obj_slot = None;
+        let mut font_slot = None;
+        let objects = resolve_category(self.search.doc, resources, "XObject", &mut obj_slot);
+        let fonts = resolve_category(self.search.doc, resources, "Font", &mut font_slot);
+        let find = |entries: Option<&PdfDict>, name: &[u8]| {
             entries.and_then(|e| e.get(name)).and_then(PdfObj::as_ref)
         };
         let mut tracker = Tracker::new(ctm);
@@ -317,7 +360,7 @@ impl<'scope, 'env: 'scope> Look<'_, 'scope, 'env> {
         let mut draw = |used: Used<'_>| {
             match used {
                 Used::Object(name, m) => {
-                    if let Some(key) = find(&objects, name)
+                    if let Some(key) = find(objects, name)
                         && last.replace((key, [m.a, m.b, m.c, m.d]))
                             != Some((key, [m.a, m.b, m.c, m.d]))
                     {
@@ -325,7 +368,7 @@ impl<'scope, 'env: 'scope> Look<'_, 'scope, 'env> {
                     }
                 }
                 Used::Font(name) => {
-                    if let Some(key) = find(&fonts, name)
+                    if let Some(key) = find(fonts, name)
                         && last_font.replace(key) != Some(key)
                     {
                         self.push(Key::Font(key));

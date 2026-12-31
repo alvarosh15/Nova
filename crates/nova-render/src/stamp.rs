@@ -119,9 +119,9 @@ impl Flat {
         let Cells { changes, row } = cells;
         self.add_up(at, area, changes);
         let width = area.width();
+        row.resize(width, 0.0);
         for (y, changes) in (area.y0..).zip(changes.chunks_exact(width + PAD)) {
             let mut sum = changes[0];
-            row.resize(width, 0.0);
             let mut cover = cover_of(sum);
             let mut covers = row.chunks_exact_mut(4);
             let mut changes = changes[1..=width].chunks_exact(4);
@@ -147,7 +147,11 @@ impl Flat {
     }
 
     /// Lines that may cross some rows, given by heights relative to the glyph.
+    #[inline]
     fn lines_between(&self, top: f64, bottom: f64) -> &[Line] {
+        if top <= self.bounds.y0 && bottom >= self.bounds.y1 {
+            return &self.lines;
+        }
         // The slack is larger than any rounding error.
         let reach = self.tallest + 1.0;
         let from = self.lines.partition_point(|l| l.y0 < top - reach);
@@ -204,8 +208,9 @@ impl Flat {
     /// Fills `changes`, with a column more to the left of `area` and two to the right.
     fn add_up(&self, at: Point, area: IRect, changes: &mut Vec<f64>) {
         let (stride, height) = (area.width() + PAD, area.height());
+        let total = stride * height;
         changes.clear();
-        changes.resize(stride * height, 0.0);
+        changes.resize(total, 0.0);
         let (left, top) = (f64::from(area.x0 - 1), f64::from(area.y0));
         let bottom = height as f64;
         for line in self.lines_between(top - at.y, top - at.y + bottom) {
@@ -218,17 +223,19 @@ impl Flat {
             let start = line.x0 + at.x - left;
             let x_at = |y: f64| start + (y - y0) * line.slope;
             let (mut y, end) = (y0.max(0.0), y1.min(bottom));
-            let mut x = x_at(y);
-            let mut row = y as usize;
+            let mut x = if y == y0 { start } else { x_at(y) };
+            let row = y as usize;
+            let mut from = row * stride;
+            let mut next_row = (row + 1) as f64;
             while y < end {
-                let below = end.min((row + 1) as f64);
+                let below = end.min(next_row);
                 let next = x_at(below);
-                let from = row * stride;
                 if let Some(cells) = changes.get_mut(from..from + stride) {
                     add_segment(cells, x, next, (below - y) * line.dir);
                 }
                 (x, y) = (next, below);
-                row += 1;
+                from += stride;
+                next_row += 1.0;
             }
         }
     }

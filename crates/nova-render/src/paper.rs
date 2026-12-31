@@ -18,12 +18,37 @@ pub(crate) struct Paper {
     height: usize,
     is_wanted: Arc<AtomicBool>,
     thread: Option<JoinHandle<(Vec<u8>, usize)>>,
+    /// Recycled RGB buffer from a previous page in the same session, avoiding `mmap`/page-faults
+    /// and thread spawning.
+    recycled: Option<Vec<u8>>,
 }
 
 impl Paper {
+    #[cfg(test)]
     pub(crate) fn new(width: usize, height: usize, max_bytes: usize) -> Self {
+        Self::with_recycled(width, height, max_bytes, None)
+    }
+
+    pub(crate) fn with_recycled(
+        width: usize,
+        height: usize,
+        max_bytes: usize,
+        recycled: Option<Vec<u8>>,
+    ) -> Self {
         let bytes = width.saturating_mul(height).saturating_mul(3);
         let is_wanted = Arc::new(AtomicBool::new(false));
+        if let Some(mut rgb) = recycled
+            && bytes <= max_bytes
+        {
+            rgb.resize(bytes, 0);
+            return Self {
+                width,
+                height,
+                is_wanted,
+                thread: None,
+                recycled: Some(rgb),
+            };
+        }
         let is_worth = (MIN_BYTES..=max_bytes).contains(&bytes) && default_threads() > 1;
         let thread = is_worth.then(|| {
             let is_wanted = Arc::clone(&is_wanted);
@@ -47,6 +72,7 @@ impl Paper {
             height,
             is_wanted,
             thread: thread.flatten(),
+            recycled: None,
         }
     }
 
@@ -59,6 +85,7 @@ impl Paper {
             height,
             is_wanted: Arc::default(),
             thread: Some(std::thread::spawn(move || (rgb, white))),
+            recycled: None,
         }
     }
 
@@ -67,6 +94,16 @@ impl Paper {
         let bytes = self.width.saturating_mul(self.height).saturating_mul(3);
         if bytes > max_bytes {
             return Err(NovaError::LimitExceeded("page image too large".into()));
+        }
+        if let Some(rgb) = self.recycled.take() {
+            return Ok((
+                Pixmap {
+                    width: self.width as u32,
+                    height: self.height as u32,
+                    rgb,
+                },
+                0,
+            ));
         }
         self.is_wanted.store(true, Ordering::Relaxed);
         let made = self.thread.take().and_then(|thread| thread.join().ok());

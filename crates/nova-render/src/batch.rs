@@ -48,13 +48,15 @@ use crate::transparency::SoftMaskKind;
 use crate::work::WorkMeter;
 use nova_color::{BlendMode, remove_group_backdrop};
 use nova_core::path::{FillRule, PathVerb, StrokeStyle};
+use nova_core::pool::default_threads;
 use nova_core::{Budget, Matrix, NovaError, NovaResult, Point, Rect};
 use std::borrow::Cow;
 use std::cmp::Reverse;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::ops::Range;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, OnceLock, PoisonError};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, PoisonError};
+use std::thread::{Builder, JoinHandle};
 
 /// Segments and items that a chunk takes before another one is started. Chunks are the unit of
 /// parallel work of the first phase. A curve counts as several segments.
@@ -873,6 +875,8 @@ pub(crate) struct Batch {
     outliner: Option<Outliner>,
     /// The same for the groups.
     others: Vec<Outliner>,
+    /// Cancellation flag for chunks submitted to a session [`PaintPool`].
+    stop_trace: Option<Arc<AtomicBool>>,
     /// Chunks that it knows about.
     sent: usize,
     /// To find out at once which fills are dots, if the batch is filled in a thread of its own.
@@ -963,6 +967,9 @@ impl Batch {
     /// `sees_below` it is not isolated.
     pub(crate) fn into_group(mut self, rect: IRect, sees_below: bool, other: &mut Self) -> Group {
         self.seal();
+        if let Some(stop) = self.stop_trace.take() {
+            stop.store(true, Ordering::Relaxed);
+        }
         if let Some(mut outliner) = self.outliner.take() {
             outliner.close();
             other.others.push(outliner);
@@ -980,6 +987,7 @@ impl Batch {
 
     /// Starts to compute the outlines of the chunks that are complete, if they are among the first
     /// ones. The result is the same whether it is called or not.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn prepare_ahead(&mut self, budget: &Budget) {
         while self.sent < self.chunks.len().min(CHUNKS_AHEAD) {
             if self.chunks[self.sent].is_prepared() {
@@ -994,6 +1002,24 @@ impl Batch {
                 return;
             };
             outliner.send(&self.chunks[self.sent]);
+            self.sent += 1;
+        }
+    }
+
+    /// Like [`Batch::prepare_ahead`], submitting chunks to a persistent session [`PaintPool`]
+    /// without spawning per-page OS threads.
+    pub(crate) fn prepare_ahead_with_pool(&mut self, budget: &Budget, pool: &PaintPool) {
+        if pool.max_workers == 0 {
+            self.sent = CHUNKS_AHEAD;
+            return;
+        }
+        while self.sent < self.chunks.len().min(CHUNKS_AHEAD) {
+            if self.chunks[self.sent].is_prepared() {
+                self.sent += 1;
+                continue;
+            }
+            let stop = self.stop_trace.get_or_insert_with(Arc::default);
+            pool.submit_trace(&self.chunks[self.sent], *budget, stop);
             self.sent += 1;
         }
     }
@@ -1420,6 +1446,36 @@ impl Batch {
         self.chunks.extend_from_slice(chunks);
     }
 
+    /// Paints everything on `target` using a persistent session [`PaintPool`] to avoid per-page
+    /// thread spawning and painter buffer reallocations.
+    pub(crate) fn paint_with_pool(
+        &mut self,
+        rect: IRect,
+        target: Target<'_>,
+        budget: &Budget,
+        work: &Arc<WorkMeter>,
+        pool: &PaintPool,
+    ) -> NovaResult<()> {
+        let Target::Paper { rgb, white } = target else {
+            return self.paint(rect, target, budget, work);
+        };
+        self.seal();
+        let mut batch = std::mem::take(self);
+        if let Some(stop) = batch.stop_trace.take() {
+            stop.store(true, Ordering::Relaxed);
+        }
+        for outliner in batch.outliner.iter_mut().chain(&mut batch.others) {
+            outliner.close();
+        }
+        if batch.chunks.is_empty() {
+            if white < rgb.len() {
+                rgb[white..].fill(u8::MAX);
+            }
+            return Ok(());
+        }
+        pool.paint_paper(batch.chunks, rect, rgb, white, budget, work)
+    }
+
     /// Paints everything on `target`, which covers `rect`, and leaves the batch empty.
     pub(crate) fn paint(
         &mut self,
@@ -1430,6 +1486,9 @@ impl Batch {
     ) -> NovaResult<()> {
         self.seal();
         let mut batch = std::mem::take(self);
+        if let Some(stop) = batch.stop_trace.take() {
+            stop.store(true, Ordering::Relaxed);
+        }
         for outliner in batch.outliner.iter_mut().chain(&mut batch.others) {
             outliner.close();
         }
@@ -1630,6 +1689,792 @@ fn plan(chunks: &[Arc<Chunk>], rect: IRect, threads: usize) -> Vec<(IRect, usize
         }));
     }
     split
+}
+
+/// Minimum non-empty band work before waking persistent worker threads for `Target::Paper`.
+const PARALLEL_PAPER_THRESHOLD: usize = 24_000;
+/// Maximum workers started proactively for background `prepare_ahead` outlining.
+const TRACE_WORKERS: usize = 4;
+/// Maximum recycled band RGB buffers kept in the pool across pages.
+const MAX_BAND_BUFS: usize = 256;
+const MAX_BAND_BUF_BYTES: usize = 256 << 10;
+
+#[derive(Clone, Copy)]
+struct BandJob {
+    area: IRect,
+    byte_offset: usize,
+    byte_len: usize,
+}
+
+struct Phase1Task {
+    chunks: Vec<Arc<Chunk>>,
+    next: AtomicUsize,
+    budget: Budget,
+}
+
+struct Phase2Task {
+    chunks: Arc<Vec<Arc<Chunk>>>,
+    clips: Arc<Clips>,
+    jobs: Vec<BandJob>,
+    next: AtomicUsize,
+    rect: IRect,
+    budget: Budget,
+    work: Arc<WorkMeter>,
+    failure: Arc<Mutex<Option<NovaError>>>,
+}
+
+struct PoolInner {
+    trace_queue: VecDeque<(Arc<Chunk>, Budget, Arc<AtomicBool>)>,
+    /// Heavy page tasks dropped asynchronously on idle workers after `paint_paper` returns.
+    drop_queue: Vec<Arc<Phase2Task>>,
+    p1_gen: u64,
+    p1_task: Option<Arc<Phase1Task>>,
+    p1_workers_left: usize,
+    p1_active: usize,
+    p1_main_waiting: bool,
+    p2_gen: u64,
+    p2_task: Option<Arc<Phase2Task>>,
+    p2_workers_left: usize,
+    p2_active: usize,
+    p2_main_waiting: bool,
+    p2_done: Vec<(usize, Vec<u8>)>,
+    band_bufs: Vec<Vec<u8>>,
+    panicked: bool,
+    shutdown: bool,
+}
+
+struct PoolState {
+    inner: Mutex<PoolInner>,
+    work_ready: Condvar,
+    phase_done: Condvar,
+}
+
+/// Persistent worker pool and reusable per-thread scratch buffers owned by a [`Renderer`] for the
+/// duration of a [`RenderSession`](crate::RenderSession). Every worker thread joins on drop.
+pub(crate) struct PaintPool {
+    state: Arc<PoolState>,
+    threads: Mutex<Vec<JoinHandle<()>>>,
+    max_workers: usize,
+    main_scratch: Mutex<Option<PainterScratch>>,
+}
+
+impl PaintPool {
+    pub(crate) fn new() -> Self {
+        Self {
+            state: Arc::new(PoolState {
+                inner: Mutex::new(PoolInner {
+                    trace_queue: VecDeque::new(),
+                    drop_queue: Vec::new(),
+                    p1_gen: 0,
+                    p1_task: None,
+                    p1_workers_left: 0,
+                    p1_active: 0,
+                    p1_main_waiting: false,
+                    p2_gen: 0,
+                    p2_task: None,
+                    p2_workers_left: 0,
+                    p2_active: 0,
+                    p2_main_waiting: false,
+                    p2_done: Vec::new(),
+                    band_bufs: Vec::new(),
+                    panicked: false,
+                    shutdown: false,
+                }),
+                work_ready: Condvar::new(),
+                phase_done: Condvar::new(),
+            }),
+            threads: Mutex::new(Vec::new()),
+            max_workers: default_threads().saturating_sub(1),
+            main_scratch: Mutex::new(Some(PainterScratch::default())),
+        }
+    }
+
+    fn ensure_workers(&self, wanted: usize) -> usize {
+        let target = wanted.min(self.max_workers);
+        if target == 0 {
+            return 0;
+        }
+        let mut threads = self.threads.lock().unwrap_or_else(PoisonError::into_inner);
+        while threads.len() < target {
+            let state = Arc::clone(&self.state);
+            let spawned = Builder::new()
+                .name("nova-worker".into())
+                .spawn(move || worker_loop(state));
+            match spawned {
+                Ok(handle) => threads.push(handle),
+                Err(_) => break,
+            }
+        }
+        threads.len()
+    }
+
+    fn submit_trace(&self, chunk: &Arc<Chunk>, budget: Budget, stop: &Arc<AtomicBool>) {
+        if self.max_workers == 0 {
+            return;
+        }
+        self.ensure_workers(TRACE_WORKERS);
+        let mut g = self
+            .state
+            .inner
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if !g.panicked && !g.shutdown {
+            g.trace_queue
+                .push_back((Arc::clone(chunk), budget, Arc::clone(stop)));
+            drop(g);
+            self.state.work_ready.notify_one();
+        }
+    }
+
+    fn run_phase1(&self, chunks: Vec<Arc<Chunk>>, budget: Budget) -> NovaResult<()> {
+        let workers_needed = chunks.len().saturating_sub(1).min(self.max_workers);
+        let _spawned = self.ensure_workers(workers_needed);
+        let task = Arc::new(Phase1Task {
+            chunks,
+            next: AtomicUsize::new(0),
+            budget,
+        });
+        {
+            let mut g = self
+                .state
+                .inner
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            if g.panicked {
+                return Err(NovaError::Render("worker thread panicked".into()));
+            }
+            g.p1_gen = g.p1_gen.wrapping_add(1);
+            g.p1_task = Some(Arc::clone(&task));
+            g.p1_workers_left = workers_needed;
+        }
+        self.state.work_ready.notify_all();
+        loop {
+            let idx = task.next.fetch_add(1, Ordering::Relaxed);
+            let Some(chunk) = task.chunks.get(idx) else {
+                break;
+            };
+            chunk.prepare(&budget);
+        }
+        let mut g = self
+            .state
+            .inner
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        g.p1_workers_left = 0;
+        if g.p1_active > 0 && !g.panicked {
+            g.p1_main_waiting = true;
+            g = self
+                .state
+                .phase_done
+                .wait_while(g, |s| s.p1_active > 0 && !s.panicked)
+                .unwrap_or_else(PoisonError::into_inner);
+            g.p1_main_waiting = false;
+        }
+        g.p1_task = None;
+        if g.panicked {
+            return Err(NovaError::Render("worker thread panicked".into()));
+        }
+        Ok(())
+    }
+
+    fn paint_paper(
+        &self,
+        chunks: Vec<Arc<Chunk>>,
+        rect: IRect,
+        rgb: &mut [u8],
+        white: usize,
+        budget: &Budget,
+        work: &Arc<WorkMeter>,
+    ) -> NovaResult<()> {
+        // Drop already-cancelled trace jobs so workers switch immediately to active painting.
+        {
+            let mut g = self
+                .state
+                .inner
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            if !g.trace_queue.is_empty() {
+                g.trace_queue
+                    .retain(|(_, _, stop)| !stop.load(Ordering::Relaxed));
+            }
+        }
+        let mut every = Vec::with_capacity(chunks.len());
+        every_chunk(&chunks, &mut every);
+        let new: Vec<Arc<Chunk>> = every
+            .iter()
+            .copied()
+            .filter(|c| !c.is_prepared())
+            .cloned()
+            .collect();
+        if new.len() == 1 {
+            new[0].prepare(budget);
+        } else if new.len() >= 2 {
+            self.run_phase1(new, *budget)?;
+        }
+        for chunk in &every {
+            if let Some(Err(message)) = chunk.ready.get() {
+                return Err(NovaError::LimitExceeded(message.clone()));
+            }
+        }
+
+        let max_threads = default_threads();
+        let PaperPlan {
+            empty_ranges,
+            mut jobs,
+            content_cost,
+        } = plan_paper(&chunks, rect, max_threads);
+        if jobs.is_empty() {
+            if white < rgb.len() {
+                rgb[white..].fill(u8::MAX);
+            }
+            return Ok(());
+        }
+
+        // Fast single-threaded path: writes directly into `rgb` with zero wakeup and zero copy.
+        if max_threads <= 1 || jobs.len() <= 1 || content_cost < PARALLEL_PAPER_THRESHOLD {
+            for (start, end) in empty_ranges {
+                if end > white {
+                    rgb[start.max(white)..end].fill(u8::MAX);
+                }
+            }
+            let clips = Clips::new(&chunks);
+            let mut guard = self
+                .main_scratch
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            let scratch = guard.take().unwrap_or_default();
+            let mut painter = Painter::from_scratch(scratch, &clips, rect, NONE, &[]);
+            let mut result = Ok(());
+            for (job, _) in jobs {
+                let slice = &mut rgb[job.byte_offset..job.byte_offset + job.byte_len];
+                let band_white = white.saturating_sub(job.byte_offset).min(job.byte_len);
+                let target = Target::Paper {
+                    rgb: slice,
+                    white: band_white,
+                };
+                result = painter
+                    .band(&chunks, job.area, target, &mut [], budget, work)
+                    .and_then(|()| painter.report(work));
+                if result.is_err() {
+                    break;
+                }
+            }
+            let mut returned = painter.into_scratch();
+            if result.is_err() {
+                returned.sanitize_after_error();
+            }
+            *guard = Some(returned);
+            return result;
+        }
+
+        // Sort descending by cost so lock-free `next.fetch_add(1)` claims heaviest bands first.
+        jobs.sort_unstable_by_key(|&(_, cost)| Reverse(cost));
+        let band_jobs: Vec<BandJob> = jobs.into_iter().map(|(job, _)| job).collect();
+        let workers_needed = (max_threads - 1).min(band_jobs.len() - 1);
+        let _spawned = self.ensure_workers(workers_needed);
+
+        let clips = Arc::new(Clips::new(&chunks));
+        let failure = Arc::new(Mutex::new(None));
+        let task = Arc::new(Phase2Task {
+            chunks: Arc::new(chunks),
+            clips,
+            jobs: band_jobs,
+            next: AtomicUsize::new(0),
+            rect,
+            budget: *budget,
+            work: Arc::clone(work),
+            failure: Arc::clone(&failure),
+        });
+        {
+            let mut g = self
+                .state
+                .inner
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            if g.panicked {
+                return Err(NovaError::Render("worker thread panicked".into()));
+            }
+            g.p2_gen = g.p2_gen.wrapping_add(1);
+            g.p2_task = Some(Arc::clone(&task));
+            g.p2_workers_left = workers_needed;
+            g.p2_done.clear();
+        }
+        self.state.work_ready.notify_all();
+
+        // Overlap empty-band whitening on the main thread with workers rasterizing heavy bands.
+        for (start, end) in empty_ranges {
+            if end > white {
+                rgb[start.max(white)..end].fill(u8::MAX);
+            }
+        }
+
+        // Main thread paints remaining jobs directly into `rgb` (lock-free, zero band-buffer copy).
+        {
+            let mut guard = self
+                .main_scratch
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            let scratch = guard.take().unwrap_or_default();
+            let mut painter = Painter::from_scratch(scratch, &task.clips, rect, NONE, &[]);
+            let mut had_err = false;
+            loop {
+                let idx = task.next.fetch_add(1, Ordering::Relaxed);
+                let Some(&job) = task.jobs.get(idx) else {
+                    break;
+                };
+                let slice = &mut rgb[job.byte_offset..job.byte_offset + job.byte_len];
+                let band_white = white.saturating_sub(job.byte_offset).min(job.byte_len);
+                let target = Target::Paper {
+                    rgb: slice,
+                    white: band_white,
+                };
+                let res = painter
+                    .band(&task.chunks, job.area, target, &mut [], budget, work)
+                    .and_then(|()| painter.report(work));
+                if let Err(e) = res {
+                    let mut f = failure.lock().unwrap_or_else(PoisonError::into_inner);
+                    f.get_or_insert(e);
+                    had_err = true;
+                }
+            }
+            let mut returned = painter.into_scratch();
+            if had_err {
+                returned.sanitize_after_error();
+            }
+            *guard = Some(returned);
+        }
+
+        let mut recycled = Vec::new();
+        let panicked = loop {
+            let (batch_done, active, panicked) = {
+                let mut g = self
+                    .state
+                    .inner
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
+                g.p2_workers_left = 0;
+                if g.p2_done.is_empty() && g.p2_active > 0 && !g.panicked {
+                    g.p2_main_waiting = true;
+                    g = self
+                        .state
+                        .phase_done
+                        .wait_while(g, |s| {
+                            s.p2_done.is_empty() && s.p2_active > 0 && !s.panicked
+                        })
+                        .unwrap_or_else(PoisonError::into_inner);
+                    g.p2_main_waiting = false;
+                }
+                let done = std::mem::take(&mut g.p2_done);
+                let active = g.p2_active;
+                let panicked = g.panicked;
+                if active == 0 || panicked {
+                    g.p2_task = None;
+                }
+                (done, active, panicked)
+            };
+            let has_err = failure
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .is_some();
+            for (byte_offset, buf) in batch_done {
+                if !panicked && !has_err {
+                    rgb[byte_offset..byte_offset + buf.len()].copy_from_slice(&buf);
+                }
+                recycled.push(buf);
+            }
+            if active == 0 || panicked {
+                break panicked;
+            }
+        };
+        // Recycle worker band buffers and offload heavy chunk/clip deallocation off the hot path.
+        let offload_drop = !panicked && task.chunks.len() >= 4;
+        if !recycled.is_empty() || offload_drop {
+            let mut g = self
+                .state
+                .inner
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            for buf in recycled {
+                if g.band_bufs.len() < MAX_BAND_BUFS && buf.capacity() <= MAX_BAND_BUF_BYTES {
+                    g.band_bufs.push(buf);
+                }
+            }
+            if offload_drop && !g.shutdown {
+                g.drop_queue.push(task);
+                drop(g);
+                self.state.work_ready.notify_one();
+            }
+        }
+        if panicked {
+            return Err(NovaError::Render("worker thread panicked".into()));
+        }
+        let err = failure
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+        err.map_or(Ok(()), Err)
+    }
+}
+
+impl Drop for PaintPool {
+    fn drop(&mut self) {
+        {
+            let mut g = self
+                .state
+                .inner
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            g.shutdown = true;
+            g.trace_queue.clear();
+            g.drop_queue.clear();
+            g.p1_workers_left = 0;
+            g.p1_task = None;
+            g.p2_workers_left = 0;
+            g.p2_task = None;
+        }
+        self.state.work_ready.notify_all();
+        let threads = self
+            .threads
+            .get_mut()
+            .unwrap_or_else(PoisonError::into_inner);
+        for handle in threads.drain(..) {
+            let _ = handle.join();
+        }
+    }
+}
+
+enum WorkerJob {
+    Phase1(Arc<Phase1Task>),
+    Phase2(Arc<Phase2Task>, Vec<Vec<u8>>),
+    Trace(Arc<Chunk>, Budget, Arc<AtomicBool>),
+    DropTask(Arc<Phase2Task>),
+}
+
+/// Decrements active counter and marks `panicked` if a worker unwinds mid-job.
+struct WorkerGuard<'a> {
+    state: &'a PoolState,
+    is_phase2: bool,
+    armed: bool,
+}
+
+impl<'a> WorkerGuard<'a> {
+    fn p1(state: &'a PoolState) -> Self {
+        Self {
+            state,
+            is_phase2: false,
+            armed: true,
+        }
+    }
+
+    fn p2(state: &'a PoolState) -> Self {
+        Self {
+            state,
+            is_phase2: true,
+            armed: true,
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for WorkerGuard<'_> {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        let mut g = self
+            .state
+            .inner
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if self.is_phase2 {
+            g.p2_active = g.p2_active.saturating_sub(1);
+        } else {
+            g.p1_active = g.p1_active.saturating_sub(1);
+        }
+        if std::thread::panicking() {
+            g.panicked = true;
+            self.state.phase_done.notify_all();
+        } else if (self.is_phase2 && g.p2_active == 0 && g.p2_main_waiting)
+            || (!self.is_phase2 && g.p1_active == 0 && g.p1_main_waiting)
+        {
+            self.state.phase_done.notify_all();
+        }
+    }
+}
+
+fn worker_loop(state: Arc<PoolState>) {
+    let mut scratch = Some(PainterScratch::default());
+    let mut local_done: Vec<(usize, Vec<u8>)> = Vec::new();
+    let mut last_p1_gen = 0u64;
+    let mut last_p2_gen = 0u64;
+    loop {
+        let work = {
+            let mut g = state.inner.lock().unwrap_or_else(PoisonError::into_inner);
+            loop {
+                if g.shutdown {
+                    return;
+                }
+                if g.p2_gen != last_p2_gen
+                    && g.p2_workers_left > 0
+                    && let Some(task) = g.p2_task.as_ref()
+                {
+                    let task = Arc::clone(task);
+                    let total_participants = g.p2_active + g.p2_workers_left + 1;
+                    let take_n =
+                        (task.jobs.len() / total_participants.max(1) + 2).min(g.band_bufs.len());
+                    let split_at = g.band_bufs.len() - take_n;
+                    let bufs = g.band_bufs.split_off(split_at);
+                    last_p2_gen = g.p2_gen;
+                    g.p2_workers_left -= 1;
+                    g.p2_active += 1;
+                    break WorkerJob::Phase2(task, bufs);
+                }
+                if g.p1_gen != last_p1_gen
+                    && g.p1_workers_left > 0
+                    && let Some(task) = g.p1_task.as_ref()
+                {
+                    let task = Arc::clone(task);
+                    last_p1_gen = g.p1_gen;
+                    g.p1_workers_left -= 1;
+                    g.p1_active += 1;
+                    break WorkerJob::Phase1(task);
+                }
+                if g.p2_task.is_none()
+                    && g.p1_task.is_none()
+                    && let Some(task) = g.drop_queue.pop()
+                {
+                    break WorkerJob::DropTask(task);
+                }
+                if g.p2_task.is_none()
+                    && g.p1_task.is_none()
+                    && let Some((chunk, budget, stop)) = g.trace_queue.pop_front()
+                {
+                    if !stop.load(Ordering::Relaxed) {
+                        break WorkerJob::Trace(chunk, budget, stop);
+                    }
+                    continue;
+                }
+                g = state
+                    .work_ready
+                    .wait(g)
+                    .unwrap_or_else(PoisonError::into_inner);
+            }
+        };
+        match work {
+            WorkerJob::Phase1(task) => {
+                let _guard = WorkerGuard::p1(&state);
+                loop {
+                    let idx = task.next.fetch_add(1, Ordering::Relaxed);
+                    let Some(chunk) = task.chunks.get(idx) else {
+                        break;
+                    };
+                    chunk.prepare(&task.budget);
+                }
+            }
+            WorkerJob::Phase2(task, mut local_bufs) => {
+                let mut guard = WorkerGuard::p2(&state);
+                local_done.clear();
+                let mut painter = Painter::from_scratch(
+                    scratch.take().unwrap_or_default(),
+                    &task.clips,
+                    task.rect,
+                    NONE,
+                    &[],
+                );
+                let mut had_err = false;
+                loop {
+                    let idx = task.next.fetch_add(1, Ordering::Relaxed);
+                    let Some(&job) = task.jobs.get(idx) else {
+                        break;
+                    };
+                    let mut buf = local_bufs.pop().unwrap_or_default();
+                    buf.resize(job.byte_len, 0);
+                    let target = Target::Paper {
+                        rgb: &mut buf,
+                        white: 0,
+                    };
+                    let res = painter
+                        .band(
+                            &task.chunks,
+                            job.area,
+                            target,
+                            &mut [],
+                            &task.budget,
+                            &task.work,
+                        )
+                        .and_then(|()| painter.report(&task.work));
+                    if let Err(e) = res {
+                        let mut f = task.failure.lock().unwrap_or_else(PoisonError::into_inner);
+                        f.get_or_insert(e);
+                        had_err = true;
+                        local_bufs.push(buf);
+                        break;
+                    }
+                    local_done.push((job.byte_offset, buf));
+                }
+                let mut returned = painter.into_scratch();
+                if had_err {
+                    returned.sanitize_after_error();
+                }
+                scratch = Some(returned);
+                let mut g = state.inner.lock().unwrap_or_else(PoisonError::into_inner);
+                let has_done = !local_done.is_empty();
+                g.p2_done.append(&mut local_done);
+                for buf in local_bufs.drain(..) {
+                    if g.band_bufs.len() < MAX_BAND_BUFS && buf.capacity() <= MAX_BAND_BUF_BYTES {
+                        g.band_bufs.push(buf);
+                    }
+                }
+                g.p2_active -= 1;
+                let notify = g.p2_main_waiting && (has_done || g.p2_active == 0);
+                drop(g);
+                guard.disarm();
+                if notify {
+                    state.phase_done.notify_all();
+                }
+            }
+            WorkerJob::Trace(chunk, budget, stop) => {
+                if !stop.load(Ordering::Relaxed) {
+                    chunk.trace(&budget, || stop.load(Ordering::Relaxed));
+                }
+            }
+            WorkerJob::DropTask(task) => {
+                drop(task);
+            }
+        }
+    }
+}
+
+struct PaperPlan {
+    empty_ranges: Vec<(usize, usize)>,
+    jobs: Vec<(BandJob, usize)>,
+    content_cost: usize,
+}
+
+/// Plans `Target::Paper` rendering, separating completely empty bands (which only need white
+/// pixels) from non-empty bands, and splitting heavy bands when running in parallel.
+fn plan_paper(chunks: &[Arc<Chunk>], rect: IRect, threads: usize) -> PaperPlan {
+    const EDGE: usize = 128;
+    const DOT: usize = 16;
+    let first = band_of(rect.y0);
+    let mut plan: Vec<(IRect, usize, bool)> = bands(rect).map(|b| (b, 0, false)).collect();
+    for chunk in chunks {
+        let Some(Ok(ready)) = chunk.ready.get() else {
+            continue;
+        };
+        for (i, (_, cost, has_content)) in plan.iter_mut().enumerate() {
+            let dots = ready.dots.band(first + i as i32).len();
+            if dots > 0 {
+                *has_content = true;
+                *cost += dots * DOT;
+            }
+        }
+        for part in &ready.parts {
+            let area = part.rect.intersect(rect);
+            if area.is_empty() {
+                continue;
+            }
+            for band in band_of(area.y0)..=band_of(area.y1 - 1) {
+                let cost = match &part.area {
+                    Area::Edges { index: Some(i), .. } => i.count(band) * EDGE,
+                    Area::Edges { range, .. } => range.len() * EDGE,
+                    Area::Stamp(stamp, _) => stamp.path().verbs.len() * EDGE / 4,
+                    Area::Picture { picture, .. } => {
+                        picture.cost / picture.rect.height().max(1) * BAND_ROWS as usize
+                    }
+                    _ => 0,
+                };
+                let ink = chunk.inks.get(part.ink as usize).map_or(0, |ink| {
+                    ink.cost() / ink.rect().height().max(1) * BAND_ROWS as usize
+                });
+                let slot = &mut plan[(band - first) as usize];
+                slot.1 += cost + ink + area.width() * 4;
+                slot.2 = true;
+            }
+        }
+    }
+
+    let width = rect.width();
+    let row_bytes = width * 3;
+    let mut empty_ranges: Vec<(usize, usize)> = Vec::new();
+    let mut non_empty: Vec<(IRect, usize)> = Vec::with_capacity(plan.len());
+    let mut content_cost = 0usize;
+    for (area, work, has_content) in plan {
+        if !has_content {
+            let start = (area.y0 - rect.y0) as usize * row_bytes;
+            let end = start + area.height() * row_bytes;
+            if let Some(last) = empty_ranges.last_mut()
+                && last.1 == start
+            {
+                last.1 = end;
+            } else {
+                empty_ranges.push((start, end));
+            }
+        } else {
+            let cost = area.area() + work;
+            content_cost += cost;
+            non_empty.push((area, cost));
+        }
+    }
+
+    if threads <= 1 || content_cost < PARALLEL_PAPER_THRESHOLD {
+        let jobs = non_empty
+            .into_iter()
+            .map(|(area, cost)| {
+                let byte_offset = (area.y0 - rect.y0) as usize * row_bytes;
+                let byte_len = area.height() * row_bytes;
+                (
+                    BandJob {
+                        area,
+                        byte_offset,
+                        byte_len,
+                    },
+                    cost,
+                )
+            })
+            .collect();
+        return PaperPlan {
+            empty_ranges,
+            jobs,
+            content_cost,
+        };
+    }
+
+    let share = (content_cost / (threads * 8)).max(1);
+    let mut split = Vec::with_capacity(non_empty.len() * 2);
+    for (area, cost) in non_empty {
+        let parts = if rect.height() >= threads * BAND_ROWS as usize * 4 {
+            (cost / share / 4 + 1).min(area.height())
+        } else {
+            (cost / share + 1).min(area.height())
+        };
+        let row = |i: usize| area.y0 + (i * area.height() / parts) as i32;
+        split.extend((0..parts).map(|i| {
+            let rows = IRect {
+                y0: row(i),
+                y1: row(i + 1),
+                ..area
+            };
+            let byte_offset = (rows.y0 - rect.y0) as usize * row_bytes;
+            let byte_len = rows.height() * row_bytes;
+            (
+                BandJob {
+                    area: rows,
+                    byte_offset,
+                    byte_len,
+                },
+                cost / parts,
+            )
+        }));
+    }
+    PaperPlan {
+        empty_ranges,
+        jobs: split,
+        content_cost,
+    }
 }
 
 /// Clips used by the chunks that are painted.
@@ -2987,6 +3832,8 @@ struct Painter<'c> {
 struct Tints<'c> {
     /// Painter of the groups that wait.
     painter: Option<Box<Painter<'c>>>,
+    /// Recycled scratch for nested group painting before `painter` is constructed.
+    scratch: Option<Box<PainterScratch>>,
 }
 
 impl<'c> Tints<'c> {
@@ -3011,8 +3858,10 @@ impl<'c> Tints<'c> {
             },
             (Ink::Group(group), clips) => {
                 let clips = clips.ok_or_else(|| NovaError::Render("group without clips".into()))?;
-                let new = || Box::new(Painter::new(clips, group.rect, NONE, &[]));
-                let painter = self.painter.get_or_insert_with(new);
+                let painter = self.painter.get_or_insert_with(|| {
+                    let scratch = self.scratch.take().map(|b| *b).unwrap_or_default();
+                    Box::new(Painter::from_scratch(scratch, clips, group.rect, NONE, &[]))
+                });
                 (painter.clips, painter.rect) = (clips, group.rect);
                 match group.sees_below {
                     true => painter.above(&group.chunks, area, below, budget, work)?,
@@ -3038,13 +3887,36 @@ impl<'c> Tints<'c> {
     }
 }
 
-impl<'c> Painter<'c> {
-    fn new(clips: &'c Clips, rect: IRect, last_clip: u32, kept: &'c [KeptRow]) -> Self {
+/// Reusable `'static` buffers owned by a thread across bands and pages of a session.
+struct PainterScratch {
+    scanner: Scanner,
+    slots: Vec<u32>,
+    waiting: Vec<u32>,
+    live: Vec<ClipRows>,
+    owner: Vec<u32>,
+    free: Vec<u32>,
+    path: Vec<u32>,
+    clip_bytes: usize,
+    open: Vec<OpenRow>,
+    spans: Vec<Vec<Span>>,
+    written: Vec<Blocks>,
+    sums: Sums,
+    mosaics: Vec<Mosaic>,
+    colors: Vec<f32>,
+    alphas: Vec<f32>,
+    pixels: Vec<f32>,
+    scratch: picture::Scratch,
+    row: Vec<Run>,
+    cells: Cells,
+    nested: Option<Box<PainterScratch>>,
+    shade: Shade,
+    covers: Vec<f32>,
+}
+
+impl Default for PainterScratch {
+    fn default() -> Self {
         let rows = BAND_ROWS as usize;
         Self {
-            clips,
-            rect,
-            last_clip,
             scanner: Scanner::default(),
             slots: Vec::new(),
             waiting: Vec::new(),
@@ -3054,8 +3926,6 @@ impl<'c> Painter<'c> {
             path: Vec::new(),
             clip_bytes: 0,
             open: vec![OpenRow::default(); rows],
-            open_count: 0,
-            kept,
             spans: vec![Vec::new(); rows],
             written: vec![Blocks::default(); rows],
             sums: Sums::default(),
@@ -3066,13 +3936,138 @@ impl<'c> Painter<'c> {
             scratch: picture::Scratch::default(),
             row: Vec::new(),
             cells: Cells::default(),
-            tints: Tints::default(),
+            nested: None,
             shade: Shade::default(),
             covers: Vec::new(),
+        }
+    }
+}
+
+impl PainterScratch {
+    /// Clears all state that could remain dirty after an early-return error during band painting.
+    fn sanitize_after_error(&mut self) {
+        self.colors.fill(0.0);
+        self.spans.iter_mut().for_each(Vec::clear);
+        self.open.iter_mut().for_each(OpenRow::clear);
+        self.live.clear();
+        self.owner.clear();
+        self.free.clear();
+        self.slots.clear();
+        self.clip_bytes = 0;
+        self.scanner.work = 0;
+        if let Some(nested) = &mut self.nested {
+            nested.sanitize_after_error();
+        }
+    }
+
+    /// Bounds retained memory after unusually wide pages (e.g., 4000px zoom).
+    fn trim_retained(&mut self) {
+        const MAX_FLOATS: usize = 1 << 20; // 4 MB per thread
+        if self.clip_bytes > MAX_CLIP_BYTES / 4 {
+            self.live.clear();
+            self.owner.clear();
+            self.free.clear();
+            self.slots.clear();
+            self.clip_bytes = 0;
+        }
+        if self.colors.capacity() > MAX_FLOATS {
+            self.colors = Vec::new();
+        }
+        if self.alphas.capacity() > MAX_FLOATS / 4 {
+            self.alphas = Vec::new();
+        }
+        if self.pixels.capacity() > MAX_FLOATS {
+            self.pixels = Vec::new();
+        }
+        if let Some(nested) = &mut self.nested {
+            nested.trim_retained();
+        }
+    }
+}
+
+impl<'c> Painter<'c> {
+    fn new(clips: &'c Clips, rect: IRect, last_clip: u32, kept: &'c [KeptRow]) -> Self {
+        Self::from_scratch(PainterScratch::default(), clips, rect, last_clip, kept)
+    }
+
+    fn from_scratch(
+        s: PainterScratch,
+        clips: &'c Clips,
+        rect: IRect,
+        last_clip: u32,
+        kept: &'c [KeptRow],
+    ) -> Self {
+        Self {
+            clips,
+            rect,
+            last_clip,
+            scanner: s.scanner,
+            slots: s.slots,
+            waiting: s.waiting,
+            live: s.live,
+            owner: s.owner,
+            free: s.free,
+            path: s.path,
+            clip_bytes: s.clip_bytes,
+            open: s.open,
+            open_count: 0,
+            kept,
+            spans: s.spans,
+            written: s.written,
+            sums: s.sums,
+            mosaics: s.mosaics,
+            colors: s.colors,
+            alphas: s.alphas,
+            pixels: s.pixels,
+            scratch: s.scratch,
+            row: s.row,
+            cells: s.cells,
+            tints: Tints {
+                painter: None,
+                scratch: s.nested,
+            },
+            shade: s.shade,
+            covers: s.covers,
             work: 0,
         }
     }
 
+    fn into_scratch(mut self) -> PainterScratch {
+        self.scanner.work = 0;
+        let nested = match self.tints.painter {
+            Some(p) => Some(Box::new(p.into_scratch())),
+            None => self.tints.scratch,
+        };
+        let mut scratch = PainterScratch {
+            scanner: self.scanner,
+            slots: self.slots,
+            waiting: self.waiting,
+            live: self.live,
+            owner: self.owner,
+            free: self.free,
+            path: self.path,
+            clip_bytes: self.clip_bytes,
+            open: self.open,
+            spans: self.spans,
+            written: self.written,
+            sums: self.sums,
+            mosaics: self.mosaics,
+            colors: self.colors,
+            alphas: self.alphas,
+            pixels: self.pixels,
+            scratch: self.scratch,
+            row: self.row,
+            cells: self.cells,
+            nested,
+            shade: self.shade,
+            covers: self.covers,
+        };
+        scratch.trim_retained();
+        scratch
+    }
+}
+
+impl<'c> Painter<'c> {
     fn report(&mut self, work: &WorkMeter) -> NovaResult<()> {
         self.work += std::mem::take(&mut self.scanner.work);
         work.charge(std::mem::take(&mut self.work))
@@ -3886,7 +4881,11 @@ impl Rows<'_> {
                 written.for_each(column(x0), column(x1), |from, to, is_written| {
                     let out = &mut out[from * 3..to * 3];
                     match is_written {
-                        true => print_over(out, &colors[from * 4..to * 4], below),
+                        true => {
+                            let c = &mut colors[from * 4..to * 4];
+                            print_over(out, c, below);
+                            c.fill(0.0);
+                        }
                         false if is_white && below == [1.0; 3] => {}
                         false => fill_paper(out, below),
                     }
@@ -3899,11 +4898,6 @@ impl Rows<'_> {
                 x = s.x1;
             }
             part(x, self.area.x1, [1.0; 3]);
-            written.for_each(0, width, |from, to, is_written| {
-                if is_written {
-                    colors[from * 4..to * 4].fill(0.0);
-                }
-            });
             self.spans[row].clear();
         }
     }

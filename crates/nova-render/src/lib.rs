@@ -112,6 +112,9 @@ pub fn render_page_with_warnings(
     })?
 }
 
+/// Maximum recycled RGB pixmap buffer retained across pages in a session.
+const MAX_RECYCLED_PIXMAP_BYTES: usize = 64 << 20;
+
 /// Renders pages of one document, reusing what they have in common.
 ///
 /// A page comes out the same whether or not others were rendered before it.
@@ -121,6 +124,8 @@ pub struct RenderSession<'a> {
     renderer: Option<Renderer<'a>>,
     /// `None` until something other than pixels is asked for, and after an internal error.
     inspector: Option<Inspector<'a>>,
+    /// Recycled RGB pixel buffer returned by the caller for reuse on the next page.
+    recycled_rgb: Option<Vec<u8>>,
 }
 
 impl<'a> RenderSession<'a> {
@@ -139,11 +144,20 @@ impl<'a> RenderSession<'a> {
                         doc,
                         renderer: None,
                         inspector: None,
+                        recycled_rgb: None,
                     })
                 })?
                 .join()
                 .map_err(|_| internal_error())
         })
+    }
+
+    /// Returns a previously rendered pixmap so the next page can reuse its allocation instead of
+    /// allocating and page-faulting a fresh buffer.
+    pub fn recycle_pixmap(&mut self, pixmap: Pixmap) {
+        if pixmap.rgb.capacity() <= MAX_RECYCLED_PIXMAP_BYTES {
+            self.recycled_rgb = Some(pixmap.rgb);
+        }
     }
 
     /// Like [`render_page_with_warnings`].
@@ -154,7 +168,16 @@ impl<'a> RenderSession<'a> {
     ) -> NovaResult<(RenderedPage, Vec<String>)> {
         // The renderer only comes back if it is in good order.
         let renderer = self.renderer.take();
-        let render = || render(self.doc, renderer, page_index_0_based, max_side_px);
+        let recycled_rgb = self.recycled_rgb.take();
+        let render = || {
+            render(
+                self.doc,
+                renderer,
+                recycled_rgb,
+                page_index_0_based,
+                max_side_px,
+            )
+        };
         let (renderer, result) = catch_unwind(AssertUnwindSafe(render))
             .unwrap_or_else(|_| (None, Err(internal_error())));
         self.renderer = renderer;
@@ -204,13 +227,14 @@ fn internal_error() -> NovaError {
 fn render<'a>(
     doc: &'a PdfDoc,
     mut renderer: Option<Renderer<'a>>,
+    recycled_rgb: Option<Vec<u8>>,
     index: usize,
     max_side_px: u32,
 ) -> (
     Option<Renderer<'a>>,
     NovaResult<(RenderedPage, Vec<String>)>,
 ) {
-    let result = render_with(doc, &mut renderer, index, max_side_px);
+    let result = render_with(doc, &mut renderer, recycled_rgb, index, max_side_px);
     // After an error it may still hold the surfaces of a page that needed too much of something.
     (renderer.filter(|_| result.is_ok()), result)
 }
@@ -218,6 +242,7 @@ fn render<'a>(
 fn render_with<'a>(
     doc: &'a PdfDoc,
     renderer: &mut Option<Renderer<'a>>,
+    recycled_rgb: Option<Vec<u8>>,
     index: usize,
     max_side_px: u32,
 ) -> NovaResult<(RenderedPage, Vec<String>)> {
@@ -238,14 +263,19 @@ fn render_with<'a>(
         }
         None => renderer.insert(Renderer::new(doc, device)?),
     };
-    let paper = Paper::new(w as usize, h as usize, renderer.budget.max_memory_bytes);
+    let paper = Paper::with_recycled(
+        w as usize,
+        h as usize,
+        renderer.budget.max_memory_bytes,
+        recycled_rgb,
+    );
     let result = renderer.page(&page, ctm);
     // Which error is reported does not depend on how fast each thread is.
     renderer.layer.settle().and(result)?;
     let warnings = std::mem::take(&mut renderer.warnings);
     let empty = Layer::isolated(IRect::EMPTY, &renderer.budget)?;
     let layer = std::mem::replace(&mut renderer.layer, empty);
-    let pixmap = layer.print(paper, &renderer.budget, &renderer.work)?;
+    let pixmap = layer.print_with_pool(paper, &renderer.budget, &renderer.work, &renderer.pool)?;
     let page = RenderedPage {
         pixmap,
         width_pt,

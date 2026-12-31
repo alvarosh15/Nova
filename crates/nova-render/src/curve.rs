@@ -69,12 +69,20 @@ impl Curve {
         mix(mix(ab, bc, t), mix(bc, cd, t), t)
     }
 
-    /// First and second derivatives.
-    fn derivatives(&self, t: f64) -> (Point, Point) {
-        let ([a, b, c], [p, q]) = (self.first, self.second);
+    /// First derivative only.
+    #[inline]
+    fn first_derivative(&self, t: f64) -> Point {
+        let [a, b, c] = self.first;
         let u = 1.0 - t;
         let (i, j, k) = (3.0 * u * u, 6.0 * t * u, 3.0 * t * t);
-        let v = Point::new(i * a.x + j * b.x + k * c.x, i * a.y + j * b.y + k * c.y);
+        Point::new(i * a.x + j * b.x + k * c.x, i * a.y + j * b.y + k * c.y)
+    }
+
+    /// First and second derivatives.
+    fn derivatives(&self, t: f64) -> (Point, Point) {
+        let [p, q] = self.second;
+        let u = 1.0 - t;
+        let v = self.first_derivative(t);
         let (i, j) = (6.0 * u, 6.0 * t);
         let w = Point::new(i * p.x + j * q.x, i * p.y + j * q.y);
         (v, w)
@@ -110,6 +118,7 @@ fn halve(curve: &Curve, tolerance: f64, depth: u32, out: &mut Vec<Point>) {
     };
     // Segments per unit of `t` that each part needs, times its length.
     let mut rates = [0.0; PARTS];
+    let eight_tol = 8.0 * tolerance;
     let (mut turn0, mut bend0) = (turn(0.0), bend(0.0));
     for (i, rate) in rates.iter_mut().enumerate() {
         const PART: f64 = 1.0 / PARTS as f64;
@@ -117,14 +126,14 @@ fn halve(curve: &Curve, tolerance: f64, depth: u32, out: &mut Vec<Point>) {
         let (turn1, bend1) = (turn(end), bend(end));
         let whole = bend0.max(bend1).sqrt();
         let most = turn0.max(turn1).max(turn(middle));
-        let slowest = square(curve.derivatives(middle).0).sqrt() - whole * PART * 0.5;
+        let slowest = square(curve.first_derivative(middle)).sqrt() - whole * PART * 0.5;
         // Moving along the curve does not matter, except where it nearly stops, because it may
         // turn around.
         let across = match most < whole * slowest {
             true => most / slowest,
             false => whole,
         };
-        *rate = (across / (8.0 * tolerance)).sqrt() * PART;
+        *rate = (across / eight_tol).sqrt() * PART;
         (turn0, bend0) = (turn1, bend1);
     }
     let total: f64 = rates.iter().sum();

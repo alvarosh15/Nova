@@ -25,7 +25,7 @@ const DENSE_DEPTH: u32 = 64;
 const CHECKPOINT_INTERVAL: u32 = 32;
 const MAX_CHECKPOINTS: usize = 1 << 20;
 /// Nodes with at least this many children are kept in memory.
-const WIDE_NODE: usize = 32;
+const WIDE_NODE: usize = 2;
 const MAX_WIDE_KIDS: usize = 1 << 23;
 
 const INHERITABLE: [&str; 4] = ["MediaBox", "CropBox", "Rotate", "Resources"];
@@ -53,6 +53,8 @@ pub struct PageInfo {
     /// Size of a user space unit in points.
     pub user_unit: f64,
     pub resources: PdfDict,
+    /// Indirect object reference of `resources`, if it came from a shared `/Resources` object.
+    pub resources_ref: Option<ObjRef>,
     /// Content streams in order. They form a single token sequence when joined with white space.
     pub content_streams: Vec<PdfStream>,
     /// Entries of `/Contents` that could not be read as streams and were left out.
@@ -790,7 +792,7 @@ impl PdfDoc {
                 )));
             }
         };
-        let [media_box, crop_box, rotate, resources] = [0, 1, 2, 3].map(|i| {
+        let [media_box, crop_box, rotate] = [0, 1, 2].map(|i| {
             // Own value first, then the inherited one; unusable values are passed over.
             let own = page_dict.get(INHERITABLE[i]);
             own.into_iter()
@@ -798,6 +800,18 @@ impl PdfDoc {
                 .filter_map(|value| self.resolve(value).ok())
                 .filter(|value| !value.is_null())
         });
+        let (resources, resources_ref) = page_dict
+            .get(INHERITABLE[3])
+            .into_iter()
+            .chain([&inherited[3]])
+            .find_map(|value| {
+                let resolved = self.resolve(value).ok()?;
+                match resolved {
+                    PdfObj::Dict(dict) => Some((dict, value.as_ref())),
+                    _ => None,
+                }
+            })
+            .unzip();
         let media_box = { media_box }
             .find_map(|v| self.rect(&v))
             .unwrap_or(DEFAULT_MEDIA_BOX);
@@ -825,10 +839,6 @@ impl PdfDoc {
                     .all(|dim| dim.is_finite() && dim > 0.0)
             })
             .unwrap_or(1.0);
-        let resources = { resources }.find_map(|v| match v {
-            PdfObj::Dict(dict) => Some(dict),
-            _ => None,
-        });
         let (content_streams, damaged_contents) = self.contents(&page_dict)?;
         Ok(PageInfo {
             index,
@@ -839,6 +849,7 @@ impl PdfDoc {
             rotate: if rotate % 90 == 0 { rotate } else { 0 },
             user_unit,
             resources: resources.unwrap_or_default(),
+            resources_ref: resources_ref.flatten(),
             content_streams,
             damaged_contents,
             page_dict,

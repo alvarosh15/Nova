@@ -174,7 +174,9 @@ fn render_to(
         let _ = writeln!(io::stderr(), "page {n}: {warning}");
     }
     page.pixmap.write_ppm(output)?;
-    Ok(page_line(n, seconds, &page))
+    let line = page_line(n, seconds, &page);
+    session.recycle_pixmap(page.pixmap);
+    Ok(line)
 }
 
 /// File for page `n`. The prefix may be any path, even if it is not valid text.

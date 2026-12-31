@@ -894,8 +894,14 @@ impl Image {
         };
         match &self.colors {
             Converter::Table(table) => {
-                for (i, px) in out.iter_mut().enumerate() {
-                    *px = table[self.sample(row, x + i) as usize];
+                if self.bits == 8 {
+                    for (px, &s) in out.iter_mut().zip(&row[x..]) {
+                        *px = table[usize::from(s)];
+                    }
+                } else {
+                    for (i, px) in out.iter_mut().enumerate() {
+                        *px = table[self.sample(row, x + i) as usize];
+                    }
                 }
             }
             Converter::Rgb => {

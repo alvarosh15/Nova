@@ -134,12 +134,19 @@ pub struct ResourceLoader<'a> {
     pub doc: &'a PdfDoc,
     pub budget: Budget,
     functions: RefCell<HashMap<ObjRef, Arc<PdfFunction>>>,
+    color_spaces: RefCell<HashMap<ObjRef, ColorSpace>>,
+    ext_gstates: RefCell<HashMap<ObjRef, Rc<ExtGState>>>,
+    shadings: RefCell<HashMap<ObjRef, Rc<Shading>>>,
     fonts: RefCell<HashMap<ObjRef, Rc<Font>>>,
     tilings: RefCell<HashMap<ObjRef, Rc<Pattern>>>,
     /// ICC profiles; `None` for those that are not interpreted.
     profiles: RefCell<HashMap<ObjRef, Option<Profile>>>,
     /// Entries of each resource category from which no blend mode can be reached.
     unblended: RefCell<HashSet<(&'static str, ObjRef)>>,
+    /// Entries of each resource category that cannot show through (opaque).
+    opaque_entries: RefCell<HashSet<(&'static str, ObjRef)>>,
+    /// Entries of each resource category from which no tiling pattern can be reached.
+    tileless_entries: RefCell<HashSet<(&'static str, ObjRef)>>,
     /// Bytes of the streams decoded so far.
     decoded: Cell<usize>,
     /// Set when a colour space is looked up by its name in some resources.
@@ -154,10 +161,15 @@ impl<'a> ResourceLoader<'a> {
             doc,
             budget,
             functions: RefCell::default(),
+            color_spaces: RefCell::default(),
+            ext_gstates: RefCell::default(),
+            shadings: RefCell::default(),
             fonts: RefCell::default(),
             tilings: RefCell::default(),
             profiles: RefCell::default(),
             unblended: RefCell::default(),
+            opaque_entries: RefCell::default(),
+            tileless_entries: RefCell::default(),
             decoded: Cell::new(0),
             names_used: Cell::new(false),
             gallery: RefCell::default(),
@@ -172,6 +184,11 @@ impl<'a> ResourceLoader<'a> {
     /// Fonts that have been loaded.
     pub(crate) fn known_fonts(&self) -> HashSet<ObjRef> {
         self.fonts.borrow().keys().copied().collect()
+    }
+
+    /// Whether the font with reference `key` has already been loaded.
+    pub(crate) fn has_font(&self, key: ObjRef) -> bool {
+        self.fonts.borrow().contains_key(&key)
     }
 
     /// Contents of a stream that something is going to be built from.
@@ -452,8 +469,19 @@ impl<'a> ResourceLoader<'a> {
     fn default_spaces<'r>(&self, resources: &'r Resources) -> &'r [Option<Arc<ColorSpace>>; 3] {
         use ColorSpace::{DeviceCMYK, DeviceGray, DeviceRGB};
         resources.default_spaces.get_or_init(|| {
-            let known = self.doc.dict_get(&resources.dict, "ColorSpace").ok();
-            let known = known.as_ref().and_then(PdfObj::as_dict);
+            let entry = resources.dict.get("ColorSpace");
+            let shared;
+            let known = match entry {
+                Some(PdfObj::Ref(r)) => match self.doc.resolve_ref(*r).ok() {
+                    Some(obj) => {
+                        shared = obj;
+                        shared.as_dict()
+                    }
+                    None => None,
+                },
+                Some(direct) => direct.as_dict(),
+                None => None,
+            };
             let find = |name: &str, device: ColorSpace| {
                 let space = self.space(known?.get(name)?, Some(resources), 0).ok()?;
                 let is_allowed = !matches!(
@@ -489,6 +517,29 @@ impl<'a> ResourceLoader<'a> {
         if depth >= MAX_COLOR_SPACE_DEPTH {
             return Err(invalid("nested too deep or defined by itself"));
         }
+        if let Some(r) = obj.as_ref()
+            && let Some(known) = self.color_spaces.borrow().get(&r)
+        {
+            return Ok(known.clone());
+        }
+        let prev_used = self.names_used.replace(false);
+        let result = self.space_uncached(obj, resources, depth);
+        let used = self.names_used.get();
+        self.names_used.set(prev_used || used);
+        let space = result?;
+        if !used && let Some(r) = obj.as_ref() {
+            self.color_spaces.borrow_mut().insert(r, space.clone());
+        }
+        Ok(space)
+    }
+
+    fn space_uncached(
+        &self,
+        obj: &PdfObj,
+        resources: Option<&Resources>,
+        depth: usize,
+    ) -> NovaResult<ColorSpace> {
+        let invalid = |what: &str| NovaError::Color(format!("colour space: {what}"));
         let object = self.doc.resolve(obj)?;
         let items = match &object {
             PdfObj::Name(name) => {
@@ -738,7 +789,20 @@ impl<'a> ResourceLoader<'a> {
     pub fn named_shading(&self, resources: &Resources, name: &[u8]) -> NovaResult<Rc<Shading>> {
         resources.shadings.get_or(name, || {
             let obj = resources.entry(self.doc, "Shading", name)?;
-            Ok(Rc::new(self.shading(&obj, Some(resources))?))
+            if let Some(r) = obj.as_ref()
+                && let Some(known) = self.shadings.borrow().get(&r)
+            {
+                return Ok(Rc::clone(known));
+            }
+            let prev_used = self.names_used.replace(false);
+            let built = self.shading(&obj, Some(resources));
+            let used = self.names_used.get();
+            self.names_used.set(prev_used || used);
+            let shading = Rc::new(built?);
+            if !used && let Some(r) = obj.as_ref() {
+                self.shadings.borrow_mut().insert(r, Rc::clone(&shading));
+            }
+            Ok(shading)
         })
     }
 
@@ -943,8 +1007,9 @@ impl<'a> ResourceLoader<'a> {
     /// from the edges of the objects. Conservative.
     pub(crate) fn may_show_through(&self, resources: &Resources) -> bool {
         *resources.may_show_through.get_or_init(|| {
-            let (known, mut seen) = (HashSet::new(), HashSet::new());
-            self.reaches(&resources.dict, &known, &mut seen, |category, entry| {
+            let mut seen = HashSet::new();
+            let known = self.opaque_entries.borrow();
+            let found = self.reaches(&resources.dict, &known, &mut seen, |category, entry| {
                 let is_translucent = self.parameters(category, entry).is_some_and(|params| {
                     let is_opaque = |key| match params.get(key) {
                         None => true,
@@ -963,7 +1028,12 @@ impl<'a> ResourceLoader<'a> {
                         image.contains_key("SMask") || image.contains_key("SMaskInData")
                     });
                 is_translucent || has_mask
-            })
+            });
+            drop(known);
+            if !found {
+                self.opaque_entries.borrow_mut().extend(seen);
+            }
+            found
         })
     }
 
@@ -982,8 +1052,13 @@ impl<'a> ResourceLoader<'a> {
 
     /// Whether some parameters may set a blend mode other than the normal one.
     fn sets_blend_mode(&self, params: &PdfDict) -> bool {
-        let mode = self.doc.dict_get(params, "BM");
-        let mode = mode.map_or(Some(BlendMode::Multiply), |m| self.blend_mode(&m));
+        let Some(bm) = params.get("BM") else {
+            return false;
+        };
+        let mode = self
+            .doc
+            .resolve(bm)
+            .map_or(Some(BlendMode::Multiply), |m| self.blend_mode(&m));
         mode.is_some_and(|m| m != BlendMode::Normal)
     }
 
@@ -991,13 +1066,19 @@ impl<'a> ResourceLoader<'a> {
     /// forms and glyphs that it invokes. Conservative.
     pub(crate) fn has_tiles(&self, resources: &Resources) -> bool {
         *resources.has_tiles.get_or_init(|| {
-            let (known, mut seen) = (HashSet::new(), HashSet::new());
-            self.reaches(&resources.dict, &known, &mut seen, |category, entry| {
+            let mut seen = HashSet::new();
+            let known = self.tileless_entries.borrow();
+            let found = self.reaches(&resources.dict, &known, &mut seen, |category, entry| {
                 category == "Pattern"
                     && entry
                         .as_dict()
                         .is_some_and(|d| self.integer(d, "PatternType") != Some(2))
-            })
+            });
+            drop(known);
+            if !found {
+                self.tileless_entries.borrow_mut().extend(seen);
+            }
+            found
         })
     }
 
@@ -1013,14 +1094,42 @@ impl<'a> ResourceLoader<'a> {
         seen: &mut HashSet<(&'static str, ObjRef)>,
         wanted: impl Fn(&str, &PdfObj) -> bool,
     ) -> bool {
-        let mut pending = vec![dict.clone()];
+        enum Pending<'r> {
+            Borrowed(&'r PdfDict),
+            Shared(Arc<PdfObj>),
+            Owned(PdfDict),
+        }
+        impl Pending<'_> {
+            fn as_dict(&self) -> Option<&PdfDict> {
+                match self {
+                    Self::Borrowed(d) => Some(d),
+                    Self::Shared(o) => o.as_dict(),
+                    Self::Owned(d) => Some(d),
+                }
+            }
+        }
+        let mut pending = vec![Pending::Borrowed(dict)];
         let mut left = MAX_REACHED;
-        while let Some(dict) = pending.pop() {
+        while let Some(cur) = pending.pop() {
+            let Some(dict) = cur.as_dict() else {
+                continue;
+            };
             for category in ["Pattern", "ExtGState", "XObject", "Font"] {
-                let Ok(entries) = self.doc.dict_get(&dict, category) else {
-                    return true;
+                let Some(raw_entries) = dict.get(category) else {
+                    continue;
                 };
-                let Some(entries) = entries.as_dict() else {
+                let shared_entries;
+                let entries = match raw_entries {
+                    PdfObj::Ref(r) => match self.doc.resolve_ref(*r) {
+                        Ok(obj) => {
+                            shared_entries = obj;
+                            shared_entries.as_dict()
+                        }
+                        Err(_) => return true,
+                    },
+                    direct => direct.as_dict(),
+                };
+                let Some(entries) = entries else {
                     continue;
                 };
                 for (_, entry) in entries.iter() {
@@ -1034,10 +1143,18 @@ impl<'a> ResourceLoader<'a> {
                     }
                     left -= 1;
                     // What does not exist cannot be used either.
-                    let Ok(object) = self.doc.resolve(entry) else {
-                        continue;
+                    let shared_obj;
+                    let object = match entry {
+                        PdfObj::Ref(r) => match self.doc.resolve_ref(*r) {
+                            Ok(obj) => {
+                                shared_obj = obj;
+                                &*shared_obj
+                            }
+                            Err(_) => continue,
+                        },
+                        direct => direct,
                     };
-                    if wanted(category, &object) {
+                    if wanted(category, object) {
                         return true;
                     }
                     if category == "ExtGState" {
@@ -1048,10 +1165,16 @@ impl<'a> ResourceLoader<'a> {
                     let Some(own) = own else {
                         continue;
                     };
-                    match self.doc.resolve(own) {
-                        Ok(PdfObj::Dict(own)) => pending.push(own),
-                        Ok(_) => {}
-                        Err(_) => return true,
+                    match own {
+                        PdfObj::Ref(r) => match self.doc.resolve_ref(*r) {
+                            Ok(obj) if obj.as_dict().is_some() => {
+                                pending.push(Pending::Shared(obj))
+                            }
+                            Ok(_) => {}
+                            Err(_) => return true,
+                        },
+                        PdfObj::Dict(d) => pending.push(Pending::Owned(d.clone())),
+                        _ => {}
                     }
                 }
             }
@@ -1067,13 +1190,32 @@ impl<'a> ResourceLoader<'a> {
         name: &[u8],
     ) -> NovaResult<Rc<ExtGState>> {
         resources.ext_gstates.get_or(name, || {
-            let obj = self
-                .doc
-                .resolve(&resources.entry(self.doc, "ExtGState", name)?)?;
+            let entry = resources.entry(self.doc, "ExtGState", name)?;
+            if let Some(r) = entry.as_ref()
+                && let Some(known) = self.ext_gstates.borrow().get(&r)
+            {
+                return Ok(Rc::clone(known));
+            }
+            let prev_used = self.names_used.replace(false);
+            let shared;
+            let obj = match &entry {
+                PdfObj::Ref(r) => {
+                    shared = self.doc.resolve_ref(*r)?;
+                    &*shared
+                }
+                direct => direct,
+            };
             let dict = obj
                 .as_dict()
                 .ok_or_else(|| bad("/ExtGState entry is not a dictionary"))?;
-            Ok(Rc::new(self.ext_gstate(dict, Some(resources))?))
+            let built = self.ext_gstate(dict, Some(resources));
+            let used = self.names_used.get();
+            self.names_used.set(prev_used || used);
+            let gs = Rc::new(built?);
+            if !used && let Some(r) = entry.as_ref() {
+                self.ext_gstates.borrow_mut().insert(r, Rc::clone(&gs));
+            }
+            Ok(gs)
         })
     }
 
@@ -1259,6 +1401,10 @@ impl<K: Eq + Hash + Clone, V: Clone> WeightedCache<K, V> {
         let now = self.clock.get() + 1;
         self.clock.set(now);
         now
+    }
+
+    pub(crate) fn contains_key(&self, key: &K) -> bool {
+        self.entries.contains_key(key)
     }
 
     pub(crate) fn keys(&self) -> impl Iterator<Item = &K> {

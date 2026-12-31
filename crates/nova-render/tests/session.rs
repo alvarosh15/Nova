@@ -370,3 +370,53 @@ fn shared_images_and_fonts_follow_each_page() {
         assert!(*page == expected[*side].1[*n], "page {n}");
     }
 }
+
+#[test]
+fn recycled_pixmaps_match_fresh_renders() {
+    let pages = [
+        // Blank page
+        (String::new(), String::new()),
+        // Sparse page (many empty bands)
+        ("1 0 0 rg 10 80 20 10 re f".into(), String::new()),
+        // Dense multi-band page with curves and text
+        (
+            "0.2 0.4 0.8 rg 0 0 100 100 re f 1 1 0 rg 10 10 m 90 30 10 70 90 90 c f \
+             0 g BT /F1 14 Tf 12 45 Td (Recycle!) Tj ET"
+                .into(),
+            "/Font << /F1 100 0 R >>".into(),
+        ),
+    ];
+    let objects = [(
+        100,
+        b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".to_vec(),
+    )];
+    let doc = document(&pages, &objects);
+    let requests = [
+        (2, 600),
+        (0, 600),
+        (1, 600),
+        (2, 800),
+        (1, 300),
+        (0, 800),
+        (2, 600),
+    ];
+    let expected: Vec<Page> = requests
+        .iter()
+        .map(|&(n, side)| plain(render_page_with_warnings(&doc, n, side)))
+        .collect();
+    let actual: Vec<Page> = RenderSession::run(&doc, |session| {
+        requests
+            .iter()
+            .map(|&(n, side)| {
+                let (page, warnings) = session.render_page(n, side).unwrap();
+                let rgb = page.pixmap.rgb.clone();
+                session.recycle_pixmap(page.pixmap);
+                (rgb, warnings)
+            })
+            .collect()
+    })
+    .unwrap();
+    for (i, (got, want)) in actual.iter().zip(&expected).enumerate() {
+        assert_eq!(got, want, "request {i}: {:?}", requests[i]);
+    }
+}
