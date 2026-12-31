@@ -2753,6 +2753,9 @@ impl<'a> Renderer<'a> {
                     let weight = image.byte_size();
                     let resources = image.needs_resources.then(|| Rc::clone(&ctx.resources));
                     let known = KnownImage { image, resources };
+                    if self.known_image_refs.len() >= 4_096 {
+                        self.known_image_refs.clear();
+                    }
                     self.known_image_refs.insert(key.0);
                     self.images.insert(key, known, weight);
                 }

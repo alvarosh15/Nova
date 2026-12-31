@@ -1712,11 +1712,15 @@ struct Phase1Task {
     budget: Budget,
 }
 
+const MAX_DROP_QUEUE: usize = 4;
+const MAX_TRACE_QUEUE: usize = 8;
+
 struct Phase2Task {
     chunks: Arc<Vec<Arc<Chunk>>>,
     clips: Arc<Clips>,
     jobs: Vec<BandJob>,
     next: AtomicUsize,
+    failed: AtomicBool,
     rect: IRect,
     budget: Budget,
     work: Arc<WorkMeter>,
@@ -1809,16 +1813,15 @@ impl PaintPool {
     }
 
     fn submit_trace(&self, chunk: &Arc<Chunk>, budget: Budget, stop: &Arc<AtomicBool>) {
-        if self.max_workers == 0 {
+        if self.max_workers == 0 || self.ensure_workers(TRACE_WORKERS) == 0 {
             return;
         }
-        self.ensure_workers(TRACE_WORKERS);
         let mut g = self
             .state
             .inner
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        if !g.panicked && !g.shutdown {
+        if !g.panicked && !g.shutdown && g.trace_queue.len() < MAX_TRACE_QUEUE {
             g.trace_queue
                 .push_back((Arc::clone(chunk), budget, Arc::clone(stop)));
             drop(g);
@@ -1971,7 +1974,7 @@ impl PaintPool {
         jobs.sort_unstable_by_key(|&(_, cost)| Reverse(cost));
         let band_jobs: Vec<BandJob> = jobs.into_iter().map(|(job, _)| job).collect();
         let workers_needed = (max_threads - 1).min(band_jobs.len() - 1);
-        let _spawned = self.ensure_workers(workers_needed);
+        let spawned = self.ensure_workers(workers_needed);
 
         let clips = Arc::new(Clips::new(&chunks));
         let failure = Arc::new(Mutex::new(None));
@@ -1980,6 +1983,7 @@ impl PaintPool {
             clips,
             jobs: band_jobs,
             next: AtomicUsize::new(0),
+            failed: AtomicBool::new(false),
             rect,
             budget: *budget,
             work: Arc::clone(work),
@@ -2018,6 +2022,9 @@ impl PaintPool {
             let mut painter = Painter::from_scratch(scratch, &task.clips, rect, NONE, &[]);
             let mut had_err = false;
             loop {
+                if task.failed.load(Ordering::Relaxed) {
+                    break;
+                }
                 let idx = task.next.fetch_add(1, Ordering::Relaxed);
                 let Some(&job) = task.jobs.get(idx) else {
                     break;
@@ -2034,7 +2041,9 @@ impl PaintPool {
                 if let Err(e) = res {
                     let mut f = failure.lock().unwrap_or_else(PoisonError::into_inner);
                     f.get_or_insert(e);
+                    task.failed.store(true, Ordering::Relaxed);
                     had_err = true;
+                    break;
                 }
             }
             let mut returned = painter.into_scratch();
@@ -2087,7 +2096,7 @@ impl PaintPool {
             }
         };
         // Recycle worker band buffers and offload heavy chunk/clip deallocation off the hot path.
-        let offload_drop = !panicked && task.chunks.len() >= 4;
+        let offload_drop = spawned > 0 && !panicked && task.chunks.len() >= 4;
         if !recycled.is_empty() || offload_drop {
             let mut g = self
                 .state
@@ -2099,7 +2108,7 @@ impl PaintPool {
                     g.band_bufs.push(buf);
                 }
             }
-            if offload_drop && !g.shutdown {
+            if offload_drop && !g.shutdown && g.drop_queue.len() < MAX_DROP_QUEUE {
                 g.drop_queue.push(task);
                 drop(g);
                 self.state.work_ready.notify_one();
@@ -2286,6 +2295,9 @@ fn worker_loop(state: Arc<PoolState>) {
                 );
                 let mut had_err = false;
                 loop {
+                    if task.failed.load(Ordering::Relaxed) {
+                        break;
+                    }
                     let idx = task.next.fetch_add(1, Ordering::Relaxed);
                     let Some(&job) = task.jobs.get(idx) else {
                         break;
@@ -2309,6 +2321,7 @@ fn worker_loop(state: Arc<PoolState>) {
                     if let Err(e) = res {
                         let mut f = task.failure.lock().unwrap_or_else(PoisonError::into_inner);
                         f.get_or_insert(e);
+                        task.failed.store(true, Ordering::Relaxed);
                         had_err = true;
                         local_bufs.push(buf);
                         break;
@@ -2337,6 +2350,17 @@ fn worker_loop(state: Arc<PoolState>) {
                 }
             }
             WorkerJob::Trace(chunk, budget, stop) => {
+                struct TraceGuard<'a>(&'a PoolState);
+                impl Drop for TraceGuard<'_> {
+                    fn drop(&mut self) {
+                        if std::thread::panicking() {
+                            let mut g = self.0.inner.lock().unwrap_or_else(PoisonError::into_inner);
+                            g.panicked = true;
+                            self.0.phase_done.notify_all();
+                        }
+                    }
+                }
+                let _guard = TraceGuard(&state);
                 if !stop.load(Ordering::Relaxed) {
                     chunk.trace(&budget, || stop.load(Ordering::Relaxed));
                 }

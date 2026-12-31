@@ -129,12 +129,29 @@ pub struct ExtGState {
     pub soft_mask: Option<Option<Rc<SoftMaskDict>>>,
 }
 
+/// Soft cap on cross-page resource cache entries to keep hostile PDFs bounded.
+const MAX_CACHED_ENTRIES: usize = 4_096;
+
+/// Nesting depth of a [`ColorSpace`] tree (0 for leaf spaces).
+fn color_space_depth(space: &ColorSpace) -> usize {
+    match space {
+        ColorSpace::Indexed { base, .. } => 1 + color_space_depth(base),
+        ColorSpace::Separation { alternate, .. }
+        | ColorSpace::DeviceN { alternate, .. }
+        | ColorSpace::IccBased { alternate, .. } => 1 + color_space_depth(alternate),
+        ColorSpace::Pattern {
+            underlying: Some(base),
+        } => 1 + color_space_depth(base),
+        _ => 0,
+    }
+}
+
 /// Builds typed resources from PDF objects, sharing functions reached through references.
 pub struct ResourceLoader<'a> {
     pub doc: &'a PdfDoc,
     pub budget: Budget,
     functions: RefCell<HashMap<ObjRef, Arc<PdfFunction>>>,
-    color_spaces: RefCell<HashMap<ObjRef, ColorSpace>>,
+    color_spaces: RefCell<HashMap<ObjRef, (ColorSpace, usize)>>,
     ext_gstates: RefCell<HashMap<ObjRef, Rc<ExtGState>>>,
     shadings: RefCell<HashMap<ObjRef, Rc<Shading>>>,
     fonts: RefCell<HashMap<ObjRef, Rc<Font>>>,
@@ -518,8 +535,11 @@ impl<'a> ResourceLoader<'a> {
             return Err(invalid("nested too deep or defined by itself"));
         }
         if let Some(r) = obj.as_ref()
-            && let Some(known) = self.color_spaces.borrow().get(&r)
+            && let Some((known, sub_depth)) = self.color_spaces.borrow().get(&r)
         {
+            if depth.saturating_add(*sub_depth) >= MAX_COLOR_SPACE_DEPTH {
+                return Err(invalid("nested too deep or defined by itself"));
+            }
             return Ok(known.clone());
         }
         let prev_used = self.names_used.replace(false);
@@ -528,7 +548,11 @@ impl<'a> ResourceLoader<'a> {
         self.names_used.set(prev_used || used);
         let space = result?;
         if !used && let Some(r) = obj.as_ref() {
-            self.color_spaces.borrow_mut().insert(r, space.clone());
+            let mut cache = self.color_spaces.borrow_mut();
+            if cache.len() < MAX_CACHED_ENTRIES {
+                let sub_depth = color_space_depth(&space);
+                cache.insert(r, (space.clone(), sub_depth));
+            }
         }
         Ok(space)
     }
@@ -789,7 +813,9 @@ impl<'a> ResourceLoader<'a> {
     pub fn named_shading(&self, resources: &Resources, name: &[u8]) -> NovaResult<Rc<Shading>> {
         resources.shadings.get_or(name, || {
             let obj = resources.entry(self.doc, "Shading", name)?;
-            if let Some(r) = obj.as_ref()
+            let cacheable = !self.has_default_spaces(resources);
+            if cacheable
+                && let Some(r) = obj.as_ref()
                 && let Some(known) = self.shadings.borrow().get(&r)
             {
                 return Ok(Rc::clone(known));
@@ -799,8 +825,14 @@ impl<'a> ResourceLoader<'a> {
             let used = self.names_used.get();
             self.names_used.set(prev_used || used);
             let shading = Rc::new(built?);
-            if !used && let Some(r) = obj.as_ref() {
-                self.shadings.borrow_mut().insert(r, Rc::clone(&shading));
+            if cacheable
+                && !used
+                && let Some(r) = obj.as_ref()
+            {
+                let mut cache = self.shadings.borrow_mut();
+                if cache.len() < MAX_CACHED_ENTRIES {
+                    cache.insert(r, Rc::clone(&shading));
+                }
             }
             Ok(shading)
         })
@@ -1031,7 +1063,9 @@ impl<'a> ResourceLoader<'a> {
             });
             drop(known);
             if !found {
-                self.opaque_entries.borrow_mut().extend(seen);
+                let mut cache = self.opaque_entries.borrow_mut();
+                let room = MAX_CACHED_ENTRIES.saturating_sub(cache.len());
+                cache.extend(seen.into_iter().take(room));
             }
             found
         })
@@ -1076,7 +1110,9 @@ impl<'a> ResourceLoader<'a> {
             });
             drop(known);
             if !found {
-                self.tileless_entries.borrow_mut().extend(seen);
+                let mut cache = self.tileless_entries.borrow_mut();
+                let room = MAX_CACHED_ENTRIES.saturating_sub(cache.len());
+                cache.extend(seen.into_iter().take(room));
             }
             found
         })
@@ -1191,7 +1227,9 @@ impl<'a> ResourceLoader<'a> {
     ) -> NovaResult<Rc<ExtGState>> {
         resources.ext_gstates.get_or(name, || {
             let entry = resources.entry(self.doc, "ExtGState", name)?;
-            if let Some(r) = entry.as_ref()
+            let cacheable = !self.has_default_spaces(resources);
+            if cacheable
+                && let Some(r) = entry.as_ref()
                 && let Some(known) = self.ext_gstates.borrow().get(&r)
             {
                 return Ok(Rc::clone(known));
@@ -1212,8 +1250,16 @@ impl<'a> ResourceLoader<'a> {
             let used = self.names_used.get();
             self.names_used.set(prev_used || used);
             let gs = Rc::new(built?);
-            if !used && let Some(r) = entry.as_ref() {
-                self.ext_gstates.borrow_mut().insert(r, Rc::clone(&gs));
+            let small_dash = gs.dash.as_ref().is_none_or(|(arr, _)| arr.len() <= 256);
+            if cacheable
+                && !used
+                && small_dash
+                && let Some(r) = entry.as_ref()
+            {
+                let mut cache = self.ext_gstates.borrow_mut();
+                if cache.len() < MAX_CACHED_ENTRIES {
+                    cache.insert(r, Rc::clone(&gs));
+                }
             }
             Ok(gs)
         })
