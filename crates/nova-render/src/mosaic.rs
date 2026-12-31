@@ -382,8 +382,12 @@ impl Mosaic {
             let least = || a.count_ones().min(b.count_ones());
             a & b == 0 || (a & b).count_ones() * MAX_OVERLAP <= least()
         };
+        // Crowds track a fine grid of overlapping dots rather than disjoint shapes, so neither a
+        // dot nor a shape painted over a crowd may be treated as disjoint from what is in the cell.
         // If there is no room for a guess, it is over the others and has to be seen.
         let is_apart = is_valid
+            && cell.crowd == Crowd::No
+            && !piece.is_dot
             && cell.sum + cover <= 1.0 + SLACK
             && (!piece.is_guess || cover <= SLIVER)
             && are_apart(cell.known, known);
@@ -713,6 +717,64 @@ mod tests {
     #[test]
     fn cells_take_a_line_of_the_caches() {
         assert_eq!(size_of::<Cell>(), 64);
+    }
+
+    #[test]
+    fn crowd_of_another_colour_paints_its_own_union_over_previous_crowd() {
+        let mut mosaic = Mosaic::default();
+        let mut px = [1.0f32, 1.0, 1.0, 1.0];
+        let guess_dot = |bounds: Bounds| {
+            let [x0, y0, x1, y1] = bounds.map(f64::from);
+            Piece {
+                cover: area_of(bounds),
+                points: crate::scan::box_points(nova_core::Rect::new(x0, y0, x1, y1), 0, 0),
+                is_guess: true,
+                is_dot: true,
+                bounds,
+            }
+        };
+        let paint_dot = |mosaic: &mut Mosaic, px: &mut [f32; 4], piece: Piece, rgb: [f32; 3]| {
+            if !mosaic.paint(0, px, None, piece, rgb, 1.0) {
+                let a = piece.cover;
+                for (c, own) in px[..3].iter_mut().zip(rgb) {
+                    *c = *c * (1.0 - a) + own * a;
+                }
+            }
+        };
+        // First crowd (RED) covers only the right half (area 0.5).
+        for i in 0..40 {
+            let x = 0.5 + (i % 9) as f32 / 32.0;
+            paint_dot(
+                &mut mosaic,
+                &mut px,
+                guess_dot([x, 0.0, x + 0.25, 1.0]),
+                RED,
+            );
+        }
+        assert!(
+            (px[0] - 1.0).abs() < 1e-4 && (px[1] - 0.5).abs() < 0.02,
+            "{px:?}"
+        );
+        // Second crowd (BLUE) overlaps repeatedly in a 0.125-wide strip on the left.
+        // Without separating crowds from disjoint mosaic pieces, the dots would bypass grid union
+        // tracking and sum linearly until the remaining 0.5 of the pixel was completely filled.
+        for _ in 0..40 {
+            paint_dot(
+                &mut mosaic,
+                &mut px,
+                guess_dot([0.0, 0.0, 0.125, 1.0]),
+                BLUE,
+            );
+        }
+        // Expected: BLUE (0.125) composited over [1.0, 0.5, 0.5] -> [0.875, 0.4375, 0.5625].
+        assert!(
+            (px[0] - 0.875).abs() < 0.03
+                && (px[1] - 0.4375).abs() < 0.03
+                && (px[2] - 0.5625).abs() < 0.03,
+            "second crowd over-filled pixel: {px:?}"
+        );
+        // A large shape painted over a crowd must also composite over it, not add as disjoint.
+        assert!(!mosaic.paint(0, &mut px, None, Piece::new(0.25, LEFT), RED, 1.0));
     }
 
     #[test]
