@@ -399,7 +399,7 @@ impl Renderer<'_> {
             let (path, origin) = (polygon(&quad), [Point::new(0.0, 0.0)]);
             let rule = Winding::Fill(FillRule::NonZero);
             let mask = rasterize_mask(&path, &origin, rule, area, &self.budget)?;
-            return self.paint_average(ctx, texture, mask, gs.fill_alpha);
+            return self.paint_average(ctx, texture, mask.into(), gs.fill_alpha);
         }
         let place = Placement {
             from_device: to.from_device,

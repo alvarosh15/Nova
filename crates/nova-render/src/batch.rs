@@ -88,7 +88,7 @@ const MAX_OPEN: usize = 1 << 12;
 const MAX_KEPT: usize = 1 << 9;
 /// Edges of the polygons that are simple enough to look at which points of the pixels they take.
 /// More complex shapes seldom fit with others.
-const SIMPLE: usize = 8;
+pub(crate) const SIMPLE: usize = 8;
 /// Memory for the clips of one band, for each thread.
 const MAX_CLIP_BYTES: usize = 32 << 20;
 /// Work units added up before they are reported.
@@ -2550,7 +2550,12 @@ impl Rows<'_> {
                 }
                 through(&[Run { x0: x, x1, cover }], clip, y, |run| {
                     let piece = is_crowd.then(|| dot.piece(x, y));
-                    self.blend_part(y, run, piece.filter(|_| run.cover == cover), paint);
+                    let brush = Brush {
+                        paint,
+                        colors: None,
+                        is_rowed: false,
+                    };
+                    self.blend_part(y, run, piece.filter(|_| run.cover == cover), &brush);
                 });
             }
         }
@@ -2719,38 +2724,58 @@ impl Rows<'_> {
 
     /// Paints what a clip leaves of some pixels. It is not known which points it takes of them if
     /// the clip cuts them.
-    fn blend_part(&mut self, y: i32, run: Run, piece: Option<Piece>, paint: &Paint) {
-        match piece {
-            Some(piece) => self.blend_piece(y, run, piece, paint),
-            None => {
+    fn blend_part(&mut self, y: i32, run: Run, piece: Option<Piece>, brush: &Brush<'_>) {
+        let paint = brush.paint;
+        let piece = piece.filter(|_| run.cover < 1.0);
+        match (piece, &brush.colors) {
+            (Some(piece), None) => self.blend_piece(y, run, piece, |_| (paint.rgb, paint.alpha)),
+            (Some(piece), Some(colors)) => {
+                self.each_ink(y, run, colors, |rows, x0, pixels, _| {
+                    let x1 = x0 + (pixels.len() / 4) as i32;
+                    rows.blend_piece(y, Run { x0, x1, ..run }, piece, |i| {
+                        let px = &pixels[i * 4..i * 4 + 4];
+                        ([px[0], px[1], px[2]], px[3] * paint.alpha)
+                    });
+                });
+            }
+            (None, colors) => {
                 self.forget((y - self.area.y0) as usize, run.x0, run.x1);
-                self.blend(y, run, paint);
+                match colors {
+                    None => self.blend(y, run, paint),
+                    Some(colors) => self.blend_ink(y, run, None, colors, paint),
+                }
             }
         }
     }
 
-    /// Paints some pixels with a polygon that takes the same of all of them, together with the previous
-    /// polygons.
-    fn blend_piece(&mut self, y: i32, run: Run, piece: Piece, paint: &Paint) {
+    /// Paints some pixels with a polygon that takes the same of all of them, less than the whole,
+    /// together with the previous polygons. `source` gives the colour and alpha of each one.
+    #[inline]
+    fn blend_piece(
+        &mut self,
+        y: i32,
+        run: Run,
+        piece: Piece,
+        source: impl Fn(usize) -> ([f32; 3], f32),
+    ) {
         let row = (y - self.area.y0) as usize;
-        if run.cover >= 1.0 {
-            self.forget(row, run.x0, run.x1);
-            return self.blend(y, run, paint);
-        }
-        let a = run.cover * paint.alpha;
-        if a <= 0.0 || run.x0 >= run.x1 {
+        if run.cover <= 0.0 || run.x0 >= run.x1 {
             return;
         }
         self.mark(row, run.x0, run.x1);
         self.work += 2 * (run.x1 - run.x0) as u64;
         let start = row * self.area.width();
         let mosaic = &mut self.mosaics[row];
-        for x in run.x0..run.x1 {
+        for (i, x) in (run.x0..run.x1).enumerate() {
+            let (rgb, alpha) = source(i);
+            let a = run.cover * alpha;
+            if a <= 0.0 {
+                continue;
+            }
             let column = (x - self.area.x0) as usize;
             let at = start + column;
             let px = &mut self.colors[at * 4..at * 4 + 4];
             let mut group = self.group_alpha.get_mut(at);
-            let (rgb, alpha) = (paint.rgb, paint.alpha);
             if mosaic.paint(column, px, group.as_deref_mut(), piece, rgb, alpha) {
                 continue;
             }
@@ -2771,7 +2796,7 @@ impl Rows<'_> {
         colors: &Colors<'_>,
         paint: &Paint,
     ) {
-        let blend = |rows: &mut Self, x0: i32, pixels: &[f32], is_opaque: bool| {
+        self.each_ink(y, run, colors, |rows, x0, pixels, is_opaque| {
             let x1 = x0 + (pixels.len() / 4) as i32;
             let Some(covers) = covers else {
                 return rows.blend_colors(y, Run { x0, x1, ..run }, pixels, is_opaque, paint);
@@ -2781,7 +2806,18 @@ impl Rows<'_> {
                 let px = &pixels[i * 4..i * 4 + 4];
                 ([px[0], px[1], px[2]], px[3] * covers[i] * paint.alpha)
             });
-        };
+        });
+    }
+
+    /// Runs `blend` with the colours of the pixels of `run`, from the one that it is given on, and
+    /// whether all of them are opaque. Those where the ink has nothing are left out.
+    fn each_ink(
+        &mut self,
+        y: i32,
+        run: Run,
+        colors: &Colors<'_>,
+        mut blend: impl FnMut(&mut Self, i32, &[f32], bool),
+    ) {
         match colors {
             Colors::Gradient(gradient) => {
                 let mut shade = std::mem::take(&mut self.shade);
@@ -3445,7 +3481,6 @@ impl<'c> Painter<'c> {
                 ..
             }
         ) && paint.mode == BlendMode::Normal
-            && brush.colors.is_none()
             && !brush.is_rowed
             && clip.is_none_or(|clip| clip.is_hard);
         if !is_piece {
@@ -3460,10 +3495,10 @@ impl<'c> Painter<'c> {
                     for (run, points) in runs.iter().zip(points) {
                         let piece = Piece::new(run.cover, *points);
                         match clip {
-                            None => rows.blend_piece(y, *run, piece, paint),
+                            None => rows.blend_part(y, *run, Some(piece), brush),
                             Some(clip) => through(std::slice::from_ref(run), clip, y, |part| {
                                 let piece = Some(piece).filter(|_| part.cover == run.cover);
-                                rows.blend_part(y, part, piece, paint);
+                                rows.blend_part(y, part, piece, brush);
                             }),
                         }
                     }

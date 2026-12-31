@@ -9,6 +9,7 @@
 //! in each pixel. Cells that blend with what is below them cannot be drawn apart: all their tiles
 //! are painted, however many they are, within the limits of the page.
 
+use crate::batch::{Batch, Paint};
 use crate::curve::flatten_path;
 use crate::interpreter::{Ctx, Renderer};
 use crate::raster::{Canvas, CoverageMask, FLATNESS, IRect, Winding, rasterize_mask};
@@ -321,6 +322,38 @@ pub(crate) struct CellTexture {
     has_hairlines: bool,
 }
 
+/// Area that is painted with a pattern.
+pub(crate) struct Covered {
+    pub(crate) mask: CoverageMask,
+    /// The path in device space that has that coverage, if it is known and simple. Areas painted
+    /// one after another that share an edge leave no seam then, whatever they are painted with: see
+    /// [`crate::mosaic`].
+    pub(crate) outline: Option<(Path, FillRule)>,
+}
+
+impl From<CoverageMask> for Covered {
+    fn from(mask: CoverageMask) -> Self {
+        Self {
+            mask,
+            outline: None,
+        }
+    }
+}
+
+impl Covered {
+    /// Adds to `batch` an item with this area.
+    pub(crate) fn add_to(self, batch: &mut Batch, clip: &Clip, window: IRect, paint: Paint) {
+        match self.outline {
+            Some((path, rule)) => {
+                let window = window.intersect(self.mask.rect);
+                let verbs = Cow::Owned(path.verbs);
+                batch.fill(verbs, Matrix::IDENTITY, rule, clip, window, paint);
+            }
+            None => batch.mask(self.mask, clip, window, paint),
+        }
+    }
+}
+
 /// What the texture of a pattern depends on.
 #[derive(Clone, PartialEq, Eq, Hash)]
 pub(crate) struct CellKey {
@@ -366,10 +399,11 @@ impl Renderer<'_> {
         paint: &PatternPaint,
         color: &Color,
         offset: Point,
-        mask: CoverageMask,
+        covered: Covered,
         alpha: f64,
     ) -> NovaResult<()> {
         let gs = &*ctx.gs;
+        let mask = &covered.mask;
         let area = mask
             .rect
             .intersect(gs.clip.bounds)
@@ -390,7 +424,7 @@ impl Renderer<'_> {
                     matrix,
                     area,
                     true,
-                    Some(mask),
+                    Some(covered.mask),
                     alpha,
                 );
             }
@@ -421,13 +455,13 @@ impl Renderer<'_> {
                     knockout: false,
                 };
                 let layer = self.nested_layer(area, kind)?;
-                self.paint_group(gs, layer, Some(mask), alpha, |r| {
+                self.paint_group(gs, layer, Some(covered), alpha, |r| {
                     r.run_cells(&tiling, area, passes)
                 })
             }
             Tiled::Copied(copies) if copies.flat => {
                 let texture = self.cell_texture(&tiling, copies.resolution)?;
-                self.paint_average(ctx, &texture, mask, alpha)
+                self.paint_average(ctx, &texture, covered, alpha)
             }
             Tiled::Copied(copies) => {
                 let texture = self.cell_texture(&tiling, copies.resolution)?;
@@ -437,8 +471,8 @@ impl Renderer<'_> {
                     resolution: copies.resolution,
                 };
                 let (max, work) = (self.budget.max_memory_bytes, &self.work);
-                let canvas = draw(&texture, &place, area, Some(&mask), max, work)?;
-                self.paint_canvas(gs, canvas, Some(mask), alpha)
+                let canvas = draw(&texture, &place, area, Some(mask), max, work)?;
+                self.paint_canvas(gs, canvas, Some(covered), alpha)
             }
         }
     }
@@ -615,14 +649,15 @@ impl Renderer<'_> {
         &mut self,
         ctx: &Ctx,
         texture: &Texture,
-        mut mask: CoverageMask,
+        mut covered: Covered,
         alpha: f64,
     ) -> NovaResult<()> {
         let [r, g, b, a] = texture.average;
         if a < 1.0 {
-            mask.alpha.iter_mut().for_each(|v| *v *= a);
+            covered.outline = None;
+            covered.mask.alpha.iter_mut().for_each(|v| *v *= a);
         }
-        self.paint_solid(ctx, mask, [r, g, b], alpha)
+        self.paint_solid(ctx, covered, [r, g, b], alpha)
     }
 
     /// Texture with one period of a pattern.
@@ -893,5 +928,52 @@ mod tests {
                 && px_sub[2].abs_diff(172) <= 1,
             "sub-texel inner pattern got {px_sub:?}, expected ~(97, 162, 172)"
         );
+    }
+
+    #[test]
+    fn areas_with_patterns_that_share_an_edge_leave_no_seam() {
+        use crate::{CodecStreamDecoder, render_page};
+        use nova_parse::PdfDoc;
+        use std::sync::Arc;
+
+        // Two halves of the page with a slanted edge in common, each one with a pattern whose cells
+        // are red. The cells are drawn in place, copied from a texture of their own because they
+        // have other patterns inside, or so small that only their average is seen.
+        let tiling = |step: f64, resources: &str, content: &str| {
+            stream_obj(
+                &format!(
+                    "/Type /Pattern /PatternType 1 /PaintType 1 /TilingType 1 /BBox [0 0 {step} {step}] \
+                     /XStep {step} /YStep {step} /Resources << {resources} >>"
+                ),
+                content,
+            )
+        };
+        let red = |step: f64| tiling(step, "", &format!("1 0 0 rg 0 0 {step} {step} re f"));
+        let nested = tiling(
+            4.0,
+            "/Pattern << /R 5 0 R >>",
+            "/Pattern cs /R scn 0 0 4 4 re f",
+        );
+        for (name, second) in [("exact", red(50.0)), ("copied", nested), ("flat", red(0.1))] {
+            let file = build_pdf(&[
+                "<< /Type /Catalog /Pages 2 0 R >>".into(),
+                "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".into(),
+                "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] \
+                 /Resources << /Pattern << /P 5 0 R /Q 6 0 R >> >> /Contents 4 0 R >>"
+                    .into(),
+                stream_obj(
+                    "",
+                    "/Pattern cs /P scn 0 0 m 37 0 l 61 100 l 0 100 l f \
+                     /Q scn 37 0 m 100 0 l 100 100 l 61 100 l f",
+                ),
+                red(50.0),
+                second,
+            ]);
+            let doc =
+                PdfDoc::from_bytes(file, Arc::new(CodecStreamDecoder), Budget::default()).unwrap();
+            let page = render_page(&doc, 0, 100).unwrap();
+            let worst = page.pixmap.rgb.chunks_exact(3).map(|px| px[1]).max();
+            assert!(worst <= Some(3), "{name}: white shows through, {worst:?}");
+        }
     }
 }

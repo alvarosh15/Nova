@@ -4,7 +4,7 @@
 //! [`Budget`] or failing to read the file abort the page: its result would not be reliable.
 
 use crate::ahead::{DASH_COST, Done, Look, MAX_DASHES, Scene, Segment, Tint};
-use crate::batch::{Chunk, Paint};
+use crate::batch::{Chunk, Paint, SIMPLE};
 use crate::clip::{EdgeCount, check_shape};
 use crate::content::{Operand, Scanned, ShownText, name, numbers, parse_operand, scan, string};
 use crate::dots::{Line, Spacing, bounds_on, dot_rect, is_small, share_dot};
@@ -15,7 +15,7 @@ use crate::ink::Ink;
 use crate::knockout::{TextObject, may_change, steps_may_change};
 use crate::ocg::OptionalContent;
 use crate::pattern::{
-    CellKey, CellTexture, Pattern, ShadingPattern, Tiles, corners, extent, polygon,
+    CellKey, CellTexture, Covered, Pattern, ShadingPattern, Tiles, corners, extent, polygon,
 };
 use crate::picture::{Picture, Place};
 use crate::raster::{Canvas, CoverageMask, IRect, Winding, rasterize_mask};
@@ -1409,7 +1409,7 @@ impl<'a> Renderer<'a> {
         &mut self,
         gs: &GraphicsState,
         layer: Layer,
-        coverage: Option<CoverageMask>,
+        coverage: Option<Covered>,
         alpha: f64,
         f: impl FnOnce(&mut Self) -> NovaResult<()>,
     ) -> NovaResult<()> {
@@ -1431,7 +1431,7 @@ impl<'a> Renderer<'a> {
             None => self.paint_canvas(gs, canvas, coverage, alpha),
             Some(shape) => {
                 let source = Source::Raster(&canvas, AlphaMeaning::Both(shape));
-                self.composite(gs, source, coverage.as_ref(), alpha)
+                self.composite(gs, source, coverage.as_ref().map(|c| &c.mask), alpha)
             }
         }
     }
@@ -1441,14 +1441,14 @@ impl<'a> Renderer<'a> {
         &mut self,
         gs: &GraphicsState,
         canvas: Canvas,
-        coverage: Option<CoverageMask>,
+        coverage: Option<Covered>,
         alpha: f64,
     ) -> NovaResult<()> {
         if self.layer.batch().is_some() {
             return self.paint_ink(gs, Ink::Canvas(canvas), coverage, alpha);
         }
         let source = Source::Raster(&canvas, AlphaMeaning::Shape);
-        self.composite(gs, source, coverage.as_ref(), alpha)
+        self.composite(gs, source, coverage.as_ref().map(|c| &c.mask), alpha)
     }
 
     /// Adds to the batch, which must exist, something that has its own colours.
@@ -1456,7 +1456,7 @@ impl<'a> Renderer<'a> {
         &mut self,
         gs: &GraphicsState,
         ink: Ink,
-        coverage: Option<CoverageMask>,
+        coverage: Option<Covered>,
         alpha: f64,
     ) -> NovaResult<()> {
         let clip = self.clip_of(gs)?;
@@ -1472,7 +1472,7 @@ impl<'a> Renderer<'a> {
         };
         if let Some(batch) = self.layer.batch() {
             batch.with_ink(ink, |batch| match coverage {
-                Some(mask) => batch.mask(mask, &clip, window, paint),
+                Some(covered) => covered.add_to(batch, &clip, window, paint),
                 None => batch.window(&clip, window, paint),
             });
         }
@@ -2391,11 +2391,19 @@ impl<'a> Renderer<'a> {
         };
         if color.pattern.is_none() {
             let mask = coverage(self, &ctx.tiles.offsets)?;
-            return self.paint_mask(ctx, mask, Point::new(0.0, 0.0), stroke);
+            return self.paint_mask(ctx, mask.into(), Point::new(0.0, 0.0), stroke);
         }
         for offset in &*ctx.tiles.offsets {
             let mask = coverage(self, &[*offset])?;
-            self.paint_mask(ctx, mask, *offset, stroke)?;
+            let outline = match winding {
+                Winding::Fill(rule) if painted >= 1.0 && path.verbs.len() <= SIMPLE + 2 => {
+                    let path = ctx.tiles.cut(path, &self.budget)?;
+                    let shift = Matrix::new(1.0, 0.0, 0.0, 1.0, offset.x, offset.y);
+                    Some((path.transform(shift), rule))
+                }
+                _ => None,
+            };
+            self.paint_mask(ctx, Covered { mask, outline }, *offset, stroke)?;
         }
         Ok(())
     }
@@ -2484,7 +2492,7 @@ impl<'a> Renderer<'a> {
     fn paint_mask(
         &mut self,
         ctx: &Ctx,
-        mask: CoverageMask,
+        covered: Covered,
         offset: Point,
         stroke: bool,
     ) -> NovaResult<()> {
@@ -2493,20 +2501,20 @@ impl<'a> Renderer<'a> {
             true => (&gs.stroke, gs.stroke_alpha),
             false => (&gs.fill, gs.fill_alpha),
         };
-        if !color.marks || mask.rect.is_empty() {
+        if !color.marks || covered.mask.rect.is_empty() {
             return Ok(());
         }
         if let Some(pattern) = &color.pattern {
-            return self.paint_pattern(ctx, pattern, color, offset, mask, alpha);
+            return self.paint_pattern(ctx, pattern, color, offset, covered, alpha);
         }
-        self.paint_solid(ctx, mask, color.rgb, alpha)
+        self.paint_solid(ctx, covered, color.rgb, alpha)
     }
 
     /// Paints through `mask` with a colour.
     pub(crate) fn paint_solid(
         &mut self,
         ctx: &Ctx,
-        mask: CoverageMask,
+        covered: Covered,
         rgb: [f32; 3],
         alpha: f64,
     ) -> NovaResult<()> {
@@ -2521,10 +2529,10 @@ impl<'a> Renderer<'a> {
                 alpha: alpha.min(1.0) as f32,
                 mode: gs.blend_mode,
             };
-            batch.mask(mask, &clip, window, paint);
+            covered.add_to(batch, &clip, window, paint);
             return self.paint_if_full();
         }
-        self.composite(gs, Source::Solid(rgb), Some(&mask), alpha)
+        self.composite(gs, Source::Solid(rgb), Some(&covered.mask), alpha)
     }
 
     fn shade(&mut self, ctx: &Ctx, name: &[u8]) -> NovaResult<()> {
@@ -2567,16 +2575,16 @@ impl<'a> Renderer<'a> {
         if let Some((gradient, clip)) = self.gradient(gs, shading, ctm, area, with_background)? {
             let ink = Ink::Gradient(gradient);
             let Some(clip) = clip else {
-                return self.paint_ink(gs, ink, coverage, alpha);
+                return self.paint_ink(gs, ink, coverage.map(Covered::from), alpha);
             };
             let gs = GraphicsState { clip, ..gs.clone() };
-            return self.paint_ink(&gs, ink, coverage, alpha);
+            return self.paint_ink(&gs, ink, coverage.map(Covered::from), alpha);
         }
         let clip = gs.clip.mask(&self.budget, &self.work)?;
         let through: Vec<&CoverageMask> = clip.as_deref().into_iter().chain(&coverage).collect();
         let (budget, work) = (&self.budget, &self.work);
         let canvas = render_shading(shading, ctm, area, &through, with_background, budget, work)?;
-        self.paint_canvas(gs, canvas, coverage, alpha)
+        self.paint_canvas(gs, canvas, coverage.map(Covered::from), alpha)
     }
 
     /// Shading that can be computed while it is painted, if that is better, and the clip that
@@ -2876,13 +2884,13 @@ impl<'a> Renderer<'a> {
             };
             if image.stencil {
                 let coverage = within(picture.coverage(&self.budget)?)?;
-                self.paint_mask(ctx, coverage, *offset, false)?;
+                self.paint_mask(ctx, coverage.into(), *offset, false)?;
                 continue;
             }
             let drawn = picture.draw(&self.budget)?;
             let coverage = within(drawn.coverage)?;
             if self.layer.batch().is_some() {
-                self.paint_canvas(gs, drawn.colors, Some(coverage), gs.fill_alpha)?;
+                self.paint_canvas(gs, drawn.colors, Some(coverage.into()), gs.fill_alpha)?;
                 continue;
             }
             let source = Source::Raster(&drawn.colors, AlphaMeaning::Opacity);
@@ -3263,7 +3271,7 @@ impl<'a> Renderer<'a> {
         };
         let mut alpha = Vec::with_capacity(rect.area());
         share_dot(rect, b, area, |_, _, a| alpha.push(a));
-        self.paint_mask(ctx, CoverageMask { rect, alpha }, *offset, false)?;
+        self.paint_mask(ctx, CoverageMask { rect, alpha }.into(), *offset, false)?;
         Ok(true)
     }
 
