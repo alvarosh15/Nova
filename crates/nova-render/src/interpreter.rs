@@ -6,7 +6,10 @@
 use crate::ahead::{DASH_COST, Done, Look, MAX_DASHES, Scene, Segment, Tint};
 use crate::batch::{Chunk, Paint, PaintPool, SIMPLE};
 use crate::clip::{EdgeCount, check_shape};
-use crate::content::{Operand, Scanned, ShownText, name, numbers, parse_operand, scan, string};
+use crate::content::{
+    Operand, Scanned, ShownText, forget_used, name, numbers, parse_operand, scan, skip_blank,
+    string,
+};
 use crate::dots::{Line, Spacing, bounds_on, dot_rect, is_small, share_dot};
 use crate::gallery::{Content, Gallery, ImageKey, Search, Watched};
 use crate::gradient::Gradient;
@@ -984,12 +987,11 @@ impl<'a> Renderer<'a> {
             if !more {
                 return Ok(());
             }
-            window.drain(..used);
-            // A token longer than the window needs a larger one.
-            size = match used {
-                0 => size * 2,
-                _ => usual,
-            };
+            let is_stuck = used == 0 && window.first() != Some(&b'%');
+            forget_used(&mut window, used);
+            // A token longer than the window needs a larger one. The start of a comment has to leave
+            // some room.
+            size = if is_stuck { size * 2 } else { usual.max(2) };
             if size > self.budget.max_stream_output_bytes {
                 return Err(NovaError::LimitExceeded("page content too long".into()));
             }
@@ -1025,8 +1027,9 @@ impl<'a> Renderer<'a> {
                 continue;
             }
             let used = self.run(ctx, &rest, &mut operands, true)?;
-            rest.drain(..used);
-            needed = if used == 0 { rest.len() * 2 } else { 0 };
+            let is_stuck = used == 0 && rest.first() != Some(&b'%');
+            forget_used(&mut rest, used);
+            needed = if is_stuck { rest.len() * 2 } else { 0 };
             if needed > self.budget.max_stream_output_bytes {
                 return Err(NovaError::LimitExceeded("page content too long".into()));
             }
@@ -1331,15 +1334,14 @@ impl<'a> Renderer<'a> {
                 }
                 at = next;
             }
-            lexer.set_pos(at);
-
-            let start = at;
+            // White space and comments can be forgotten, but not the start of a comment that goes on:
+            // its rest would look like tokens.
+            let start = skip_blank(content, at);
+            lexer.set_pos(start);
             let token = lexer.next_token();
             // Reading a token always looks at the byte after it, except when a delimiter ends it.
             if more && lexer.pos() >= content.len() {
-                // White space can be forgotten, but the rest of a comment would look like tokens.
-                let blank = content[start..].iter().all(|b| is_whitespace(*b));
-                return Ok(if blank { content.len() } else { start });
+                return Ok(start);
             }
             let token = match token {
                 Ok(token) => token,
@@ -3657,7 +3659,7 @@ mod tests {
 
     #[test]
     fn content_can_be_cut_anywhere() {
-        let cases: [&[u8]; 17] = [
+        let cases: [&[u8]; 18] = [
             b"q 1 0 0 rg 0 0 5 5 re f Q % a comment ( with < things\n0 0 1 rg 5.25 5 +4 -.5 re\nf",
             // Strings and arrays with every kind of delimiter and escape.
             b"/Tag <</A [1 (a\\)(b\\051)) <41 4>] /B<<>>>> BDC 0 1 0 rg 1 1 3 3 re f* EMC\r",
@@ -3687,6 +3689,9 @@ mod tests {
             b"q 5 0 0 5 1 1 cm BI /W 2 /H 2 /BPC 8 /CS /G /F /RL ID \x03\x10EI \x80\x80EI Q 0 g \
               7 7 2 2 re f 1 1 m",
             b"q 5 0 0 5 1 1 cm BI /W 4 /H 1 /BPC 8 /CS /G /F /RL ID \xFD\x10\x80EI",
+            // Comments one after another, with every end of line, between operands and never ended.
+            b"%\r%% 9 9 9 rg (\r\n\n  %a\n1 0 0 rg % [ 1\n0 0 % 5 5\r 5 5 re%<<\nf\n%q\n%Q\n 0 g 6 6 2 2 \
+              re f % 0 0 9 9 re f ",
         ];
         for (i, content) in cases.iter().enumerate() {
             let whole = picture(content, Way::Whole);
@@ -3801,8 +3806,18 @@ mod tests {
         // Much longer than the limit, in short tokens.
         run(&b"0 0 1 1 re f ".repeat(1000)).unwrap();
         run(&[b' '; 5000]).unwrap();
-        run(&comment(500)).unwrap();
-        let error = run(&comment(5000)).unwrap_err();
+        // A comment is not a token, whatever its length, and neither are many of them.
+        for length in [500, 5000, 100_000] {
+            run(&comment(length)).unwrap();
+        }
+        run(&b"% short\n".repeat(5000)).unwrap();
+        let string = |n: usize| {
+            ["(", &"x".repeat(n), ") 0 0 1 1 re f"]
+                .concat()
+                .into_bytes()
+        };
+        run(&string(400)).unwrap();
+        let error = run(&string(5000)).unwrap_err();
         assert!(matches!(error, NovaError::LimitExceeded(_)), "{error}");
     }
 

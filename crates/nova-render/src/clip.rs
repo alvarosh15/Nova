@@ -174,6 +174,8 @@ pub(crate) struct ClipNode {
     cover: Cover,
     /// Pixels that the whole chain may cover.
     bounds: IRect,
+    /// The rectangle that the whole chain leaves of them, if it is one parallel to the axes.
+    frame: Option<Rect>,
     /// Whether there are only paths in the chain, and no soft masks.
     is_hard: bool,
     /// Nodes of the whole chain.
@@ -186,7 +188,12 @@ pub(crate) struct ClipNode {
 
 impl ClipNode {
     pub(crate) fn new(parent: Option<Arc<Self>>, shape: Shape, bounds: IRect) -> Self {
+        let frame = shape.as_rect().and_then(|own| match &parent {
+            Some(parent) => own.intersect(parent.frame?),
+            None => Some(own),
+        });
         Self {
+            frame,
             is_hard: parent.as_ref().is_none_or(|p| p.is_hard),
             depth: Self::depth_in(parent.as_ref()),
             parent,
@@ -208,6 +215,7 @@ impl ClipNode {
             parent,
             cover: Cover::Soft(mask),
             bounds,
+            frame: None,
             is_hard: false,
             covered: OnceLock::new(),
             points: OnceLock::new(),
@@ -238,6 +246,18 @@ impl ClipNode {
 
     pub(crate) fn is_hard(&self) -> bool {
         self.is_hard
+    }
+
+    /// Whether the clip is known to leave whole anything with some bounds, as seen in its pixels.
+    pub(crate) fn holds(&self, bounds: Rect) -> bool {
+        /// What rounding may move a side, in pixels. It is much less than a level of eight bits.
+        const SLACK: f64 = 1.0 / 1024.0;
+        self.frame.is_some_and(|frame| {
+            bounds.x0 >= frame.x0 - SLACK
+                && bounds.y0 >= frame.y0 - SLACK
+                && bounds.x1 <= frame.x1 + SLACK
+                && bounds.y1 <= frame.y1 + SLACK
+        })
     }
 
     /// The node this one depends on, unless its own coverage is already known.
@@ -753,6 +773,33 @@ mod tests {
         let origin = [Point::new(0.0, 0.0)];
         let rule = Winding::Fill(FillRule::NonZero);
         Shape::new(&path, &origin, rule, window, &Budget::default()).unwrap()
+    }
+
+    #[test]
+    fn a_chain_of_boxes_holds_what_lies_inside_of_all() {
+        let window = IRect::new(0, 0, 20, 20);
+        let node = |parent, rect| ClipNode::new(parent, shape(rect, window), window);
+        let outer = Arc::new(node(None, [2.2, 3.3, 10.0, 10.0]));
+        assert!(outer.holds(Rect::new(2.2, 3.3, 12.2, 13.3)));
+        assert!(!outer.holds(Rect::new(2.1, 3.3, 12.2, 13.3)));
+        let inner = node(Some(Arc::clone(&outer)), [5.5, 0.0, 10.0, 7.0]);
+        assert!(inner.holds(Rect::new(5.5, 3.3, 12.2, 7.0)));
+        assert!(!inner.holds(Rect::new(5.0, 3.3, 12.2, 7.0)));
+        assert!(!inner.holds(Rect::new(5.5, 3.3, 12.2, 7.1)));
+        // Beyond the window nothing is seen.
+        let wide = node(None, [-5.0, 1.5, 100.0, 2.0]);
+        assert!(wide.holds(Rect::new(0.0, 1.5, 20.0, 3.5)));
+        // Anything else is not known to hold anything.
+        let mut path = Path::new();
+        path.move_to(0.0, 0.0);
+        path.line_to(20.0, 0.0);
+        path.line_to(19.0, 20.0);
+        path.line_to(0.0, 20.0);
+        path.close();
+        let (origin, rule) = ([Point::new(0.0, 0.0)], Winding::Fill(FillRule::NonZero));
+        let shape = Shape::new(&path, &origin, rule, window, &Budget::default()).unwrap();
+        let slanted = ClipNode::new(Some(outer), shape, window);
+        assert!(!slanted.holds(Rect::new(5.0, 5.0, 6.0, 6.0)));
     }
 
     #[test]

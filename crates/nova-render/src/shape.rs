@@ -106,6 +106,11 @@ impl<'a, E: EdgeOut> EdgeSink<'a, E> {
         self.seen.map_or(IRect::EMPTY, IRect::covering)
     }
 
+    /// Box of the part of the contours that is in the window.
+    pub(crate) fn bounds(&self) -> Option<Rect> {
+        self.seen
+    }
+
     /// Adds the subpaths of a path transformed by `m`. Filling closes them (§8.5.3.3.1).
     pub(crate) fn path(&mut self, verbs: &[PathVerb], m: Matrix) -> NovaResult<()> {
         let mut points = std::mem::take(&mut self.points);
@@ -315,6 +320,23 @@ impl Shape {
             rule,
             rect,
         })
+    }
+
+    /// The rectangle that it is, up to the sides of `rect`, if it is one parallel to the axes.
+    pub(crate) fn as_rect(&self) -> Option<Rect> {
+        let (side, right) = match self.edges[..] {
+            // The one that is missing is beyond the window.
+            [side] => (side, f64::from(self.rect.x1)),
+            [side, other]
+                if side.dir != other.dir
+                    && (side.y0, side.y1) == (other.y0, other.y1)
+                    && other.x0 == other.x1 =>
+            {
+                (side, other.x0)
+            }
+            _ => return None,
+        };
+        (side.x0 == side.x1).then(|| Rect::new(side.x0, side.y0, right, side.y1))
     }
 
     /// Scan converts the rows of `area`, which lies inside one band.

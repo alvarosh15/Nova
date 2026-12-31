@@ -229,6 +229,35 @@ pub(crate) fn scan(content: &[u8], mut at: usize) -> Option<(Scanned<'_>, usize)
     }
 }
 
+/// Position from `at` on of the next token, after white space and comments (§7.2.3).
+///
+/// A comment that is not over at the end of `content` is not skipped, because it could go on if that
+/// is part of something larger. Nothing else that is returned starts with `%`.
+pub(crate) fn skip_blank(content: &[u8], mut at: usize) -> usize {
+    while let Some(&b) = content.get(at) {
+        if b == b'%' {
+            let ends = |b: &u8| matches!(b, b'\n' | b'\r');
+            match content[at..].iter().position(ends) {
+                Some(length) => at += length,
+                None => break,
+            }
+        } else if !is_whitespace(b) {
+            break;
+        }
+        at += 1;
+    }
+    at
+}
+
+/// Takes from `content` what has been used of it. Of a comment that goes on after its end, only the
+/// start is kept: comments may be of any length, and nothing in them matters.
+pub(crate) fn forget_used(content: &mut Vec<u8>, used: usize) {
+    content.drain(..used);
+    if content.first() == Some(&b'%') {
+        content.truncate(1);
+    }
+}
+
 /// Operators that an array may have among its elements.
 const MAX_STRAY_OPERATORS: usize = 256;
 
@@ -660,6 +689,38 @@ mod tests {
             }
         }
         assert!(read > 150, "{read}");
+    }
+
+    #[test]
+    fn white_space_and_whole_comments_are_blank() {
+        for (content, next) in [
+            (&b""[..], 0),
+            (b" \t\r\n\0", 5),
+            (b" 12 ", 1),
+            (b"% q\n% Q\r\n S", 10),
+            (b"%\n%\n", 4),
+            // It may go on.
+            (b" %a\n  % b", 6),
+            (b"%", 0),
+        ] {
+            assert_eq!(skip_blank(content, 0), next, "{content:?}");
+        }
+        assert_eq!(skip_blank(b"q", 5), 5);
+    }
+
+    #[test]
+    fn only_the_start_of_a_comment_is_kept() {
+        for (content, used, left) in [
+            (&b"q %abc"[..], 2, &b"%"[..]),
+            (b"%abc", 0, b"%"),
+            (b"q 1.5", 2, b"1.5"),
+            (b"q (%", 2, b"(%"),
+            (b"q", 1, b""),
+        ] {
+            let mut content = content.to_vec();
+            forget_used(&mut content, used);
+            assert_eq!(content, left);
+        }
     }
 
     #[test]

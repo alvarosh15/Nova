@@ -2508,3 +2508,78 @@ fn long_paths_are_the_same_in_pieces() {
     picture.check((50, 50), BLACK, 0);
     picture.check((60, 20), WHITE, 0);
 }
+
+/// Entries of a form whose `/BBox` is a square of `side` units.
+fn square_form(side: u32, more: &str) -> String {
+    format!("/Type /XObject /Subtype /Form /BBox [0 0 {side} {side}] {more}")
+}
+
+#[test]
+fn tiny_forms_edge_to_edge_leave_no_holes() {
+    // Each one is a fifth of a pixel wide, and its content fills its `/BBox`.
+    let mut content = String::from("0 0 1 rg 0 0 100 100 re f ");
+    for i in 0..2500 {
+        let (x, y) = (
+            f64::from(i % 50) / 5.0 + 40.0,
+            f64::from(i / 50) / 5.0 + 40.0,
+        );
+        content += &format!("q .002 0 0 .002 {x:.1} {y:.1} cm /F Do Q ");
+    }
+    // Long enough to be remembered.
+    let fill = format!("%{}\n1 0 0 rg 0 0 100 100 re f", "x".repeat(1100));
+    let isolated = "/Group << /S /Transparency /CS /DeviceRGB /I true >>";
+    let blends = "/Resources << /ExtGState << /M << /BM /Multiply >> >> >>";
+    for (more, is_apart) in [
+        (String::new(), false),
+        (isolated.to_owned(), false),
+        // It has to be composited as a group, once its own coverage is known.
+        (format!("{isolated} {blends}"), true),
+    ] {
+        let doc = Doc::new().resources("/XObject << /F 10 0 R >>");
+        let picture = doc
+            .stream(10, &square_form(100, &more), &fill)
+            .render(&content);
+        for (x, y) in [(40, 40), (45, 44), (49, 49)] {
+            if !is_apart {
+                // The first one is not known to be the start of a crowd, and shows a part of what is
+                // below.
+                picture.check((x, y), RED, 11);
+                continue;
+            }
+            // What the 25 of each pixel leave uncovered if each one hides a part of the rest.
+            let left = (0.96f64.powi(25) * 255.0).round() as u8;
+            picture.check((x, y), [255 - left, 0, left], 2);
+        }
+        for outside in [(39, 45), (50, 45), (45, 39), (45, 50)] {
+            picture.check(outside, BLUE, 0);
+        }
+    }
+}
+
+#[test]
+fn a_box_does_not_cut_twice_what_fills_it() {
+    let doc = |content: &str, more: &str| {
+        let doc = Doc::new().resources("/XObject << /F 10 0 R >>");
+        doc.stream(10, &square_form(10, more), content)
+    };
+    let group = "/Group << /S /Transparency /I true >> \
+                 /Resources << /ExtGState << /M << /BM /Multiply >> >> >>";
+    let half = [255, 128, 128];
+    let red = "1 0 0 rg 0 0 10 10 re f";
+    // A path with several subpaths is still a single object.
+    let steps = "1 0 0 rg 0 0 5 10 re 5 0 5 10 re f";
+    for (content, more) in [(red, ""), (red, group), (steps, ""), (steps, group)] {
+        let picture = doc(content, more).render("1 0 0 1 20.5 30 cm /F Do");
+        for y in [30, 35, 39] {
+            picture.check((20, y), half, 1);
+            picture.check((25, y), RED, 0);
+            picture.check((30, y), half, 1);
+            picture.check((31, y), WHITE, 0);
+        }
+    }
+    // What goes out of the box is still cut.
+    let picture = doc("1 0 0 rg -5 -5 30 30 re f", "").render("1 0 0 1 20.5 30 cm /F Do");
+    picture.check((20, 35), half, 1);
+    picture.check((19, 35), WHITE, 0);
+    picture.check((25, 29), WHITE, 0);
+}

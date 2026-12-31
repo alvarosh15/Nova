@@ -19,7 +19,10 @@
 //! apart from that of what is outside, and both are put together once, in proportion to their areas,
 //! when the clip is left. Clips inside each other are left one at a time, and those in use when a
 //! batch ends are still so in the next one. See [`OpenRow`]. Only soft clips, which are not areas,
-//! multiply, and those with a single object inside, where the result is the same.
+//! multiply, and those with a single object inside, where the result is the same as long as their
+//! sides have nothing to do with each other. If the object lies inside of the clip, sides included,
+//! it is painted as if there was no clip: that is what happens with a form whose `/BBox` is the
+//! area that it fills, and otherwise nearly nothing would be left of one smaller than a pixel.
 //!
 //! A path that is filled and then becomes the clip has the same edges twice. If there is something
 //! else inside, it is painted as all that the new clip has inside. See [`Batch::with_twin`].
@@ -177,13 +180,21 @@ struct Dot {
     /// Its sides, relative to the first pixel, if they are known.
     bounds: [f32; 4],
     is_known: bool,
+    /// Whether its clip leaves it whole.
+    is_held: bool,
     rgb: [f32; 3],
     alpha: f32,
 }
 
 impl Dot {
-    /// `None` if it is not so simple.
-    fn new(position: u32, speck: &Speck, ink: (u32, u32), paint: Paint) -> Option<Self> {
+    /// `None` if it is not so simple. `node` is its clip.
+    fn new(
+        position: u32,
+        speck: &Speck,
+        ink: (u32, u32),
+        node: Option<&Arc<ClipNode>>,
+        paint: Paint,
+    ) -> Option<Self> {
         let (clip, ink) = ink;
         let rect = speck.rect;
         (ink >= INHERITED && paint.mode == BlendMode::Normal).then_some(Self {
@@ -200,6 +211,7 @@ impl Dot {
                 [b.x0 - x, b.y0 - y, b.x1 - x, b.y1 - y].map(|v| v as f32)
             }),
             is_known: speck.bounds.is_some(),
+            is_held: is_held(node, speck.bounds),
             rgb: paint.rgb,
             alpha: paint.alpha,
         })
@@ -244,6 +256,14 @@ impl Dot {
         }
     }
 
+    /// Its sides, if they are known.
+    fn extent(&self) -> Option<Rect> {
+        let (x, y) = (f64::from(self.x), f64::from(self.y));
+        let [left, top, right, bottom] = self.bounds.map(f64::from);
+        self.is_known
+            .then(|| Rect::new(x + left, y + top, x + right, y + bottom))
+    }
+
     /// First and last bands that it touches.
     #[inline(always)]
     fn bands(&self) -> [i32; 2] {
@@ -252,6 +272,11 @@ impl Dot {
             band_of(self.y + i32::from(self.height) - 1),
         ]
     }
+}
+
+/// Whether a clip leaves whole what has some bounds, if they are known.
+fn is_held(node: Option<&Arc<ClipNode>>, bounds: Option<Rect>) -> bool {
+    node.zip(bounds).is_some_and(|(node, b)| node.holds(b))
 }
 
 /// Contents of a chunk as they arrive.
@@ -307,6 +332,10 @@ struct Part {
     area: Area,
     rect: IRect,
     clip: u32,
+    /// Box of what it paints, if it is known.
+    bounds: Option<Rect>,
+    /// Whether its clip leaves it whole.
+    is_held: bool,
     twin: u32,
     ink: u32,
     paint: Paint,
@@ -437,7 +466,13 @@ fn cancel_retraced(edges: &mut [Edge]) -> usize {
 }
 
 impl Ready {
-    fn new(draft: Draft, budget: &Budget) -> NovaResult<Self> {
+    /// `clips` and `inks` are those of the chunk.
+    fn new(
+        draft: Draft,
+        clips: &[UsedClip],
+        inks: &[Arc<Ink>],
+        budget: &Budget,
+    ) -> NovaResult<Self> {
         let mut edges = Vec::new();
         let mut dots = draft.dots;
         let mut more_dots = Vec::new();
@@ -449,6 +484,8 @@ impl Ready {
         for item in &draft.items {
             // Pixels and points, if they are few.
             let mut small = None;
+            // Box of what it paints, if it is known.
+            let mut bounds = None;
             let mut paint = item.paint;
             let mut rect = item.window;
             let from = edges.len();
@@ -457,6 +494,7 @@ impl Ready {
                 let mut sink = EdgeSink::new(&mut edges, buffer, rect, budget);
                 let result = f(&mut sink);
                 rect = sink.rect().intersect(rect);
+                bounds = sink.bounds();
                 points = sink.into_points();
                 result
             };
@@ -531,7 +569,12 @@ impl Ready {
                         }
                     }
                 }
-                Outline::Window => Ok(Area::Full),
+                Outline::Window => {
+                    if let Some(Ink::Group(group)) = inks.get(item.ink as usize).map(|ink| &**ink) {
+                        bounds = group.extent(budget);
+                    }
+                    Ok(Area::Full)
+                }
                 Outline::Pixels(alpha) => Ok(Area::Pixels(*alpha)),
                 Outline::Mask(mask) => Ok(Area::Mask(Arc::clone(mask))),
                 Outline::Picture(picture) => {
@@ -575,6 +618,7 @@ impl Ready {
                 continue;
             }
             let position = item.position;
+            let node = clips.get(item.clip as usize).map(|clip| &clip.node);
             let dot = match &area {
                 Area::Pixels(cover) if item.twin == NONE => {
                     let speck = small.unwrap_or(Speck {
@@ -582,7 +626,7 @@ impl Ready {
                         cover: *cover,
                         bounds: None,
                     });
-                    Dot::new(position, &speck, (item.clip, item.ink), paint)
+                    Dot::new(position, &speck, (item.clip, item.ink), node, paint)
                 }
                 _ => None,
             };
@@ -594,6 +638,8 @@ impl Ready {
                     area,
                     rect,
                     clip: item.clip,
+                    bounds,
+                    is_held: is_held(node, bounds),
                     twin: item.twin,
                     ink: item.ink,
                     paint,
@@ -737,7 +783,7 @@ impl Chunk {
         self.ready.get_or_init(|| {
             let mut draft = self.draft.lock().unwrap_or_else(PoisonError::into_inner);
             let draft = std::mem::take(&mut *draft);
-            Ready::new(draft, budget).map_err(|e| match e {
+            Ready::new(draft, &self.clips, &self.inks, budget).map_err(|e| match e {
                 NovaError::LimitExceeded(message) => message,
                 other => other.to_string(),
             })
@@ -815,6 +861,25 @@ pub(crate) struct Group {
 }
 
 impl Group {
+    /// Box of what it paints, if it is a single item. The coverage of several ones may add up to more
+    /// than the area of the clip that is around them.
+    fn extent(&self, budget: &Budget) -> Option<Rect> {
+        let [chunk] = &self.chunks[..] else {
+            return None;
+        };
+        if chunk.count != 1 {
+            return None;
+        }
+        // What is wrong with it is reported when it is painted.
+        let ready = chunk.ready(budget).as_ref().ok()?;
+        match (&ready.parts[..], &ready.dots.all[..]) {
+            ([part], []) => part.bounds,
+            // Those between two bands are twice.
+            ([], [dot, ..]) => dot.extent(),
+            _ => None,
+        }
+    }
+
     pub(crate) fn cost(&self) -> usize {
         self.cost
     }
@@ -1337,7 +1402,7 @@ impl Batch {
         self.row.close();
         let ink = self.clip_and_ink(clip);
         let position = self.draft.len() as u32;
-        let Some(dot) = Dot::new(position, speck, ink, paint) else {
+        let Some(dot) = Dot::new(position, speck, ink, clip.node.as_ref(), paint) else {
             return self.push(Outline::Pixels(cover), clip, rect, paint, rect.area());
         };
         if self.draft.dots.is_empty() && !self.chunks.is_empty() {
@@ -4406,6 +4471,9 @@ impl<'c> Painter<'c> {
                         Some(_) => &Area::Full,
                         None => &part.area,
                     };
+                    // If there is something else in the clip, they are put together when it is left.
+                    let clip = clip
+                        .filter(|at| !part.is_held || twin.is_some() || self.live[*at].is_apart);
                     let part = (shape, part.rect);
                     self.part(ready, part, traced, area, clip, &brush, rows, budget)?;
                     if let Some(Ink::Group(_)) = ink.map(|ink| &**ink) {
@@ -4463,7 +4531,9 @@ impl<'c> Painter<'c> {
                     mode: BlendMode::Normal,
                 };
                 rows.work += area.height() as u64;
-                if live.is_none_or(|clip| clip.contains(area)) {
+                let is_whole =
+                    |clip: &ClipRows| dot.is_held && !clip.is_apart || clip.contains(area);
+                if live.is_none_or(is_whole) {
                     rows.blend_dot(area, dot, &paint);
                     continue;
                 }

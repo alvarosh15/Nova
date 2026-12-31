@@ -10,7 +10,7 @@
 
 use crate::ahead::{Runner, Scene, Segment, segments};
 use crate::content::{
-    Operand, SPACED, Scanned, Shown, parse_operand, scan, shown_array, spaced_number,
+    Operand, SPACED, Scanned, Shown, parse_operand, scan, shown_array, skip_blank, spaced_number,
 };
 use crate::op::Op;
 use crate::rope::{Frame, Strand};
@@ -610,13 +610,13 @@ impl Tape {
                 }
                 at = next;
             }
+            at = skip_blank(text, at);
             lexer.set_pos(at);
 
             let token = lexer.next_token();
             // The same rules as in the interpreter, which takes care of errors.
             if lexer.pos() >= text.len() {
-                let blank = text[at..].iter().all(|b| is_whitespace(*b));
-                break if blank { text.len() } else { at };
+                break at;
             }
             let object = match token {
                 Err(_) | Ok(Token::Eof) => break at,
@@ -913,8 +913,9 @@ pub(crate) fn read_tapes<'s>(
     }
 }
 
-/// Position in the last `max` bytes of `text` that is probably the start of an operand: after an operator and
-/// white space, better if it is an end of line. Any position is right.
+/// Position in the last `max` bytes of `text` that is probably the start of an operand: after an
+/// operator and white space, better if it is an end of line. Where there are none, the start of a line
+/// is at least not inside of a comment. Any position is right.
 fn good_cut(text: &[u8], max: usize) -> usize {
     let from = text.len().saturating_sub(max).max(1);
     let after_operator = |at: usize| {
@@ -933,8 +934,10 @@ fn good_cut(text: &[u8], max: usize) -> usize {
         let mut ends = (from..text.len()).rev().filter(|i| end(&text[*i]));
         ends.find(|i| after_operator(*i)).map(|i| i + 1)
     };
-    let cut = find(|b| matches!(b, b'\n' | b'\r'));
-    cut.or_else(|| find(|b| is_whitespace(*b)))
+    let is_end = |b: &u8| matches!(b, b'\n' | b'\r');
+    find(is_end)
+        .or_else(|| find(|b| is_whitespace(*b)))
+        .or_else(|| Some(text[from..].iter().rposition(is_end)? + from + 1))
         .unwrap_or(text.len())
 }
 

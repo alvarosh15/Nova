@@ -279,6 +279,39 @@ fn forms_that_become_much_longer() {
 }
 
 #[test]
+fn comments_longer_than_any_token() {
+    let budget = Budget {
+        max_stream_output_bytes: 1 << 20,
+        ..Budget::default()
+    };
+    let start = "0 0 1 rg 0 0 100 100 re f\n";
+    let end = "1 0 0 rg 0 0 50 50 re f";
+    let short = format!("%{}\n", " ".repeat(126)).repeat(50_000);
+    // Its text looks like operators, for whoever takes a part of it for something else.
+    let long = format!("%{}\n", " 0 g 0 0 100 100 re f".repeat(300_000));
+    for comments in [short, long] {
+        let content = [start, &comments, end].concat();
+        let page = Doc::new().bytes(&content);
+        let form = Doc::new().resources("/XObject << /F 10 0 R >>");
+        let form = form.stream(10, FORM, &content).bytes("/F Do");
+        for file in [page, form] {
+            let (page, warnings) = render_within(file, budget).unwrap();
+            assert_eq!(warnings, Vec::<String>::new());
+            let page = Picture(page);
+            page.check((20, 20), RED, 0);
+            page.check((80, 80), BLUE, 0);
+        }
+    }
+    // Any other token has to fit in memory.
+    let string = format!("{start}({})\n{end}", "x".repeat(6 << 20));
+    let error = render_within(Doc::new().bytes(string), budget).err();
+    assert!(
+        matches!(error, Some(NovaError::LimitExceeded(_))),
+        "{error:?}"
+    );
+}
+
+#[test]
 fn long_forms_inside_one_another() {
     // More of them than what other threads read at once.
     let blank = " ".repeat(300_000);
