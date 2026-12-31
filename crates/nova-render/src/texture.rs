@@ -409,10 +409,10 @@ impl Compact {
     pub(crate) fn line(&self, from_device: Matrix, first: Point, skipped: usize) -> Line<'_> {
         let m = from_device;
         let first = m.transform_point(first);
-        // Texels, with a fraction. The rounding errors of each run start again.
+        // Texels, with a fraction. Keep the same precision between and within runs.
         let units = |v: f64, bits: u32| {
-            let one = f64::from(1u32 << bits) * f64::from(1u32 << Line::FRACTION);
-            (v.clamp(-FAR, FAR) * one * Line::PRECISE) as i64
+            let one = f64::from(1u32 << bits) * Line::PRECISE;
+            (v.clamp(-FAR, FAR) * one) as i64
         };
         let step = (units(m.a, self.columns), units(m.b, self.rows));
         let back = |start: i64, step: i64| start.wrapping_sub(step.wrapping_mul(skipped as i64));
@@ -422,10 +422,8 @@ impl Compact {
         );
         // Whether all the texels of a run are, from the one in the middle, no further than the side
         // of a square of `near`.
-        let most = (1u32 << (Self::NEAR + Line::FRACTION)) / (RUN / 2) as u32;
-        let is_dense = [step.0, step.1]
-            .iter()
-            .all(|s| Line::settle(*s).unsigned_abs() <= most);
+        let most = (1u64 << (Self::NEAR + Line::FRACTION)) / (RUN / 2) as u64;
+        let is_dense = step.0.unsigned_abs().max(step.1.unsigned_abs()) <= most;
         Line {
             of: self,
             start,
@@ -444,17 +442,10 @@ pub(crate) struct Line<'a> {
 }
 
 impl Line<'_> {
-    // Keep 36 fractional bits between runs. Within a run, a 2048-wide texture
-    // needs just 11 integer bits, so retain 16 fractional bits in i32. This
-    // bounds drift from truncating the step to less than 1/8192 texel per run.
-    const FRACTION: u32 = 16;
-    const EXTRA: u32 = 36 - Self::FRACTION;
-    const PRECISE: f64 = (1u64 << Self::EXTRA) as f64;
-
-    #[inline(always)]
-    fn settle(v: i64) -> i32 {
-        (v >> Self::EXTRA).clamp(-(1 << 30), 1 << 30) as i32
-    }
+    // Truncating the step before advancing can put samples on the wrong side
+    // of a texel boundary, even when both ends of a run are inside the box.
+    const FRACTION: u32 = 36;
+    const PRECISE: f64 = (1u64 << Self::FRACTION) as f64;
 
     /// Whether there may be something in a run.
     #[inline(always)]
@@ -464,7 +455,7 @@ impl Line<'_> {
         }
         let middle = (run * RUN + RUN / 2) as i64;
         let place = |start: i64, step: i64, bits: u32| {
-            let texel = Self::settle(start.wrapping_add(step.wrapping_mul(middle)));
+            let texel = start.wrapping_add(step.wrapping_mul(middle));
             (texel >> Self::FRACTION).clamp(0, (1 << bits) - 1) as usize >> Compact::NEAR
         };
         let column = place(self.start.0, self.step.0, self.of.columns);
@@ -479,39 +470,20 @@ impl Line<'_> {
         let Compact { columns, rows, .. } = self.of;
         let points = (run * RUN) as i64;
         let place = |start: i64, step: i64, bits: u32| {
-            let first = Self::settle(start.wrapping_add(step.wrapping_mul(points)));
-            let step = Self::settle(step);
-            let end = first.wrapping_add(step.wrapping_mul(RUN as i32 - 1));
-            let most = (1u32 << (bits + Self::FRACTION)) - 1;
-            // Steps that are not so large cannot go round and come back.
-            let is_inside = step.unsigned_abs() < 1 << 27 && (first as u32).max(end as u32) <= most;
-            (first, step, is_inside, most)
+            let first = start.wrapping_add(step.wrapping_mul(points));
+            let most = (1i64 << (bits + Self::FRACTION)) - 1;
+            (first, step, most)
         };
-        let (x, dx, is_across, width) = place(self.start.0, self.step.0, *columns);
-        let (y, dy, is_down, height) = place(self.start.1, self.step.1, *rows);
+        let (x, dx, width) = place(self.start.0, self.step.0, *columns);
+        let (y, dy, height) = place(self.start.1, self.step.1, *rows);
         let by = alpha / Compact::ONE;
-        if is_across && is_down {
-            return self.gather(by, out, |i| {
-                let (x, y) = (x + dx * i, y + dy * i);
-                (x as u32, y as u32)
-            });
-        }
-        // Rounding may leave the points of the border out by a hair, and those out of the box may be
-        // anywhere.
-        self.gather(by, out, |i| {
-            let x = x.wrapping_add(dx.wrapping_mul(i)).max(0) as u32;
-            let y = y.wrapping_add(dy.wrapping_mul(i)).max(0) as u32;
-            (x.min(width), y.min(height))
-        })
-    }
-
-    /// Puts in `out`, times `by`, the texels at the coordinates that `place` gives for each one.
-    #[inline(always)]
-    fn gather(&self, by: f32, out: &mut Run, place: impl Fn(i32) -> (u32, u32)) -> bool {
         let mut any = 0;
-        for (i, out) in (0i32..).zip(out) {
-            let (x, y) = place(i);
-            let (column, row) = (x >> Self::FRACTION, y >> Self::FRACTION);
+        for (i, out) in (0i64..).zip(out) {
+            let at = |first: i64, step: i64, most: i64| {
+                let v = first.wrapping_add(step.wrapping_mul(i));
+                (v.clamp(0, most) >> Self::FRACTION) as u32
+            };
+            let (column, row) = (at(x, dx, width), at(y, dy, height));
             let texel = self.of.texels[Compact::at(column, row, self.of.columns) as usize];
             any |= texel;
             *out = unpack(texel).map(|c| f32::from(c) * by);
@@ -1424,8 +1396,8 @@ mod tests {
         let compact = Compact::new(&level);
         // The last sample is just past the boundary at 7. Dropping the
         // fractional step on every advance leaves it in the empty column.
-        let step = (1.0 - 1.0 / 32768.0) / 8.0;
-        let m = Matrix::new(step, 0.0, 0.0, 1.0, 0.0004 / 8.0, 0.0);
+        let step = (1.0 - 1.0 / 131072.0) / 8.0;
+        let m = Matrix::new(step, 0.0, 0.0, 1.0, 0.00006 / 8.0, 0.0);
         let first = Point::new(0.0, 0.0);
         let mut expected = [[0.0; 4]; RUN];
         level.take(m, first, 0..RUN, &mut expected);
