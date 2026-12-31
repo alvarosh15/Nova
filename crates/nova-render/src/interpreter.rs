@@ -1026,13 +1026,8 @@ impl<'a> Renderer<'a> {
                 continue;
             }
             let used = self.run(ctx, &rest, &mut operands, true)?;
-            let before = rest.len();
             forget_used(&mut rest, used);
-            needed = if rest.len() == before {
-                rest.len() * 2
-            } else {
-                0
-            };
+            needed = if used == 0 { rest.len() * 2 } else { 0 };
             if needed > self.budget.max_stream_output_bytes {
                 return Err(NovaError::LimitExceeded("page content too long".into()));
             }

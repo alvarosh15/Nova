@@ -3098,23 +3098,37 @@ impl Shards {
     /// `points`. They add up to `share` of the area. `Err` tells whether `points` has all of the
     /// others instead of none.
     fn cut(&mut self, points: Points, share: f32) -> Result<u32, bool> {
-        let (mut total, mut taken) = (0.0, 0.0);
+        let (mut a_in, mut a_out, mut a_split) = (0.0, 0.0, 0.0);
+        let (mut taken_split, mut left_split) = (0.0, 0.0);
         for shard in self.inside() {
-            total += shard.area;
-            taken += shard.area * part_of(shard.points, points);
+            let part = part_of(shard.points, points);
+            if part >= 1.0 {
+                a_in += shard.area;
+            } else if part <= 0.0 {
+                a_out += shard.area;
+            } else {
+                a_split += shard.area;
+                taken_split += shard.area * part;
+                left_split += shard.area * (1.0 - part);
+            }
         }
+        let total = a_in + a_out + a_split;
+        let taken = a_in + taken_split;
         // What is left when a shard is cut in two is never less than this.
         let least = total / 1024.0;
         if taken <= least || total - taken <= least {
             return Err(taken > least);
         }
-        // Its points are an approximation of its area, unless other areas have to be known.
-        let (more, less) = match share {
-            share if share > 0.0 && share < 1.0 => (
-                share * total / taken,
-                (1.0 - share) * total / (total - taken),
-            ),
-            _ => (1.0, 1.0),
+        // Only split shards are rescaled to match `share`; unsplit shards keep their exact areas.
+        let (more, less) = if a_split > 0.0 && share > 0.0 && share < 1.0 {
+            let want = share * total - a_in;
+            if want > least && want < a_split - least {
+                (want / taken_split, (a_split - want) / left_split)
+            } else {
+                (1.0, 1.0)
+            }
+        } else {
+            (1.0, 1.0)
         };
         let mut found = 0;
         for i in 0..self.count {
@@ -3124,11 +3138,8 @@ impl Shards {
             }
             let part = part_of(shard.points, points);
             if part >= 1.0 {
-                self.all[i].area *= more;
                 found |= 1 << i;
-            } else if part <= 0.0 {
-                self.all[i].area *= less;
-            } else {
+            } else if part > 0.0 {
                 self.all[i] = Shard {
                     points: shard.points & !points,
                     area: shard.area * (1.0 - part) * less,
@@ -3512,11 +3523,33 @@ impl Fine {
         }
     }
 
+    /// Retained heap capacity across all buffers of `Fine`, in bytes.
+    fn retained_bytes(&self) -> usize {
+        let notes: usize = self
+            .notes
+            .iter()
+            .map(|row| row.capacity() * size_of::<Note>())
+            .sum();
+        self.items.capacity() * size_of::<(usize, u32)>()
+            + self.last.capacity() * size_of::<u32>()
+            + self.wanted.capacity() * size_of::<u64>()
+            + self.found.capacity() * size_of::<u64>()
+            + self.slots.capacity() * size_of::<u32>()
+            + self.cells.capacity() * size_of::<Shards>()
+            + self.free.capacity() * size_of::<u32>()
+            + self.notes.capacity() * size_of::<Vec<Note>>()
+            + notes
+            + self.points.capacity() * size_of::<(u32, Points)>()
+            + self.edges.capacity() * size_of::<Edge>()
+    }
+
     /// Notes the edges of the current item in row `y`, or what is left of them by a clip that
-    /// multiplies its coverage.
-    fn note(&mut self, y: i32, runs: &[Run], points: &[Points], clip: Option<&ClipRows>) {
+    /// multiplies its coverage. Returns the number of run/pixel visits for work accounting.
+    fn note(&mut self, y: i32, runs: &[Run], points: &[Points], clip: Option<&ClipRows>) -> u64 {
         let notes = &mut self.notes[(y - self.top) as usize];
-        let mut add = |run: Run, points: Points| {
+        let mut work = 0u64;
+        let mut add = |run: Run, points: Points, work: &mut u64| {
+            *work += 1;
             if run.cover > 0.0 && run.cover < 1.0 {
                 let points = some_points(points);
                 notes.push(Note { run, points });
@@ -3524,19 +3557,49 @@ impl Fine {
         };
         let Some(clip) = clip else {
             let runs = runs.iter().zip(points);
-            return runs.for_each(|(run, points)| add(*run, *points));
+            runs.for_each(|(run, points)| add(*run, *points, &mut work));
+            return work;
         };
         let left = self.left;
         let area = IRect::new(left, y, left + self.width as i32, y + 1);
         self.points.clear();
         clip.partial_points(y, area, &mut self.points);
+        let mut clip_row = clip.row(y);
+        let mut clip_pts = &self.points[..];
         for (run, own) in runs.iter().zip(points) {
-            intersect_runs(std::slice::from_ref(run), clip.row(y), |both| {
-                if both.cover == run.cover {
-                    return add(both, *own);
+            while let Some(c) = clip_row.first()
+                && c.x1 <= run.x0
+            {
+                clip_row = &clip_row[1..];
+                work += 1;
+            }
+            for c in clip_row {
+                if c.x0 >= run.x1 {
+                    break;
                 }
-                for x in both.x0..both.x1 {
-                    let points = points_at(&self.points, (x - left) as u32).unwrap_or(Points::MAX);
+                let x0 = run.x0.max(c.x0);
+                let x1 = run.x1.min(c.x1);
+                let both = Run {
+                    x0,
+                    x1,
+                    cover: run.cover * c.cover,
+                };
+                if both.cover == run.cover {
+                    add(both, *own, &mut work);
+                    continue;
+                }
+                for x in x0..x1 {
+                    let at = (x - left) as u32;
+                    while let Some(p) = clip_pts.first()
+                        && p.0 < at
+                    {
+                        clip_pts = &clip_pts[1..];
+                        work += 1;
+                    }
+                    let points = clip_pts
+                        .first()
+                        .filter(|p| p.0 == at)
+                        .map_or(Points::MAX, |p| p.1);
                     add(
                         Run {
                             x0: x,
@@ -3544,10 +3607,12 @@ impl Fine {
                             ..both
                         },
                         *own & points,
+                        &mut work,
                     );
                 }
-            });
+            }
         }
+        work
     }
 }
 
@@ -4804,7 +4869,7 @@ impl PainterScratch {
         if self.pixels.capacity() > MAX_FLOATS {
             self.pixels = Vec::new();
         }
-        if self.fine.cells.capacity() * size_of::<Shards>() > MAX_FLOATS {
+        if self.fine.retained_bytes() > MAX_FLOATS {
             self.fine = Fine::default();
         }
         if let Some(nested) = &mut self.nested {
@@ -5313,6 +5378,7 @@ impl<'c> Painter<'c> {
         budget: &Budget,
     ) -> NovaResult<()> {
         let fine = &mut rows.fine;
+        let row_work = &mut rows.work;
         fine.notes.iter_mut().for_each(Vec::clear);
         let area = area.intersect(fine.rect);
         if area.is_empty() {
@@ -5347,14 +5413,18 @@ impl<'c> Painter<'c> {
                     cover: 1.0,
                 }];
                 if clip.is_some() {
-                    (area.y0..area.y1).for_each(|y| fine.note(y, &all, &[Points::MAX], clip));
+                    for y in area.y0..area.y1 {
+                        *row_work += fine.note(y, &all, &[Points::MAX], clip);
+                    }
                 }
                 (&edges[..], None, FillRule::NonZero)
             }
             Area::Pixels(_) | Area::Mask(_) => (&edges[..], None, FillRule::NonZero),
         };
         if !edges_of_shape.is_empty() {
-            let note = |y: i32, runs: &[Run], points: &[Points]| fine.note(y, runs, points, clip);
+            let note = |y: i32, runs: &[Run], points: &[Points]| {
+                *row_work += fine.note(y, runs, points, clip);
+            };
             self.scanner
                 .scan_points(edges_of_shape, index, rule, area, note);
         }
@@ -6810,5 +6880,34 @@ mod tests {
         // Per row, and not per pixel.
         let per_row = work.used() / (count as u64 * RECT.height() as u64);
         assert!(per_row < 20, "{per_row}");
+    }
+
+    #[test]
+    fn shards_cut_preserves_unsplit_exact_area() {
+        let mask: Points = 0x0000_0000_FFFF_FFFF;
+        let mut shards = Shards::new([1.0, 1.0, 1.0, 1.0, 1.0]);
+        let first = shards.cut(mask, 0.54).unwrap();
+        assert_eq!(shards.count, 2);
+        let in_idx = first.trailing_zeros() as usize;
+        assert!((shards.all[in_idx].area - 0.54).abs() < 1e-6);
+
+        // A second edge with the exact same 64-point mask and 51% coverage must not shrink the
+        // earlier 54% shard.
+        let second = shards.cut(mask, 0.51).unwrap();
+        assert_eq!(second, first);
+        assert!((shards.all[in_idx].area - 0.54).abs() < 1e-6);
+        let total: f32 = shards.inside().map(|s| s.area).sum();
+        assert!((total - 1.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn fine_retained_bytes_counts_all_buffers() {
+        let mut fine = Fine::default();
+        assert_eq!(fine.retained_bytes(), 0);
+        fine.items.reserve(1024);
+        fine.edges.reserve(1024);
+        fine.notes.push(Vec::with_capacity(256));
+        assert!(fine.cells.capacity() == 0);
+        assert!(fine.retained_bytes() >= 1024 * size_of::<Edge>());
     }
 }
