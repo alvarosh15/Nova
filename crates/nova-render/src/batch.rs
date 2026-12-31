@@ -24,6 +24,9 @@
 //! it is painted as if there was no clip: that is what happens with a form whose `/BBox` is the
 //! area that it fills, and otherwise nearly nothing would be left of one smaller than a pixel.
 //!
+//! The pixels at the edges below an item whose blend mode is not linear keep the colours at each side
+//! of them for the same reason. See [`Fine`].
+//!
 //! A path that is filled and then becomes the clip has the same edges twice. If there is something
 //! else inside, it is painted as all that the new clip has inside. See [`Batch::with_twin`].
 
@@ -47,7 +50,7 @@ use crate::stamp::{Cells, Stamp};
 use crate::state::Clip;
 use crate::stroke::{Scratch, dash_load, small_disc, stroke};
 use crate::tally::{Speck, Specks, stroke_apart};
-use crate::transparency::SoftMaskKind;
+use crate::transparency::{SoftMaskKind, blend_multiplied};
 use crate::work::WorkMeter;
 use nova_color::{BlendMode, remove_group_backdrop};
 use nova_core::path::{FillRule, PathVerb, StrokeStyle};
@@ -770,6 +773,8 @@ pub(crate) struct Chunk {
     /// Colour that was not known when some items were added.
     inherited: OnceLock<[f32; 3]>,
     rowed: Rowed,
+    /// Whether some mode of its items [`is_curved`].
+    is_curved: bool,
     count: u32,
     /// The same with the ones of the groups that wait in it.
     total: usize,
@@ -1429,6 +1434,7 @@ impl Batch {
             + draft.dots.capacity() * size_of::<Dot>()
             + draft.items.first().map_or(0, rope);
         self.chunks.push(Arc::new(Chunk {
+            is_curved: draft.items.iter().any(|item| is_curved(item.paint.mode)),
             count: draft.len() as u32,
             total: draft.len() + std::mem::take(&mut self.inner),
             draft: Mutex::new(draft),
@@ -2599,6 +2605,8 @@ struct Clips {
     first_row: Vec<u32>,
     /// Clips of the groups that wait in each chunk, by the position of their ink.
     groups: Vec<Vec<Option<Clips>>>,
+    /// Whether the points of all the hard ones are needed, for [`Fine`].
+    is_fine: bool,
 }
 
 struct Used {
@@ -2710,6 +2718,7 @@ impl Clips {
             first_item: Vec::with_capacity(chunks),
             first_row: Vec::with_capacity(chunks),
             groups: Vec::with_capacity(chunks),
+            is_fine: false,
         }
     }
 
@@ -2757,6 +2766,7 @@ impl Clips {
     fn add_chunks(&mut self, chunks: &[Arc<Chunk>]) {
         let mut position = 0u32;
         let mut row = 0u32;
+        self.is_fine = chunks.iter().any(|chunk| chunk.is_curved);
         for chunk in chunks {
             let mut ids = Vec::with_capacity(chunk.clips.len());
             for clip in &chunk.clips {
@@ -2836,7 +2846,7 @@ impl Clips {
             let used = &mut self.nodes[i];
             let is_hard = used.node.is_hard();
             used.is_apart = is_hard && !(is_alone[i] && used.children == 0 && used.uses == 1);
-            used.is_fine = is_hard && (used.is_apart || used.depth > 1);
+            used.is_fine = is_hard && (used.is_apart || used.depth > 1 || self.is_fine);
             used.outer = outer;
             used.level = level + u32::from(used.is_entered());
             used.is_held = used.is_entered() && used.level <= MAX_HELD;
@@ -3020,6 +3030,537 @@ enum Colors<'a> {
     Gradient(&'a Gradient),
 }
 
+/// Whether the result of a mode is not proportional to the colour below, so that blending the
+/// average of two colours is not the average of blending each of them (§11.3.5).
+fn is_curved(mode: BlendMode) -> bool {
+    !matches!(
+        mode,
+        BlendMode::Normal
+            | BlendMode::Multiply
+            | BlendMode::Screen
+            | BlendMode::Exclusion
+            | BlendMode::HardLight
+    )
+}
+
+/// Part of a pixel with a single colour.
+#[derive(Clone, Copy, Default)]
+struct Shard {
+    points: Points,
+    /// Its area, which is more exact than its points.
+    area: f32,
+    /// Clips in use that it is inside of, among those that cut the pixel.
+    depth: u32,
+    sum: Sum,
+}
+
+/// Shards that a pixel keeps, and those that it may have while something is painted on it.
+const SHARDS: usize = 6;
+const MAX_SHARDS: usize = 2 * SHARDS;
+
+/// Shards of a pixel. They do not overlap.
+#[derive(Clone, Copy)]
+struct Shards {
+    all: [Shard; MAX_SHARDS],
+    count: usize,
+    /// Clips in use that cut the pixel. What is painted falls on the shards inside of all of them.
+    depth: u32,
+    /// Whether the colour of the pixel comes from them. Until something needs to know them apart, it
+    /// is the one it would have without them.
+    is_used: bool,
+}
+
+impl Shards {
+    fn new(sum: Sum) -> Self {
+        let mut all = [Shard::default(); MAX_SHARDS];
+        all[0] = Shard {
+            points: Points::MAX,
+            area: 1.0,
+            depth: 0,
+            sum,
+        };
+        Self {
+            all,
+            count: 1,
+            depth: 0,
+            is_used: false,
+        }
+    }
+
+    /// Those that can be painted.
+    fn inside(&mut self) -> impl Iterator<Item = &mut Shard> {
+        let depth = self.depth;
+        let all = self.all[..self.count].iter_mut();
+        all.filter(move |shard| shard.depth == depth)
+    }
+
+    /// Cuts the ones inside so that some of them, whose bits are returned, are those that take
+    /// `points`. They add up to `share` of the area. `Err` tells whether `points` has all of the
+    /// others instead of none.
+    fn cut(&mut self, points: Points, share: f32) -> Result<u32, bool> {
+        let (mut total, mut taken) = (0.0, 0.0);
+        for shard in self.inside() {
+            total += shard.area;
+            taken += shard.area * part_of(shard.points, points);
+        }
+        // What is left when a shard is cut in two is never less than this.
+        let least = total / 1024.0;
+        if taken <= least || total - taken <= least {
+            return Err(taken > least);
+        }
+        // Its points are an approximation of its area, unless other areas have to be known.
+        let (more, less) = match share {
+            share if share > 0.0 && share < 1.0 => (
+                share * total / taken,
+                (1.0 - share) * total / (total - taken),
+            ),
+            _ => (1.0, 1.0),
+        };
+        let mut found = 0;
+        for i in 0..self.count {
+            let shard = self.all[i];
+            if shard.depth != self.depth {
+                continue;
+            }
+            let part = part_of(shard.points, points);
+            if part >= 1.0 {
+                self.all[i].area *= more;
+                found |= 1 << i;
+            } else if part <= 0.0 {
+                self.all[i].area *= less;
+            } else {
+                self.all[i] = Shard {
+                    points: shard.points & !points,
+                    area: shard.area * (1.0 - part) * less,
+                    ..shard
+                };
+                self.all[self.count] = Shard {
+                    points: shard.points & points,
+                    area: shard.area * part * more,
+                    ..shard
+                };
+                found |= 1 << self.count;
+                self.count += 1;
+            }
+        }
+        Ok(found)
+    }
+
+    /// Paints with some colour what `note` says of the pixel, or all of it. `a` is the coverage of
+    /// the pixel times the opacity.
+    fn paint(&mut self, note: Option<&Note>, rgb: [f32; 3], a: f32, mode: BlendMode) {
+        // Where nothing is known about the shape its coverage is like more transparency.
+        let (mut found, mut alpha) = (u32::MAX, a.min(1.0));
+        let count = self.inside().count();
+        if let Some(note) = note {
+            let is_whole = count == self.count;
+            let share = if is_whole { note.run.cover } else { 1.0 };
+            match self.cut(note.points, share) {
+                Ok(inside) => (found, alpha) = (inside, (a / note.run.cover).min(1.0)),
+                // The clip leaves nothing of it.
+                Err(false) if !is_whole => return,
+                Err(true) if !is_whole => alpha = (a / note.run.cover).min(1.0),
+                Err(_) => {}
+            }
+        }
+        self.is_used |= is_curved(mode) && count > 1;
+        let [r, g, b] = rgb.map(|c| c * alpha);
+        let depth = self.depth;
+        for (i, shard) in self.all[..self.count].iter_mut().enumerate() {
+            if shard.depth != depth || found & (1 << i) == 0 {
+                continue;
+            }
+            let [x, y, z, w, group] = shard.sum;
+            let mut below = [[x, y, z, w]];
+            blend_multiplied(&mut below, &[[r, g, b, alpha]], None, 1.0, mode);
+            let [[x, y, z, w]] = below;
+            shard.sum = [x, y, z, w, group + alpha - group * alpha];
+        }
+    }
+
+    /// Something opaque covers all that is inside.
+    fn cover(&mut self, rgb: [f32; 3]) {
+        let mut whole = Shard {
+            depth: self.depth,
+            sum: [rgb[0], rgb[1], rgb[2], 1.0, 1.0],
+            ..Shard::default()
+        };
+        let mut count = 0;
+        for i in 0..self.count {
+            let shard = self.all[i];
+            if shard.depth == self.depth {
+                whole.points |= shard.points;
+                whole.area += shard.area;
+            } else {
+                self.all[count] = shard;
+                count += 1;
+            }
+        }
+        self.all[count] = whole;
+        self.count = count + 1;
+    }
+
+    /// Enters a clip that takes `points` of what is inside, and `share` of its area.
+    fn enter(&mut self, points: Points, share: f32) -> bool {
+        let found = match self.cut(points, share) {
+            Ok(found) => found,
+            Err(true) => u32::MAX,
+            Err(false) => return false,
+        };
+        for (i, shard) in self.all[..self.count].iter_mut().enumerate() {
+            if shard.depth == self.depth && found & (1 << i) != 0 {
+                shard.depth += 1;
+            }
+        }
+        self.depth += 1;
+        self.reduce()
+    }
+
+    /// Leaves some of the last clips. It is `false` if it was in fewer of them.
+    fn leave(&mut self, clips: u32) -> bool {
+        let Some(depth) = self.depth.checked_sub(clips) else {
+            return false;
+        };
+        self.depth = depth;
+        for shard in &mut self.all[..self.count] {
+            shard.depth = shard.depth.min(depth);
+        }
+        true
+    }
+
+    /// Puts together the most similar ones until there are few. It is `false` if that would mix
+    /// what is inside and outside of a clip.
+    fn reduce(&mut self) -> bool {
+        while self.count > SHARDS {
+            let mut best = (f32::INFINITY, 0, 0);
+            for i in 1..self.count {
+                for j in 0..i {
+                    let (a, b) = (&self.all[i], &self.all[j]);
+                    let apart = a.sum.iter().zip(b.sum).map(|(a, b)| (a - b) * (a - b));
+                    let error = apart.sum::<f32>() * a.area.min(b.area);
+                    if a.depth == b.depth && error < best.0 {
+                        best = (error, i, j);
+                    }
+                }
+            }
+            let (error, i, j) = best;
+            if error == f32::INFINITY {
+                return false;
+            }
+            let (a, b) = (self.all[i], &mut self.all[j]);
+            let share = a.area / (a.area + b.area);
+            b.points |= a.points;
+            b.area += a.area;
+            let sums = b.sum.iter_mut().zip(a.sum);
+            sums.for_each(|(b, a)| *b += (a - *b) * share);
+            self.count -= 1;
+            self.all[i] = self.all[self.count];
+        }
+        true
+    }
+
+    /// What the pixel has inside of the clips.
+    fn sum(&mut self) -> Sum {
+        let (mut sum, mut area) = ([0.0; 5], 0.0);
+        for shard in self.inside() {
+            add(&mut sum, shard.sum.map(|s| s * shard.area));
+            area += shard.area;
+        }
+        sum.map(|s| s / area)
+    }
+}
+
+/// Fraction of some points that others have.
+fn part_of(points: Points, others: Points) -> f32 {
+    (points & others).count_ones() as f32 / points.count_ones().max(1) as f32
+}
+
+/// Points of a pixel that something takes in part, even if its edge lies between them all: slivers
+/// are a point, so that what they show or hide has a colour of its own.
+fn some_points(points: Points) -> Points {
+    match points {
+        0 => 1,
+        Points::MAX => Points::MAX << 1,
+        points => points,
+    }
+}
+
+/// What an item takes of the pixels that are at one of its edges.
+struct Note {
+    run: Run,
+    points: Points,
+}
+
+/// Pixels of a band whose parts are kept apart.
+///
+/// A pixel at the edge of a shape has the average of the colours at both sides. Most of the
+/// modes that composite something over it give the average of the results, but for those that are
+/// [`is_curved`] each point has to be blended before averaging the pixel. The difference of grey
+/// with white and with black is the same grey, but with the average of both it is black: a dark
+/// line along an edge that should not be seen at all.
+///
+/// That only matters below the items with one of those modes. In the pixels that they may touch, the
+/// ones that the edge of an item or a clip crosses have [`Shards`] until something covers them or
+/// the last of those items has been painted. Pages without such items do nothing of this. The
+/// shards are forgotten if keeping them turns out to be too much work, which leaves the colour that
+/// the pixels have by then. So does the end of a batch, and a group is a single colour for what is
+/// around it.
+#[derive(Default)]
+struct Fine {
+    /// Whether there is still some item that needs it.
+    is_on: bool,
+    /// Those items, as the positions of a chunk and one of its parts.
+    items: Vec<(usize, u32)>,
+    /// How many of them have been painted, and the same with the current one if it is among them.
+    done: u32,
+    begun: u32,
+    /// Pixels of the band where it is needed.
+    rect: IRect,
+    left: i32,
+    top: i32,
+    width: usize,
+    /// For each pixel, the position in `items` of the last one that needs it, from one on.
+    last: Vec<u32>,
+    /// Words of the pixels of a row in the next two.
+    words: usize,
+    wanted: Vec<u64>,
+    found: Vec<u64>,
+    /// Position in `cells` of the pixels in `found`.
+    slots: Vec<u32>,
+    cells: Vec<Shards>,
+    free: Vec<u32>,
+    /// Edges of the current item in each row.
+    notes: Vec<Vec<Note>>,
+    /// Points of the pixels of a row that a clip takes in part.
+    points: Vec<(u32, Points)>,
+    edges: Vec<Edge>,
+    /// Pixels of each row that may still get shards, and shards that may still be painted. These do
+    /// not depend on the other rows, which may be painted separately.
+    room: [(u32, u64); BAND_ROWS as usize],
+}
+
+impl Fine {
+    /// Pixels of a row that may have shards at once.
+    const CELLS: u32 = 1 << 9;
+    /// Most shards painted in a row, for each of its pixels.
+    const WORK: u64 = 64;
+
+    /// Gets ready for a band.
+    fn start(&mut self, chunks: &[Arc<Chunk>], area: IRect, budget: &Budget) {
+        self.is_on = false;
+        self.rect = IRect::EMPTY;
+        self.items.clear();
+        for (c, chunk) in chunks.iter().enumerate().filter(|(_, c)| c.is_curved) {
+            let Ok(ready) = chunk.ready(budget) else {
+                return; // reported by the caller
+            };
+            let ids = ready.ids.band(band_of(area.y0)).iter();
+            self.items.extend(ids.filter_map(|&i| {
+                let part = &ready.parts[i as usize];
+                let is_seen = !part.rect.intersect(area).is_empty();
+                (is_curved(part.paint.mode) && is_seen).then_some((c, i))
+            }));
+        }
+        if self.items.is_empty() {
+            return;
+        }
+        self.clear(area);
+        for at in (0..self.items.len()).rev() {
+            let (c, i) = self.items[at];
+            if let Ok(ready) = chunks[c].ready(budget) {
+                self.want(ready.parts[i as usize].rect.intersect(area), at as u32 + 1);
+            }
+        }
+        self.is_on = true;
+    }
+
+    /// Notes that an item is the current one.
+    fn begin(&mut self, item: (usize, u32)) {
+        let is_next = self.is_on && self.items.get(self.done as usize) == Some(&item);
+        self.begun = self.done + u32::from(is_next);
+    }
+
+    /// Notes that the current item has been painted.
+    fn end(&mut self) {
+        self.done = self.begun;
+        self.is_on &= (self.done as usize) < self.items.len();
+    }
+
+    fn clear(&mut self, area: IRect) {
+        (self.left, self.top, self.width) = (area.x0, area.y0, area.width());
+        self.words = area.width().div_ceil(64);
+        for bits in [&mut self.wanted, &mut self.found] {
+            bits.clear();
+            bits.resize(self.words * BAND_ROWS as usize, 0);
+        }
+        for values in [&mut self.slots, &mut self.last] {
+            values.clear();
+            values.resize(self.width * BAND_ROWS as usize, NONE);
+        }
+        (self.done, self.begun) = (0, 0);
+        self.cells.clear();
+        self.free.clear();
+        self.notes.resize_with(BAND_ROWS as usize, Vec::new);
+        self.room = [(Self::CELLS, Self::WORK * self.width as u64); BAND_ROWS as usize];
+    }
+
+    /// Notes the pixels of an item, after those of the next ones.
+    fn want(&mut self, rect: IRect, position: u32) {
+        self.rect = self.rect.union(rect);
+        let (from, to) = (self.column(rect.x0), self.column(rect.x1));
+        let top = (rect.y0 - self.top) as usize;
+        for row in top..top + rect.height() {
+            for word in from / 64..to.div_ceil(64) {
+                let wanted = &mut self.wanted[row * self.words + word];
+                let mut new = Blocks::mask(word, from, to) & !*wanted;
+                *wanted |= new;
+                while new != 0 {
+                    let column = word * 64 + new.trailing_zeros() as usize;
+                    self.last[row * self.width + column] = position;
+                    new &= new - 1;
+                }
+            }
+        }
+    }
+
+    fn column(&self, x: i32) -> usize {
+        (x - self.left) as usize
+    }
+
+    /// Whether some bits have that of a pixel.
+    fn has(&self, bits: &[u64], row: usize, x: i32) -> bool {
+        let column = self.column(x);
+        bits[row * self.words + column / 64] & (1 << (column % 64)) != 0
+    }
+
+    /// The shards of a pixel. They are forgotten if no other item needs them.
+    fn cell(&mut self, row: usize, x: i32) -> Option<&mut Shards> {
+        let at = row * self.width + self.column(x);
+        if self.last[at] <= self.done || self.room[row].1 == 0 {
+            self.close(row, x);
+        }
+        let slot = self.slots[at];
+        self.cells.get_mut(slot as usize)
+    }
+
+    /// First pixel with shards from `x` on, before `x1`.
+    fn next(&self, row: usize, x: i32, x1: i32) -> Option<i32> {
+        let (from, to) = (self.column(x), self.column(x1));
+        let words = from / 64..to.div_ceil(64);
+        let found = words.filter(|_| from < to).find_map(|word| {
+            let bits = self.found[row * self.words + word] & Blocks::mask(word, from, to);
+            (bits != 0).then(|| word * 64 + bits.trailing_zeros() as usize)
+        });
+        found.map(|column| self.left + column as i32)
+    }
+
+    /// Whether the edge of something in a pixel has to be known, and it was not until now.
+    fn is_missing(&self, row: usize, x: i32) -> bool {
+        self.has(&self.wanted, row, x)
+            && self.last[row * self.width + self.column(x)] > self.begun
+            && !self.has(&self.found, row, x)
+            && self.room[row].0 > 0
+            && self.room[row].1 > 0
+    }
+
+    /// Starts to keep the shards of a pixel, whose contents are given.
+    fn open(&mut self, row: usize, x: i32, sum: Sum) {
+        let slot = self.free.pop().unwrap_or(self.cells.len() as u32);
+        match self.cells.get_mut(slot as usize) {
+            Some(cell) => *cell = Shards::new(sum),
+            None => self.cells.push(Shards::new(sum)),
+        }
+        self.room[row].0 -= 1;
+        let column = self.column(x);
+        self.slots[row * self.width + column] = slot;
+        self.found[row * self.words + column / 64] |= 1 << (column % 64);
+    }
+
+    /// Notes that some shards of a row have been painted or cut.
+    fn charge(&mut self, row: usize, shards: u64) {
+        let room = &mut self.room[row].1;
+        *room = room.saturating_sub(shards);
+    }
+
+    /// Forgets the shards of a pixel, whose colour is right.
+    fn close(&mut self, row: usize, x: i32) {
+        let column = self.column(x);
+        self.found[row * self.words + column / 64] &= !(1 << (column % 64));
+        let slot = std::mem::replace(&mut self.slots[row * self.width + column], NONE);
+        if slot != NONE {
+            self.free.push(slot);
+            self.room[row].0 += 1;
+        }
+    }
+
+    /// Notes the edges of a dot, which is the current item.
+    fn note_dot(&mut self, dot: &Dot, area: IRect) {
+        self.notes.iter_mut().for_each(Vec::clear);
+        if !dot.is_known || area.intersect(self.rect).is_empty() {
+            return;
+        }
+        for y in area.y0..area.y1 {
+            for x in area.x0..area.x1 {
+                let (x1, piece) = (x + 1, dot.piece(x, y));
+                let run = Run {
+                    x0: x,
+                    x1,
+                    cover: piece.cover,
+                };
+                self.note(y, &[run], &[piece.points], None);
+            }
+        }
+    }
+
+    /// Notes the edges of the current item in row `y`, or what is left of them by a clip that
+    /// multiplies its coverage.
+    fn note(&mut self, y: i32, runs: &[Run], points: &[Points], clip: Option<&ClipRows>) {
+        let notes = &mut self.notes[(y - self.top) as usize];
+        let mut add = |run: Run, points: Points| {
+            if run.cover > 0.0 && run.cover < 1.0 {
+                let points = some_points(points);
+                notes.push(Note { run, points });
+            }
+        };
+        let Some(clip) = clip else {
+            let runs = runs.iter().zip(points);
+            return runs.for_each(|(run, points)| add(*run, *points));
+        };
+        let left = self.left;
+        let area = IRect::new(left, y, left + self.width as i32, y + 1);
+        self.points.clear();
+        clip.partial_points(y, area, &mut self.points);
+        for (run, own) in runs.iter().zip(points) {
+            intersect_runs(std::slice::from_ref(run), clip.row(y), |both| {
+                if both.cover == run.cover {
+                    return add(both, *own);
+                }
+                for x in both.x0..both.x1 {
+                    let points = points_at(&self.points, (x - left) as u32).unwrap_or(Points::MAX);
+                    add(
+                        Run {
+                            x0: x,
+                            x1: x + 1,
+                            ..both
+                        },
+                        *own & points,
+                    );
+                }
+            });
+        }
+    }
+}
+
+fn points_at(all: &[(u32, Points)], at: u32) -> Option<Points> {
+    let i = all.binary_search_by_key(&at, |p| p.0).ok()?;
+    Some(all[i].1)
+}
+
+fn note_at(notes: &[Note], x: i32) -> Option<&Note> {
+    let i = notes.partition_point(|note| note.run.x1 <= x);
+    notes.get(i).filter(|note| note.run.x0 <= x)
+}
+
 /// How the coverage of an item is painted.
 #[derive(Clone, Copy)]
 struct Brush<'a> {
@@ -3062,6 +3603,8 @@ struct Left {
     after: f32,
     /// What there is between them, multiplied by its area.
     outside: Sum,
+    /// How many clips left it, which are several once summarized.
+    clips: u32,
 }
 
 impl OpenRow {
@@ -3093,6 +3636,7 @@ impl OpenRow {
             let is_same = next.x == left.x;
             if is_same {
                 left.after = next.after;
+                left.clips += next.clips;
                 add(&mut left.outside, next.outside);
             }
             is_same
@@ -3127,6 +3671,7 @@ struct Rows<'t> {
     /// Pixels of the gradient in use, and short runs that are being put together.
     shade: Shade,
     covers: Vec<f32>,
+    fine: Fine,
     work: u64,
 }
 
@@ -3158,8 +3703,18 @@ fn through(runs: &[Run], clip: &ClipRows, y: i32, mut f: impl FnMut(Run)) {
 }
 
 impl Rows<'_> {
-    /// Starts to use in row `y` a clip that takes `runs`, and lies inside of the last one in use.
-    fn enter(&mut self, y: i32, open: &mut OpenRow, id: u32, runs: &[Run]) {
+    /// Starts to use a clip in row `y`, which lies inside of the last one in use.
+    fn enter(&mut self, y: i32, open: &mut OpenRow, id: u32, clip: &ClipRows) {
+        let runs = clip.row(y);
+        if self.fine.is_on {
+            self.fine.points.clear();
+            let row = IRect {
+                y0: y,
+                y1: y + 1,
+                ..self.area
+            };
+            clip.partial_points(y, row, &mut self.fine.points);
+        }
         let all = [Run {
             x0: self.area.x0,
             x1: self.area.x1,
@@ -3208,7 +3763,11 @@ impl Rows<'_> {
                 before,
                 after: run.cover,
                 outside: self.sum(row, x).map(|s| s * (before - run.cover)),
+                clips: 1,
             });
+            if self.fine.is_on {
+                self.enter_shards(row, x, run.cover / before);
+            }
         }
     }
 
@@ -3237,8 +3796,126 @@ impl Rows<'_> {
                 let mut sum = inside.map(|s| s * left.after);
                 add(&mut sum, left.outside);
                 self.set(row, left.x, sum.map(|s| s / left.before));
+                if self.fine.is_on {
+                    self.leave_shards(row, left.x, left.clips);
+                }
             }
         }
+    }
+
+    /// Notes that a pixel is at the edge of a clip that leaves inside a part of what it has.
+    fn enter_shards(&mut self, row: usize, x: i32, share: f32) {
+        if self.fine.is_missing(row, x) {
+            let sum = self.sum(row, x);
+            self.fine.open(row, x, sum);
+        }
+        let points = points_at(&self.fine.points, (x - self.area.x0) as u32);
+        let Some(cell) = self.fine.cell(row, x) else {
+            return;
+        };
+        let cost = cell.count as u64;
+        if !points.is_some_and(|points| cell.enter(some_points(points), share)) {
+            self.fine.close(row, x);
+        }
+        self.work += cost;
+        self.fine.charge(row, cost);
+    }
+
+    /// Notes that what a pixel has inside and outside of the last clips has been put together.
+    fn leave_shards(&mut self, row: usize, x: i32, clips: u32) {
+        let Some(cell) = self.fine.cell(row, x) else {
+            return;
+        };
+        // Those that were opened inside do not know what there is outside.
+        if !cell.leave(clips) {
+            return self.fine.close(row, x);
+        }
+        if cell.is_used {
+            let sum = cell.sum();
+            self.set(row, x, sum);
+        }
+    }
+
+    /// Gets ready for something that is about to be painted in some pixels.
+    #[inline]
+    fn before(&mut self, y: i32, x0: i32, x1: i32) {
+        if self.fine.is_on {
+            self.open_shards((y - self.area.y0) as usize, x0, x1);
+        }
+    }
+
+    fn open_shards(&mut self, row: usize, x0: i32, x1: i32) {
+        let notes = std::mem::take(&mut self.fine.notes[row]);
+        let first = notes.partition_point(|note| note.run.x1 <= x0);
+        for note in notes[first..].iter().take_while(|note| note.run.x0 < x1) {
+            for x in note.run.x0.max(x0)..note.run.x1.min(x1) {
+                if self.fine.is_missing(row, x) {
+                    self.cut(row, x, x + 1, true);
+                    let sum = self.sum(row, x);
+                    self.fine.open(row, x, sum);
+                }
+            }
+        }
+        self.fine.notes[row] = notes;
+    }
+
+    /// Paints the shards of the pixels where something has just been painted. `source` gives the
+    /// colour of each one from `x0` on, and its alpha times the coverage.
+    #[inline]
+    fn after(
+        &mut self,
+        y: i32,
+        (x0, x1): (i32, i32),
+        mode: BlendMode,
+        source: impl Fn(usize) -> ([f32; 3], f32),
+    ) {
+        if self.fine.is_on {
+            self.paint_shards((y - self.area.y0) as usize, (x0, x1), mode, source);
+        }
+    }
+
+    fn paint_shards(
+        &mut self,
+        row: usize,
+        (x0, x1): (i32, i32),
+        mode: BlendMode,
+        source: impl Fn(usize) -> ([f32; 3], f32),
+    ) {
+        let notes = std::mem::take(&mut self.fine.notes[row]);
+        let mut next = x0;
+        while let Some(x) = self.fine.next(row, next, x1) {
+            next = x + 1;
+            let (rgb, a) = source((x - x0) as usize);
+            let Some(cell) = self.fine.cell(row, x).filter(|_| a > 0.0) else {
+                continue;
+            };
+            let cost = cell.count as u64;
+            self.work += cost;
+            self.fine.charge(row, cost);
+            let Some(cell) = self.fine.cell(row, x) else {
+                continue;
+            };
+            if mode == BlendMode::Normal && a >= 1.0 {
+                cell.cover(rgb);
+                if cell.depth == 0 {
+                    self.fine.close(row, x);
+                }
+                continue;
+            }
+            cell.paint(note_at(&notes, x), rgb, a, mode);
+            if !cell.reduce() {
+                self.fine.close(row, x);
+                continue;
+            }
+            if cell.is_used {
+                let sum = cell.sum();
+                self.cut(row, x, x + 1, true);
+                self.forget(row, x, x + 1);
+                self.mark(row, x, x + 1);
+                self.set(row, x, sum);
+            }
+        }
+        self.fine.notes[row] = notes;
     }
 
     /// What a pixel has.
@@ -3396,6 +4073,15 @@ impl Rows<'_> {
 
     /// Paints some pixels of row `y` with the same coverage.
     fn blend(&mut self, y: i32, run: Run, paint: &Paint) {
+        let (x0, x1, a) = (run.x0, run.x1, run.cover * paint.alpha);
+        self.before(y, x0, x1);
+        self.blend_run(y, run, paint);
+        self.after(y, (x0, x1), paint.mode, |_| (paint.rgb, a));
+    }
+
+    /// The same without looking at the shards.
+    #[inline]
+    fn blend_run(&mut self, y: i32, run: Run, paint: &Paint) {
         let row = (y - self.area.y0) as usize;
         let Run { x0, x1, cover } = run;
         let a = cover * paint.alpha;
@@ -3452,6 +4138,7 @@ impl Rows<'_> {
         self.work += area.area() as u64;
         for y in area.y0..area.y1 {
             let row = (y - self.area.y0) as usize;
+            self.before(y, area.x0, area.x1);
             self.mark(row, area.x0, area.x1);
             let is_crowd = self.mosaics[row].follows(paint.rgb) && dot.is_known;
             for x in area.x0..area.x1 {
@@ -3484,6 +4171,9 @@ impl Rows<'_> {
                     }
                 }
             }
+            self.after(y, (area.x0, area.x1), BlendMode::Normal, |i| {
+                (paint.rgb, dot.cover(area.x0 + i as i32, y) * paint.alpha)
+            });
         }
     }
 
@@ -3535,6 +4225,7 @@ impl Rows<'_> {
     ) {
         let row = (y - self.area.y0) as usize;
         let x1 = x0 + count as i32;
+        self.before(y, x0, x1);
         if mode != BlendMode::Normal {
             self.cut(row, x0, x1, true);
         }
@@ -3548,13 +4239,16 @@ impl Rows<'_> {
                 *g += a - *g * a;
             }
         }
-        mix::composite(&mut self.colors[from * 4..to * 4], mode, source);
+        mix::composite(&mut self.colors[from * 4..to * 4], mode, &source);
+        self.after(y, (x0, x1), mode, source);
     }
 
     /// The same as `blend_row` in normal mode.
     fn blend_plain_row(&mut self, y: i32, x0: i32, covers: &[f32], paint: &Paint) {
         let row = (y - self.area.y0) as usize;
-        self.mark(row, x0, x0 + covers.len() as i32);
+        let x1 = x0 + covers.len() as i32;
+        self.before(y, x0, x1);
+        self.mark(row, x0, x1);
         self.work += covers.len() as u64;
         let from = row * self.area.width() + (x0 - self.area.x0) as usize;
         let to = from + covers.len();
@@ -3590,6 +4284,9 @@ impl Rows<'_> {
                 *g += a - *g * a;
             }
         }
+        self.after(y, (x0, x1), paint.mode, |i| {
+            (paint.rgb, covers[i] * paint.alpha)
+        });
     }
 
     /// Forgets some pixels, which something opaque has covered.
@@ -3634,6 +4331,9 @@ impl Rows<'_> {
         if !self.group_alpha.is_empty() {
             self.group_alpha[from..to].fill(1.0);
         }
+        self.after(y, (x0, x1), paint.mode, |i| {
+            ([0, 1, 2].map(|c| source[i * 4 + c]), 1.0)
+        });
     }
 
     /// Colours of a rectangle for somebody to write all of them, opaque. From one row to the next
@@ -3644,7 +4344,13 @@ impl Rows<'_> {
             return &mut [];
         }
         for y in rect.y0..rect.y1 {
-            self.mark((y - self.area.y0) as usize, rect.x0, rect.x1);
+            let row = (y - self.area.y0) as usize;
+            self.mark(row, rect.x0, rect.x1);
+            while self.fine.is_on
+                && let Some(x) = self.fine.next(row, rect.x0, rect.x1)
+            {
+                self.fine.close(row, x);
+            }
         }
         // The same as painting it row by row.
         self.work += (rect.area() + rect.height()) as u64;
@@ -3670,7 +4376,11 @@ impl Rows<'_> {
             let pixel = start + (x - self.area.x0) as usize;
             let cover = self.sums.add(pixel, run.cover, paint.alpha);
             let x1 = x + 1;
-            self.blend(y, Run { x0: x, x1, cover }, paint);
+            self.before(y, x, x1);
+            self.blend_run(y, Run { x0: x, x1, cover }, paint);
+            // Their points already tell that they are apart.
+            let a = run.cover * paint.alpha;
+            self.after(y, (x, x1), paint.mode, |_| (paint.rgb, a));
         }
     }
 
@@ -3714,6 +4424,7 @@ impl Rows<'_> {
         if run.cover <= 0.0 || run.x0 >= run.x1 {
             return;
         }
+        self.before(y, run.x0, run.x1);
         self.mark(row, run.x0, run.x1);
         self.work += 2 * (run.x1 - run.x0) as u64;
         let start = row * self.area.width();
@@ -3736,6 +4447,10 @@ impl Rows<'_> {
                 *g += a - *g * a;
             }
         }
+        self.after(y, (run.x0, run.x1), BlendMode::Normal, |i| {
+            let (rgb, alpha) = source(i);
+            (rgb, run.cover * alpha)
+        });
     }
 
     /// Paints some pixels, all of them with the coverage of `run` or each one with its own, from an
@@ -3931,6 +4646,7 @@ struct Painter<'c> {
     tints: Tints<'c>,
     shade: Shade,
     covers: Vec<f32>,
+    fine: Fine,
     work: u64,
 }
 
@@ -4018,6 +4734,7 @@ struct PainterScratch {
     nested: Option<Box<PainterScratch>>,
     shade: Shade,
     covers: Vec<f32>,
+    fine: Fine,
 }
 
 impl Default for PainterScratch {
@@ -4046,6 +4763,7 @@ impl Default for PainterScratch {
             nested: None,
             shade: Shade::default(),
             covers: Vec::new(),
+            fine: Fine::default(),
         }
     }
 }
@@ -4085,6 +4803,9 @@ impl PainterScratch {
         }
         if self.pixels.capacity() > MAX_FLOATS {
             self.pixels = Vec::new();
+        }
+        if self.fine.cells.capacity() * size_of::<Shards>() > MAX_FLOATS {
+            self.fine = Fine::default();
         }
         if let Some(nested) = &mut self.nested {
             nested.trim_retained();
@@ -4135,6 +4856,7 @@ impl<'c> Painter<'c> {
             },
             shade: s.shade,
             covers: s.covers,
+            fine: s.fine,
             work: 0,
         }
     }
@@ -4168,6 +4890,7 @@ impl<'c> Painter<'c> {
             nested,
             shade: self.shade,
             covers: self.covers,
+            fine: self.fine,
         };
         scratch.trim_retained();
         scratch
@@ -4358,6 +5081,7 @@ impl<'c> Painter<'c> {
             mosaics,
             shade: std::mem::take(&mut self.shade),
             covers: std::mem::take(&mut self.covers),
+            fine: std::mem::take(&mut self.fine),
             work: 0,
         };
         self.open.iter_mut().for_each(OpenRow::clear);
@@ -4375,6 +5099,7 @@ impl<'c> Painter<'c> {
         }
         self.shade = std::mem::take(&mut rows.shade);
         self.covers = std::mem::take(&mut rows.covers);
+        self.fine = std::mem::take(&mut rows.fine);
         self.spans = spans;
         self.sums = sums;
         self.mosaics = own_mosaics;
@@ -4390,6 +5115,7 @@ impl<'c> Painter<'c> {
     ) -> NovaResult<()> {
         let band = band_of(rows.area.y0);
         let mut row = NONE;
+        rows.fine.start(chunks, rows.area, budget);
         for (c, chunk) in chunks.iter().enumerate() {
             let Ok(ready) = chunk.ready(budget) else {
                 return Ok(()); // reported by the caller
@@ -4452,6 +5178,7 @@ impl<'c> Painter<'c> {
                 {
                     paint.rgb = *rgb;
                 }
+                rows.fine.begin((c, i));
                 if clip.is_none_or(|at| !self.live[at].is_empty()) {
                     self.enter_clip(id, clip, position, area, rows);
                     let mut tints = std::mem::take(&mut self.tints);
@@ -4474,6 +5201,9 @@ impl<'c> Painter<'c> {
                     // If there is something else in the clip, they are put together when it is left.
                     let clip = clip
                         .filter(|at| !part.is_held || twin.is_some() || self.live[*at].is_apart);
+                    if rows.fine.is_on {
+                        self.note(ready, shape, clip, area, rows, budget)?;
+                    }
                     let part = (shape, part.rect);
                     self.part(ready, part, traced, area, clip, &brush, rows, budget)?;
                     if let Some(Ink::Group(_)) = ink.map(|ink| &**ink) {
@@ -4481,6 +5211,7 @@ impl<'c> Painter<'c> {
                     }
                     self.tints = tints;
                 }
+                rows.fine.end();
                 if id != NONE {
                     self.release(id, position);
                 }
@@ -4531,6 +5262,9 @@ impl<'c> Painter<'c> {
                     mode: BlendMode::Normal,
                 };
                 rows.work += area.height() as u64;
+                if rows.fine.is_on {
+                    rows.fine.note_dot(dot, area);
+                }
                 let is_whole =
                     |clip: &ClipRows| dot.is_held && !clip.is_apart || clip.contains(area);
                 if live.is_none_or(is_whole) {
@@ -4564,6 +5298,67 @@ impl<'c> Painter<'c> {
                 self.report(work)?;
             }
         }
+        Ok(())
+    }
+
+    /// Notes the edges of an item for the pixels that need them. `clip` is the one that is not in
+    /// use as such.
+    fn note(
+        &mut self,
+        ready: &Ready,
+        shape: &Area,
+        clip: Option<usize>,
+        area: IRect,
+        rows: &mut Rows<'_>,
+        budget: &Budget,
+    ) -> NovaResult<()> {
+        let fine = &mut rows.fine;
+        fine.notes.iter_mut().for_each(Vec::clear);
+        let area = area.intersect(fine.rect);
+        if area.is_empty() {
+            return Ok(());
+        }
+        // What is soft is not an area, and the shards already know what is outside of the rest.
+        let clip = clip.map(|at| &self.live[at]);
+        let clip = clip.filter(|clip| clip.is_hard && !clip.is_apart);
+        let mut edges = std::mem::take(&mut fine.edges);
+        edges.clear();
+        let (edges_of_shape, index, rule) = match shape {
+            Area::Edges {
+                range, index, rule, ..
+            } => (&ready.edges[range.clone()], index.as_ref(), *rule),
+            Area::Picture {
+                outline: Some((range, index)),
+                ..
+            } => {
+                let edges = &ready.edges[range.clone()];
+                (edges, index.as_ref(), FillRule::NonZero)
+            }
+            Area::Stamp(stamp, at) => {
+                let mut sink = EdgeSink::new(&mut edges, Vec::new(), area, budget);
+                sink.path(&stamp.path().verbs, stamp.matrix(*at))?;
+                (&edges[..], None, FillRule::NonZero)
+            }
+            // Only the clip cuts the pixels.
+            Area::Full | Area::Picture { .. } => {
+                let all = [Run {
+                    x0: area.x0,
+                    x1: area.x1,
+                    cover: 1.0,
+                }];
+                if clip.is_some() {
+                    (area.y0..area.y1).for_each(|y| fine.note(y, &all, &[Points::MAX], clip));
+                }
+                (&edges[..], None, FillRule::NonZero)
+            }
+            Area::Pixels(_) | Area::Mask(_) => (&edges[..], None, FillRule::NonZero),
+        };
+        if !edges_of_shape.is_empty() {
+            let note = |y: i32, runs: &[Run], points: &[Points]| fine.note(y, runs, points, clip);
+            self.scanner
+                .scan_points(edges_of_shape, index, rule, area, note);
+        }
+        fine.edges = edges;
         Ok(())
     }
 
@@ -4826,10 +5621,12 @@ impl<'c> Painter<'c> {
                 for &id in path.iter().rev() {
                     let at = self.slots[id as usize];
                     if at != NONE {
-                        rows.enter(y, open, id, self.live[at as usize].row(y));
+                        rows.enter(y, open, id, &self.live[at as usize]);
                     }
                 }
-                rows.enter(y, open, id, after);
+                if let Some(clip) = clip {
+                    rows.enter(y, open, id, clip);
+                }
             }
             self.open_count += usize::from(id != NONE);
         }
@@ -5287,6 +6084,9 @@ mod tests {
                 let y = RECT.y0 + (i / RECT.width()) as i32;
                 let inside = clip_mask.as_ref().map_or(1.0, |mask| mask.get(x, y));
                 let is_partial = |cover: f32| cover > 0.0 && cover < 1.0;
+                // The colours at both sides of an edge below are not known apart `now`.
+                let is_blind = is_curved(paint.mode) && *edges > 0;
+                *edges += 2 * usize::from(is_blind && coverage.get(x, y) > 0.0);
                 *edges += usize::from(is_partial(coverage.get(x, y)));
                 *edges += 2 * usize::from(is_partial(inside));
             }
@@ -5509,7 +6309,11 @@ mod tests {
                 for i in 0..120 {
                     let clip = saved[saved.len() - 1].clone();
                     let path = random.path();
-                    let paint = random.paint();
+                    let mut paint = random.paint();
+                    if is_curved(paint.mode) {
+                        // What is below is only known by parts if it is in the same batch.
+                        paint.mode = BlendMode::Exclusion;
+                    }
                     let shape = Shape::new(&path, &origin, rule, clip.bounds, &budget).unwrap();
                     let batch = layer.batch().unwrap();
                     let verbs = Cow::Borrowed(&path.verbs[..]);

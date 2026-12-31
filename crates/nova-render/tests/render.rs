@@ -2583,3 +2583,152 @@ fn a_box_does_not_cut_twice_what_fills_it() {
     picture.check((19, 35), WHITE, 0);
     picture.check((25, 29), WHITE, 0);
 }
+
+// ---- Blending over edges ------------------------------------------------------------------------
+
+/// The largest difference, in levels, between each pixel of a page and the mean of the 64 that it
+/// has in the same page rendered eight times larger, and where it is.
+fn worst_edge(doc: &Doc, content: &str) -> (f64, u32, u32) {
+    const TIMES: u32 = 8;
+    let side = |side: u32| {
+        let decoder = std::sync::Arc::new(nova_render::CodecStreamDecoder);
+        let doc = nova_parse::PdfDoc::from_bytes(doc.bytes(content), decoder, Budget::default());
+        let (page, warnings) =
+            nova_render::render_page_with_warnings(&doc.unwrap(), 0, side).unwrap();
+        assert_eq!(warnings, Vec::<String>::new());
+        Picture(page)
+    };
+    let (found, large) = (side(SIDE), side(SIDE * TIMES));
+    let mut worst = (0.0, 0, 0);
+    for (x, y) in (0..SIDE * SIDE).map(|i| (i % SIDE, i / SIDE)) {
+        for c in 0..3 {
+            let points = (0..TIMES * TIMES).map(|i| (x * TIMES + i % TIMES, y * TIMES + i / TIMES));
+            let sum: f64 = points.map(|(x, y)| f64::from(large.at(x, y)[c])).sum();
+            let mean = sum / f64::from(TIMES * TIMES);
+            let error = (f64::from(found.at(x, y)[c]) - mean).abs();
+            if error > worst.0 {
+                worst = (error, x, y);
+            }
+        }
+    }
+    worst
+}
+
+const CURVED_MODES: [&str; 11] = [
+    "Difference",
+    "Darken",
+    "Lighten",
+    "Overlay",
+    "ColorDodge",
+    "ColorBurn",
+    "SoftLight",
+    "Hue",
+    "Saturation",
+    "Color",
+    "Luminosity",
+];
+
+#[test]
+fn edges_are_blended_before_they_are_averaged() {
+    // Grey over an edge between white and black: the same grey at both sides, and also between them.
+    let doc = Doc::new().resources("/ExtGState << /D << /BM /Difference >> >>");
+    let picture = doc.render("0 g 20.5 0 30 100 re f /D gs 0.5 g 0 0 100 100 re f");
+    for x in [10, 20, 30, 50, 60] {
+        picture.check((x, 50), [128; 3], 1);
+    }
+    // And over that, white gives the opposite of an edge between two colours that are there.
+    let picture =
+        doc.render("1 g 0 0 100 100 re f 0 g 20.25 0 30 100 re f /D gs 0.2 g 0 0 100 100 re f 0.8 g 0 0 100 100 re f");
+    picture.check((10, 50), [0; 3], 1);
+    picture.check((30, 50), [153; 3], 1);
+    picture.check((20, 50), [115; 3], 1);
+
+    let shapes = "1 0.9 0.1 rg 5.3 5.6 85 85 re f 0.1 0.3 0.8 rg 20 10.5 m 70.7 22 l 41 88 l h f";
+    for mode in CURVED_MODES {
+        for alpha in [1.0, 0.6] {
+            let doc = Doc::new().resources(&format!(
+                "/ExtGState << /B << /BM /{mode} /ca {alpha} >> >>"
+            ));
+            let over = "/B gs 0.7 0.4 0.2 rg 30.5 0 60 50.5 re f";
+            let (error, x, y) = worst_edge(&doc, &format!("{shapes} {over}"));
+            // Where two edges cross, the area that they have in common comes from 64 points.
+            assert!(error < 12.0, "{mode} {alpha}: {error} at ({x}, {y})");
+        }
+    }
+}
+
+#[test]
+fn curved_modes_know_the_edges_of_everything_below() {
+    let font = "/F << /Type /Font /Subtype /Type3 /FontBBox [0 0 1 1] /FontMatrix [1 0 0 1 0 0] \
+                /Encoding << /Differences [97 /a] >> /FirstChar 97 /LastChar 97 /Widths [1] \
+                /CharProcs << /a 11 0 R >> >>";
+    let doc = Doc::new()
+        .resources(&format!(
+            "/ExtGState << /D << /BM /Difference >> /L << /BM /Lighten /ca 0.8 >> /N << /BM \
+             /Normal /ca 1 >> /H << /ca 0.5 >> >> /Font << {font} >> /XObject << /G 12 0 R /I 13 0 R \
+             >> /Shading << /S << /ShadingType 2 /ColorSpace /DeviceRGB /Coords [0 0 100 0] \
+             /Function << /FunctionType 2 /Domain [0 1] /N 1 /C0 [1 0 0] /C1 [0 1 0.5] >> >> >>"
+        ))
+        .stream(11, "", "1 0 0 0 1 1 d1 0.1 0 m 0.9 0.2 l 0.4 0.9 l h f")
+        .stream(
+            12,
+            "/Type /XObject /Subtype /Form /BBox [0 0 100 100] /Group << /S /Transparency /I true \
+             >> /Resources << /ExtGState << /D << /BM /Difference >> >> >>",
+            "1 g 0 0 100 100 re f 0.2 0.8 0.4 rg 15 12 m 80 30 l 40 77 l h f /D gs 0.4 g \
+             0 0 100 100 re f",
+        )
+        .stream(
+            13,
+            "/Type /XObject /Subtype /Image /Width 1 /Height 1 /ColorSpace /DeviceRGB \
+             /BitsPerComponent 8",
+            [40, 90, 230],
+        );
+    let page = "1 1 0.8 rg 0 0 100 100 re f 0 0.2 0.6 rg";
+    let area = "15 12 m 80 30 l 40 77 l h";
+    let over = "/D gs 0.5 0.6 0.4 rg 0 0 100 100 re f";
+    for (name, content) in [
+        ("stroke", format!("{page} 0 0.2 0.6 RG 7 w {area} S {over}")),
+        (
+            "text",
+            format!("{page} BT /F 70 Tf 10 10 Td (a) Tj ET {over}"),
+        ),
+        (
+            "image",
+            format!("{page} q 60 20 -20 55 25 10 cm /I Do Q {over}"),
+        ),
+        (
+            "shading below",
+            format!("/S sh 0 0.2 0.6 rg {area} f {over}"),
+        ),
+        ("shading above", format!("{page} {area} f /D gs /S sh")),
+        (
+            "clip",
+            format!("{page} q {area} W n 0 0 100 100 re f Q {over}"),
+        ),
+        (
+            "blended inside of a clip",
+            format!("{page} q {area} W n 0 0 100 100 re f {over} Q"),
+        ),
+        (
+            "edges inside of clips",
+            format!(
+                "{page} q {area} W n 0 0 100 100 re f q 40 0 m 60 100 l 0 100 l h W n 1 0 0 rg \
+                 0 0 100 100 re f Q 1 g 30 40.5 60 9 re f {over} Q /L gs 0.4 g 0 0 100 100 re f"
+            ),
+        ),
+        (
+            "translucent",
+            format!("{page} /H gs {area} f 0 1 0 rg 30 20 m 90 60 l 20 70 l h f /N gs {over}"),
+        ),
+        ("group", format!("{page} /G Do")),
+        (
+            "several modes",
+            format!("{page} {area} f {over} /L gs 0.5 g 0 0 100 100 re f"),
+        ),
+        // The page is still transparent.
+        ("nothing below", format!("0 0.2 0.6 rg {area} f {over}")),
+    ] {
+        let (error, x, y) = worst_edge(&doc, &content);
+        assert!(error < 6.0, "{name}: {error} at ({x}, {y})");
+    }
+}
