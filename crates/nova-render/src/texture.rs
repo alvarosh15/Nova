@@ -444,13 +444,16 @@ pub(crate) struct Line<'a> {
 }
 
 impl Line<'_> {
-    /// Bits of the fraction of the coordinates inside of a run, and what those of the runs have more.
-    const FRACTION: u32 = 12;
-    const PRECISE: f64 = (1u64 << 24) as f64;
+    // Keep 36 fractional bits between runs. Within a run, a 2048-wide texture
+    // needs just 11 integer bits, so retain 16 fractional bits in i32. This
+    // bounds drift from truncating the step to less than 1/8192 texel per run.
+    const FRACTION: u32 = 16;
+    const EXTRA: u32 = 36 - Self::FRACTION;
+    const PRECISE: f64 = (1u64 << Self::EXTRA) as f64;
 
     #[inline(always)]
     fn settle(v: i64) -> i32 {
-        (v >> 24).clamp(-(1 << 30), 1 << 30) as i32
+        (v >> Self::EXTRA).clamp(-(1 << 30), 1 << 30) as i32
     }
 
     /// Whether there may be something in a run.
@@ -754,8 +757,13 @@ pub(crate) fn inside_unit(from_device: Matrix, y: i32, x0: i32, count: usize) ->
             }
             continue;
         }
-        inside.start = inside.start.max(ends[0].min(ends[1]));
-        inside.end = inside.end.min(ends[0].max(ends[1]));
+        // Inverting the transforms of two adjacent groups can put their
+        // shared edge a few ulps apart. Resolve ties toward the included
+        // edge of [0, 1). In reverse order the interval is open on the left.
+        const TIE: f64 = 1e-9; // in sample spacings
+        let tie = if step < 0.0 { TIE } else { -TIE };
+        inside.start = inside.start.max(ends[0].min(ends[1]) + tie);
+        inside.end = inside.end.min(ends[0].max(ends[1]) + tie);
     }
     let inside = inside.start.ceil() as usize..inside.end.ceil() as usize;
     match inside.is_empty() {
@@ -1296,6 +1304,16 @@ mod tests {
     }
 
     #[test]
+    fn neighbouring_boxes_share_samples_on_the_edge() {
+        let span = |a, e| inside_unit(Matrix::new(a, 0.0, 0.0, 1.0, e, 0.0), 0, 0, 8);
+        // Pixel 4 is on the common edge, with independent rounding errors.
+        assert_eq!(span(0.25, -0.125 + f64::EPSILON), 0..4);
+        assert_eq!(span(0.25, -1.125 - f64::EPSILON), 4..8);
+        assert_eq!(span(-0.25, 1.125), 1..5);
+        assert_eq!(span(-0.25, 2.125), 5..8);
+    }
+
+    #[test]
     fn points_take_what_lies_under_them() {
         let texture = board();
         let level = texture.level(usize::MAX, usize::MAX);
@@ -1396,6 +1414,24 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn small_fractional_steps_keep_the_last_sample_on_the_right_texel() {
+        let mut canvas = Canvas::transparent(IRect::new(0, 0, 8, 8), 1 << 20).unwrap();
+        canvas.data[7 * 4..8 * 4].fill(1.0);
+        let level = Texture::new(canvas).level(8, 8);
+        let compact = Compact::new(&level);
+        // The last sample is just past the boundary at 7. Dropping the
+        // fractional step on every advance leaves it in the empty column.
+        let step = (1.0 - 1.0 / 32768.0) / 8.0;
+        let m = Matrix::new(step, 0.0, 0.0, 1.0, 0.0004 / 8.0, 0.0);
+        let first = Point::new(0.0, 0.0);
+        let mut expected = [[0.0; 4]; RUN];
+        level.take(m, first, 0..RUN, &mut expected);
+        let mut actual = [[0.0; 4]; RUN];
+        assert!(compact.line(m, first, 0).take(0, 1.0, &mut actual));
+        assert_eq!(actual, expected);
     }
 
     #[test]

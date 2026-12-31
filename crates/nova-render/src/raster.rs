@@ -26,6 +26,9 @@ pub struct IRect {
 }
 
 impl IRect {
+    /// Largest absolute coordinate retained when covering a shape.
+    pub(crate) const MAX_COORD: i32 = 1_000_000_000;
+
     pub const EMPTY: Self = Self::new(0, 0, 0, 0);
 
     pub const fn new(x0: i32, y0: i32, x1: i32, y1: i32) -> Self {
@@ -35,7 +38,8 @@ impl IRect {
     /// Smallest pixel rectangle covering `r`. Coordinates saturate, NaN becomes 0.
     pub fn covering(r: Rect) -> Self {
         // Saturating well inside `i32` keeps widths and offsets representable.
-        let cast = |v: f64| v.clamp(-1.0e9, 1.0e9) as i32;
+        let limit = f64::from(Self::MAX_COORD);
+        let cast = |v: f64| v.clamp(-limit, limit) as i32;
         Self::new(
             cast(r.x0.floor()),
             cast(r.y0.floor()),

@@ -254,8 +254,7 @@ fn paint_shading(
             let mut pixels = Pixels::new(canvas, through, functions, work)?;
             let to_device = matrix.concat(ctm);
             let size = size_on_device(to_device, (domain[1] - domain[0], domain[3] - domain[2]));
-            let grid = SampleGrid::new(size);
-            pixels.charge_samples(grid, size, functions, work)?;
+            let grid = pixels.sample_grid(size, work)?;
             if let Some(programs) = Programs::new(functions) {
                 pixels.paint(
                     || (BatchBuffers::default(), Samples::default()),
@@ -669,6 +668,8 @@ pub(crate) fn solve_radial_s(
 struct Pixels<'a> {
     canvas: &'a mut Canvas,
     through: &'a [&'a CoverageMask],
+    /// Work units for a single evaluation.
+    cost: u64,
     /// Work units of computing them all, already charged.
     effort: u64,
 }
@@ -684,6 +685,7 @@ impl<'a> Pixels<'a> {
         let mut pixels = Self {
             canvas,
             through,
+            cost: evaluation_cost(functions),
             effort: 0,
         };
         let rect = pixels.canvas.rect;
@@ -696,28 +698,31 @@ impl<'a> Pixels<'a> {
                 seen += points.len() as u64;
             }
         }
-        pixels.effort = seen.saturating_mul(evaluation_cost(functions));
+        pixels.effort = seen.saturating_mul(pixels.cost);
         work.charge(pixels.effort)?;
         Ok(pixels)
     }
 
-    /// Charges the evaluation of `functions` at the points of `grid` in the pixels of a domain of
-    /// `size`, besides their centres.
-    fn charge_samples(
-        &mut self,
-        grid: SampleGrid,
-        size: (f64, f64),
-        functions: &[Arc<PdfFunction>],
-        work: &WorkMeter,
-    ) -> NovaResult<()> {
+    /// Chooses and charges the samples taken besides the pixel centres.
+    fn sample_grid(&mut self, size: (f64, f64), work: &WorkMeter) -> NovaResult<SampleGrid> {
+        let mut grid = SampleGrid::new(size);
+        let most = ((size.0 + 2.0) * (size.1 + 2.0)).ceil() as u64;
+        // Function-based shadings can oscillate even in a domain hundreds
+        // of pixels across. Integrate around the centre when a 3x3 grid for
+        // the domain fits in a small fraction of the page's work.
+        // Choose by domain size so different bands agree.
+        if most.saturating_mul(self.cost) <= WorkMeter::DEFAULT_LIMIT / 1024 / 9 {
+            grid.0 = grid.0.max(3);
+        }
         if grid.0 > 1 {
-            let most = ((size.0 + 2.0) * (size.1 + 2.0)).ceil() as u64;
-            let points = most.min(self.canvas.rect.area() as u64) * (grid.0 * grid.0) as u64;
-            let effort = points.saturating_mul(evaluation_cost(functions));
+            let effort = most
+                .min(self.canvas.rect.area() as u64)
+                .saturating_mul(self.cost)
+                .saturating_mul((grid.0 * grid.0) as u64);
             work.charge(effort)?;
             self.effort = self.effort.saturating_add(effort);
         }
-        Ok(())
+        Ok(grid)
     }
 
     /// Paints every row. `eval` receives the centres of some pixels and writes their colours, or
@@ -3244,6 +3249,30 @@ mod tests {
                 .all(|(a, b)| (a - b).abs() < 1e-6);
             assert!(is_close, "case {i}");
         }
+    }
+
+    #[test]
+    fn moderate_function_shadings_sample_across_the_pixel() {
+        let mut waves = shading(
+            ColorSpace::DeviceGray,
+            vec![program("{ pop 360 mul cos 1 add 2 div }", 1)],
+        );
+        if let ShadingKind::FunctionBased { matrix, domain, .. } = &mut waves.kind {
+            *matrix = Matrix::IDENTITY;
+            *domain = [0.0, 256.0, 0.0, 256.0];
+        }
+        let canvas = render_shading(
+            &waves,
+            Matrix::IDENTITY,
+            REGION,
+            &[],
+            false,
+            &Budget::default(),
+            &WorkMeter::default(),
+        )
+        .unwrap();
+        // All pixel centres are black, but a full period averages to gray.
+        assert!((canvas.pixel(3, 8)[0] - 0.5).abs() < 1e-6);
     }
 
     #[test]

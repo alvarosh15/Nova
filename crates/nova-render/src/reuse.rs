@@ -59,8 +59,10 @@ const MAX_COUNTED_DEPTH: usize = 32;
 /// Points of each pixel, per side, unless the area is so large that they would be more than the
 /// limit. The average of what is different in each one of them, as it is after many levels, has an
 /// error of that difference over the number of points per side.
-const FINE_GRID: usize = 32;
-const MAX_FINE_POINTS: usize = 1 << 30;
+/// Five full runs per pixel. The finer grid changes the number of tiles,
+/// but not the maximum tile dimensions or the page work allowance.
+const FINE_GRID: usize = 5 * RUN;
+const MAX_FINE_POINTS: usize = 3 << 29;
 /// The same for groups that have to be interpreted for every tile: as many points as levels of
 /// coverage fit in eight bits.
 const GRID: usize = 16;
@@ -88,6 +90,17 @@ const MAX_STEPS: usize = 4096;
 const NOTEPAD: f64 = 64.0;
 /// Where the notes are, among the uses of the groups. The object number 0 is always free (§7.5.4).
 const NOTES: ObjRef = ObjRef::new(0, u16::MAX);
+
+/// A small visible part of a group can still be far from the origin. Keep
+/// scaled tile coordinates within the range used to cover transformed boxes.
+fn point_grid(area: IRect, points: usize, side: usize) -> usize {
+    let far = [area.x0, area.x1, area.y0, area.y1]
+        .into_iter()
+        .map(i32::unsigned_abs)
+        .fold(1, u32::max) as usize;
+    let grid = (points / area.area().max(1)).isqrt().clamp(2, side);
+    grid.min(IRect::MAX_COORD as usize / far)
+}
 
 /// What it has taken to paint a group in this page.
 #[derive(Default)]
@@ -520,9 +533,12 @@ impl Renderer<'_> {
         if area.is_empty() {
             return Ok(true);
         }
+        let grid = point_grid(area, MAX_FINE_POINTS, FINE_GRID);
+        if grid < 2 {
+            return Ok(false);
+        }
         let limit = MAX_POINT_WORK - used;
         let (done, spent) = self.with_work(limit, |r| {
-            let grid = (MAX_FINE_POINTS / area.area()).isqrt().clamp(2, FINE_GRID);
             // What is too large to be drawn before may not be so with fewer points.
             for grid in [grid, grid.div_ceil(2)] {
                 if let Some(canvas) = r.follow_recipe(ctx, key, form, &place, grid)? {
@@ -546,7 +562,7 @@ impl Renderer<'_> {
         if used >= MAX_POINT_WORK {
             return Ok(false);
         }
-        let grid = (MAX_POINTS / area.area()).isqrt().clamp(2, GRID);
+        let grid = point_grid(area, MAX_POINTS, GRID);
         let side = (TILE_POINTS.isqrt() / grid).max(1);
         let mut canvas = Canvas::transparent(area, self.budget.max_memory_bytes)?;
         let mut spent = 0;
@@ -1392,6 +1408,18 @@ mod tests {
 
     /// Black and white stripes, much thinner than a pixel after some levels.
     const STRIPES: &str = "1 g 0 0 32 64 re f 0 g 32 0 32 64 re f";
+
+    #[test]
+    fn point_density_is_limited_by_area_and_position() {
+        let grid = |r| point_grid(r, MAX_FINE_POINTS, FINE_GRID);
+        assert_eq!(grid(IRect::new(0, 0, 64, 64)), FINE_GRID);
+        let large = IRect::new(0, 0, 4096, 4096);
+        assert!(grid(large).pow(2) * large.area() <= MAX_FINE_POINTS);
+        let far = IRect::MAX_COORD / 4;
+        assert_eq!(grid(IRect::new(far - 1, 0, far, 1)), 4);
+        assert_eq!(grid(IRect::new(-far, 0, 1 - far, 1)), 4);
+        assert_eq!(grid(IRect::new(0, 0, 1, IRect::MAX_COORD)), 1);
+    }
 
     #[test]
     fn nested_groups_are_blended_before_they_are_averaged() {
