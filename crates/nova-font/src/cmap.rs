@@ -450,8 +450,12 @@ impl CMap {
     /// Substitute CID for an undefined character in this CMap or its base.
     pub fn lookup_notdef(&self, code: u32, byte_len: u8) -> Option<u32> {
         let index = usize::from(byte_len.checked_sub(1)?);
-        self.chain().find_map(|map| {
-            lookup_cid_range(map.notdef_ranges.get(index)?, code, CidMapping::Notdef)
+        self.chain().find_map(|map| match map.builtin {
+            BuiltinMapping::Predefined(cmap) => cmap.notdef(code, byte_len),
+            BuiltinMapping::Identity => None,
+            BuiltinMapping::None => {
+                lookup_cid_range(map.notdef_ranges.get(index)?, code, CidMapping::Notdef)
+            }
         })
     }
 
@@ -1528,6 +1532,40 @@ endcmap
               1 beginnotdefchar <FF> 23 endnotdefchar",
         );
         assert_eq!(extended.decode_cids(&[0xFF, 0, 0x41]), [23, 34]);
+    }
+
+    #[test]
+    fn predefined_notdef_ranges_keep_their_code_width_and_constant_cid() {
+        // The vertical CMap inherits the horizontal one's notdef range in Adobe's files.
+        for name in ["90ms-RKSJ-H", "90ms-RKSJ-V"] {
+            let cmap = CMap::from_predefined(name).unwrap();
+            for code in 0..=0x1f {
+                assert_eq!(cmap.lookup_notdef(code, 1), Some(231), "{name}");
+                assert_eq!(cmap.lookup_cid(code, 1), Some(231), "{name}");
+            }
+            assert_eq!(cmap.lookup_notdef(0, 2), None);
+            assert_eq!(cmap.lookup_notdef(0x20, 1), None);
+            assert_eq!(cmap.lookup_cid(0x20, 1), Some(231));
+        }
+    }
+
+    #[test]
+    fn usecmap_inherits_predefined_notdef_after_all_normal_mappings() {
+        let child = CMap::parse(
+            b"/90ms-RKSJ-H usecmap
+              1 begincidchar <01> 17 endcidchar
+              1 beginnotdefchar <02> 0 endnotdefchar
+              1 beginnotdefrange <1F> <21> 42 endnotdefrange",
+            &Budget::default(),
+        )
+        .unwrap();
+        assert_eq!(child.lookup_notdef(1, 1), Some(231));
+        assert_eq!(child.lookup_notdef(2, 1), Some(0));
+        assert_eq!(child.lookup_notdef(0x21, 1), Some(42));
+        assert_eq!(
+            child.decode_cids(&[0, 1, 2, 3, 0x1f, 0x20, 0x21]),
+            [231, 17, 0, 231, 42, 231, 232]
+        );
     }
 
     #[test]

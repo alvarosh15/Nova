@@ -8,9 +8,12 @@
 //! - a byte with the writing mode in bit 0 and the number of its [`CodeForm`] in the others;
 //! - position, from 1, of the CMap that it is based on, always a previous one, or 0;
 //! - number of codespace ranges and, for each one, its number of bytes, first code and last code;
+//! - byte length of the notdef data, then for each range a code width byte, first code, last code
+//!   and constant CID. The byte length, codes and CID use the variable-length integers below.
+//!   These ranges include inherited definitions and always use the original encoded codes;
 //! - length in four bytes of its CID ranges, and the ranges.
 //!
-//! The ranges are those that differ from the base. They go in groups with the number of bytes of
+//! The normal CID ranges are those that differ from the base. They go in groups with the number of bytes of
 //! their codes, the number of ranges in two bytes, and for each range:
 //! - the codes skipped since the previous one, times two, plus one if it has several codes;
 //! - only if it has several, how many more than two; and
@@ -59,6 +62,7 @@ pub(crate) struct PredefinedCMap {
     /// Position of the one that it is based on.
     base: Option<usize>,
     pub(crate) codespace_ranges: Vec<CodeSpaceRange>,
+    notdef: &'static [u8],
     packed: &'static [u8],
     /// Unpacked the first time that they are needed.
     ranges: OnceLock<Ranges>,
@@ -116,6 +120,8 @@ fn all() -> &'static [PredefinedCMap] {
                 }
             });
             let codespace_ranges = codespace_ranges.collect();
+            let notdef_length = reader.varint() as usize;
+            let notdef = reader.take(notdef_length);
             let length = reader.number(4);
             all.push(PredefinedCMap {
                 name,
@@ -129,6 +135,7 @@ fn all() -> &'static [PredefinedCMap] {
                 },
                 base,
                 codespace_ranges,
+                notdef,
                 packed: reader.take(length),
                 ranges: OnceLock::new(),
             });
@@ -182,6 +189,21 @@ impl PredefinedCMap {
     /// This CMap and the ones that it is based on.
     fn chain(&self) -> impl Iterator<Item = &Self> {
         std::iter::successors(Some(self), |cmap| all().get(cmap.base?))
+    }
+
+    /// Adobe's usecmap chain was resolved when packing. The compression base can be unrelated.
+    pub(crate) fn notdef(&self, code: u32, byte_len: u8) -> Option<u32> {
+        let mut reader = Reader(self.notdef);
+        while !reader.0.is_empty() {
+            let length = reader.number(1);
+            let first = reader.varint() as u32;
+            let last = reader.varint() as u32;
+            let cid = reader.varint() as u32;
+            if length == usize::from(byte_len) && (first..=last).contains(&code) {
+                return Some(cid);
+            }
+        }
+        None
     }
 
     /// `None` for codes without a CID.

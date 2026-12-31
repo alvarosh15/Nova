@@ -116,10 +116,11 @@ collections in the official Adobe CMap Resources (`adobe-type-tools/cmap-resourc
 - 36 of **Adobe-CNS1-7** (Adobe Tech Note #5080); and
 - 20 of **Adobe-Korea1-2** (Adobe Tech Note #5093).
 
-Modifications vs. upstream: `examples/pack_cmaps.rs` packs the codespace and CID ranges of the
-original files into delta-encoded ranges, without changing any code or CID. The `notdef` ranges and
-the identity CMaps named after the collections (`Adobe-Japan1-0`, etc.) are not included.
-`tests/data/predefined_cmaps.txt` has the number of codes and a checksum of each original CMap.
+Modifications vs. upstream: `examples/pack_cmaps.rs` resolves `usecmap` inheritance and packs
+codespaces, delta-encoded CID ranges and constant-CID `notdef` ranges without changing any code
+or CID. The identity CMaps named after the collections (`Adobe-Japan1-0`, etc.) are not included.
+`tests/data/predefined_cmaps.txt` has separate counts and checksums for effective CIDs and
+`notdef` mappings in each original CMap.
 
 `src/cid.rs` also uses the inverse of the `Uni*-UTF32-H/V` CMaps as CID-to-Unicode mapping of
 Adobe-CNS1 and Adobe-Korea1, and of the CIDs of the other two that the tables of section 2 lack.

@@ -2,8 +2,8 @@
 
 use nova_font::{CMap, CodeSpaceRange};
 
-/// Written by `examples/pack_cmaps.rs` from the original files: name, writing mode, number of codes
-/// with a CID, and FNV-1a of the length, the code and the CID of each one, in order.
+/// Written by `examples/pack_cmaps.rs` from the original files. Each row has a name, writing
+/// mode and two count/checksum pairs, for effective CIDs and for notdef mappings alone.
 const ORIGINAL: &str = include_str!("data/predefined_cmaps.txt");
 
 /// Calls `f` with every code of a codespace range.
@@ -48,27 +48,42 @@ fn codes(name: &str, cmap: &CMap) -> Vec<(u8, u32)> {
 }
 
 fn check(row: &str) {
-    let [name, wmode, mapped, checksum] = row.split(' ').collect::<Vec<_>>()[..] else {
+    let [name, wmode, mapped, checksum, notdef, notdef_checksum] =
+        row.split(' ').collect::<Vec<_>>()[..]
+    else {
         panic!("malformed row: {row}");
     };
     let cmap = CMap::from_predefined(name).unwrap_or_else(|| panic!("missing {name}"));
     assert_eq!(cmap.wmode.to_string(), wmode, "{name}");
-    let (mut found, mut hash) = (0, 0xCBF2_9CE4_8422_2325u64);
+    let mut totals = [(0, 0xCBF2_9CE4_8422_2325u64); 2];
     for (length, code) in codes(name, &cmap) {
-        let Some(cid) = cmap.lookup_cid(code, length) else {
-            continue;
-        };
         let bytes = code.to_be_bytes();
-        let next = cmap.next_code(&bytes[4 - usize::from(length)..]);
-        assert_eq!(next, Some((code, length)), "{name}");
-        found += 1;
-        let cid = u16::try_from(cid).expect("CIDs have 16 bits").to_be_bytes();
-        for b in [length].iter().chain(&bytes).chain(&cid) {
-            hash = (hash ^ u64::from(*b)).wrapping_mul(0x0100_0000_01B3);
+        let cids = [
+            cmap.lookup_cid(code, length),
+            cmap.lookup_notdef(code, length),
+        ];
+        if cids[0].is_some() {
+            let next = cmap.next_code(&bytes[4 - usize::from(length)..]);
+            assert_eq!(next, Some((code, length)), "{name}");
+        }
+        for ((found, hash), cid) in totals.iter_mut().zip(cids) {
+            let Some(cid) = cid else { continue };
+            *found += 1;
+            let cid = u16::try_from(cid).expect("CIDs have 16 bits").to_be_bytes();
+            for b in [length].iter().chain(&bytes).chain(&cid) {
+                *hash = (*hash ^ u64::from(*b)).wrapping_mul(0x0100_0000_01B3);
+            }
         }
     }
+    let [(found, hash), (fallbacks, fallback_hash)] = totals;
     assert_eq!(found.to_string(), mapped, "{name}");
     assert_eq!(format!("{hash:016x}"), checksum, "{name}");
+    assert_eq!(fallbacks.to_string(), notdef, "{name} notdef");
+    assert_eq!(
+        format!("{fallback_hash:016x}"),
+        notdef_checksum,
+        "{name} notdef"
+    );
 }
 
 #[test]
