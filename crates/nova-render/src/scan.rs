@@ -573,6 +573,7 @@ impl Scanner {
         if columns.len() < width {
             columns.resize_with(width, Vec::new);
         }
+        const MAX_ROW_SPANS: usize = 4_000_000;
         let width_f = width as f64;
         let mut areas = std::mem::take(&mut self.areas);
         for y in area.y0..area.y1 {
@@ -582,8 +583,10 @@ impl Scanner {
             }
             areas.clear();
             areas.resize(width + 2, 0.0);
+            let mut area_steps = 0u64;
+            let mut row_spans = 0usize;
             for e in &lines {
-                e.add_area(f64::from(y - first), &mut areas);
+                area_steps += e.add_area(f64::from(y - first), &mut areas);
                 let mut start = usize::from(e.start).saturating_sub(offset);
                 let end = usize::from(e.end).saturating_sub(offset).min(n);
                 if start >= end {
@@ -598,6 +601,16 @@ impl Scanner {
                 let x_last = x + (end - 1 - start) as f64 * step;
                 if x_last.floor().max(0.0) == col0 {
                     if let Some(bucket) = columns[..width].get_mut(col0 as usize) {
+                        row_spans += 1;
+                        if row_spans > MAX_ROW_SPANS {
+                            for column in &mut columns {
+                                column.clear();
+                                column.shrink_to_fit();
+                            }
+                            self.columns = columns;
+                            self.areas = areas;
+                            return false;
+                        }
                         if bucket.len() == bucket.capacity() {
                             bucket.reserve_exact((bucket.len() / 2).max(32));
                         }
@@ -632,6 +645,16 @@ impl Scanner {
                     };
                     let next = start + stop.clamp(1, end - start);
                     if let Some(bucket) = columns[..width].get_mut(col as usize) {
+                        row_spans += 1;
+                        if row_spans > MAX_ROW_SPANS {
+                            for column in &mut columns {
+                                column.clear();
+                                column.shrink_to_fit();
+                            }
+                            self.columns = columns;
+                            self.areas = areas;
+                            return false;
+                        }
                         if bucket.len() == bucket.capacity() {
                             bucket.reserve_exact((bucket.len() / 2).max(32));
                         }
@@ -647,7 +670,7 @@ impl Scanner {
                     at = x + (start - origin) as f64 * step;
                 }
             }
-            self.work += ids.len() as u64;
+            self.work += ids.len() as u64 + area_steps;
             fronts.fill(0);
             self.runs.clear();
             let mut winding = 0.0;
@@ -663,6 +686,15 @@ impl Scanner {
             }
             if !self.runs.is_empty() {
                 emit(y, &self.runs, &[]);
+            }
+        }
+        let retained_spans: usize = columns.iter().map(Vec::capacity).sum();
+        if retained_spans > 262_144 {
+            for column in &mut columns {
+                if column.capacity() > 256 {
+                    column.clear();
+                    column.shrink_to(256);
+                }
             }
         }
         self.columns = columns;
@@ -1771,10 +1803,10 @@ impl SampleLine {
     /// row at `row`, from one to the next. It is exact: the edge is cut at the row and at the
     /// columns, wherever the lines are.
     #[inline(always)]
-    fn add_area(&self, row: f64, areas: &mut [f64]) {
+    fn add_area(&self, row: f64, areas: &mut [f64]) -> u64 {
         let (y0, y1) = (self.top.max(row), self.bottom.min(row + 1.0));
         if y0 >= y1 {
-            return;
+            return 0;
         }
         // The last two entries are what goes out of the area on the right.
         let last = (areas.len() - 2) as f64;
@@ -1783,7 +1815,8 @@ impl SampleLine {
         let (mut a, b) = (a.min(b), a.max(b));
         let dir = f64::from(self.dir);
         let mut rest = (y1 - y0) * dir;
-        let mut col = a as usize;
+        let start_col = a as usize;
+        let mut col = start_col;
         // Along an edge between `a` and `b` in a column, only what is on its right changes.
         let mut add = |col: usize, a: f64, b: f64, height: f64| {
             let left = height * (0.5 * (a + b) - col as f64);
@@ -1799,6 +1832,7 @@ impl SampleLine {
             col += 1;
         }
         add(col, a, b, rest);
+        (col - start_col + 1) as u64
     }
 }
 
@@ -1907,10 +1941,11 @@ fn correct(lines: &[LineSum], area: f64) -> f64 {
         both += hits * winding;
         square += winding * winding;
     }
-    if both == 0.0 {
+    if both == 0.0 || square == 0.0 {
         return cover;
     }
-    (cover + both / square * (area - winding as f64 / samples)).clamp(0.0, 1.0)
+    let beta = (both / square).clamp(-1.0, 1.0);
+    (cover + beta * (area - winding as f64 / samples)).clamp(0.0, 1.0)
 }
 
 /// A run of crossings in one pixel, in fixed point with 20 fractional bits per bin.
