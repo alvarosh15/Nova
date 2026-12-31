@@ -1927,6 +1927,15 @@ impl PaintPool {
             content_cost,
         } = plan_paper(&chunks, rect, max_threads);
         if jobs.is_empty() {
+            if self
+                .state
+                .inner
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .panicked
+            {
+                return Err(NovaError::Render("worker thread panicked".into()));
+            }
             if white < rgb.len() {
                 rgb[white..].fill(u8::MAX);
             }
@@ -1967,6 +1976,15 @@ impl PaintPool {
                 returned.sanitize_after_error();
             }
             *guard = Some(returned);
+            if self
+                .state
+                .inner
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .panicked
+            {
+                return Err(NovaError::Render("worker thread panicked".into()));
+            }
             return result;
         }
 

@@ -537,24 +537,38 @@ impl Renderer<'_> {
         if grid < 2 {
             return Ok(false);
         }
-        let limit = MAX_POINT_WORK - used;
-        let (done, spent) = self.with_work(limit, |r| {
-            // What is too large to be drawn before may not be so with fewer points.
-            for grid in [grid, grid.div_ceil(2)] {
-                if let Some(canvas) = r.follow_recipe(ctx, key, form, &place, grid)? {
-                    return Ok(Some(canvas));
-                }
+        let mut candidates = [grid, grid.min(32), grid.div_ceil(2), GRID];
+        candidates.sort_unstable_by(|a, b| b.cmp(a));
+        let mut done = None;
+        let mut total_spent = 0u64;
+        let mut last = 0usize;
+        for g in candidates {
+            if g < 2 || g == last {
+                continue;
             }
-            NovaResult::Ok(None)
-        });
-        let done = done.unwrap_or_default();
-        self.work.charge(spent)?;
+            last = g;
+            let remaining = (MAX_POINT_WORK - used).saturating_sub(total_spent);
+            if remaining == 0 {
+                break;
+            }
+            let (attempt, spent) =
+                self.with_work(remaining, |r| r.follow_recipe(ctx, key, form, &place, g));
+            total_spent = total_spent.saturating_add(spent);
+            if self.warnings.len() > warnings {
+                break;
+            }
+            if let Ok(Some(canvas)) = attempt {
+                done = Some(canvas);
+                break;
+            }
+        }
+        self.work.charge(total_spent)?;
         if self.warnings.len() > warnings {
             self.warnings.truncate(warnings);
             return Ok(false);
         }
         if let Some(canvas) = done {
-            self.note_points(key, spent);
+            self.note_points(key, total_spent);
             self.paint_canvas(&ctx.gs, canvas, None, ctx.gs.fill_alpha)?;
             return Ok(true);
         }

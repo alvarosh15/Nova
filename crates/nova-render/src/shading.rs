@@ -709,10 +709,17 @@ impl<'a> Pixels<'a> {
         let most = ((size.0 + 2.0) * (size.1 + 2.0)).ceil() as u64;
         // Function-based shadings can oscillate even in a domain hundreds
         // of pixels across. Integrate around the centre when a 3x3 grid for
-        // the domain fits in a small fraction of the page's work.
+        // the domain fits in a small fraction of the page's work and leaves
+        // ample page work headroom so optional quality never exhausts the meter.
         // Choose by domain size so different bands agree.
-        if most.saturating_mul(self.cost) <= WorkMeter::DEFAULT_LIMIT / 1024 / 9 {
-            grid.0 = grid.0.max(3);
+        if grid.0 < 3 && most.saturating_mul(self.cost) <= WorkMeter::DEFAULT_LIMIT / 1024 / 9 {
+            let opt_effort = most
+                .min(self.canvas.rect.area() as u64)
+                .saturating_mul(self.cost)
+                .saturating_mul(9);
+            if work.used().saturating_add(opt_effort) <= WorkMeter::DEFAULT_LIMIT / 2 {
+                grid.0 = 3;
+            }
         }
         if grid.0 > 1 {
             let effort = most

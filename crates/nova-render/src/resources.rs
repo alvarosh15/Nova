@@ -132,20 +132,6 @@ pub struct ExtGState {
 /// Soft cap on cross-page resource cache entries to keep hostile PDFs bounded.
 const MAX_CACHED_ENTRIES: usize = 4_096;
 
-/// Nesting depth of a [`ColorSpace`] tree (0 for leaf spaces).
-fn color_space_depth(space: &ColorSpace) -> usize {
-    match space {
-        ColorSpace::Indexed { base, .. } => 1 + color_space_depth(base),
-        ColorSpace::Separation { alternate, .. }
-        | ColorSpace::DeviceN { alternate, .. }
-        | ColorSpace::IccBased { alternate, .. } => 1 + color_space_depth(alternate),
-        ColorSpace::Pattern {
-            underlying: Some(base),
-        } => 1 + color_space_depth(base),
-        _ => 0,
-    }
-}
-
 /// Builds typed resources from PDF objects, sharing functions reached through references.
 pub struct ResourceLoader<'a> {
     pub doc: &'a PdfDoc,
@@ -168,6 +154,8 @@ pub struct ResourceLoader<'a> {
     decoded: Cell<usize>,
     /// Set when a colour space is looked up by its name in some resources.
     pub(crate) names_used: Cell<bool>,
+    /// Deepest `space()` recursion level reached while loading the current colour space.
+    max_space_depth: Cell<usize>,
     /// Loads fonts in other threads.
     gallery: RefCell<Option<Arc<Gallery>>>,
 }
@@ -189,6 +177,7 @@ impl<'a> ResourceLoader<'a> {
             tileless_entries: RefCell::default(),
             decoded: Cell::new(0),
             names_used: Cell::new(false),
+            max_space_depth: Cell::new(0),
             gallery: RefCell::default(),
         }
     }
@@ -537,21 +526,26 @@ impl<'a> ResourceLoader<'a> {
         if let Some(r) = obj.as_ref()
             && let Some((known, sub_depth)) = self.color_spaces.borrow().get(&r)
         {
-            if depth.saturating_add(*sub_depth) >= MAX_COLOR_SPACE_DEPTH {
+            let peak = depth.saturating_add(*sub_depth);
+            if peak >= MAX_COLOR_SPACE_DEPTH {
                 return Err(invalid("nested too deep or defined by itself"));
             }
+            self.max_space_depth
+                .set(self.max_space_depth.get().max(peak));
             return Ok(known.clone());
         }
         let prev_used = self.names_used.replace(false);
+        let prev_max = self.max_space_depth.replace(depth);
         let result = self.space_uncached(obj, resources, depth);
         let used = self.names_used.get();
+        let reached = self.max_space_depth.get();
         self.names_used.set(prev_used || used);
+        self.max_space_depth.set(prev_max.max(reached));
         let space = result?;
         if !used && let Some(r) = obj.as_ref() {
             let mut cache = self.color_spaces.borrow_mut();
             if cache.len() < MAX_CACHED_ENTRIES {
-                let sub_depth = color_space_depth(&space);
-                cache.insert(r, (space.clone(), sub_depth));
+                cache.insert(r, (space.clone(), reached.saturating_sub(depth)));
             }
         }
         Ok(space)
@@ -1029,7 +1023,9 @@ impl<'a> ResourceLoader<'a> {
             });
             drop(known);
             if !found {
-                self.unblended.borrow_mut().extend(seen);
+                let mut cache = self.unblended.borrow_mut();
+                let room = MAX_CACHED_ENTRIES.saturating_sub(cache.len());
+                cache.extend(seen.into_iter().take(room));
             }
             found
         })
