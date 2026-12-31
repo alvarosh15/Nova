@@ -103,6 +103,28 @@ impl Font {
         }
     }
 
+    /// Cut only at a character boundary. A composite code may need up to
+    /// four bytes, including bytes beyond the nominal end of this chunk.
+    pub(crate) fn chunk_len(&self, bytes: &[u8]) -> usize {
+        const CHUNK: usize = 16 * 1024;
+        if bytes.len() <= CHUNK {
+            return bytes.len();
+        }
+        if let Self::Outline(font) = self
+            && let Codes::Composite(c) = &font.codes
+        {
+            let mut end = 0;
+            while end < CHUNK {
+                let Some((_, n)) = c.cmap.next_code(&bytes[end..]) else {
+                    return bytes.len();
+                };
+                end += usize::from(n.max(1));
+            }
+            return end.min(bytes.len());
+        }
+        CHUNK
+    }
+
     /// Glyphs shown by a string.
     pub(crate) fn decode(&self, bytes: &[u8], out: &mut Vec<Glyph>) {
         let glyph = Glyph::simple;
@@ -967,6 +989,13 @@ fn embedded_program(
             let PdfObj::Stream(stream) = loader.doc.dict_get(descriptor, key)? else {
                 return Err(bad("font program is not a stream"));
             };
+            // ISO 32000-1 Table 126 gives the decoded TrueType program length.
+            if key == "FontFile2"
+                && let Some(n) = loader.integer(&stream.dict, "Length1")
+                && let Ok(size) = usize::try_from(n)
+            {
+                EmbeddedFont::check_program_size(size, &loader.budget)?;
+            }
             let data = loader.decode(&stream)?;
             // CIDs select glyphs through the charset of the `CFF ` table, not by glyph index.
             if composite

@@ -78,6 +78,14 @@ pub enum EmbeddedFont {
 }
 
 impl EmbeddedFont {
+    /// Check a known decoded font program length before allocating its buffer.
+    pub fn check_program_size(size: usize, budget: &Budget) -> NovaResult<()> {
+        if size > budget.max_stream_output_bytes.min(budget.max_memory_bytes) {
+            return Err(NovaError::LimitExceeded("decoded stream size".into()));
+        }
+        Ok(())
+    }
+
     /// Auto-detects and parses an embedded font stream (TrueType/OpenType SFNT, CFF, or Type 1).
     pub fn parse(data: &[u8]) -> NovaResult<Self> {
         if data.len() < 4 {
@@ -354,6 +362,22 @@ mod tests {
             font_matrix: Some(Matrix::new(0.001, 0.0, 0.0, 0.001, 0.0, 0.0)),
         };
         assert!((cff_outline.advance_width_1000() - 600.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn program_size_obeys_both_limits() {
+        for (memory, stream) in [(7, 8), (8, 7)] {
+            let budget = Budget {
+                max_memory_bytes: memory,
+                max_stream_output_bytes: stream,
+                ..Budget::default()
+            };
+            assert!(EmbeddedFont::check_program_size(7, &budget).is_ok());
+            assert!(matches!(
+                EmbeddedFont::check_program_size(8, &budget),
+                Err(NovaError::LimitExceeded(_))
+            ));
+        }
     }
 
     #[test]

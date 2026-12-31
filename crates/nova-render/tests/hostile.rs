@@ -681,3 +681,27 @@ fn results_are_reproducible() {
         assert!(first.0.pixmap.rgb == again.0.pixmap.rgb && first.1 == again.1);
     }
 }
+
+#[test]
+fn distant_line_crosses_the_entire_clip() {
+    let page = Doc::new().render("2 w -10000000 50 m 10000000 50 l S");
+    for x in [0, 50, 99] {
+        page.check((x, 50), [0; 3], 0);
+        page.check((x, 54), [255; 3], 0);
+    }
+}
+
+#[test]
+fn long_single_byte_text_keeps_its_advance() {
+    let doc =
+        Doc::new().resources("/Font << /F << /Type /Font /Subtype /Type1 /BaseFont /Courier /FirstChar 32 /LastChar 32 /Widths [600] >> >>");
+    let spaces = " ".repeat(32768);
+    let whole = doc.render(format!("BT /F 10 Tf -6 Tc 10 50 Td ({spaces}A) Tj ET"));
+    let short = doc.render("BT /F 10 Tf -6 Tc 10 50 Td (A) Tj ET");
+    assert!(short.ink() > 0.0);
+    for y in 0..100 {
+        for x in 0..100 {
+            assert_eq!(whole.at(x, y), short.at(x, y));
+        }
+    }
+}

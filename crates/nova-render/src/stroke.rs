@@ -310,6 +310,86 @@ pub(crate) fn small_disc(
     }))
 }
 
+/// A row of many overlapping, shallow segments can need a piece for every
+/// column of every edge. Limit concurrent scanner scratch without changing
+/// the edges, the band boundaries or the coverage integrator.
+pub(crate) fn crowded_mask(
+    verbs: &[PathVerb],
+    style: &StrokeStyle,
+    ctm: Matrix,
+    window: crate::raster::IRect,
+    budget: &Budget,
+    work: &crate::work::WorkMeter,
+) -> NovaResult<Option<crate::raster::CoverageMask>> {
+    use crate::pool::{bands, par_jobs, take};
+    use crate::scan::{BandIndex, Scanner};
+    use crate::shape::EdgeSink;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    if window.is_empty() || !style.dash_array.is_empty() || verbs.len() < 16384 {
+        return Ok(None);
+    }
+    let mut spans = 0usize;
+    for pair in verbs.windows(2) {
+        if let [
+            PathVerb::MoveTo(a) | PathVerb::LineTo(a),
+            PathVerb::LineTo(b),
+        ] = pair
+        {
+            let (a, b) = (ctm.transform_point(*a), ctm.transform_point(*b));
+            let left = a.x.min(b.x).max(f64::from(window.x0));
+            let right = a.x.max(b.x).min(f64::from(window.x1));
+            spans = spans.saturating_add((right - left) as usize);
+        }
+    }
+    if spans < window.area().saturating_mul(64) {
+        return Ok(None);
+    }
+    let mut edges = Vec::new();
+    let mut sink = EdgeSink::new(&mut edges, Vec::new(), window, budget);
+    stroke(
+        verbs,
+        style,
+        ctm,
+        window.to_rect(),
+        budget,
+        &mut Scratch::default(),
+        &mut sink,
+        None,
+    )?;
+    let rect = sink.rect().intersect(window);
+    let mut mask = crate::raster::CoverageMask::filled(rect, 0.0, budget.max_memory_bytes)?;
+    if !rect.is_empty() {
+        let index = BandIndex::new(&edges, rect);
+        let mut rest = &mut mask.alpha[..];
+        let jobs = bands(rect)
+            .map(|area| (area, take(&mut rest, area.area())))
+            .collect();
+        let used = AtomicU64::new(0);
+        par_jobs(
+            jobs,
+            nova_core::pool::default_threads().min(3),
+            Scanner::default,
+            |scanner, (area, out)| {
+                scanner.scan(
+                    &edges,
+                    index.as_ref(),
+                    nova_core::path::FillRule::NonZero,
+                    area,
+                    |y, runs| {
+                        let row = &mut out[(y - area.y0) as usize * area.width()..];
+                        for r in runs {
+                            row[(r.x0 - area.x0) as usize..(r.x1 - area.x0) as usize].fill(r.cover);
+                        }
+                    },
+                );
+                used.fetch_add(std::mem::take(&mut scanner.work), Ordering::Relaxed);
+            },
+        );
+        work.charge(used.into_inner())?;
+    }
+    Ok(Some(mask))
+}
+
 /// Adds to `out` the device-space polygons of a stroke, all with the same orientation. Returns the
 /// fraction of that area that is painted, which is 1 except for extremely fine dash patterns.
 ///

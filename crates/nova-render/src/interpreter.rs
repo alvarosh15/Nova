@@ -2164,6 +2164,18 @@ impl<'a> Renderer<'a> {
         }
         if fill.is_none() {
             self.note_stroke(&ctx.gs);
+            let window = ctx.gs.clip.bounds.intersect(self.layer.rect());
+            let style = self.line_style(&ctx.gs);
+            if let Some(mask) = crate::stroke::crowded_mask(
+                &path.verbs,
+                &style,
+                ctx.gs.ctm,
+                window,
+                &self.budget,
+                &self.work,
+            )? {
+                return self.paint_mask(ctx, mask.into(), Point::new(0.0, 0.0), true);
+            }
         }
         self.queue(ctx, Cow::Owned(path.verbs), ctx.gs.ctm, fill, None)
     }
@@ -2424,6 +2436,23 @@ impl<'a> Renderer<'a> {
         }
         self.work.charge(rope.len() as u64 * 16)?;
         let style = self.line_style(&ctx.gs);
+        // Keep compressed paths compressed when even probing them is expensive.
+        if rope.len().saturating_mul(size_of::<PathVerb>())
+            <= (self.budget.max_memory_bytes / 8).min(64 << 20)
+        {
+            let mut verbs = Vec::new();
+            rope.unpack(&mut verbs);
+            if let Some(mask) = crate::stroke::crowded_mask(
+                &verbs,
+                &style,
+                ctx.gs.ctm,
+                window,
+                &self.budget,
+                &self.work,
+            )? {
+                return self.paint_mask(ctx, mask.into(), Point::new(0.0, 0.0), true);
+            }
+        }
         if let Some(batch) = self.layer.batch() {
             batch.stroke_rope(rope, ctx.gs.ctm, &style, clip, window, paint);
         }
@@ -3206,13 +3235,22 @@ impl<'a> Renderer<'a> {
         let font = font.ok_or_else(|| bad("no usable font selected"))?;
         // Glyphs may show text themselves, in a buffer of their own.
         let mut glyphs = std::mem::take(&mut self.glyphs);
-        glyphs.clear();
-        font.decode(bytes, &mut glyphs);
-        let result = self.work.charge(glyphs.len() as u64 * OPERATOR_COST);
-        let result = result.and_then(|()| match self.text_waits(ctx) {
-            true => self.keep_glyphs(ctx, &font, &glyphs),
-            false => self.show_glyphs(ctx, &font, &glyphs, false),
-        });
+        let mut rest = bytes;
+        let result = (|| {
+            while !rest.is_empty() {
+                let (chunk, tail) = rest.split_at(font.chunk_len(rest));
+                rest = tail;
+                glyphs.clear();
+                font.decode(chunk, &mut glyphs);
+                self.work.charge(glyphs.len() as u64 * OPERATOR_COST)?;
+                if self.text_waits(ctx) {
+                    self.keep_glyphs(ctx, &font, &glyphs)?;
+                } else {
+                    self.show_glyphs(ctx, &font, &glyphs, false)?;
+                }
+            }
+            Ok(())
+        })();
         self.glyphs = glyphs;
         result
     }

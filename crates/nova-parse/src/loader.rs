@@ -14,7 +14,7 @@ use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 /// First guess of an object's size; grows geometrically while the lexer runs out of bytes.
 const INITIAL_WINDOW: usize = 1024;
-const MAX_OBJSTM_CACHE: usize = 1536 * 1024 * 1024;
+const MAX_OBJSTM_CACHE: usize = 64 * 1024 * 1024;
 const MAX_FILTERS: usize = 32;
 
 /// Why an object could not be read.
@@ -428,11 +428,58 @@ impl Loader {
                 .ok_or_else(|| parse_error(format!("object stream {container}: invalid /{key}")))
         };
         let (count, first) = (int("N")?, int("First")?);
-        let data = self.decode(stream, &resolve, 0)?;
+        // A container shares space with its parsed objects and the rest of the cache.
+        let limit = (self.budget.max_memory_bytes / 2).min(MAX_OBJSTM_CACHE);
+        let data = match self.object_prefix(stream, count, first, limit) {
+            Some(data) => data,
+            None => self.decode_bounded(stream, &resolve, 0, limit)?,
+        };
         let stm = Arc::new(parse_object_stream(data, count, first)?);
         let weight = stm.data.len() + stm.objects.len() * size_of::<(u32, u32)>() + 64;
         lock().insert(offset, Arc::clone(&stm), weight);
         Ok(stm)
+    }
+
+    /// A single self-delimiting object needs no trailing padding (§7.5.7).
+    /// Probe a small window only. Other filters, longer bodies and incomplete
+    /// tokens go through the ordinary decoder and its full validation.
+    fn object_prefix(
+        &self,
+        stream: &PdfStream,
+        count: usize,
+        first: usize,
+        limit: usize,
+    ) -> Option<Vec<u8>> {
+        use std::io::Read;
+        const WINDOW: usize = 4096;
+        if count != 1
+            || first >= WINDOW
+            || limit.min(self.budget.max_stream_output_bytes) < WINDOW
+            || stream.data_len < WINDOW as u64
+            || !matches!(self.security_state(), SecurityState::None)
+            || stream.dict.contains_key("F")
+            || stream.dict.contains_key("DecodeParms")
+            || stream.dict.get("Filter")?.as_name()? != b"FlateDecode"
+        {
+            return None;
+        }
+        let raw =
+            crate::source::StreamReader::new(&self.source, stream.data_offset, stream.data_len);
+        let mut data = vec![0; WINDOW];
+        nova_codec::FlateDecoder::new(raw, limit)
+            .read_exact(&mut data)
+            .ok()?;
+        let mut header = Lexer::new(&data[..first]);
+        let (Token::Int(_), Token::Int(0)) = (header.next_token().ok()?, header.next_token().ok()?)
+        else {
+            return None;
+        };
+        let mut lexer = Lexer::new(&data[first..]);
+        self.parse_body(&mut lexer, None).ok()?;
+        if lexer.hit_end() {
+            return None;
+        }
+        Some(data)
     }
 
     /// Raw bytes of a stream, bounded by the memory budget.
@@ -449,13 +496,23 @@ impl Loader {
         resolve: &dyn Fn(&PdfObj) -> NovaResult<PdfObj>,
         depth: usize,
     ) -> NovaResult<Vec<u8>> {
+        self.decode_bounded(stream, resolve, depth, self.budget.max_stream_output_bytes)
+    }
+
+    fn decode_bounded(
+        &self,
+        stream: &PdfStream,
+        resolve: &dyn Fn(&PdfObj) -> NovaResult<PdfObj>,
+        depth: usize,
+        limit: usize,
+    ) -> NovaResult<Vec<u8>> {
         if stream.dict.contains_key(b"F") {
             return Err(NovaError::Unsupported(
                 "stream data in an external file".into(),
             ));
         }
         let (names, parms) = self.filters(&stream.dict, resolve, depth)?;
-        let max_output = self.budget.max_stream_output_bytes;
+        let max_output = self.budget.max_stream_output_bytes.min(limit);
         let too_long =
             || NovaError::LimitExceeded(format!("stream decodes to more than {max_output} bytes"));
         let names_ref: Vec<&[u8]> = names.iter().map(Vec::as_slice).collect();
@@ -485,10 +542,15 @@ impl Loader {
             }
             return Ok(raw);
         }
-        let decoded = match self
-            .decoder
-            .decode_stream(&raw, f_names, f_parms, &self.budget)
-        {
+        let decoded = match self.decoder.decode_stream(
+            &raw,
+            f_names,
+            f_parms,
+            &Budget {
+                max_stream_output_bytes: max_output,
+                ..self.budget
+            },
+        ) {
             Ok(decoded) => decoded,
             // When `/Encrypt` itself was syntactically damaged or not a dictionary, streams may
             // still contain undecrypted ciphertext that fails filter decoding; yield empty bytes
@@ -663,10 +725,39 @@ fn parse_object_stream(data: Vec<u8>, count: usize, first: usize) -> NovaResult<
             objects
         }
     };
-    let body = data[first..].to_vec().into_boxed_slice();
+    let mut data = data;
+    data.drain(..first);
+    let body = data.into_boxed_slice();
     Ok(ObjStm {
         data: body,
         objects: objects.into_boxed_slice(),
         by_number: OnceLock::new(),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn object_container_limit_is_local_to_decode() {
+        let budget = Budget::default();
+        let data = b"8 0 <<>>";
+        let source = PdfSource::from_bytes(data.to_vec(), &budget);
+        let loader = Loader::new(source, Arc::new(crate::NoopDecoder), budget);
+        let stream = PdfStream {
+            dict: PdfDict::new(),
+            data_offset: 0,
+            data_len: data.len() as u64,
+            obj_ref: None,
+        };
+        let resolve = |o: &PdfObj| Ok(o.clone());
+        assert!(matches!(
+            loader.decode_bounded(&stream, &resolve, 0, 7),
+            Err(NovaError::LimitExceeded(_))
+        ));
+        let decoded = loader.decode(&stream, &resolve, 0).unwrap();
+        let container = parse_object_stream(decoded, 1, 4).unwrap();
+        assert_eq!(container.locate(8, 0), Some(&b"<<>>"[..]));
+    }
 }
