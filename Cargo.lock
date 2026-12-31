@@ -4,7 +4,7 @@ version = 4
 
 [[package]]
 name = "nova-cli"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "nova-core",
  "nova-parse",
@@ -13,14 +13,14 @@ dependencies = [
 
 [[package]]
 name = "nova-codec"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "nova-core",
 ]
 
 [[package]]
 name = "nova-color"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "nova-core",
  "nova-ps",
@@ -28,18 +28,18 @@ dependencies = [
 
 [[package]]
 name = "nova-core"
-version = "0.6.0"
+version = "0.7.0"
 
 [[package]]
 name = "nova-font"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "nova-core",
 ]
 
 [[package]]
 name = "nova-parse"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "nova-codec",
  "nova-core",
@@ -47,14 +47,14 @@ dependencies = [
 
 [[package]]
 name = "nova-ps"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "nova-core",
 ]
 
 [[package]]
 name = "nova-render"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "nova-codec",
  "nova-color",
