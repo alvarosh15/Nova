@@ -190,3 +190,14 @@ fn t4_zero_white_run_splits_black_without_stalling() {
     let bytes = pack("00110101 10 00110101 0011");
     assert_eq!(decode_ccitt(&bytes, &params(0, 1), 1).unwrap(), [255]);
 }
+
+#[test]
+fn t6_short_eofb_requires_complete_rows_and_zero_tail() {
+    let mut p = params(-1, 1);
+    p.end_of_block = true;
+    let bytes = pack("1 000000000001 00000000");
+    assert_eq!(decode_ccitt(&bytes, &p, 2).unwrap(), [0]);
+    assert!(decode_ccitt(&pack("1 000000000001 00000001"), &p, 2).is_err());
+    p.rows = 2;
+    assert!(decode_ccitt(&bytes, &p, 2).is_err());
+}

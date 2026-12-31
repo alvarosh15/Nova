@@ -654,6 +654,7 @@ impl<'a> Renderer<'a> {
         if stored > MAX_STORED_CONTENT {
             let parts: Vec<ContentPart> = streams
                 .iter()
+                .filter(|s| s.data_len != 0)
                 .map(|s| ContentPart::new(&self.loader, s))
                 .collect();
             // Medium streams (8..64 KB compressed) almost always expand to <512 KB.
@@ -688,16 +689,18 @@ impl<'a> Renderer<'a> {
             return Ok(PageContent::Parts(parts, window));
         }
         let mut content = Vec::new();
-        let mut first_error = None;
-        let mut decoded_any = false;
         for stream in &page.content_streams {
+            // Empty content contributes no operators, even when the producer
+            // retained a filter on the placeholder stream.
+            if stream.data_len == 0 {
+                continue;
+            }
             match self.loader.doc.stream_decoded_bytes(stream) {
                 Ok(part) => {
                     let total = content.len().saturating_add(part.len());
                     if total > self.budget.max_stream_output_bytes {
                         return Err(NovaError::LimitExceeded("page content too long".into()));
                     }
-                    decoded_any = true;
                     if content.is_empty() {
                         content = part;
                     } else {
@@ -708,14 +711,10 @@ impl<'a> Renderer<'a> {
                 Err(e) if is_fatal(&e) => return Err(e),
                 Err(e) => {
                     self.warn(format!("page content: {e}"));
-                    first_error.get_or_insert(e);
                 }
             }
         }
-        match first_error {
-            Some(e) if !decoded_any => Err(e),
-            _ => Ok(PageContent::Whole(content)),
-        }
+        Ok(PageContent::Whole(content))
     }
 
     fn run_page(&mut self, ctx: &mut Ctx, content: PageContent) -> NovaResult<()> {
@@ -800,8 +799,8 @@ impl<'a> Renderer<'a> {
     /// was nothing to run.
     fn report_content(&mut self, what: &str, outcome: Mutex<ContentOutcome>) -> NovaResult<()> {
         let outcome = outcome.into_inner().unwrap_or_else(PoisonError::into_inner);
-        for (i, e) in outcome.errors.into_iter().enumerate() {
-            if is_fatal(&e) || (i == 0 && !outcome.decoded_any) {
+        for e in outcome.errors {
+            if is_fatal(&e) {
                 return Err(e);
             }
             self.warn(format!("{what}: {e}"));
@@ -2984,7 +2983,7 @@ impl<'a> Renderer<'a> {
                 };
                 Picture::new(image, &place)
             })?;
-            let Some(picture) = picture else {
+            let Some(mut picture) = picture else {
                 continue;
             };
             let mut paint = Self::plain_paint(ctx, false);
@@ -2993,9 +2992,23 @@ impl<'a> Renderer<'a> {
             }
             if can_wait && self.layer.batch().is_some() {
                 if paint.alpha > 0.0
-                    && let clip = self.clip_of(gs)?
+                    && let mut clip = self.clip_of(gs)?
                     && let Some(batch) = self.layer.batch()
                 {
+                    // Intersect aligned edges geometrically before sampling.
+                    // Multiplying two coverages at a shared edge leaves a seam.
+                    if let Some(frame) = clip.frame
+                        && let Some(path) = &mut picture.outline
+                        && ((gs.ctm.b == 0.0 && gs.ctm.c == 0.0)
+                            || (gs.ctm.a == 0.0 && gs.ctm.d == 0.0))
+                    {
+                        let Some(r) = path.bounds().and_then(|b| b.intersect(frame)) else {
+                            continue;
+                        };
+                        *path = Path::new();
+                        path.push_rect(r.x0, r.y0, r.width(), r.height());
+                        clip = Clip::rect(clip.bounds);
+                    }
                     batch.picture(picture, &clip, clip.bounds.intersect(bounds), paint);
                     self.paint_if_full()?;
                 }

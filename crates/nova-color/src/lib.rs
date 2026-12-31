@@ -295,6 +295,20 @@ mod tests {
             1e-12,
         );
 
+        let registration = ColorSpace::Separation {
+            name: b"All".to_vec(),
+            alternate: Box::new(ColorSpace::DeviceCMYK),
+            tint_transform: Arc::new(PdfFunction::Exponential(
+                ExponentialFunction::new((0.0, 1.0), None, vec![0.0; 4], vec![1.0; 4], 1.0)
+                    .unwrap(),
+            )),
+        };
+        approx_rgb(
+            registration.to_rgb(&[0.5], &budget).unwrap(),
+            cmyk_to_srgb(0.5, 0.5, 0.5, 0.5),
+            1e-12,
+        );
+
         // DeviceN (2 colorants -> DeviceRGB via Type 4 PS function)
         let dn_fn = Arc::new(PdfFunction::PostScript(
             PostScriptFunction::parse(

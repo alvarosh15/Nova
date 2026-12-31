@@ -641,6 +641,19 @@ pub(super) fn decode_rows(
             while seen < count && (p.k <= 0 || probe.bit().ok() == Some(true)) && probe.eol() {
                 seen += 1;
             }
+            // Some T.6 encoders flush only the first EOL of EOFB and
+            // zero bits from the second. Accept this only at physical EOF
+            // after every declared row, never while locating inline data.
+            if !prefix
+                && p.k < 0
+                && complete
+                && seen == 1
+                && len - bits.pos < 12
+                && (bits.pos..len).all(|i| input[i / 8] & (0x80 >> (i % 8)) == 0)
+            {
+                bits.pos = len;
+                break;
+            }
             if seen == count
                 || (!prefix
                     && p.k == 0

@@ -10,7 +10,7 @@ use crate::transparency::SoftMaskValues;
 use crate::work::WorkMeter;
 use nova_color::{BlendMode, ColorSpace};
 use nova_core::path::StrokeStyle;
-use nova_core::{Budget, Matrix, NovaError, NovaResult};
+use nova_core::{Budget, Matrix, NovaError, NovaResult, Rect};
 use std::cell::{OnceCell, RefCell};
 use std::rc::Rc;
 use std::sync::Arc;
@@ -24,13 +24,19 @@ const MAX_SAVED_STATES: usize = 4_000_000;
 pub struct Clip {
     /// Only shrinks as paths are added.
     pub bounds: IRect,
+    /// Exact rectangular path within bounds, when the clip has only rectangular edges.
+    pub(crate) frame: Option<Rect>,
     /// `None` means that every pixel of `bounds` is inside.
     pub(crate) node: Option<Arc<ClipNode>>,
 }
 
 impl Clip {
     pub const fn rect(bounds: IRect) -> Self {
-        Self { bounds, node: None }
+        Self {
+            bounds,
+            node: None,
+            frame: None,
+        }
     }
 
     /// Clip reduced to the area of `shape`.
@@ -39,13 +45,21 @@ impl Clip {
         if bounds.is_empty() {
             return Self::rect(IRect::EMPTY);
         }
+        let frame = shape.as_rect().and_then(|r| match &self.node {
+            None => Some(r),
+            Some(_) => self.frame?.intersect(r),
+        });
         let node = if covers(&shape.edges, shape.rule, bounds) {
             self.node.clone()
         } else {
             let node = ClipNode::new(self.node.clone(), shape, bounds);
             Some(Arc::new(node))
         };
-        Self { bounds, node }
+        Self {
+            bounds,
+            node,
+            frame,
+        }
     }
 
     /// Clip that also multiplies coverage by a soft mask.
@@ -61,6 +75,7 @@ impl Clip {
         Self {
             bounds,
             node: Some(Arc::new(node)),
+            frame: None,
         }
     }
 

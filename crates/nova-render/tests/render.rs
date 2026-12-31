@@ -954,13 +954,15 @@ fn long_damaged_content_is_painted_up_to_the_damage() {
     // The next stream is not lost.
     page.check((80, 80), GREEN, 0);
 
-    // Nothing at all can be read: the page fails, as when its content is short.
+    // Nothing at all can be read: warn and leave the page blank, matching standard viewers.
     let mut broken = flate(content.as_bytes());
     broken[2] = 7;
-    let doc = Doc::new().stream(5, "/Filter /FlateDecode", &broken);
-    assert!(render(doc.with_content(b"5 0 R".to_vec())).is_err());
-    let doc = Doc::new().stream(5, "/Filter /FlateDecode", &broken[..1000]);
-    assert!(render(doc.with_content(b"5 0 R".to_vec())).is_err());
+    for bytes in [&broken[..], &broken[..1000]] {
+        let doc = Doc::new().stream(5, "/Filter /FlateDecode", bytes);
+        let (page, warnings) = render(doc.with_content(b"5 0 R".to_vec())).unwrap();
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        Picture(page).check((20, 20), WHITE, 0);
+    }
 }
 
 // ---- Colour -----------------------------------------------------------------------------------
@@ -2730,5 +2732,28 @@ fn curved_modes_know_the_edges_of_everything_below() {
     ] {
         let (error, x, y) = worst_edge(&doc, &content);
         assert!(error < 6.0, "{name}: {error} at ({x}, {y})");
+    }
+}
+
+#[test]
+fn empty_filtered_page_content_is_a_noop() {
+    let file = Doc::new().with_content(stream("/Filter /FlateDecode", b""));
+    let (page, warnings) = render(file).unwrap();
+    assert!(warnings.is_empty());
+    Picture(page).check((50, 50), WHITE, 0);
+}
+
+#[test]
+fn touching_images_share_fractional_pixels_even_at_a_clip_edge() {
+    let doc = Doc::new().resources("/XObject << /I 10 0 R >>").stream(
+        10,
+        "/Subtype /Image /Width 1 /Height 1 /BitsPerComponent 8 /ColorSpace /DeviceRGB",
+        BLACK,
+    );
+    for clip in ["", "10 10 80 40.5 re W n"] {
+        let page = doc.render(format!(
+            "q 80 0 0 40 10 50.5 cm /I Do Q q {clip} 80 0 0 40.5 10 10 cm /I Do Q"
+        ));
+        page.check((50, 50), BLACK, 1);
     }
 }

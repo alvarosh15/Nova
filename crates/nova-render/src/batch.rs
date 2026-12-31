@@ -5455,26 +5455,43 @@ impl<'c> Painter<'c> {
         ) && paint.mode == BlendMode::Normal
             && !brush.is_rowed
             && clip.is_none_or(|clip| clip.is_hard);
-        if !is_piece {
+        // A non-stencil image is a quadrilateral with a varying ink. Keep
+        // its edge samples so adjoining strips share the boundary pixel.
+        let image_piece = matches!(shape, Area::Picture { picture, outline: Some(_) } if !picture.is_stencil)
+            && paint.mode == BlendMode::Normal
+            && clip.is_none_or(|c| c.is_hard);
+        let mut polygon = |rows: &mut Rows<'_>,
+                           edges: &[Edge],
+                           index: Option<&BandIndex>,
+                           rule,
+                           ink: &Brush<'_>| {
+            self.scanner
+                .scan_points(edges, index, rule, area, |y, runs, points| {
+                    for (run, points) in runs.iter().zip(points) {
+                        let piece = Piece::new(run.cover, *points);
+                        match clip {
+                            None => rows.blend_part(y, *run, Some(piece), ink),
+                            Some(clip) => through(std::slice::from_ref(run), clip, y, |part| {
+                                let piece = Some(piece).filter(|_| part.cover == run.cover);
+                                rows.blend_part(y, part, piece, ink);
+                            }),
+                        }
+                    }
+                });
+        };
+        if !is_piece && !image_piece {
             rows.close(area, clip);
         } else if let Area::Edges {
             range, index, rule, ..
         } = shape
         {
-            let edges = &ready.edges[range.clone()];
-            self.scanner
-                .scan_points(edges, index.as_ref(), *rule, area, |y, runs, points| {
-                    for (run, points) in runs.iter().zip(points) {
-                        let piece = Piece::new(run.cover, *points);
-                        match clip {
-                            None => rows.blend_part(y, *run, Some(piece), brush),
-                            Some(clip) => through(std::slice::from_ref(run), clip, y, |part| {
-                                let piece = Some(piece).filter(|_| part.cover == run.cover);
-                                rows.blend_part(y, part, piece, brush);
-                            }),
-                        }
-                    }
-                });
+            polygon(
+                rows,
+                &ready.edges[range.clone()],
+                index.as_ref(),
+                *rule,
+                brush,
+            );
             return Ok(());
         }
         // The work must be the same as when scanning, down to the last unit, so that limits do not
@@ -5578,6 +5595,17 @@ impl<'c> Painter<'c> {
                     }),
                     is_rowed: false,
                 };
+                if image_piece && let Some((range, index)) = outline {
+                    polygon(
+                        rows,
+                        &ready.edges[range.clone()],
+                        index.as_ref(),
+                        FillRule::NonZero,
+                        &own,
+                    );
+                    self.pixels = pixels;
+                    return Ok(());
+                }
                 let mut blend = |y: i32, runs: &[Run]| {
                     if !picture.is_stencil {
                         return rows.blend_runs(y, runs, clip, &own);
