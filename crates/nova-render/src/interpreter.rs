@@ -795,8 +795,8 @@ impl<'a> Renderer<'a> {
         result
     }
 
-    /// Reports what was wrong with the data of some content that has run. It is an error if there
-    /// was nothing to run.
+    /// Reports what was wrong with the data of some content that has run. Fatal errors abort;
+    /// non-fatal stream errors become warnings.
     fn report_content(&mut self, what: &str, outcome: Mutex<ContentOutcome>) -> NovaResult<()> {
         let outcome = outcome.into_inner().unwrap_or_else(PoisonError::into_inner);
         for e in outcome.errors {

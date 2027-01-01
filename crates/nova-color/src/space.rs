@@ -547,10 +547,10 @@ impl ColorSpace {
                 }
                 let t = clamp01(components[0]);
                 if name.as_slice() == b"All" {
-                    // Registration ink applies the same tint to every
-                    // process plate of a subtractive output space.
-                    if matches!(alternate.as_ref(), Self::DeviceCMYK) {
-                        return Ok(cmyk_to_srgb(t, t, t, t));
+                    // Registration ink applies the same tint to every process plate of a
+                    // 4-channel subtractive (CMYK or CMYK ICC) alternate space (§8.6.6.4).
+                    if alternate.num_components() == 4 {
+                        return alternate.to_rgb_with_depth(&[t, t, t, t], budget, depth + 1);
                     }
                     let v = 1.0 - t;
                     return Ok([v, v, v]);
