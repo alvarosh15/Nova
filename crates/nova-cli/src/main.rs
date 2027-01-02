@@ -187,13 +187,14 @@ fn output_path(prefix: &OsStr, n: usize) -> PathBuf {
 }
 
 /// Opens a file and reports it, or why it could not be opened.
-fn open(file: &OsStr, out: &mut impl Write) -> io::Result<Option<PdfDoc>> {
+fn open(file: &OsStr, out: &mut impl Write) -> io::Result<Option<(PdfDoc, usize)>> {
     let start = Instant::now();
     match PdfDoc::open(file, Arc::new(CodecStreamDecoder), Budget::default()) {
         Ok(doc) => {
             let seconds = start.elapsed().as_secs_f64();
-            emit(out, &open_line(seconds, doc.page_count()))?;
-            Ok(Some(doc))
+            let count = doc.page_count();
+            emit(out, &open_line(seconds, count))?;
+            Ok(Some((doc, count)))
         }
         Err(e) => {
             emit(out, &open_error_line(&e.to_string()))?;
@@ -283,10 +284,9 @@ fn serve(
     out: &mut (impl Write + Send),
 ) -> io::Result<bool> {
     emit(out, &engine_line())?;
-    let Some(doc) = open(file, out)? else {
+    let Some((doc, count)) = open(file, out)? else {
         return Ok(false);
     };
-    let count = doc.page_count();
     with_session(&doc, out, |session, out| {
         let mut buffer = Vec::new();
         loop {
@@ -311,7 +311,10 @@ fn serve(
                 b"quit" => return Ok(true),
                 _ => {}
             }
-            if let Some(answer) = inspect(session, line, count) {
+            // Numeric requests are the common case during scrolling.
+            if !line.first().is_some_and(u8::is_ascii_digit)
+                && let Some(answer) = inspect(session, line, count)
+            {
                 emit(out, &answer)?;
                 continue;
             }
@@ -341,10 +344,9 @@ fn render_pages(
         emit(out, &open_error_line("invalid side in pixels"))?;
         return Ok(false);
     };
-    let Some(doc) = open(file, out)? else {
+    let Some((doc, count)) = open(file, out)? else {
         return Ok(false);
     };
-    let count = doc.page_count();
     // All the pages in the same session, which remembers what they share.
     with_session(&doc, out, |session, out| {
         let mut complete = true;

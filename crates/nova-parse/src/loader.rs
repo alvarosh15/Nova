@@ -19,6 +19,7 @@ const MAX_OBJSTM_DECODE: usize = 64 * 1024 * 1024;
 /// Total decoded `/ObjStm` cache capacity (`GenCache` keeps up to half in each generation, so
 /// 1 GiB holds ~512 MiB of active working-set streams without thrashing on million-page trees).
 const MAX_OBJSTM_CACHE: usize = 1024 * 1024 * 1024;
+const PROBE_BYTES: usize = 512 * 1024;
 const MAX_FILTERS: usize = 32;
 
 /// Why an object could not be read.
@@ -92,6 +93,10 @@ impl ObjStm {
                 self.objects[by_number[i] as usize].1
             }
         };
+        self.data.get(offset as usize..)
+    }
+
+    pub(crate) fn body_at(&self, offset: u32) -> Option<&[u8]> {
         self.data.get(offset as usize..)
     }
 
@@ -380,6 +385,78 @@ impl Loader {
         };
         memo.insert(from, found);
         Ok(found)
+    }
+
+    pub(crate) fn probe_limit(&self) -> usize {
+        (self.budget.max_memory_bytes / 2).min(MAX_OBJSTM_CACHE) / PROBE_BYTES
+    }
+
+    /// Speculation must not churn the normal cache, trigger repair, chase
+    /// indirect lengths or run an arbitrary filter chain. Restrict it to
+    /// small, self-contained Flate streams with a verified direct length.
+    pub(crate) fn probe_container(&self, table: &XrefTable, container: u32) -> Option<Arc<ObjStm>> {
+        let XrefEntry::InFile { offset, .. } = table.lookup(self, container).ok()?? else {
+            return None;
+        };
+        if let Some(stm) = self
+            .objstms
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&offset)
+        {
+            return (stm.data.len() <= PROBE_BYTES && stm.objects.len() <= 8192).then_some(stm);
+        }
+        let window = self.source.window(offset, INITIAL_WINDOW).ok()?;
+        let mut lx = Lexer::new(&window[..window.len().min(INITIAL_WINDOW)]);
+        if lx.next_token().ok()? != Token::Int(i64::from(container))
+            || !matches!(lx.next_token(), Ok(Token::Int(_)))
+            || lx.next_token().ok()? != Token::Keyword(b"obj")
+        {
+            return None;
+        }
+        let (PdfObj::Dict(dict), Some(data_offset), _) =
+            self.parse_body(&mut lx, Some(offset)).ok()?
+        else {
+            return None;
+        };
+        let int = |key: &str| usize::try_from(dict.get(key)?.as_i64()?).ok();
+        let (count, first, len) = (int("N")?, int("First")?, int("Length")?);
+        if !(2..=8192).contains(&count)
+            || first > PROBE_BYTES
+            || len > PROBE_BYTES
+            || dict.get("Type")?.as_name()? != b"ObjStm"
+            || dict.get("Filter")?.as_name()? != b"FlateDecode"
+            || dict.contains_key("DecodeParms")
+            || dict.contains_key("F")
+            || !matches!(self.security_state(), SecurityState::None)
+        {
+            return None;
+        }
+        let tail = self
+            .source
+            .window(data_offset.checked_add(len as u64)?, 32)
+            .ok()?;
+        let skip = tail
+            .iter()
+            .take(16)
+            .take_while(|b| crate::lexer::is_whitespace(**b))
+            .count();
+        if !tail[skip..].starts_with(b"endstream") {
+            return None;
+        }
+        let stream = PdfStream {
+            dict,
+            data_offset,
+            data_len: len as u64,
+            obj_ref: Some(ObjRef::new(container, 0)),
+        };
+        let limit = PROBE_BYTES
+            .min(MAX_OBJSTM_DECODE)
+            .min(self.budget.max_memory_bytes / 2);
+        let data = self
+            .decode_bounded(&stream, &|o| Ok(o.clone()), 0, limit)
+            .ok()?;
+        Some(Arc::new(parse_object_stream(data, count, first).ok()?))
     }
 
     /// Decoded object stream `container`.

@@ -92,18 +92,22 @@ impl PdfDoc {
 
     fn open_with_startxref(&mut self) -> NovaResult<()> {
         let start = self.loader.find_startxref()?;
-        let header = self.loader.header_offset()?;
         let result = self
             .loader
             .read_xref(start, 0)
             .and_then(|t| self.adopt(t, false));
         match result {
             // Offsets may count from the header instead of from the start of the file (§7.5.2).
-            Err(e) if header > 0 && !matches!(e, NovaError::Io(_)) => self
-                .loader
-                .read_xref(start, header)
-                .and_then(|t| self.adopt(t, false))
-                .map_err(|_| e),
+            Err(e) if !matches!(e, NovaError::Io(_)) => {
+                let header = self.loader.header_offset()?;
+                if header == 0 {
+                    return Err(e);
+                }
+                self.loader
+                    .read_xref(start, header)
+                    .and_then(|t| self.adopt(t, false))
+                    .map_err(|_| e)
+            }
             other => other,
         }
     }
@@ -176,6 +180,10 @@ impl PdfDoc {
     /// Upper bound of the number of indirect objects.
     pub fn object_count(&self) -> u64 {
         self.table.entry_count()
+    }
+
+    pub(crate) fn primary_table(&self) -> &XrefTable {
+        &self.table
     }
 
     fn rebuilt_table(&self) -> Option<&XrefTable> {

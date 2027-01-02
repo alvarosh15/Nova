@@ -25,7 +25,8 @@ const DENSE_DEPTH: u32 = 64;
 const CHECKPOINT_INTERVAL: u32 = 32;
 const MAX_CHECKPOINTS: usize = 1 << 20;
 /// Nodes with at least this many children are kept in memory.
-const WIDE_NODE: usize = 2;
+const WIDE_NODE: usize = 8;
+const MAX_PREFETCH_KIDS: usize = 8;
 const MAX_WIDE_KIDS: usize = 1 << 23;
 
 const INHERITABLE: [&str; 4] = ["MediaBox", "CropBox", "Rotate", "Resources"];
@@ -202,6 +203,7 @@ pub(crate) struct PageTree {
     checkpoints: Checkpoints,
     wide: HashMap<ObjRef, Node>,
     wide_kids: usize,
+    hints: PageHints,
 }
 
 impl PageTree {
@@ -403,6 +405,13 @@ impl PdfDoc {
                 return Err(too_many_steps().into());
             }
             tree.checkpoints.record(&mut cursor);
+            if nodes == 128
+                && target - cursor.start > 4096
+                && tree.exact.is_none()
+                && tree.hints.entries.is_empty()
+            {
+                tree.hints = self.page_hints(tree, &cursor, target - cursor.start);
+            }
             let mut node = match prefetched.take() {
                 Some((r, node)) if matches!(cursor.id, NodeId::Ref(cur) if cur == r) => node,
                 _ => self.take_node(tree, &cursor.id)?,
@@ -499,7 +508,7 @@ impl PdfDoc {
                 && let Kid::Ref(r) = node.kids[i]
                 && !tree.wide.contains_key(&r)
             {
-                self.summarize_or_prefetch(r, remaining, kids_scratch)
+                self.summarize_or_prefetch(&tree.hints, r, remaining, kids_scratch)
             } else {
                 (self.kid_summary(tree, cursor, i, &node.kids[i]), None)
             };
@@ -525,13 +534,37 @@ impl PdfDoc {
     /// in the same pass so `descend` does not look up and lex it a second time.
     fn summarize_or_prefetch(
         &self,
+        hints: &PageHints,
         r: ObjRef,
         remaining: u32,
         kids_scratch: &mut Vec<Kid>,
     ) -> (Summary, Option<Node>) {
-        match self.with_object(r, &mut |lx| {
+        if r.gen_num == 0
+            && let Some(hint) = hints.entries.get(r.obj_num as usize)
+        {
+            if let Some((summary, keep)) = hint.unpack(remaining, kids_scratch) {
+                return (
+                    summary,
+                    keep.then(|| Node {
+                        kids: std::mem::take(kids_scratch),
+                        own: None,
+                        ends: Vec::new(),
+                    }),
+                );
+            }
+            if let Some(dict) = hints.branches.get(&r.obj_num) {
+                let summary = self.summarize_dict(dict);
+                if matches!(summary, Summary::Node(Some(count)) if remaining < count)
+                    && let Ok(node) = self.node_from_dict(dict)
+                {
+                    return (summary, Some(node));
+                }
+            }
+        }
+        let result = self.with_object(r, &mut |lx| {
             skim_summary_and_kids(lx, remaining, kids_scratch)
-        }) {
+        });
+        match result {
             Ok(Some(Some((summary, has_kids)))) => (
                 summary,
                 has_kids.then(|| Node {
@@ -626,6 +659,10 @@ impl PdfDoc {
                 self.load_node_dict(*r)?
             }
         };
+        self.node_from_dict(&dict)
+    }
+
+    fn node_from_dict(&self, dict: &PdfDict) -> NovaResult<Node> {
         let to_kid = |kid: &PdfObj| match kid {
             PdfObj::Ref(r) => Kid::Ref(*r),
             PdfObj::Dict(dict) => Kid::Direct(dict.clone()),
@@ -691,6 +728,13 @@ impl PdfDoc {
             counts.insert(r, None);
         }
         let node = self.take_node(tree, &root)?;
+        // Each edge advances exactly one of the two counters, even for
+        // repeated or cyclic references. A flat root alone can exceed both
+        // budgets combined, so avoid fetching hundreds of children in vain.
+        if node.kids.len() >= limit.saturating_mul(2) && limit != 0 {
+            tree.put_back(&root, node);
+            return Ok(false);
+        }
         let mut stack = vec![Frame {
             id: root,
             node,
@@ -775,6 +819,7 @@ impl PdfDoc {
         tree.total = Some(total);
         // These may derive from wrong /Count values.
         tree.checkpoints = Checkpoints::default();
+        tree.hints = PageHints::default();
         for node in tree.wide.values_mut() {
             node.ends.clear();
         }
@@ -928,6 +973,86 @@ impl Walk {
     }
 }
 
+/// Recognize a small, unambiguous subset of page dictionaries. Work on a private
+/// slice so a miss leaves the lexer untouched, including its end-of-window flag.
+/// In particular we must reach the closing >> before accepting a branch: later
+/// entries can change the attributes inherited by its descendants.
+fn simple_page(mut bytes: &[u8], kids: &mut Vec<Kid>) -> Option<Summary> {
+    use crate::lexer::{is_regular, is_whitespace};
+    fn trim(mut s: &[u8]) -> &[u8] {
+        while let Some((&b, tail)) = s.split_first() {
+            if !is_whitespace(b) {
+                break;
+            }
+            s = tail;
+        }
+        s
+    }
+    fn number(s: &mut &[u8]) -> Option<u32> {
+        let start = *s;
+        let mut n = 0u32;
+        while let Some((&digit @ b'0'..=b'9', tail)) = s.split_first() {
+            n = n.checked_mul(10)?.checked_add(u32::from(digit - b'0'))?;
+            *s = tail;
+        }
+        (s.len() != start.len()).then_some(n)
+    }
+    fn reference(s: &mut &[u8]) -> Option<ObjRef> {
+        let n = number(s)?;
+        // Nonzero generations and unusual spacing take the general path.
+        *s = s.strip_prefix(b" 0 R")?;
+        (!is_regular(*s.first()?)).then_some(ObjRef::new(n, 0))
+    }
+
+    kids.clear();
+    bytes = trim(bytes).strip_prefix(b"<<")?;
+    let (mut pages, mut count, mut array) = (false, None, false);
+    loop {
+        bytes = trim(bytes);
+        if bytes.starts_with(b">>") {
+            return (pages && array).then_some(Summary::Node(Some(count?)));
+        }
+        bytes = bytes.strip_prefix(b"/")?;
+        let end = bytes.iter().take(9).position(|&b| !is_regular(b))?;
+        let key = &bytes[..end];
+        bytes = trim(&bytes[end..]);
+        match key {
+            b"Type" if !pages => {
+                bytes = bytes.strip_prefix(b"/Page")?;
+                if !is_regular(*bytes.first()?) {
+                    kids.clear();
+                    return Some(Summary::Leaf);
+                }
+                bytes = bytes.strip_prefix(b"s")?;
+                if is_regular(*bytes.first()?) {
+                    return None;
+                }
+                pages = true;
+            }
+            b"Count" if count.is_none() => count = Some(number(&mut bytes)?),
+            b"Parent" | b"Contents" => {
+                reference(&mut bytes)?;
+            }
+            b"Kids" if !array => {
+                bytes = bytes.strip_prefix(b"[")?;
+                array = true;
+                loop {
+                    bytes = trim(bytes);
+                    if let Some(tail) = bytes.strip_prefix(b"]") {
+                        bytes = tail;
+                        break;
+                    }
+                    if kids.len() == MAX_PREFETCH_KIDS {
+                        return None;
+                    }
+                    kids.push(Kid::Ref(reference(&mut bytes)?));
+                }
+            }
+            _ => return None,
+        }
+    }
+}
+
 /// Reads `/Type`, `/Count`, and (for small intermediate nodes without inheritable attributes
 /// that cover `remaining`) `/Kids` in a single pass, storing prefetched kids in `kids_scratch`.
 /// `Ok(None)` falls back to a full parse.
@@ -936,7 +1061,10 @@ fn skim_summary_and_kids(
     remaining: u32,
     kids_scratch: &mut Vec<Kid>,
 ) -> NovaResult<Option<(Summary, bool)>> {
-    const MAX_PREFETCH_KIDS: usize = 8;
+    if let Some(summary) = simple_page(lexer.rest(), kids_scratch) {
+        let keep = matches!(summary, Summary::Node(Some(n)) if remaining < n);
+        return Ok(Some((summary, keep)));
+    }
     kids_scratch.clear();
     if lexer.next_token()? != Token::DictStart {
         return Ok(None);
@@ -1142,5 +1270,234 @@ fn skip_value(lexer: &mut Lexer<'_>, first: Token<'_>) -> NovaResult<bool> {
             return Ok(true);
         }
         token = lexer.next_token()?;
+    }
+}
+
+#[derive(Default)]
+struct PageHints {
+    entries: Vec<Hint>,
+    branches: HashMap<u32, PdfDict>,
+}
+
+/// A compact directory for deep walks through densely numbered, compressed
+/// objects. The zero entry means "ask the ordinary parser". Only leaves and
+/// branches with one or two generation-zero references fit in three words.
+#[derive(Clone, Copy, Default)]
+struct Hint {
+    count: u32,
+    first: u32,
+    second: u32,
+}
+
+impl Hint {
+    const LEAF: Self = Self {
+        count: 1,
+        first: 0,
+        second: 0,
+    };
+
+    fn read(bytes: &[u8], kids: &mut Vec<Kid>) -> Option<Self> {
+        match simple_page(bytes, kids)? {
+            Summary::Leaf => Some(Self::LEAF),
+            Summary::Node(Some(count)) if count > 0 && (1..=2).contains(&kids.len()) => {
+                let number = |kid: &Kid| match kid {
+                    Kid::Ref(ObjRef {
+                        obj_num,
+                        gen_num: 0,
+                    }) if *obj_num != 0 => Some(*obj_num),
+                    _ => None,
+                };
+                Some(Self {
+                    count,
+                    first: number(&kids[0])?,
+                    second: if kids.len() == 2 {
+                        number(&kids[1])?
+                    } else {
+                        0
+                    },
+                })
+            }
+            _ => None,
+        }
+    }
+
+    fn unpack(self, remaining: u32, kids: &mut Vec<Kid>) -> Option<(Summary, bool)> {
+        if self.count == 0 {
+            return None;
+        }
+        if self.first == 0 {
+            return Some((Summary::Leaf, false));
+        }
+        let keep = remaining < self.count;
+        if keep {
+            kids.clear();
+            kids.push(Kid::Ref(ObjRef::new(self.first, 0)));
+            if self.second != 0 {
+                kids.push(Kid::Ref(ObjRef::new(self.second, 0)));
+            }
+        }
+        Some((Summary::Node(Some(self.count)), keep))
+    }
+}
+
+impl PdfDoc {
+    /// Only consider indexing after one long descent has crossed many different
+    /// containers. Sample a bounded prefix of the dense xref for candidates.
+    /// The xref must agree with *both* the container and slot before publishing
+    /// any result. Corrupt, stale, and unsupported objects stay on the normal path.
+    fn page_hints(&self, tree: &PageTree, cursor: &Cursor, remaining: u32) -> PageHints {
+        use crate::xref::XrefEntry;
+        use std::sync::Mutex;
+        let table = self.primary_table();
+        let Some(len) = table.dense_len() else {
+            return PageHints::default();
+        };
+        let budget = self.budget();
+        let threads = nova_core::pool::default_threads().min(8);
+        if threads < 2
+            || len > (budget.max_memory_bytes / 16).min(128 << 20) / size_of::<Hint>()
+            || budget.max_memory_bytes < 128 << 20
+            || budget.max_page_tree_steps < len / 4
+            || (remaining as usize) < len / 16
+        {
+            return PageHints::default();
+        }
+        let slot = |num| match table.lookup(&self.loader, num).ok()? {
+            Some(XrefEntry::InStream { container, index }) => Some((container, index)),
+            _ => None,
+        };
+        let mut seen = HashSet::new();
+        let mut ancestor = cursor.checkpoint;
+        while let Some(i) = ancestor {
+            let checkpoint = &tree.checkpoints.nodes[i as usize];
+            if cursor.depth - checkpoint.cursor.depth >= 128 {
+                break;
+            }
+            ancestor = checkpoint.parent;
+            if let Some((container, _)) = slot(checkpoint.cursor.id.key().obj_num) {
+                seen.insert(container);
+            }
+        }
+        if seen.len() < 16 {
+            return PageHints::default();
+        }
+        // Never speculate more than the object cache capacity in aggregate,
+        // even at the full per-probe output limit. Each worker discards the
+        // stream immediately after extracting its summaries.
+        let limit = self.loader.probe_limit().min(remaining as usize / 64);
+        for num in 0..len.min(65536) as u32 {
+            if seen.len() >= limit {
+                break;
+            }
+            if let Some((container, _)) = slot(num) {
+                seen.insert(container);
+            }
+        }
+        let containers: Vec<_> = seen.into_iter().take(limit).collect();
+        let hints = Mutex::new(PageHints {
+            entries: vec![Hint::default(); len],
+            ..PageHints::default()
+        });
+        nova_core::pool::par_for_range(containers.len(), threads, |i| {
+            let container = containers[i];
+            let Some(stm) = self.loader.probe_container(table, container) else {
+                return;
+            };
+            let mut kids = Vec::new();
+            let mut batch = Vec::new();
+            let mut branches = Vec::new();
+            for (index, &(num, offset)) in stm.objects.iter().enumerate() {
+                if num as usize >= len || slot(num) != Some((container, index as u32)) {
+                    continue;
+                }
+                let Some(bytes) = stm.body_at(offset) else {
+                    continue;
+                };
+                // Bound speculative lexing and skip non-page dictionaries.
+                let next = stm
+                    .objects
+                    .get(index + 1)
+                    .and_then(|&(_, end)| end.checked_sub(offset).filter(|&d| d > 0))
+                    .map_or(bytes.len(), |d| d as usize);
+                let bytes = &bytes[..bytes.len().min(next).min(256)];
+                if let Some(hint) = Hint::read(bytes, &mut kids) {
+                    batch.push((num, hint));
+                    continue;
+                }
+                if !bytes.windows(5).any(|s| s == b"/Page") {
+                    continue;
+                }
+                let mut lx = Lexer::new(bytes);
+                match skim_node(&mut lx) {
+                    Ok(Some(Summary::Leaf)) if !lx.hit_end() => batch.push((num, Hint::LEAF)),
+                    Ok(Some(Summary::Node(Some(count)))) if branches.len() < 16 => {
+                        let mut lx = Lexer::new(bytes);
+                        if let Ok(PdfObj::Dict(dict)) = crate::lexer::parse_object(&mut lx, budget)
+                            && !lx.hit_end()
+                            && dict.get("Type").and_then(PdfObj::as_name) == Some(b"Pages")
+                            && dict.get("Count").and_then(PdfObj::as_i64) == Some(i64::from(count))
+                            && dict
+                                .get("Kids")
+                                .and_then(PdfObj::as_array)
+                                .is_some_and(|kids| {
+                                    kids.iter().all(|k| matches!(k, PdfObj::Ref(_)))
+                                })
+                            && INHERITABLE.iter().any(|key| dict.contains_key(key))
+                        {
+                            branches.push((num, dict));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            let mut hints = hints.lock().unwrap_or_else(PoisonError::into_inner);
+            for (num, hint) in batch {
+                hints.entries[num as usize] = hint;
+            }
+            let space = 2048usize.saturating_sub(hints.branches.len());
+            hints.branches.extend(branches.into_iter().take(space));
+        });
+        hints.into_inner().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn simple_page_rejects_malformed_and_ambiguous_inputs() {
+        let mut kids = Vec::new();
+        // Valid leaf and branch.
+        assert!(matches!(
+            simple_page(b"<< /Type /Page /Parent 1 0 R >>", &mut kids),
+            Some(Summary::Leaf)
+        ));
+        assert!(kids.is_empty());
+        assert!(matches!(
+            simple_page(
+                b"<< /Type /Pages /Count 3 /Kids [2 0 R 3 0 R] >>",
+                &mut kids
+            ),
+            Some(Summary::Node(Some(3)))
+        ));
+        assert_eq!(kids.len(), 2);
+
+        // Trailing regular bytes on /Pages must fall back.
+        assert!(simple_page(b"<< /Type /PagesFoo /Count 3 /Kids [2 0 R] >>", &mut kids).is_none());
+        // Indirect /Count must fall back.
+        assert!(simple_page(b"<< /Type /Pages /Count 3 0 R /Kids [2 0 R] >>", &mut kids).is_none());
+        // Inheritable attribute must fall back.
+        assert!(
+            simple_page(
+                b"<< /Type /Pages /Count 3 /Kids [2 0 R] /Rotate 90 >>",
+                &mut kids
+            )
+            .is_none()
+        );
+        // Truncated dictionary must fall back.
+        assert!(simple_page(b"<< /Type /Pages /Count 3 /Kids [2 0 R]", &mut kids).is_none());
+        // Non-zero generation must fall back.
+        assert!(simple_page(b"<< /Type /Pages /Count 3 /Kids [2 1 R] >>", &mut kids).is_none());
     }
 }

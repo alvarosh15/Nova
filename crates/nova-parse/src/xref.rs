@@ -143,6 +143,20 @@ impl XrefTable {
             .fold(0, u64::saturating_add)
     }
 
+    /// One dense stream, without overrides or missing older sections.
+    pub(crate) fn dense_len(&self) -> Option<usize> {
+        let [Layer::Stream(rows)] = self.layers.as_slice() else {
+            return None;
+        };
+        let [run] = rows.runs.as_slice() else {
+            return None;
+        };
+        if run.start != 0 || self.incomplete || rows.ignore_free {
+            return None;
+        }
+        usize::try_from(run.count).ok()
+    }
+
     pub(crate) fn lookup(&self, loader: &Loader, num: u32) -> Result<Option<XrefEntry>, Miss> {
         for layer in &self.layers {
             let found = match layer {
@@ -277,13 +291,7 @@ impl Loader {
         for tail_len in [4096u64 + 64, 256 * 1024] {
             let start = self.source.len().saturating_sub(tail_len);
             let tail = self.source.window(start, tail_len as usize)?;
-            let mut last = None;
-            let mut from = 0;
-            while let Some(i) = find_bytes(&tail[from..], KEYWORD) {
-                last = Some(from + i);
-                from += i + KEYWORD.len();
-            }
-            if let Some(at) = last {
+            if let Some(at) = tail.windows(KEYWORD.len()).rposition(|w| w == KEYWORD) {
                 let mut lexer = Lexer::at(&tail, at + KEYWORD.len());
                 return match lexer.next_token()? {
                     Token::Int(offset) => {
@@ -478,6 +486,7 @@ impl Loader {
         map: &mut HashMap<u32, XrefEntry>,
     ) -> NovaResult<bool> {
         const BATCH: u64 = 4096;
+        map.reserve((count.min(BATCH) as usize).min(max_mapped.saturating_sub(map.len())));
         let mut done = 0;
         while done < count {
             let batch = BATCH.min(count - done);
@@ -612,7 +621,7 @@ impl Loader {
         let layer = if lazy_allowed && total > SMALL_SECTION && !overlapping {
             Layer::Stream(table)
         } else {
-            let mut map = HashMap::new();
+            let mut map = HashMap::with_capacity(total.min(SMALL_SECTION) as usize);
             for run in &table.runs {
                 for i in 0..run.count {
                     match table.entry(run.first_row + i) {
