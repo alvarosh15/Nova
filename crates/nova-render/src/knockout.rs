@@ -17,11 +17,12 @@ use crate::raster::IRect;
 use crate::state::{Clip, Color, GraphicsState};
 use crate::tape::{Step, Tape};
 use crate::text::{Font, Glyph, Outline, Type3Font};
-use crate::transparency::GroupKind;
+use crate::transparency::{AlphaMeaning, GroupKind, Layer, Source};
 use nova_color::BlendMode;
-use nova_core::path::{LineJoin, Path, PathVerb};
+use nova_core::path::{FillRule, LineJoin, Path, PathVerb};
 use nova_core::{Matrix, NovaResult, Rect};
 use nova_parse::lexer::{is_regular, is_whitespace};
+use std::collections::HashSet;
 use std::rc::Rc;
 use std::sync::Arc;
 
@@ -45,6 +46,14 @@ pub(crate) struct TextObject {
     shows: Vec<Show>,
     glyphs: usize,
     verbs: usize,
+    /// Knockout group kept open across chunks when a translucent text object exceeds
+    /// the in-memory waiting limits before `ET`.
+    overflow: Option<OverflowGroup>,
+}
+
+struct OverflowGroup {
+    layer: Layer,
+    rect: IRect,
 }
 
 /// A string that waits.
@@ -179,6 +188,8 @@ struct Element {
     reach: IRect,
     /// Whether nothing is known about them, besides the clip.
     is_anywhere: bool,
+    /// Whether a Type 3 glyph has at most one painting operator and cannot self-overlap.
+    single_paint: bool,
     /// Whether most of its outline goes around in the positive direction.
     is_positive: bool,
 }
@@ -402,35 +413,123 @@ impl Renderer<'_> {
                 || ctx.text.verbs >= MAX_WAITING_VERBS
                 || ctx.text.shows.len() >= MAX_WAITING_SHOWS
             {
-                self.paint_text(ctx)?;
+                if ctx.text.is_open {
+                    self.flush_text_chunk(ctx)?;
+                } else {
+                    self.paint_text(ctx)?;
+                }
             }
             result?;
         }
         Ok(())
     }
 
+    /// Flushes waiting shows into a persistent knockout group for an overflowing text object,
+    /// preserving §9.3.8 knockout semantics across chunk boundaries without unbounded RAM.
+    fn flush_text_chunk(&mut self, ctx: &mut Ctx) -> NovaResult<()> {
+        let shows = std::mem::take(&mut ctx.text.shows);
+        (ctx.text.glyphs, ctx.text.verbs) = (0, 0);
+        if shows.is_empty() {
+            return Ok(());
+        }
+        let current = ctx.gs.share();
+        let hidden = std::mem::take(&mut ctx.hidden);
+        if ctx.text.overflow.is_none() && !ctx.text.is_undecided {
+            let is_opaque = shows.iter().all(|show| {
+                ctx.gs.replace(Rc::clone(&show.gs));
+                !self.shows_through(ctx)
+            });
+            if is_opaque {
+                let result = self.show_again(ctx, shows);
+                ctx.gs.replace(current);
+                ctx.hidden = hidden;
+                return result;
+            }
+        }
+        let overflow = match ctx.text.overflow.take() {
+            Some(existing) => existing,
+            None => {
+                let rect = self.layer.rect();
+                let kind = GroupKind {
+                    isolated: false,
+                    knockout: true,
+                };
+                match self.nested_layer(rect, kind) {
+                    Ok(layer) => OverflowGroup { layer, rect },
+                    Err(e) => {
+                        ctx.gs.replace(current);
+                        ctx.hidden = hidden;
+                        return Err(e);
+                    }
+                }
+            }
+        };
+        let layer_res = self.on_layer(overflow.layer, |r| r.paint_overflow_chunk(ctx, &shows));
+        ctx.gs.replace(current);
+        ctx.hidden = hidden;
+        let layer = layer_res?;
+        ctx.text.overflow = Some(OverflowGroup {
+            layer,
+            rect: overflow.rect,
+        });
+        Ok(())
+    }
+
+    /// Paints one chunk of waiting shows into the already-knockout overflow layer.
+    fn paint_overflow_chunk(&mut self, ctx: &mut Ctx, shows: &[Show]) -> NovaResult<()> {
+        let mut elements = Vec::new();
+        for show in shows {
+            if let Some(font) = &show.gs.text.font {
+                self.add_elements(ctx, show, font, &mut elements)?;
+            }
+        }
+        let refs: Vec<&Element> = elements.iter().collect();
+        refs.chunk_by(|a, b| a.joins(b))
+            .try_for_each(|run| self.paint_run(ctx, run))
+    }
+
     /// Paints the glyphs that are waiting. It has to be done before painting anything else.
     #[inline]
     pub(crate) fn paint_text(&mut self, ctx: &mut Ctx) -> NovaResult<()> {
-        match ctx.text.shows.is_empty() {
-            true => Ok(()),
-            false => self.paint_waiting(ctx),
+        match (ctx.text.shows.is_empty(), ctx.text.overflow.is_none()) {
+            (true, true) => Ok(()),
+            _ => self.paint_waiting(ctx),
         }
     }
 
     fn paint_waiting(&mut self, ctx: &mut Ctx) -> NovaResult<()> {
         let shows = std::mem::take(&mut ctx.text.shows);
+        let overflow = ctx.text.overflow.take();
         (ctx.text.glyphs, ctx.text.verbs) = (0, 0);
         // It is the state of each string what matters.
         let current = ctx.gs.share();
         let hidden = std::mem::take(&mut ctx.hidden);
-        let is_opaque = shows.iter().all(|show| {
-            ctx.gs.replace(Rc::clone(&show.gs));
-            !self.shows_through(ctx)
-        });
-        let result = match is_opaque {
-            true => self.show_again(ctx, shows),
-            false => self.knock_out(ctx, &shows),
+        let result = if let Some(overflow) = overflow {
+            let layer_res = if shows.is_empty() {
+                Ok(overflow.layer)
+            } else {
+                self.on_layer(overflow.layer, |r| r.paint_overflow_chunk(ctx, &shows))
+            };
+            layer_res.and_then(|layer| {
+                let (canvas, shape) = self.finish(layer)?;
+                let plain = GraphicsState::new(Matrix::IDENTITY, Clip::rect(overflow.rect));
+                match &shape {
+                    None => self.paint_canvas(&plain, canvas, None, 1.0),
+                    Some(shape) => {
+                        let source = Source::Raster(&canvas, AlphaMeaning::Both(shape));
+                        self.composite(&plain, source, None, 1.0)
+                    }
+                }
+            })
+        } else {
+            let is_opaque = shows.iter().all(|show| {
+                ctx.gs.replace(Rc::clone(&show.gs));
+                !self.shows_through(ctx)
+            });
+            match is_opaque {
+                true => self.show_again(ctx, shows),
+                false => self.knock_out(ctx, &shows),
+            }
         };
         ctx.gs.replace(current);
         ctx.hidden = hidden;
@@ -533,6 +632,7 @@ impl Renderer<'_> {
         let result = self.place_glyphs(ctx, &show.glyphs, |r, _, glyph, to_user| {
             let to_device = to_user.concat(gs.ctm);
             let mut is_positive = true;
+            let mut single_paint = false;
             // Where the glyph is, and how far from there it may have marks.
             let (shape, bounds) = match font {
                 Font::Outline(font) => {
@@ -549,10 +649,20 @@ impl Renderer<'_> {
                         return Ok(());
                     };
                     let to_device = font.matrix.concat(to_device);
-                    let bounds = font.declared_box(&procedure).map(|declared| {
-                        // Many are not exact.
+                    let analyzed = font.glyph_bounds(glyph, &procedure);
+                    single_paint = analyzed.single_paint;
+                    if analyzed.exact && analyzed.rect.is_none() {
+                        // Procedure produces no marks.
+                        return Ok(());
+                    }
+                    let bounds = analyzed.rect.map(|declared| {
                         let b = bounds_on(to_device, declared);
-                        (b, grown(b, b.x1 - b.x0 + 1.0, b.y1 - b.y0 + 1.0))
+                        if analyzed.exact {
+                            (b, grown(b, 1.0, 1.0))
+                        } else {
+                            // Many declared `/FontBBox` values are not exact.
+                            (b, grown(b, b.x1 - b.x0 + 1.0, b.y1 - b.y0 + 1.0))
+                        }
                     });
                     (Shape::Type3(glyph), bounds)
                 }
@@ -573,6 +683,7 @@ impl Renderer<'_> {
                     area,
                     reach,
                     is_anywhere,
+                    single_paint,
                     is_positive,
                 });
             }
@@ -612,15 +723,29 @@ impl Renderer<'_> {
                     })
                     .sum();
                 self.work.charge(total_verbs as u64)?;
+                let (fill, stroke) = painting(first.gs.text.render_mode);
+                let dedup = fill == Some(FillRule::NonZero) || (fill.is_none() && stroke);
+                let mut seen = dedup.then(|| HashSet::with_capacity(run.len().min(64)));
                 let mut path = Path::new();
-                path.verbs.reserve(total_verbs);
+                if !dedup {
+                    path.verbs.reserve(total_verbs);
+                }
                 for element in run {
                     if let Shape::Outline(outline) = &element.shape {
+                        if let Some(seen) = &mut seen {
+                            let m = element.to_user;
+                            let key = (
+                                Arc::as_ptr(outline) as usize,
+                                [m.a, m.b, m.c, m.d, m.e, m.f].map(f64::to_bits),
+                            );
+                            if !seen.insert(key) {
+                                continue;
+                            }
+                        }
                         let placed = outline.path.transform(element.to_user);
                         path.verbs.extend(placed.verbs);
                     }
                 }
-                let (fill, stroke) = painting(first.gs.text.render_mode);
                 self.paint_shape(ctx, &path.verbs, fill, stroke)
             }
         };
@@ -638,7 +763,7 @@ impl Renderer<'_> {
         glyph: Glyph,
         element: &Element,
     ) -> NovaResult<()> {
-        if !self.layer.is_knockout() || element.is_anywhere {
+        if !self.layer.is_knockout() || element.is_anywhere || element.single_paint {
             return self.show_type3(ctx, font, glyph, element.to_user);
         }
         let kind = GroupKind {

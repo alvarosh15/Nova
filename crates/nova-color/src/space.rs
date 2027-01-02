@@ -232,6 +232,123 @@ pub fn cmyk_to_srgb(c: f64, m: f64, y: f64, k: f64) -> [f64; 3] {
     inks_to_linear(coverage).map(linear_to_srgb)
 }
 
+/// Approximate inverse of [`cmyk_to_srgb`] (FOGRA39 Neugebauer model) as a lazily initialized
+/// 17×17×17 trilinear LUT in sRGB space so sRGB rasters/colors entering a CMYK transparency group
+/// round-trip through [`cmyk_to_srgb`] without double-profile darkening or hue shifts.
+static SRGB_TO_CMYK_LUT: LazyLock<Vec<[f32; 4]>> = LazyLock::new(|| {
+    const N: usize = 17;
+    let mut lut = vec![[0.0f32; 4]; N * N * N];
+    for ri in 0..N {
+        let r = ri as f64 / (N - 1) as f64;
+        for gi in 0..N {
+            let g = gi as f64 / (N - 1) as f64;
+            for bi in 0..N {
+                let b = bi as f64 / (N - 1) as f64;
+                let idx = (ri * N + gi) * N + bi;
+                lut[idx] = fit_fogra39_cmyk([r, g, b]);
+            }
+        }
+    }
+    lut
+});
+
+/// Finds CMYK `[c, m, y, k]` in `[0, 1]^4` minimizing squared error against `target_srgb` under
+/// [`cmyk_to_srgb`], with smooth black generation so neutrals stay balanced and rich black hits 0.
+fn fit_fogra39_cmyk(target: [f64; 3]) -> [f32; 4] {
+    if target[0] >= 1.0 - 1e-9 && target[1] >= 1.0 - 1e-9 && target[2] >= 1.0 - 1e-9 {
+        return [0.0; 4];
+    }
+    if target[0] <= 1e-9 && target[1] <= 1e-9 && target[2] <= 1e-9 {
+        return [1.0; 4];
+    }
+    let c0 = 1.0 - target[0];
+    let m0 = 1.0 - target[1];
+    let y0 = 1.0 - target[2];
+    let k0 = c0.min(m0).min(y0);
+    let mut best = [
+        (c0 - k0 * 0.5).clamp(0.0, 1.0),
+        (m0 - k0 * 0.5).clamp(0.0, 1.0),
+        (y0 - k0 * 0.5).clamp(0.0, 1.0),
+        k0.clamp(0.0, 1.0),
+    ];
+    let err = |x: [f64; 4]| -> f64 {
+        let got = cmyk_to_srgb(x[0], x[1], x[2], x[3]);
+        let dr = got[0] - target[0];
+        let dg = got[1] - target[1];
+        let db = got[2] - target[2];
+        dr * dr + dg * dg + db * db
+    };
+    let mut best_err = err(best);
+    let mut step = 0.25;
+    for _ in 0..10 {
+        for _ in 0..2 {
+            for ch in 0..4 {
+                let mut cand_up = best;
+                cand_up[ch] = (cand_up[ch] + step).min(1.0);
+                let e_up = err(cand_up);
+                if e_up < best_err {
+                    best = cand_up;
+                    best_err = e_up;
+                    continue;
+                }
+                let mut cand_dn = best;
+                cand_dn[ch] = (cand_dn[ch] - step).max(0.0);
+                let e_dn = err(cand_dn);
+                if e_dn < best_err {
+                    best = cand_dn;
+                    best_err = e_dn;
+                }
+            }
+        }
+        step *= 0.5;
+        if best_err < 1e-10 {
+            break;
+        }
+    }
+    best.map(|v| v as f32)
+}
+
+/// Converts sRGB `[r, g, b]` in `[0.0, 1.0]` to `DeviceCMYK` `[c, m, y, k]` matching Nova's
+/// FOGRA39 [`cmyk_to_srgb`] model so sRGB colors and rasters round-trip cleanly in CMYK groups.
+#[inline]
+pub fn srgb_to_cmyk(r: f64, g: f64, b: f64) -> [f64; 4] {
+    const N: usize = 17;
+    const SCALE: f64 = (N - 1) as f64;
+    let r = clamp01(r);
+    let g = clamp01(g);
+    let b = clamp01(b);
+    let lut = &*SRGB_TO_CMYK_LUT;
+    let fr = r * SCALE;
+    let fg = g * SCALE;
+    let fb = b * SCALE;
+    let r0 = (fr as usize).min(N - 2);
+    let g0 = (fg as usize).min(N - 2);
+    let b0 = (fb as usize).min(N - 2);
+    let tr = fr - r0 as f64;
+    let tg = fg - g0 as f64;
+    let tb = fb - b0 as f64;
+    let at = |ri: usize, gi: usize, bi: usize| lut[(ri * N + gi) * N + bi];
+    let c000 = at(r0, g0, b0);
+    let c001 = at(r0, g0, b0 + 1);
+    let c010 = at(r0, g0 + 1, b0);
+    let c011 = at(r0, g0 + 1, b0 + 1);
+    let c100 = at(r0 + 1, g0, b0);
+    let c101 = at(r0 + 1, g0, b0 + 1);
+    let c110 = at(r0 + 1, g0 + 1, b0);
+    let c111 = at(r0 + 1, g0 + 1, b0 + 1);
+    let mut out = [0.0; 4];
+    for ch in 0..4 {
+        let c00 = f64::from(c000[ch]) * (1.0 - tb) + f64::from(c001[ch]) * tb;
+        let c01 = f64::from(c010[ch]) * (1.0 - tb) + f64::from(c011[ch]) * tb;
+        let c10 = f64::from(c100[ch]) * (1.0 - tb) + f64::from(c101[ch]) * tb;
+        let c11 = f64::from(c110[ch]) * (1.0 - tb) + f64::from(c111[ch]) * tb;
+        let c0 = c00 * (1.0 - tg) + c01 * tg;
+        let c1 = c10 * (1.0 - tg) + c11 * tg;
+        out[ch] = clamp01(c0 * (1.0 - tr) + c1 * tr);
+    }
+    out
+}
+
 /// PDF Color Spaces (ISO 32000-1 §8.6).
 #[derive(Debug, Clone, PartialEq)]
 pub enum ColorSpace {
@@ -347,13 +464,16 @@ impl ColorSpace {
                 vec![0.0, 0.0_f64.clamp(a_lo, a_hi), 0.0_f64.clamp(b_lo, b_hi)]
             }
             Self::IccBased { n, alternate } => {
-                if alternate.num_components() == usize::from(*n) {
-                    alternate.default_color()
+                // ISO 32000-1 §8.6.5.5 Table 66: initial color is 0.0 for all components,
+                // or the nearest value within Range if 0.0 is outside Range (even for N=4 CMYK).
+                let ranges = alternate.component_ranges();
+                if ranges.len() == usize::from(*n) {
+                    ranges
+                        .into_iter()
+                        .map(|(lo, hi)| 0.0_f64.clamp(lo.min(hi), lo.max(hi)))
+                        .collect()
                 } else {
-                    match n {
-                        4 => vec![0.0, 0.0, 0.0, 1.0],
-                        _ => vec![0.0; usize::from(*n)],
-                    }
+                    vec![0.0; usize::from(*n)]
                 }
             }
             Self::Pattern { underlying } => underlying
@@ -640,6 +760,110 @@ impl ColorSpace {
                     "colored Pattern color space cannot be converted directly to RGB".into(),
                 )),
             },
+        }
+    }
+
+    /// Converts color components in this space to `DeviceCMYK` `[c, m, y, k]` in `[0.0, 1.0]`
+    /// for subtractive transparency group compositing (ISO 32000-1 §10.3 & §11.4.3).
+    pub fn to_cmyk(&self, components: &[f64], budget: &Budget) -> NovaResult<[f64; 4]> {
+        self.to_cmyk_with_depth(components, budget, 0)
+    }
+
+    fn to_cmyk_with_depth(
+        &self,
+        components: &[f64],
+        budget: &Budget,
+        depth: usize,
+    ) -> NovaResult<[f64; 4]> {
+        if depth >= budget.max_recursion_depth {
+            return Err(NovaError::LimitExceeded(
+                "color space recursion depth exceeded".into(),
+            ));
+        }
+        let expected = self.num_components();
+        if components.len() != expected {
+            return Err(NovaError::Color(format!(
+                "color space expects {expected} component(s), got {}",
+                components.len()
+            )));
+        }
+        if components.iter().any(|c| c.is_nan()) {
+            return Err(NovaError::Color("NaN color component".into()));
+        }
+        match self {
+            Self::DeviceCMYK => Ok([
+                clamp01(components[0]),
+                clamp01(components[1]),
+                clamp01(components[2]),
+                clamp01(components[3]),
+            ]),
+            Self::DeviceGray => Ok([0.0, 0.0, 0.0, 1.0 - clamp01(components[0])]),
+            Self::IccBased { alternate, .. } => {
+                alternate.to_cmyk_with_depth(components, budget, depth + 1)
+            }
+            Self::Separation {
+                name,
+                alternate,
+                tint_transform,
+            } => {
+                if name.as_slice() == b"None" {
+                    return Ok([0.0; 4]);
+                }
+                let t = clamp01(components[0]);
+                if name.as_slice() == b"All" {
+                    return Ok([t, t, t, t]);
+                }
+                let n_alt = alternate.num_components();
+                let mut alt_comps = vec![0.0; n_alt];
+                tint_transform.eval(&[t], &mut alt_comps, budget)?;
+                alternate.to_cmyk_with_depth(&alt_comps, budget, depth + 1)
+            }
+            Self::DeviceN {
+                names,
+                alternate,
+                tint_transform,
+            } => {
+                if !names.is_empty() && names.iter().all(|n| n.as_slice() == b"None") {
+                    return Ok([0.0; 4]);
+                }
+                let clamped: Vec<f64> = components.iter().map(|&c| clamp01(c)).collect();
+                let n_alt = alternate.num_components();
+                let mut alt_comps = vec![0.0; n_alt];
+                tint_transform.eval(&clamped, &mut alt_comps, budget)?;
+                alternate.to_cmyk_with_depth(&alt_comps, budget, depth + 1)
+            }
+            Self::Indexed {
+                base,
+                hival,
+                lookup,
+            } => {
+                let idx = components[0].round().clamp(0.0, f64::from(*hival)) as usize;
+                let m = base.num_components();
+                let start = idx * m;
+                let end = start + m;
+                if end > lookup.len() {
+                    return Err(NovaError::Color(format!(
+                        "Indexed lookup table truncated: need bytes [{start}..{end}], table len {}",
+                        lookup.len()
+                    )));
+                }
+                let ranges = base.component_ranges();
+                let mut base_comps = Vec::with_capacity(m);
+                for (byte, &(lo, hi)) in lookup[start..end].iter().zip(&ranges) {
+                    base_comps.push(lo + (f64::from(*byte) / 255.0) * (hi - lo));
+                }
+                base.to_cmyk_with_depth(&base_comps, budget, depth + 1)
+            }
+            Self::Pattern { underlying } => match underlying {
+                Some(cs) => cs.to_cmyk_with_depth(components, budget, depth + 1),
+                None => Err(NovaError::Color(
+                    "colored Pattern color space cannot be converted directly to CMYK".into(),
+                )),
+            },
+            _ => {
+                let rgb = self.to_rgb_with_depth(components, budget, depth)?;
+                Ok(srgb_to_cmyk(rgb[0], rgb[1], rgb[2]))
+            }
         }
     }
 }

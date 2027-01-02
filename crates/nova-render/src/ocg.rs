@@ -4,8 +4,6 @@ use nova_core::NovaResult;
 use nova_parse::{ObjRef, PdfDict, PdfDoc, PdfObj};
 use std::collections::{HashMap, HashSet};
 
-/// Nesting limit of visibility expressions.
-const MAX_EXPRESSION_DEPTH: usize = 32;
 /// Limit of operands visited while evaluating one membership dictionary.
 const MAX_EXPRESSION_NODES: usize = 10_000;
 
@@ -86,7 +84,7 @@ impl OptionalContent {
                 nodes: 0,
                 memo: HashMap::new(),
             };
-            if let Some(visible) = eval.value(expression, 0) {
+            if let Some(visible) = eval.value(expression) {
                 return visible;
             }
         }
@@ -143,56 +141,104 @@ struct Expression<'a> {
     memo: HashMap<ObjRef, bool>,
 }
 
+#[derive(Clone, Copy)]
+enum ExprOp {
+    Not,
+    And,
+    Or,
+}
+
+struct ExprFrame {
+    key: Option<ObjRef>,
+    op: ExprOp,
+    operands: Vec<PdfObj>,
+    next: usize,
+    acc: bool,
+}
+
 impl Expression<'_> {
-    fn value(&mut self, node: &PdfObj, depth: usize) -> Option<bool> {
-        self.nodes += 1;
-        if depth > MAX_EXPRESSION_DEPTH || self.nodes > MAX_EXPRESSION_NODES {
-            return None;
-        }
-        let shared;
-        let (object, key) = match node {
-            PdfObj::Ref(r) => {
-                if let Some(known) = self.memo.get(r) {
-                    return Some(*known);
+    fn value(&mut self, root: &PdfObj) -> Option<bool> {
+        let mut stack: Vec<ExprFrame> = Vec::new();
+        let mut visiting: HashSet<ObjRef> = HashSet::new();
+        let mut pending: Option<PdfObj> = Some(root.clone());
+        let mut result: Option<bool> = None;
+
+        loop {
+            if let Some(node) = pending.take() {
+                self.nodes += 1;
+                if self.nodes > MAX_EXPRESSION_NODES {
+                    return None;
                 }
-                shared = self.doc.resolve_ref(*r).ok()?;
-                (&*shared, Some(*r))
-            }
-            direct => (direct, None),
-        };
-        let value = match object {
-            PdfObj::Dict(_) => !key.is_some_and(|r| self.content.hidden.contains(&r)),
-            PdfObj::Array(items) => {
-                let (operator, operands) = items.split_first()?;
-                let operator = self.doc.resolve(operator).ok()?;
-                match operator.as_name()? {
-                    b"Not" => match operands {
-                        [operand] => !self.value(operand, depth + 1)?,
-                        _ => return None,
-                    },
-                    // Every operand is evaluated: a malformed one invalidates the expression.
-                    b"And" if !operands.is_empty() => {
-                        let mut all = true;
-                        for operand in operands {
-                            all &= self.value(operand, depth + 1)?;
+                let shared;
+                let (object, key) = match &node {
+                    PdfObj::Ref(r) => {
+                        if let Some(&known) = self.memo.get(r) {
+                            result = Some(known);
+                            continue;
                         }
-                        all
+                        if !visiting.insert(*r) {
+                            return None;
+                        }
+                        shared = self.doc.resolve_ref(*r).ok()?;
+                        (&*shared, Some(*r))
                     }
-                    b"Or" if !operands.is_empty() => {
-                        let mut any = false;
-                        for operand in operands {
-                            any |= self.value(operand, depth + 1)?;
+                    direct => (direct, None),
+                };
+                match object {
+                    PdfObj::Dict(_) => {
+                        let val = !key.is_some_and(|r| self.content.hidden.contains(&r));
+                        if let Some(r) = key {
+                            visiting.remove(&r);
+                            self.memo.insert(r, val);
                         }
-                        any
+                        result = Some(val);
+                    }
+                    PdfObj::Array(items) => {
+                        let (operator, operands) = items.split_first()?;
+                        let operator = self.doc.resolve(operator).ok()?;
+                        let (op, init) = match operator.as_name()? {
+                            b"Not" if operands.len() == 1 => (ExprOp::Not, false),
+                            // Every operand is evaluated: a malformed one invalidates the expression.
+                            b"And" if !operands.is_empty() => (ExprOp::And, true),
+                            b"Or" if !operands.is_empty() => (ExprOp::Or, false),
+                            _ => return None,
+                        };
+                        let first = operands[0].clone();
+                        stack.push(ExprFrame {
+                            key,
+                            op,
+                            operands: operands.to_vec(),
+                            next: 1,
+                            acc: init,
+                        });
+                        pending = Some(first);
                     }
                     _ => return None,
                 }
+            } else if let Some(val) = result.take() {
+                let Some(frame) = stack.last_mut() else {
+                    return Some(val);
+                };
+                match frame.op {
+                    ExprOp::Not => frame.acc = !val,
+                    ExprOp::And => frame.acc &= val,
+                    ExprOp::Or => frame.acc |= val,
+                }
+                if frame.next < frame.operands.len() {
+                    let next_operand = frame.operands[frame.next].clone();
+                    frame.next += 1;
+                    pending = Some(next_operand);
+                } else {
+                    let finished = stack.pop().unwrap();
+                    if let Some(r) = finished.key {
+                        visiting.remove(&r);
+                        self.memo.insert(r, finished.acc);
+                    }
+                    result = Some(finished.acc);
+                }
+            } else {
+                return None;
             }
-            _ => return None,
-        };
-        if let Some(r) = key {
-            self.memo.insert(r, value);
         }
-        Some(value)
     }
 }

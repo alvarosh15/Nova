@@ -560,7 +560,7 @@ fn circular_and_long_reference_chains() {
         .obj(7, "6 0 R")
         .obj(8, "9 0 R")
         .obj(9, "(end)");
-    for n in 10..90 {
+    for n in 10..150 {
         pdf.obj(n, format!("{} 0 R", n + 1));
     }
     let doc = open(pdf.finish());

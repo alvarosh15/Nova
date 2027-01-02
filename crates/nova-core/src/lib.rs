@@ -71,7 +71,7 @@ impl Default for Budget {
             // Saturate on 32-bit hosts. Streaming images can have more pixels
             // than fit in one allocation, so bound decoded buffers separately.
             max_memory_bytes: 4usize.saturating_mul(1024 * 1024 * 1024),
-            max_recursion_depth: 64,
+            max_recursion_depth: 128,
             max_stream_output_bytes: 512 * 1024 * 1024,
             max_image_pixels: 4_000_000_000,
             max_page_tree_steps: 2_000_000,

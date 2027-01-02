@@ -584,9 +584,15 @@ impl Image {
             Some(s) if s.num_components() == components => s,
             _ => device_space_of(components).ok_or_else(|| bad("unknown number of components"))?,
         };
-        let decode = loader
-            .numbers(dict, "Decode")
-            .filter(|d| d.len() >= components * 2);
+        // ISO 32000-1 §7.4.9: For JPXDecode, `/Decode` shall be ignored except when the
+        // image is treated as a mask (stencil / explicit / soft mask).
+        let decode = if last == Some(ImageFilter::Jpx) && role == Role::Image && !stencil {
+            None
+        } else {
+            loader
+                .numbers(dict, "Decode")
+                .filter(|d| d.len() >= components * 2)
+        };
         let colors = if stencil {
             // A sample of 0 marks the page, unless `/Decode [1 0]` swaps the meaning.
             let zero_paints = decode.as_ref().is_none_or(|d| d[0] <= d[1]);
@@ -1583,12 +1589,9 @@ pub(crate) mod tests {
             StreamedRows::new(&doc, stream, &filters, 40, 40).is_some()
         };
         assert!(accepts(&[b"ASCII85Decode", b"FlateDecode"]));
-        assert!(!accepts(&[b"FlateDecode", b"ASCII85Decode"]));
-        assert!(!accepts(&[b"FlateDecode", b"FlateDecode"]));
-        assert!(!accepts(&[
-            b"ASCII85Decode",
-            b"FlateDecode",
-            b"FlateDecode"
-        ]));
+        assert!(accepts(&[b"FlateDecode", b"ASCII85Decode"]));
+        assert!(accepts(&[b"FlateDecode", b"FlateDecode"]));
+        assert!(accepts(&[b"ASCII85Decode", b"FlateDecode", b"FlateDecode"]));
+        assert!(!accepts(&[b"FlateDecode", b"LZWDecode"]));
     }
 }

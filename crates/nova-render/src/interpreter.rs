@@ -282,6 +282,9 @@ pub(crate) struct Form {
     pub(crate) matrix: Matrix,
     pub(crate) bbox: Option<Rect>,
     pub(crate) group: Option<GroupKind>,
+    /// Whether the `/Group` explicitly requests a subtractive CMYK compositing space
+    /// (`Some(true)`), an additive space (`Some(false)`), or inherits (`None`).
+    pub(crate) group_cmyk: Option<bool>,
     pub(crate) resources: Option<Rc<Resources>>,
     pub(crate) content: FormContent,
 }
@@ -295,10 +298,15 @@ pub(crate) enum FormContent {
 
 impl FormContent {
     fn read(loader: &ResourceLoader<'_>, stream: &PdfStream) -> NovaResult<Self> {
-        /// Most bytes that one may become with the filters of what can be read in pieces.
+        /// Most bytes that one may become with a single streamed filter.
         const MAX_RATIO: usize = 1032;
         let most = MAX_FORM_IN_MEMORY.min(loader.budget.max_stream_output_bytes);
-        let part = (stream.data_len > (most / MAX_RATIO) as u64)
+        // Chained filters (e.g., `[/FlateDecode /FlateDecode]`) can expand far beyond `MAX_RATIO`.
+        let multi_filter = matches!(
+            stream.dict.get("Filter"),
+            Some(PdfObj::Array(_) | PdfObj::Ref(_))
+        );
+        let part = (multi_filter || stream.data_len > (most / MAX_RATIO) as u64)
             .then(|| ContentPart::new(loader, stream))
             .filter(ContentPart::is_streamed);
         let Some(part) = part else {
@@ -616,14 +624,19 @@ impl<'a> Renderer<'a> {
             }
             res
         };
+        let page_cmyk = group
+            .as_dict()
+            .and_then(|g| self.group_is_cmyk(g, &resources))
+            .unwrap_or(false)
+            && self.loader.may_blend(&resources);
         self.page_resources = Some(Rc::clone(&resources));
         let mut ctx = Ctx::new(gs, resources, Tiles::single());
-        if knockout == Some(true) {
+        if knockout == Some(true) || page_cmyk {
             let kind = GroupKind {
                 isolated: true,
-                knockout: true,
+                knockout: knockout == Some(true),
             };
-            let layer = self.nested_layer(self.device, kind)?;
+            let layer = self.nested_layer_with_cs(self.device, kind, page_cmyk)?;
             let gs = (*ctx.gs).clone();
             let (canvas, shape) = self.in_layer(layer, |r| r.run_page(&mut ctx, content))?;
             let meaning = shape
@@ -1417,7 +1430,7 @@ impl<'a> Renderer<'a> {
     }
 
     /// Runs `f` with `layer` as the surface to paint on, and gives it back.
-    fn on_layer(
+    pub(crate) fn on_layer(
         &mut self,
         layer: Layer,
         f: impl FnOnce(&mut Self) -> NovaResult<()>,
@@ -1464,7 +1477,10 @@ impl<'a> Renderer<'a> {
     }
 
     /// Pixels of a group nested in the current one, and its shape if it is needed.
-    fn finish(&mut self, mut layer: Layer) -> NovaResult<(Canvas, Option<CoverageMask>)> {
+    pub(crate) fn finish(
+        &mut self,
+        mut layer: Layer,
+    ) -> NovaResult<(Canvas, Option<CoverageMask>)> {
         self.work.charge(layer.rect().area() as u64 * 3)?;
         if layer.lacks_backdrop() {
             self.flush()?;
@@ -1497,16 +1513,32 @@ impl<'a> Renderer<'a> {
         let rect = layer.rect();
         let sees_below = layer.lacks_backdrop();
         let layer = self.on_layer(layer, f)?;
-        let layer = match (layer.into_waiting(), self.layer.batch()) {
-            (Ok(waiting), _) if waiting.is_empty() => return Ok(()),
-            (Ok(waiting), Some(batch)) => {
-                let group = waiting.into_group(rect, sees_below, batch);
-                self.work_waiting = self.work_waiting.saturating_add(group.cost() as u64);
-                return self.paint_ink(gs, Ink::Group(group), coverage, alpha);
+        let layer = if self.layer.batch().is_some() {
+            match layer.into_waiting() {
+                Ok(waiting) if waiting.is_empty() => return Ok(()),
+                Ok(waiting) => {
+                    let batch = self.layer.batch().unwrap();
+                    let group = waiting.into_group(rect, sees_below, batch);
+                    self.work_waiting = self.work_waiting.saturating_add(group.cost() as u64);
+                    return self.paint_ink(gs, Ink::Group(group), coverage, alpha);
+                }
+                Err(layer) => *layer,
             }
-            (Ok(_), None) => return Ok(()), // its shape would have been needed
-            (Err(layer), _) => *layer,
+        } else {
+            layer
         };
+        if layer.is_cmyk() && self.layer.is_cmyk() {
+            self.work.charge(layer.rect().area() as u64 * 3)?;
+            let (cmyk_buf, src_rect, shape) = layer.finish_cmyk();
+            if cmyk_buf.is_empty() {
+                return Ok(());
+            }
+            let meaning = shape
+                .as_ref()
+                .map_or(AlphaMeaning::Shape, AlphaMeaning::Both);
+            let source = Source::RasterCmyk(&cmyk_buf, src_rect, meaning);
+            return self.composite(gs, source, coverage.as_ref().map(|c| &c.mask), alpha);
+        }
         let (canvas, shape) = self.finish(layer)?;
         match &shape {
             None => self.paint_canvas(gs, canvas, coverage, alpha),
@@ -2323,16 +2355,44 @@ impl<'a> Renderer<'a> {
         self.paint_group(&plain, layer, None, 1.0, paint_both)
     }
 
-    /// Group nested in the current one.
+    /// Group nested in the current one, inheriting its compositing color space.
     pub(crate) fn nested_layer(&mut self, rect: IRect, kind: GroupKind) -> NovaResult<Layer> {
-        if !kind.isolated && !kind.knockout && self.layer.batch().is_some() {
+        self.nested_layer_with_cs(rect, kind, self.layer.is_cmyk())
+    }
+
+    /// Group nested in the current one with an explicit CMYK compositing flag.
+    pub(crate) fn nested_layer_with_cs(
+        &mut self,
+        rect: IRect,
+        kind: GroupKind,
+        cmyk: bool,
+    ) -> NovaResult<Layer> {
+        if !cmyk && !kind.isolated && !kind.knockout && self.layer.batch().is_some() {
             return self.layer.nested_above(rect, &self.budget);
         }
         if !kind.isolated {
             // It starts with what is painted below.
             self.flush()?;
         }
-        self.layer.nested(rect, kind, &self.budget)
+        self.layer.nested_with_cs(rect, kind, cmyk, &self.budget)
+    }
+
+    /// Determines whether a `/Group` dictionary explicitly specifies a subtractive CMYK `/CS`.
+    fn group_is_cmyk(&self, group: &PdfDict, resources: &Resources) -> Option<bool> {
+        let cs = self.loader.doc.dict_get(group, "CS").ok()?;
+        if matches!(cs, PdfObj::Null) {
+            return None;
+        }
+        match cs.as_name() {
+            Some(b"DeviceCMYK") => return Some(true),
+            Some(b"DeviceRGB" | b"DeviceGray") => return Some(false),
+            _ => {}
+        }
+        let space = self.loader.color_space(&cs, Some(resources)).ok()?;
+        Some(matches!(
+            &*space,
+            ColorSpace::DeviceCMYK | ColorSpace::IccBased { n: 4, .. }
+        ))
     }
 
     /// Remembers whether there are lines whose width depends on the device.
@@ -2617,6 +2677,10 @@ impl<'a> Renderer<'a> {
         if let Some(pattern) = &color.pattern {
             return self.paint_pattern(ctx, pattern, color, offset, covered, alpha);
         }
+        if self.layer.is_cmyk() {
+            let cmyk = color.to_cmyk(&self.budget)?;
+            return self.composite(gs, Source::SolidCmyk(cmyk), Some(&covered.mask), alpha);
+        }
         self.paint_solid(ctx, covered, color.rgb, alpha)
     }
 
@@ -2806,8 +2870,8 @@ impl<'a> Renderer<'a> {
         }
         let doc = self.loader.doc;
         let dict = &stream.dict;
-        let group = doc.dict_get(dict, "Group")?;
-        let group = group.as_dict().map(|g| GroupKind {
+        let group_obj = doc.dict_get(dict, "Group")?;
+        let group = group_obj.as_dict().map(|g| GroupKind {
             isolated: self.loader.boolean(g, "I") == Some(true),
             knockout: self.loader.boolean(g, "K") == Some(true),
         });
@@ -2829,10 +2893,16 @@ impl<'a> Renderer<'a> {
             }
             res
         };
+        let empty_res = Resources::default();
+        let group_res = resources.as_deref().unwrap_or(&empty_res);
+        let group_cmyk = group_obj
+            .as_dict()
+            .and_then(|g| self.group_is_cmyk(g, group_res));
         let form = Rc::new(Form {
             matrix: self.loader.matrix(dict, "Matrix"),
             bbox: self.loader.rect(dict, "BBox"),
             group,
+            group_cmyk,
             resources,
             content: FormContent::read(&self.loader, stream)?,
         });
@@ -2930,8 +3000,18 @@ impl<'a> Renderer<'a> {
         // What is painted below only matters to blend modes other than the normal one. A group that
         // sees the same as its elements and is composited as is gives the same result as them.
         let sees_backdrop = self.loader.may_blend(&inner.resources);
-        let transparent =
-            kind.knockout || kind.isolated && sees_backdrop || !outer.is_opaque(false);
+        // Only composite in subtractive CMYK when non-Normal blend modes may run in this group
+        // (or we are already inside an active CMYK layer without an explicit additive override).
+        let cmyk = match form.group_cmyk {
+            Some(true) => sees_backdrop || self.layer.is_cmyk(),
+            Some(false) => false,
+            None => self.layer.is_cmyk(),
+        };
+        let cs_changes = cmyk != self.layer.is_cmyk();
+        let transparent = kind.knockout
+            || (kind.isolated && sees_backdrop)
+            || !outer.is_opaque(false)
+            || cs_changes;
         if !transparent && !self.layer.is_knockout() {
             return self.run_content(key, &mut inner, &form.content);
         }
@@ -2940,7 +3020,7 @@ impl<'a> Renderer<'a> {
             isolated: kind.isolated || !sees_backdrop,
             ..kind
         };
-        let layer = self.nested_layer(rect, kind)?;
+        let layer = self.nested_layer_with_cs(rect, kind, cmyk)?;
         self.paint_group(&outer, layer, None, outer.fill_alpha, |r| {
             r.run_content(key, &mut inner, &form.content)
         })

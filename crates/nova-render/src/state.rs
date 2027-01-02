@@ -136,13 +136,7 @@ pub struct Color {
 impl Color {
     /// Initial colour of `space` (§8.6.8, Table 74, operator `CS`).
     pub fn initial(space: Arc<ColorSpace>, budget: &Budget) -> NovaResult<Self> {
-        let mut components = space.default_color();
-        if matches!(*space, ColorSpace::IccBased { n: 1 | 3, .. }) {
-            // Whatever stands for the profile.
-            let ranges = space.component_ranges();
-            let nearest = |(lo, hi): (f64, f64)| 0.0f64.max(lo.min(hi)).min(hi.max(lo));
-            components = ranges.into_iter().map(nearest).collect();
-        }
+        let components = space.default_color();
         if matches!(*space, ColorSpace::Pattern { .. }) {
             // The initial value is a pattern that paints nothing.
             return Ok(Self {
@@ -165,6 +159,14 @@ impl Color {
             rgb,
             pattern: None,
         })
+    }
+
+    /// Subtractive CMYK equivalent for compositing inside a CMYK transparency group.
+    pub(crate) fn to_cmyk(&self, budget: &Budget) -> NovaResult<[f32; 4]> {
+        Ok(self
+            .space
+            .to_cmyk(&self.components, budget)?
+            .map(|c| c as f32))
     }
 
     /// Changes to a colour of a device space, reusing memory if the space is the same.

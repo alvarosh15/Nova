@@ -307,6 +307,8 @@ impl Renderer<'_> {
         let alone = ctx.tiles.is_single()
             && !ctx.color_locked
             && !self.layer.needs_shape()
+            && !self.layer.is_cmyk()
+            && form.group_cmyk != Some(true)
             && gs.fill.pattern.is_none()
             && gs.stroke.pattern.is_none()
             && (kind.isolated || !self.loader.may_blend(resources));

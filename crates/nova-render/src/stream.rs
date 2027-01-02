@@ -263,35 +263,57 @@ impl<R: Read> Read for Ascii85<R> {
     }
 }
 
-/// Filters of a stream that can be decoded in pieces: ASCII85, Flate, both in this order, or none.
+/// Streaming filter stage supported without materializing the full stream in memory.
 #[derive(Debug, Clone, Copy, PartialEq)]
+enum Stage {
+    Ascii85,
+    Flate(FlateParams),
+}
+
+/// Filters of a stream that can be decoded in pieces (chains of ASCII85 and Flate).
+#[derive(Debug, Clone, PartialEq)]
 struct Coding {
-    ascii85: bool,
-    flate: Option<FlateParams>,
+    stages: Vec<Stage>,
 }
 
 impl Coding {
+    /// Maximum length of a streamed filter chain.
+    const MAX_STAGES: usize = 8;
+
     /// Coding of `stream`. `None` if it has other filters, is encrypted or its data are elsewhere.
     fn new(doc: &PdfDoc, stream: &PdfStream, filters: &[FilterSpec]) -> Option<Self> {
-        if doc.is_encrypted() || stream.dict.contains_key("F") {
+        if doc.is_encrypted() || stream.dict.contains_key("F") || filters.len() > Self::MAX_STAGES {
             return None;
         }
-        let (ascii85, rest) = match filters {
-            [FilterSpec::Ascii85, rest @ ..] => (true, rest),
-            all => (false, all),
-        };
-        let flate = match rest {
-            [] => None,
-            [FilterSpec::Flate(params)] => Some(*params),
-            _ => return None,
-        };
-        Some(Self { ascii85, flate })
+        let mut stages = Vec::with_capacity(filters.len());
+        for (i, filter) in filters.iter().enumerate() {
+            let is_last = i + 1 == filters.len();
+            match filter {
+                FilterSpec::Ascii85 => stages.push(Stage::Ascii85),
+                FilterSpec::Flate(params) => {
+                    // Intermediate predictors operate on encoded bytes rather than image rows.
+                    if !is_last && params.predictor.is_some_and(|p| p.predictor != 1) {
+                        return None;
+                    }
+                    stages.push(Stage::Flate(*params));
+                }
+                _ => return None,
+            }
+        }
+        Some(Self { stages })
+    }
+
+    fn last_flate(&self) -> Option<FlateParams> {
+        match self.stages.last() {
+            Some(Stage::Flate(params)) => Some(*params),
+            _ => None,
+        }
     }
 
     /// Starts to decode `stream`, with other threads if it is long and `in_parallel`. It is an
     /// error if Flate gives more than `max` bytes. Its predictor is not undone.
     fn open<'a>(
-        self,
+        &self,
         doc: &'a PdfDoc,
         stream: &PdfStream,
         max: usize,
@@ -301,12 +323,12 @@ impl Coding {
         const LONG: u64 = 2 << 20;
         let (stored, length) = (doc.stream_raw_reader(stream), stream.data_len);
         let is_long = in_parallel && length >= LONG;
-        match (self.ascii85, self.flate.is_some()) {
-            (false, false) => Box::new(stored),
-            (true, false) => Box::new(Ascii85::new(stored)),
-            (false, true) if is_long => Box::new(ParallelFlateReader::new(stored, length, max)),
-            (false, true) => Box::new(FlateDecoder::new(stored, max)),
-            (true, true) if is_long => {
+        match self.stages.as_slice() {
+            [] => Box::new(stored),
+            [Stage::Ascii85] => Box::new(Ascii85::new(stored)),
+            [Stage::Flate(_)] if is_long => Box::new(ParallelFlateReader::new(stored, length, max)),
+            [Stage::Flate(_)] => Box::new(FlateDecoder::new(stored, max)),
+            [Stage::Ascii85, Stage::Flate(_)] if is_long => {
                 let approx = length.saturating_mul(4) / 5;
                 Box::new(ParallelFlateReader::with_length_hint(
                     Ascii85::new(stored),
@@ -314,7 +336,19 @@ impl Coding {
                     max,
                 ))
             }
-            (true, true) => Box::new(FlateDecoder::new(Ascii85::new(stored), max)),
+            [Stage::Ascii85, Stage::Flate(_)] => {
+                Box::new(FlateDecoder::new(Ascii85::new(stored), max))
+            }
+            stages => {
+                let mut reader: Box<dyn Read + Send + 'a> = Box::new(stored);
+                for stage in stages {
+                    reader = match stage {
+                        Stage::Ascii85 => Box::new(Ascii85::new(reader)),
+                        Stage::Flate(_) => Box::new(FlateDecoder::new(reader, max)),
+                    };
+                }
+                reader
+            }
         }
     }
 }
@@ -332,7 +366,7 @@ impl ContentPart {
         let filters = Filters::read(loader, &stream.dict).ok();
         let coding = filters.and_then(|f| Coding::new(loader.doc, stream, &f.specs()));
         let has_predictor = |coding: &Coding| {
-            let predictor = coding.flate.and_then(|params| params.predictor);
+            let predictor = coding.last_flate().and_then(|params| params.predictor);
             predictor.is_some_and(|p| p.predictor != 1)
         };
         Self {
@@ -352,9 +386,12 @@ impl ContentPart {
         doc: &'a PdfDoc,
         in_parallel: bool,
     ) -> NovaResult<Box<dyn Read + Send + 'a>> {
-        Ok(match self.coding {
-            // Who runs the content charges every byte, so its length needs no other limit.
-            Some(coding) => coding.open(doc, &self.stream, usize::MAX, in_parallel),
+        // Cap streamed content decompression at 2 GiB per stream so multi-stage compression
+        // bombs (e.g., nested FlateDecode inflating to tens of GiB) abort rapidly while
+        // legitimate multi-hundred-MiB content streams still succeed in bounded memory.
+        const MAX_STREAMED_CONTENT: usize = 2 << 30;
+        Ok(match &self.coding {
+            Some(coding) => coding.open(doc, &self.stream, MAX_STREAMED_CONTENT, in_parallel),
             None => Box::new(io::Cursor::new(doc.stream_decoded_bytes(&self.stream)?)),
         })
     }
@@ -477,7 +514,7 @@ impl StreamedRows {
             _ => (filters, false),
         };
         let coding = Coding::new(doc, stream, filters)?;
-        let predictor = coding.flate.and_then(|params| params.predictor);
+        let predictor = coding.last_flate().and_then(|params| params.predictor);
         let (prediction, pixel_bytes) = match predictor.filter(|p| p.predictor != 1) {
             None => (Prediction::None, 1),
             // A predictor on an intermediate Flate stage operates on

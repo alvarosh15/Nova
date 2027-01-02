@@ -2757,3 +2757,103 @@ fn touching_images_share_fractional_pixels_even_at_a_clip_edge() {
         page.check((50, 50), BLACK, 1);
     }
 }
+
+#[test]
+fn cmyk_isolated_group_uses_subtractive_screen_blend() {
+    let doc = Doc::new()
+        .resources("/ExtGState << /A << /ca 0.5 >> >> /XObject << /F 10 0 R >>")
+        .stream(
+            10,
+            "/Type /XObject /Subtype /Form /BBox [0 0 100 100] \
+             /Group << /S /Transparency /I true /CS /DeviceCMYK >> \
+             /Resources << /ExtGState << /S << /BM /Screen >> >> >>",
+            b"0 0 0 1 k 0 0 100 100 re f /S gs 1 0 0 0 k 0 0 100 100 re f",
+        );
+    // Cyan Screened over Black in CMYK yields White; at 0.5 alpha over Black background -> mid-gray.
+    let page = doc.render("0 0 0 rg 0 0 100 100 re f /A gs /F Do");
+    page.check((50, 50), [128, 128, 128], 2);
+}
+
+#[test]
+fn deep_ocmd_visibility_expression_exceeding_64_levels() {
+    for (depth, off) in [(65usize, false), (66usize, true)] {
+        let mut ve = String::new();
+        for _ in 0..depth {
+            ve.push_str("[/Not ");
+        }
+        ve.push_str("10 0 R");
+        for _ in 0..depth {
+            ve.push(']');
+        }
+        let off_entry = if off { "/OFF [10 0 R]" } else { "" };
+        let doc = Doc::new()
+            .catalog(&format!(
+                "/OCProperties << /OCGs [10 0 R] /D << /Order [10 0 R] {off_entry} >> >>"
+            ))
+            .resources("/Properties << /M 11 0 R >>")
+            .object(10, "<< /Type /OCG /Name (Layer) >>")
+            .object(11, &format!("<< /Type /OCMD /VE {ve} >>"));
+        // Both (65 Nots of ON) and (66 Nots of OFF) evaluate to hidden, leaving the red backdrop.
+        let page = doc.render("1 0 0 rg 0 0 100 100 re f /OC /M BDC 0 0 1 rg 0 0 100 100 re f EMC");
+        page.check((50, 50), RED, 1);
+    }
+}
+
+#[test]
+fn icc_based_cmyk_initial_color_is_white() {
+    let doc = Doc::new()
+        .resources(
+            "/ExtGState << /M << /BM /Multiply >> >> /ColorSpace << /I [/ICCBased 10 0 R] >>",
+        )
+        .stream(10, "/N 4 /Alternate /DeviceCMYK", b"");
+    // §8.6.5.5: initial color is [0, 0, 0, 0] (white), which in Multiply leaves the red backdrop unchanged.
+    let page = doc.render("1 0 0 rg 0 0 100 100 re f /M gs /I cs 0 0 100 100 re f");
+    page.check((50, 50), RED, 1);
+}
+
+#[test]
+fn oversized_type3_font_bbox_renders_translucent_grid() {
+    let doc = Doc::new()
+        .resources("/ExtGState << /A << /ca 0.5 >> >> /Font << /F1 10 0 R >>")
+        .object(
+            10,
+            "<< /Type /Font /Subtype /Type3 /FontBBox [-9000000 -9000000 9000000 9000000] \
+             /FontMatrix [.001 0 0 .001 0 0] /FirstChar 65 /LastChar 65 /Widths [1000] \
+             /Encoding << /Type /Encoding /Differences [65 /a] >> \
+             /CharProcs << /a 11 0 R >> /Resources << >> >>",
+        )
+        .stream(11, "", b"1000 0 d0 0 0 1000 1000 re f");
+    let row = "A".repeat(20);
+    let mut content =
+        String::from("0 0 0 rg 0 0 100 100 re f /A gs 1 1 1 rg BT /F1 5 Tf 5 TL 0 95 Td ");
+    for _ in 0..20 {
+        content.push_str(&format!("({row}) Tj T* "));
+    }
+    content.push_str("ET");
+    let page = doc.render(content);
+    page.check((50, 50), [128, 128, 128], 2);
+}
+
+#[test]
+fn overflowing_translucent_text_object_preserves_knockout() {
+    // 5,000 overlapping translucent glyphs inside a single TJ exceed MAX_WAITING_SHOWS (4,096)
+    // and must knock each other out to a single 50% alpha layer rather than stacking.
+    let doc = Doc::new()
+        .resources("/ExtGState << /A << /ca 0.5 >> >> /Font << /F1 10 0 R >>")
+        .object(
+            10,
+            "<< /Type /Font /Subtype /Type3 /FontBBox [0 0 1000 1000] \
+             /FontMatrix [.001 0 0 .001 0 0] /FirstChar 65 /LastChar 65 /Widths [1000] \
+             /Encoding << /Type /Encoding /Differences [65 /a] >> \
+             /CharProcs << /a 11 0 R >> /Resources << >> >>",
+        )
+        .stream(11, "", b"1000 0 d0 0 0 1000 1000 re f");
+    let mut content =
+        String::from("0 0 0 rg 0 0 100 100 re f /A gs 1 1 1 rg BT /F1 100 Tf 0 0 Td [");
+    for _ in 0..5000 {
+        content.push_str("(A) 1000 ");
+    }
+    content.push_str("] TJ ET");
+    let page = doc.render(content);
+    page.check((50, 50), [128, 128, 128], 2);
+}

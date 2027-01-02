@@ -6,14 +6,15 @@ pub mod blend;
 pub mod space;
 
 pub use blend::{
-    BlendMode, KnockoutState, blend_channel, blend_rgb, clip_color, composite_isolated_group,
-    composite_knockout_step, composite_non_isolated_group, composite_src_over, lum,
-    remove_group_backdrop, sat, set_lum, set_sat,
+    BlendMode, CmykKnockoutState, KnockoutState, blend_channel, blend_cmyk, blend_rgb, clip_color,
+    composite_isolated_group, composite_knockout_step, composite_knockout_step_cmyk,
+    composite_non_isolated_group, composite_src_over, composite_src_over_cmyk, lum,
+    remove_group_backdrop, remove_group_backdrop_cmyk, sat, set_lum, set_sat,
 };
 pub use nova_core::{Budget, NovaError, NovaResult};
 pub use space::{
     ColorSpace, D50_WHITE_POINT, D65_WHITE_POINT, cmyk_to_srgb, ink_coverage, inks_to_linear,
-    linear_to_srgb, solid_inks_linear, srgb_to_linear, xyz_to_srgb,
+    linear_to_srgb, solid_inks_linear, srgb_to_cmyk, srgb_to_linear, xyz_to_srgb,
 };
 
 /// Non-premultiplied sRGB color with channels in `[0.0, 1.0]`.
@@ -600,10 +601,15 @@ mod tests {
             1e-3,
         );
 
-        // IccBased default alternate
+        // IccBased default alternate (§8.6.5.5: initial color is 0.0 in every component)
         let icc4 = ColorSpace::icc_based(4, None).unwrap();
         assert_eq!(icc4.num_components(), 4);
-        assert_eq!(icc4.default_color(), vec![0.0, 0.0, 0.0, 1.0]);
+        assert_eq!(icc4.default_color(), vec![0.0, 0.0, 0.0, 0.0]);
+        approx_rgb(
+            icc4.to_rgb(&icc4.default_color(), &budget).unwrap(),
+            [1.0, 1.0, 1.0],
+            1e-6,
+        );
 
         // Pattern colored vs uncolored
         let pat_colored = ColorSpace::Pattern { underlying: None };
@@ -804,5 +810,68 @@ mod tests {
         );
         approx_rgb(ko_ni.rgb, [1.0, 1.0, 1.0], 1e-12);
         approx(ko_ni.group_alpha, 0.0, 1e-12);
+    }
+
+    #[test]
+    fn cmyk_subtractive_blending_and_compositing() {
+        let budget = Budget::default();
+        // §11.3.5.1: Screen in subtractive CMYK operates on complements -> B(cb, cs) = cb * cs.
+        // Cyan (1,0,0,0) Screened over Black (0,0,0,1) produces paper White (0,0,0,0).
+        let screened = blend_cmyk(
+            [0.0, 0.0, 0.0, 1.0],
+            [1.0, 0.0, 0.0, 0.0],
+            BlendMode::Screen,
+        );
+        assert_eq!(screened, [0.0, 0.0, 0.0, 0.0]);
+
+        // Multiply in subtractive CMYK -> cb + cs - cb * cs.
+        // Cyan (1,0,0,0) Multiplied over Yellow (0,0,1,0) produces Green (1,0,1,0).
+        let mult = blend_cmyk(
+            [0.0, 0.0, 1.0, 0.0],
+            [1.0, 0.0, 0.0, 0.0],
+            BlendMode::Multiply,
+        );
+        assert_eq!(mult, [1.0, 0.0, 1.0, 0.0]);
+
+        // Darken takes max ink, Lighten takes min ink.
+        let darken = blend_cmyk(
+            [0.2, 0.8, 0.4, 0.1],
+            [0.5, 0.3, 0.9, 0.0],
+            BlendMode::Darken,
+        );
+        for (got, expected) in darken.iter().zip([0.5, 0.8, 0.9, 0.1]) {
+            approx(*got, expected, 1e-12);
+        }
+        let lighten = blend_cmyk(
+            [0.2, 0.8, 0.4, 0.1],
+            [0.5, 0.3, 0.9, 0.0],
+            BlendMode::Lighten,
+        );
+        for (got, expected) in lighten.iter().zip([0.2, 0.3, 0.4, 0.0]) {
+            approx(*got, expected, 1e-12);
+        }
+
+        // Source-over in CMYK with Screen.
+        let (out, alpha) = composite_src_over_cmyk(
+            [0.0, 0.0, 0.0, 1.0],
+            1.0,
+            [1.0, 0.0, 0.0, 0.0],
+            1.0,
+            BlendMode::Screen,
+        );
+        assert_eq!(out, [0.0, 0.0, 0.0, 0.0]);
+        approx(alpha, 1.0, 1e-12);
+
+        // ColorSpace::to_cmyk preserves DeviceCMYK, maps DeviceGray to K, and Separation /All to equal plates.
+        assert_eq!(
+            ColorSpace::DeviceCMYK
+                .to_cmyk(&[0.25, 0.5, 0.75, 0.1], &budget)
+                .unwrap(),
+            [0.25, 0.5, 0.75, 0.1]
+        );
+        assert_eq!(
+            ColorSpace::DeviceGray.to_cmyk(&[0.2], &budget).unwrap(),
+            [0.0, 0.0, 0.0, 0.8]
+        );
     }
 }

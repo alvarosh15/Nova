@@ -68,7 +68,7 @@ const PAGE_BASE_WORK: u64 = 4_096;
 const MAX_NESTED_FORMS: usize = 64;
 const MAX_SAVED_STATES: usize = 1 << 16;
 const MAX_OPERANDS: usize = 1024;
-const MAX_CMAP_DEPTH: usize = 8;
+const MAX_CMAP_DEPTH: usize = 64;
 const MAX_WORD_CHARS: usize = 1_024;
 /// Bytes that the fonts, and the text of the pages already searched, are kept from.
 const MAX_FONT_BYTES: usize = 64 << 20;
@@ -958,10 +958,27 @@ fn type3_extent(loader: &ResourceLoader<'_>, dict: &PdfDict, font: &Font) -> (f6
 
 /// CMap given by name or as a stream, with the one it is based on. `None` if it cannot be used.
 fn read_cmap(loader: &ResourceLoader<'_>, object: &PdfObj, depth: usize) -> Option<CMap> {
+    let mut visited = Vec::new();
+    read_cmap_inner(loader, object, depth, &mut visited)
+}
+
+fn read_cmap_inner(
+    loader: &ResourceLoader<'_>,
+    object: &PdfObj,
+    depth: usize,
+    visited: &mut Vec<ObjRef>,
+) -> Option<CMap> {
     if depth > MAX_CMAP_DEPTH {
         return None;
     }
-    match loader.doc.resolve(object).ok()? {
+    let obj_ref = object.as_ref();
+    if let Some(r) = obj_ref {
+        if visited.contains(&r) {
+            return None;
+        }
+        visited.push(r);
+    }
+    let result = match loader.doc.resolve(object).ok()? {
         PdfObj::Name(name) => CMap::from_predefined(&String::from_utf8_lossy(&name)),
         PdfObj::Stream(stream) => {
             let data = loader.decode(&stream).ok()?;
@@ -970,12 +987,16 @@ fn read_cmap(loader: &ResourceLoader<'_>, object: &PdfObj, depth: usize) -> Opti
                 cmap.wmode = u8::from(mode == 1);
             }
             if let Some(base) = stream.dict.get("UseCMap") {
-                cmap.set_base(read_cmap(loader, base, depth + 1)?);
+                cmap.set_base(read_cmap_inner(loader, base, depth + 1, visited)?);
             }
             Some(cmap)
         }
         _ => None,
+    };
+    if obj_ref.is_some() {
+        visited.pop();
     }
+    result
 }
 
 /// Ideographs of the radicals from U+2F00 on, which look the same. The tables of the Japanese and

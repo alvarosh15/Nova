@@ -426,3 +426,146 @@ pub fn composite_knockout_step(
         group_alpha: new_group_alpha,
     }
 }
+
+// ============================================================================
+// Subtractive CMYK Blending & Compositing (ISO 32000-1 §11.3.5.1 & §11.4.3)
+// ============================================================================
+
+/// Evaluates `B(cb, cs)` in a subtractive CMYK color space per ISO 32000-1 §11.3.5.1.
+///
+/// For separable blend modes, the additive blend function is applied to component complements
+/// `(1 - c)` and the result is complemented back. For non-separable modes, CMYK is converted
+/// to complement RGB, blended, and converted back to CMYK.
+pub fn blend_cmyk(cb: [f64; 4], cs: [f64; 4], mode: BlendMode) -> [f64; 4] {
+    let cb = cb.map(clamp01);
+    let cs = cs.map(clamp01);
+    if mode.is_separable() {
+        return [
+            1.0 - blend_channel(1.0 - cb[0], 1.0 - cs[0], mode),
+            1.0 - blend_channel(1.0 - cb[1], 1.0 - cs[1], mode),
+            1.0 - blend_channel(1.0 - cb[2], 1.0 - cs[2], mode),
+            1.0 - blend_channel(1.0 - cb[3], 1.0 - cs[3], mode),
+        ];
+    }
+    let to_rgb = |c: [f64; 4]| {
+        [
+            1.0 - (c[0] + c[3]).min(1.0),
+            1.0 - (c[1] + c[3]).min(1.0),
+            1.0 - (c[2] + c[3]).min(1.0),
+        ]
+    };
+    let blended = blend_rgb(to_rgb(cb), to_rgb(cs), mode);
+    let c = 1.0 - blended[0];
+    let m = 1.0 - blended[1];
+    let y = 1.0 - blended[2];
+    let k = c.min(m).min(y);
+    [clamp01(c - k), clamp01(m - k), clamp01(y - k), clamp01(k)]
+}
+
+/// Basic PDF source-over compositing in subtractive CMYK (ISO 32000-1 §11.3.3 & §11.3.5.1).
+pub fn composite_src_over_cmyk(
+    backdrop_cmyk: [f64; 4],
+    backdrop_alpha: f64,
+    src_cmyk: [f64; 4],
+    src_alpha: f64,
+    mode: BlendMode,
+) -> ([f64; 4], f64) {
+    let ab = clamp01(backdrop_alpha);
+    let as_ = clamp01(src_alpha);
+    let cb = backdrop_cmyk.map(clamp01);
+    let cs = src_cmyk.map(clamp01);
+
+    let ar = ab + as_ - ab * as_;
+    if ar <= 0.0 {
+        return ([0.0; 4], 0.0);
+    }
+
+    let blended = blend_cmyk(cb, cs, mode);
+    let inv_as = 1.0 - as_;
+    let inv_ab = 1.0 - ab;
+    let inv_ar = 1.0 / ar;
+
+    let cr = [
+        clamp01((inv_as * ab * cb[0] + inv_ab * as_ * cs[0] + ab * as_ * blended[0]) * inv_ar),
+        clamp01((inv_as * ab * cb[1] + inv_ab * as_ * cs[1] + ab * as_ * blended[1]) * inv_ar),
+        clamp01((inv_as * ab * cb[2] + inv_ab * as_ * cs[2] + ab * as_ * blended[2]) * inv_ar),
+        clamp01((inv_as * ab * cb[3] + inv_ab * as_ * cs[3] + ab * as_ * blended[3]) * inv_ar),
+    ];
+
+    (cr, clamp01(ar))
+}
+
+/// Removes initial backdrop contribution from a non-isolated CMYK group (§11.4.3).
+pub fn remove_group_backdrop_cmyk(
+    accumulated_cmyk: [f64; 4],
+    group_alpha: f64,
+    initial_backdrop_cmyk: [f64; 4],
+    initial_backdrop_alpha: f64,
+) -> [f64; 4] {
+    let ag = clamp01(group_alpha);
+    let a0 = clamp01(initial_backdrop_alpha);
+    if ag <= 1e-12 {
+        return [0.0; 4];
+    }
+    let factor = a0 * (1.0 - ag) / ag;
+    [
+        clamp01(accumulated_cmyk[0] + (accumulated_cmyk[0] - initial_backdrop_cmyk[0]) * factor),
+        clamp01(accumulated_cmyk[1] + (accumulated_cmyk[1] - initial_backdrop_cmyk[1]) * factor),
+        clamp01(accumulated_cmyk[2] + (accumulated_cmyk[2] - initial_backdrop_cmyk[2]) * factor),
+        clamp01(accumulated_cmyk[3] + (accumulated_cmyk[3] - initial_backdrop_cmyk[3]) * factor),
+    ]
+}
+
+/// Accumulated pixel state inside a CMYK knockout transparency group (§11.4.6).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CmykKnockoutState {
+    pub cmyk: [f64; 4],
+    pub total_alpha: f64,
+    pub group_alpha: f64,
+}
+
+/// Composites one element inside a CMYK knockout transparency group (§11.4.6).
+pub fn composite_knockout_step_cmyk(
+    initial_backdrop: ([f64; 4], f64),
+    prev: CmykKnockoutState,
+    src_cmyk: [f64; 4],
+    src_shape: f64,
+    src_opacity: f64,
+    mode: BlendMode,
+) -> CmykKnockoutState {
+    let f_i = clamp01(src_shape);
+    let q_i = clamp01(src_opacity);
+    let (c_elem, a_elem) =
+        composite_src_over_cmyk(initial_backdrop.0, initial_backdrop.1, src_cmyk, q_i, mode);
+
+    let one_minus_f = 1.0 - f_i;
+    let prev_a = clamp01(prev.total_alpha);
+    let prev_ag = clamp01(prev.group_alpha);
+
+    let new_group_alpha = clamp01(one_minus_f * prev_ag + f_i * q_i);
+    let new_total_alpha = clamp01(one_minus_f * prev_a + f_i * a_elem);
+
+    if new_total_alpha <= 0.0 {
+        return CmykKnockoutState {
+            cmyk: [0.0; 4],
+            total_alpha: 0.0,
+            group_alpha: new_group_alpha,
+        };
+    }
+
+    let inv_a = 1.0 / new_total_alpha;
+    let w_prev = one_minus_f * prev_a;
+    let w_elem = f_i * a_elem;
+    let new_cmyk = [
+        clamp01((w_prev * prev.cmyk[0] + w_elem * c_elem[0]) * inv_a),
+        clamp01((w_prev * prev.cmyk[1] + w_elem * c_elem[1]) * inv_a),
+        clamp01((w_prev * prev.cmyk[2] + w_elem * c_elem[2]) * inv_a),
+        clamp01((w_prev * prev.cmyk[3] + w_elem * c_elem[3]) * inv_a),
+    ];
+
+    CmykKnockoutState {
+        cmyk: new_cmyk,
+        total_alpha: new_total_alpha,
+        group_alpha: new_group_alpha,
+    }
+}

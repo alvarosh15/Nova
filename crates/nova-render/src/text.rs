@@ -3,7 +3,6 @@
 //! Every font other than Type 3 ends up as an [`OutlineFont`], which draws with the embedded font
 //! program or, without a usable one, with the substitution glyphs of `nova-font`.
 
-use crate::content::{Operand, Scanned, scan};
 use crate::dots::{GlyphSource, Placed, PlacedGlyphs};
 use crate::interpreter::is_fatal;
 use crate::raster::{IRect, Winding, orient_polygons, rasterize_mask};
@@ -16,7 +15,7 @@ use nova_font::{
     Type1Font, decode_pdf_font_name, fallback_advance_width, fallback_glyph_outline,
     glyph_name_to_char, resolve_system_font_with_query,
 };
-use nova_parse::{ObjRef, PdfDict, PdfObj};
+use nova_parse::{Lexer, ObjRef, PdfDict, PdfObj, Token};
 use std::cell::{Ref, RefCell, RefMut};
 use std::collections::{BTreeMap, HashMap};
 use std::rc::Rc;
@@ -25,7 +24,7 @@ use std::sync::{Arc, OnceLock};
 /// Bytes of decoded glyph procedures that each Type 3 font keeps.
 const PROCEDURE_CACHE_BYTES: usize = 64 << 20;
 /// Nesting limit of `/UseCMap`.
-const MAX_CMAP_DEPTH: usize = 8;
+const MAX_CMAP_DEPTH: usize = 64;
 
 fn bad(message: &str) -> NovaError {
     NovaError::Font(message.into())
@@ -197,6 +196,19 @@ fn read_widths(
 
 // ---- Type 3 ---------------------------------------------------------------------------------------
 
+/// Bounds and paint-count analysis of a Type 3 glyph procedure in glyph space.
+#[derive(Clone, Copy)]
+pub(crate) struct Type3GlyphBounds {
+    /// Bounding box in glyph space, if known (and non-empty).
+    pub(crate) rect: Option<Rect>,
+    /// True when `rect` was derived directly from the procedure's painted paths
+    /// (tight, rather than a potentially oversized `/FontBBox`).
+    pub(crate) exact: bool,
+    /// True when the procedure executes at most one painting operator, so its
+    /// marks cannot self-overlap inside a knockout group.
+    pub(crate) single_paint: bool,
+}
+
 /// Font whose glyphs are content streams (§9.6.5).
 pub(crate) struct Type3Font {
     /// Glyph space to text space.
@@ -208,6 +220,7 @@ pub(crate) struct Type3Font {
     procedures: HashMap<u8, PdfObj>,
     widths: Vec<f64>,
     decoded: RefCell<WeightedCache<u8, Rc<Vec<u8>>>>,
+    bounds_cache: RefCell<HashMap<u8, Type3GlyphBounds>>,
 }
 
 /// Rectangle given by two corners, if it has some area.
@@ -222,6 +235,194 @@ fn some_box(corners: &[f64]) -> Option<Rect> {
         y1: y0.max(y1),
     };
     (r.x1 > r.x0 && r.y1 > r.y0).then_some(r)
+}
+
+/// Scans a Type 3 glyph procedure to derive a tight painted bounding box and paint count for
+/// simple fill-only procedures. Falls back to `d1` or `font_bbox` for complex procedures.
+fn analyze_type3_procedure(content: &[u8], font_bbox: Option<Rect>) -> Type3GlyphBounds {
+    let include = |acc: &mut Option<Rect>, p: Point| {
+        if !p.x.is_finite() || !p.y.is_finite() {
+            return;
+        }
+        *acc = Some(match *acc {
+            None => Rect {
+                x0: p.x,
+                y0: p.y,
+                x1: p.x,
+                y1: p.y,
+            },
+            Some(r) => Rect {
+                x0: r.x0.min(p.x),
+                y0: r.y0.min(p.y),
+                x1: r.x1.max(p.x),
+                y1: r.y1.max(p.y),
+            },
+        });
+    };
+    let union = |acc: &mut Option<Rect>, other: Option<Rect>| {
+        if let Some(o) = other {
+            include(acc, Point::new(o.x0, o.y0));
+            include(acc, Point::new(o.x1, o.y1));
+        }
+    };
+
+    let mut d1_box: Option<Rect> = None;
+    let mut exact = true;
+    let mut paint_count = 0usize;
+    let mut painted: Option<Rect> = None;
+    let mut cur_path: Option<Rect> = None;
+    let mut ctm = Matrix::IDENTITY;
+    let mut stack: Vec<Matrix> = Vec::new();
+    let mut nums: Vec<f64> = Vec::with_capacity(8);
+    let mut bracket_depth = 0usize;
+    let mut lexer = Lexer::new(content);
+
+    loop {
+        let token = match lexer.next_token() {
+            Ok(Token::Eof) => break,
+            Ok(tok) => tok,
+            Err(_) => {
+                exact = false;
+                break;
+            }
+        };
+        match token {
+            Token::Int(v) if bracket_depth == 0 => {
+                if nums.len() >= 16 {
+                    nums.drain(..8);
+                }
+                nums.push(v as f64);
+            }
+            Token::Real(v) if bracket_depth == 0 => {
+                if nums.len() >= 16 {
+                    nums.drain(..8);
+                }
+                nums.push(v);
+            }
+            Token::Int(_) | Token::Real(_) => {}
+            Token::ArrayStart => bracket_depth += 1,
+            Token::ArrayEnd => match bracket_depth.checked_sub(1) {
+                Some(d) => bracket_depth = d,
+                None => {
+                    exact = false;
+                    break;
+                }
+            },
+            Token::Name(_) | Token::String(_) => {}
+            Token::DictStart | Token::DictEnd => {
+                exact = false;
+                break;
+            }
+            Token::Keyword(op) => {
+                if bracket_depth > 0 {
+                    exact = false;
+                    break;
+                }
+                let tail = |k: usize| nums.len().checked_sub(k).map(|i| &nums[i..]);
+                match op {
+                    b"d0" => {}
+                    b"d1" => {
+                        if d1_box.is_none()
+                            && let Some(vals) = tail(6)
+                        {
+                            d1_box = some_box(&vals[2..6]);
+                        }
+                    }
+                    b"q" => {
+                        if stack.len() >= 64 {
+                            exact = false;
+                            break;
+                        }
+                        stack.push(ctm);
+                    }
+                    b"Q" => match stack.pop() {
+                        Some(prev) => ctm = prev,
+                        None => {
+                            exact = false;
+                            break;
+                        }
+                    },
+                    b"cm" => {
+                        if let Some(&[a, b, c, d, e, f]) = tail(6) {
+                            ctm = Matrix::new(a, b, c, d, e, f).concat(ctm);
+                        } else {
+                            exact = false;
+                            break;
+                        }
+                    }
+                    b"m" | b"l" => {
+                        if let Some(&[x, y]) = tail(2) {
+                            include(&mut cur_path, ctm.transform_point(Point::new(x, y)));
+                        } else {
+                            exact = false;
+                            break;
+                        }
+                    }
+                    b"c" => {
+                        if let Some(&[x1, y1, x2, y2, x3, y3]) = tail(6) {
+                            for (x, y) in [(x1, y1), (x2, y2), (x3, y3)] {
+                                include(&mut cur_path, ctm.transform_point(Point::new(x, y)));
+                            }
+                        } else {
+                            exact = false;
+                            break;
+                        }
+                    }
+                    b"v" | b"y" => {
+                        if let Some(&[x1, y1, x2, y2]) = tail(4) {
+                            for (x, y) in [(x1, y1), (x2, y2)] {
+                                include(&mut cur_path, ctm.transform_point(Point::new(x, y)));
+                            }
+                        } else {
+                            exact = false;
+                            break;
+                        }
+                    }
+                    b"re" => {
+                        if let Some(&[x, y, w, h]) = tail(4) {
+                            for (px, py) in [(x, y), (x + w, y), (x, y + h), (x + w, y + h)] {
+                                include(&mut cur_path, ctm.transform_point(Point::new(px, py)));
+                            }
+                        } else {
+                            exact = false;
+                            break;
+                        }
+                    }
+                    b"h" | b"W" | b"W*" => {}
+                    b"n" => cur_path = None,
+                    b"f" | b"F" | b"f*" => {
+                        union(&mut painted, cur_path.take());
+                        paint_count += 1;
+                    }
+                    // Pure graphics state / color operators that do not paint or stroke.
+                    b"g" | b"G" | b"rg" | b"RG" | b"k" | b"K" | b"cs" | b"CS" | b"sc" | b"SC"
+                    | b"scn" | b"SCN" | b"ri" | b"i" | b"j" | b"J" | b"M" | b"d" | b"w"
+                    | b"BMC" | b"BDC" | b"EMC" | b"MP" | b"DP" => {}
+                    // Any stroke, XObject, shading, inline image, text, ExtGState, or unknown op:
+                    // fall back conservatively to declared bounds.
+                    _ => {
+                        exact = false;
+                        break;
+                    }
+                }
+                nums.clear();
+            }
+            Token::Eof => break,
+        }
+    }
+    if exact && stack.is_empty() && bracket_depth == 0 {
+        let rect = painted.filter(|r| r.x1 > r.x0 && r.y1 > r.y0);
+        return Type3GlyphBounds {
+            rect,
+            exact: true,
+            single_paint: paint_count <= 1,
+        };
+    }
+    Type3GlyphBounds {
+        rect: d1_box.or(font_bbox),
+        exact: false,
+        single_paint: false,
+    }
 }
 
 /// Content stream that draws a glyph of a Type 3 font.
@@ -265,25 +466,23 @@ impl Type3Font {
             // Widths are in glyph space, unlike those of any other font.
             widths: widths.iter().map(|w| w.unwrap_or(0.0) * matrix.a).collect(),
             decoded: RefCell::new(WeightedCache::new(PROCEDURE_CACHE_BYTES)),
+            bounds_cache: RefCell::new(HashMap::new()),
         })
     }
 
-    /// Box that should have all the marks of a glyph, in glyph space: the one that it declares with
-    /// `d1`, or else that of the font.
-    pub(crate) fn declared_box(&self, procedure: &Procedure) -> Option<Rect> {
-        let mut values = Vec::with_capacity(6);
-        let mut at = 0;
-        let own = loop {
-            match scan(&procedure.content, at) {
-                Some((Scanned::Operand(Operand::Number(v)), next)) if values.len() < 6 => {
-                    values.push(v);
-                    at = next;
-                }
-                Some((Scanned::Operator(b"d1"), _)) => break values.get(2..).and_then(some_box),
-                _ => break None,
-            }
-        };
-        own.or(self.bbox)
+    /// Cached bounds and single-paint analysis of `glyph` in glyph space.
+    ///
+    /// For simple fill-only procedures, computes a tight bounding box directly from the
+    /// painted paths so oversized `/FontBBox` values do not force full-page knockout groups.
+    /// Falls back to `d1` or `/FontBBox` for complex procedures.
+    pub(crate) fn glyph_bounds(&self, glyph: Glyph, procedure: &Procedure) -> Type3GlyphBounds {
+        let code = glyph.id as u8;
+        if let Some(&cached) = self.bounds_cache.borrow().get(&code) {
+            return cached;
+        }
+        let analyzed = analyze_type3_procedure(&procedure.content, self.bbox);
+        self.bounds_cache.borrow_mut().insert(code, analyzed);
+        analyzed
     }
 
     /// `None` for codes without a glyph.
@@ -1044,10 +1243,27 @@ fn sfnt_table<'d>(data: &'d [u8], tag: &[u8; 4]) -> Option<&'d [u8]> {
 
 /// CMap given by name or as a stream, with the one it is based on.
 fn read_cmap(loader: &ResourceLoader<'_>, obj: &PdfObj, depth: usize) -> NovaResult<CMap> {
+    let mut visited = Vec::new();
+    read_cmap_inner(loader, obj, depth, &mut visited)
+}
+
+fn read_cmap_inner(
+    loader: &ResourceLoader<'_>,
+    obj: &PdfObj,
+    depth: usize,
+    visited: &mut Vec<ObjRef>,
+) -> NovaResult<CMap> {
     if depth > MAX_CMAP_DEPTH {
         return Err(bad("CMaps nested too deep"));
     }
-    match loader.doc.resolve(obj)? {
+    let obj_ref = obj.as_ref();
+    if let Some(r) = obj_ref {
+        if visited.contains(&r) {
+            return Err(bad("circular /UseCMap reference"));
+        }
+        visited.push(r);
+    }
+    let result = match loader.doc.resolve(obj)? {
         PdfObj::Name(name) => CMap::from_predefined(&text_of(&name)).ok_or_else(|| {
             let name = text_of(&name);
             NovaError::Unsupported(format!("predefined CMap /{name}"))
@@ -1059,12 +1275,16 @@ fn read_cmap(loader: &ResourceLoader<'_>, obj: &PdfObj, depth: usize) -> NovaRes
                 cmap.wmode = u8::from(mode == 1);
             }
             if let Some(base) = stream.dict.get("UseCMap") {
-                cmap.set_base(read_cmap(loader, base, depth + 1)?);
+                cmap.set_base(read_cmap_inner(loader, base, depth + 1, visited)?);
             }
             Ok(cmap)
         }
         _ => Err(bad("missing CMap")),
+    };
+    if obj_ref.is_some() {
+        visited.pop();
     }
+    result
 }
 
 impl CompositeCodes {
