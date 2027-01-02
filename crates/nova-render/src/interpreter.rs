@@ -631,7 +631,17 @@ impl<'a> Renderer<'a> {
             && self.loader.may_blend(&resources);
         self.page_resources = Some(Rc::clone(&resources));
         let mut ctx = Ctx::new(gs, resources, Tiles::single());
-        if knockout == Some(true) || page_cmyk {
+        let has_annots = self
+            .loader
+            .doc
+            .dict_get(&page.page_dict, "Annots")
+            .ok()
+            .and_then(|a| a.as_array().map(|arr| !arr.is_empty()))
+            .unwrap_or(false);
+        if page_cmyk && knockout != Some(true) && !has_annots {
+            self.layer.enable_cmyk(&self.budget)?;
+            self.run_page(&mut ctx, content)?;
+        } else if knockout == Some(true) || page_cmyk {
             let kind = GroupKind {
                 isolated: true,
                 knockout: knockout == Some(true),

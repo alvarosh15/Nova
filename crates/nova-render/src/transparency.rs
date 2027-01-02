@@ -262,6 +262,35 @@ impl Layer {
         self.cmyk.is_some()
     }
 
+    /// Switches an empty isolated layer to subtractive CMYK compositing (§11.3.5.1), so a
+    /// CMYK page group can print directly to paper without intermediate sRGB canvases.
+    pub(crate) fn enable_cmyk(&mut self, budget: &Budget) -> NovaResult<()> {
+        debug_assert!(
+            self.canvas.data.is_empty()
+                && self.batch.is_empty()
+                && self.background.is_none()
+                && self.backdrop.is_none()
+                && !self.knockout
+        );
+        // Same preflight budget check as an isolated CMYK group: 5 CMYK floats + 4 RGB floats.
+        let bytes = self
+            .canvas
+            .rect
+            .area()
+            .checked_mul(9 * size_of::<f32>())
+            .ok_or_else(|| NovaError::LimitExceeded("CMYK group exceeds memory limit".into()))?;
+        if bytes > budget.max_memory_bytes {
+            return Err(NovaError::LimitExceeded(
+                "CMYK group exceeds memory limit".into(),
+            ));
+        }
+        self.cmyk = Some(CmykState {
+            data: Vec::new(),
+            backdrop: None,
+        });
+        Ok(())
+    }
+
     /// Objects that can be painted later, in order. `None` if every object has to be painted at
     /// once because its shape must be known or it composites in CMYK.
     pub(crate) fn batch(&mut self) -> Option<&mut Batch> {
@@ -361,6 +390,11 @@ impl Layer {
         work: &WorkMeter,
     ) -> NovaResult<Pixmap> {
         self.settle()?;
+        if self.cmyk.is_some() {
+            let (mut pixmap, white) = paper.take(budget.max_memory_bytes)?;
+            self.print_cmyk(&mut pixmap.rgb, white);
+            return Ok(pixmap);
+        }
         if !self.canvas.data.is_empty() {
             self.flush(budget, work)?;
             let (mut pixmap, _) = paper.take(budget.max_memory_bytes)?;
@@ -384,6 +418,11 @@ impl Layer {
         pool: &PaintPool,
     ) -> NovaResult<Pixmap> {
         self.settle()?;
+        if self.cmyk.is_some() {
+            let (mut pixmap, white) = paper.take(budget.max_memory_bytes)?;
+            self.print_cmyk(&mut pixmap.rgb, white);
+            return Ok(pixmap);
+        }
         if !self.canvas.data.is_empty() {
             self.flush(budget, work)?;
             let (mut pixmap, _) = paper.take(budget.max_memory_bytes)?;
@@ -397,6 +436,53 @@ impl Layer {
         self.batch
             .paint_with_pool(rect, target, budget, work, pool)?;
         Ok(pixmap)
+    }
+
+    /// Composites an isolated CMYK layer directly onto white paper (`rgb`) in one parallel pass.
+    fn print_cmyk(mut self, rgb: &mut [u8], white: usize) {
+        let Some(cmyk) = self.cmyk.take() else {
+            return;
+        };
+        if cmyk.data.is_empty() {
+            if white < rgb.len() {
+                rgb[white..].fill(255);
+            }
+            return;
+        }
+        let (w, h) = (self.canvas.rect.width(), self.canvas.rect.height());
+        let src = &cmyk.data;
+        let chunk_px = w.max(1) * BAND_ROWS;
+        par_chunks_mut(rgb, chunk_px * 3, threads_for(w * h), |band, out| {
+            let start = band * chunk_px * 5;
+            let mut last_cmyk = [f32::NAN; 4];
+            let mut last_rgb = [0.0f32; 3];
+            for (dst, px) in out.chunks_exact_mut(3).zip(src[start..].chunks_exact(5)) {
+                let a = px[4].clamp(0.0, 1.0);
+                if a <= 0.0 {
+                    dst.copy_from_slice(&[255, 255, 255]);
+                    continue;
+                }
+                let c = [px[0], px[1], px[2], px[3]];
+                if c != last_cmyk {
+                    last_cmyk = c;
+                    let converted = cmyk_to_srgb(
+                        f64::from(c[0]),
+                        f64::from(c[1]),
+                        f64::from(c[2]),
+                        f64::from(c[3]),
+                    );
+                    last_rgb = [
+                        (converted[0] as f32).clamp(0.0, 1.0),
+                        (converted[1] as f32).clamp(0.0, 1.0),
+                        (converted[2] as f32).clamp(0.0, 1.0),
+                    ];
+                }
+                let inv_a = 1.0 - a;
+                for (d, &v) in dst.iter_mut().zip(&last_rgb) {
+                    *d = ((v * a + inv_a) * 255.0 + 0.5) as u8;
+                }
+            }
+        });
     }
 
     /// Non-isolated group nested in `self`, whose objects can wait without knowing what is below.
@@ -508,24 +594,43 @@ impl Layer {
                     };
                     below.filter(|below| !below.data.is_empty()).map(|below| {
                         let mut out = vec![0.0f32; rect.area() * 5];
-                        for (row_idx, y) in (rect.y0..rect.y1).enumerate() {
-                            let row = below.row(y, rect.x0, rect.x1);
-                            let dst_row = &mut out[row_idx * dst_w * 5..(row_idx + 1) * dst_w * 5];
-                            for (dst, src) in dst_row.chunks_exact_mut(5).zip(row.chunks_exact(4)) {
-                                if src[3] > 0.0 {
-                                    let c = srgb_to_cmyk(
-                                        f64::from(src[0]),
-                                        f64::from(src[1]),
-                                        f64::from(src[2]),
-                                    );
-                                    dst[0] = c[0] as f32;
-                                    dst[1] = c[1] as f32;
-                                    dst[2] = c[2] as f32;
-                                    dst[3] = c[3] as f32;
-                                    dst[4] = src[3];
+                        let chunk = dst_w.max(1) * BAND_ROWS;
+                        par_chunks_mut(
+                            &mut out,
+                            chunk * 5,
+                            threads_for(rect.area()),
+                            |b, dst_b| {
+                                let y_start = rect.y0 + (b * BAND_ROWS) as i32;
+                                let mut last_rgb = [f32::NAN; 3];
+                                let mut last_cmyk = [0.0f32; 4];
+                                for (r, dst_row) in dst_b.chunks_exact_mut(dst_w * 5).enumerate() {
+                                    let row = below.row(y_start + r as i32, rect.x0, rect.x1);
+                                    for (dst, src) in
+                                        dst_row.chunks_exact_mut(5).zip(row.chunks_exact(4))
+                                    {
+                                        if src[3] > 0.0 {
+                                            let rgb = [src[0], src[1], src[2]];
+                                            if rgb != last_rgb {
+                                                last_rgb = rgb;
+                                                let c = srgb_to_cmyk(
+                                                    f64::from(rgb[0]),
+                                                    f64::from(rgb[1]),
+                                                    f64::from(rgb[2]),
+                                                );
+                                                last_cmyk = [
+                                                    c[0] as f32,
+                                                    c[1] as f32,
+                                                    c[2] as f32,
+                                                    c[3] as f32,
+                                                ];
+                                            }
+                                            dst[..4].copy_from_slice(&last_cmyk);
+                                            dst[4] = src[3];
+                                        }
+                                    }
                                 }
-                            }
-                        }
+                            },
+                        );
                         out
                     })
                 };
@@ -551,25 +656,43 @@ impl Layer {
                     let src_rect = self.canvas.rect;
                     let src_w = src_rect.width();
                     let dst_w = rect.width();
-                    for (row_idx, y) in (rect.y0..rect.y1).enumerate() {
-                        let sy = (y - src_rect.y0) as usize;
-                        let sx = (rect.x0 - src_rect.x0) as usize;
-                        let src_row = &buf[(sy * src_w + sx) * 5..(sy * src_w + sx + dst_w) * 5];
-                        let dst_row =
-                            &mut converted.data[row_idx * dst_w * 4..(row_idx + 1) * dst_w * 4];
-                        for (dst, src) in dst_row.chunks_exact_mut(4).zip(src_row.chunks_exact(5)) {
-                            if src[4] > 0.0 {
-                                let rgb = cmyk_to_srgb(
-                                    f64::from(src[0]),
-                                    f64::from(src[1]),
-                                    f64::from(src[2]),
-                                    f64::from(src[3]),
-                                );
-                                set_rgb(dst, rgb);
-                                dst[3] = src[4];
+                    let sx = (rect.x0 - src_rect.x0) as usize;
+                    let chunk = dst_w.max(1) * BAND_ROWS;
+                    par_chunks_mut(
+                        &mut converted.data,
+                        chunk * 4,
+                        threads_for(rect.area()),
+                        |b, dst_b| {
+                            let y_start = rect.y0 + (b * BAND_ROWS) as i32;
+                            let mut last_cmyk = [f32::NAN; 4];
+                            let mut last_rgb = [0.0f32; 3];
+                            for (r, dst_row) in dst_b.chunks_exact_mut(dst_w * 4).enumerate() {
+                                let sy = (y_start + r as i32 - src_rect.y0) as usize;
+                                let src_row =
+                                    &buf[(sy * src_w + sx) * 5..(sy * src_w + sx + dst_w) * 5];
+                                for (dst, src) in
+                                    dst_row.chunks_exact_mut(4).zip(src_row.chunks_exact(5))
+                                {
+                                    if src[4] > 0.0 {
+                                        let c = [src[0], src[1], src[2], src[3]];
+                                        if c != last_cmyk {
+                                            last_cmyk = c;
+                                            let rgb = cmyk_to_srgb(
+                                                f64::from(c[0]),
+                                                f64::from(c[1]),
+                                                f64::from(c[2]),
+                                                f64::from(c[3]),
+                                            );
+                                            last_rgb =
+                                                [rgb[0] as f32, rgb[1] as f32, rgb[2] as f32];
+                                        }
+                                        dst[..3].copy_from_slice(&last_rgb);
+                                        dst[3] = src[4];
+                                    }
+                                }
                             }
-                        }
-                    }
+                        },
+                    );
                     layer.start_from(&converted, budget)?;
                 }
             } else {
@@ -631,30 +754,37 @@ impl Layer {
         if let Some(backdrop) = cmyk.backdrop.take()
             && !cmyk.data.is_empty()
         {
-            for (idx, px) in cmyk.data.chunks_exact_mut(5).enumerate() {
-                let a = self.group_alpha[idx];
-                let bp = &backdrop[idx * 5..idx * 5 + 5];
-                let removed = remove_group_backdrop_cmyk(
-                    [
-                        f64::from(px[0]),
-                        f64::from(px[1]),
-                        f64::from(px[2]),
-                        f64::from(px[3]),
-                    ],
-                    f64::from(a),
-                    [
-                        f64::from(bp[0]),
-                        f64::from(bp[1]),
-                        f64::from(bp[2]),
-                        f64::from(bp[3]),
-                    ],
-                    f64::from(bp[4]),
-                );
-                for (dst, &src) in px[..4].iter_mut().zip(&removed) {
-                    *dst = src as f32;
+            let group_alpha = &self.group_alpha;
+            let chunk = rect.width().max(1) * BAND_ROWS;
+            let threads = threads_for(rect.area());
+            par_chunks_mut(&mut cmyk.data, chunk * 5, threads, |i, band| {
+                let start = i * chunk;
+                for (j, px) in band.chunks_exact_mut(5).enumerate() {
+                    let idx = start + j;
+                    let a = group_alpha[idx];
+                    let bp = &backdrop[idx * 5..idx * 5 + 5];
+                    let removed = remove_group_backdrop_cmyk(
+                        [
+                            f64::from(px[0]),
+                            f64::from(px[1]),
+                            f64::from(px[2]),
+                            f64::from(px[3]),
+                        ],
+                        f64::from(a),
+                        [
+                            f64::from(bp[0]),
+                            f64::from(bp[1]),
+                            f64::from(bp[2]),
+                            f64::from(bp[3]),
+                        ],
+                        f64::from(bp[4]),
+                    );
+                    for (dst, &src) in px[..4].iter_mut().zip(&removed) {
+                        *dst = src as f32;
+                    }
+                    px[4] = a;
                 }
-                px[4] = a;
-            }
+            });
         }
         (cmyk.data, rect, self.shape)
     }
@@ -674,10 +804,15 @@ impl Layer {
                 par_chunks_mut(&mut canvas.data, chunk * 4, threads, |i, out| {
                     let start = i * chunk;
                     let src = cmyk.data[start * 5..].chunks_exact(5);
+                    let mut last_cmyk = [f64::NAN; 4];
+                    let mut last_rgb = [0.0f64; 3];
                     for (j, (dst, px)) in out.chunks_exact_mut(4).zip(src).enumerate() {
                         let (cmyk_val, alpha) = if let Some(b) = backdrop {
                             let idx = start + j;
                             let a = group_alpha[idx];
+                            if a <= 0.0 {
+                                continue;
+                            }
                             let bp = &b[idx * 5..idx * 5 + 5];
                             let removed = remove_group_backdrop_cmyk(
                                 [
@@ -697,6 +832,9 @@ impl Layer {
                             );
                             (removed, a)
                         } else {
+                            if px[4] <= 0.0 {
+                                continue;
+                            }
                             (
                                 [
                                     f64::from(px[0]),
@@ -707,12 +845,13 @@ impl Layer {
                                 px[4],
                             )
                         };
-                        if alpha > 0.0 {
-                            let rgb =
+                        if cmyk_val != last_cmyk {
+                            last_cmyk = cmyk_val;
+                            last_rgb =
                                 cmyk_to_srgb(cmyk_val[0], cmyk_val[1], cmyk_val[2], cmyk_val[3]);
-                            set_rgb(dst, rgb);
-                            dst[3] = alpha;
                         }
+                        set_rgb(dst, last_rgb);
+                        dst[3] = alpha;
                     }
                 });
             }
@@ -829,205 +968,337 @@ impl Layer {
         if cmyk.data.is_empty() {
             cmyk.data.resize(rect.area() * 5, 0.0);
         }
-        let n = area.width();
-        let from = (area.x0 - rect.x0) as usize;
-        let mut shape = vec![0.0f32; n];
-        let mut opacity = vec![0.0f32; n];
-        let taken = if matches!(source, Source::Points(_)) {
-            n
-        } else {
-            0
+        let skip = (area.y0 - rect.y0) as usize * width;
+        let rows = area.height();
+        let mut colors = &mut cmyk.data[skip * 5..(skip + rows * width) * 5];
+        let mut alphas: &mut [f32] = match self.group_alpha.is_empty() {
+            true => &mut [],
+            false => &mut self.group_alpha[skip..skip + rows * width],
         };
-        let mut points = vec![[0.0f32; 4]; taken];
-        let mut pixels = vec![0.0f32; taken * 4];
-
-        for y in area.y0..area.y1 {
-            match with.coverage {
-                Some(c) => shape.copy_from_slice(c.row(y, area.x0, area.x1)),
-                None => shape.fill(1.0),
-            }
-            if let Some(mask) = with.clip {
-                multiply(&mut shape, mask.row(y, area.x0, area.x1));
-            }
-            opacity.fill(1.0);
-            let constant = if with.alpha_is_shape {
-                &mut shape
-            } else {
-                &mut opacity
-            };
-            if with.alpha < 1.0 {
-                let a = with.alpha as f32;
-                constant.iter_mut().for_each(|v| *v *= a);
-            }
-            if let Some(soft) = with.soft_mask {
-                multiply_soft(constant, soft, y, area.x0);
-            }
-            let mut raster: &[f32] = &[];
-            let mut raster_cmyk: &[f32] = &[];
-            if let Source::Points(pt_src) = source {
-                let found = pt_src.row(y, area.x0, &mut points);
-                points[..found.start].fill([0.0; 4]);
-                points[found.end..].fill([0.0; 4]);
-                for (px, [r, g, b, a]) in pixels.chunks_exact_mut(4).zip(&points) {
-                    let over = if *a > 0.0 { 1.0 / a } else { 0.0 };
-                    px.copy_from_slice(&[r * over, g * over, b * over, *a]);
-                }
-                for (s, p) in shape.iter_mut().zip(&points) {
-                    *s *= p[3];
-                }
-                raster = &pixels;
-            }
-            if let Source::Raster(canvas, meaning) = source {
-                raster = canvas.row(y, area.x0, area.x1);
-                let alphas = raster.chunks_exact(4).map(|px| px[3]);
-                match meaning {
-                    AlphaMeaning::Shape => shape.iter_mut().zip(alphas).for_each(|(s, a)| *s *= a),
-                    AlphaMeaning::Opacity => {
-                        opacity.iter_mut().zip(alphas).for_each(|(q, a)| *q *= a)
-                    }
-                    AlphaMeaning::Both(own) => {
-                        let own = own.row(y, area.x0, area.x1);
-                        for (((s, q), a), o) in
-                            shape.iter_mut().zip(&mut opacity).zip(alphas).zip(own)
-                        {
-                            *s *= o;
-                            *q *= if *o > 0.0 { (a / o).min(1.0) } else { 0.0 };
-                        }
-                    }
-                }
-            }
-            if let Source::RasterCmyk(buf, src_rect, meaning) = source {
-                let sw = src_rect.width();
-                let sy = (y - src_rect.y0) as usize;
-                let sx = (area.x0 - src_rect.x0) as usize;
-                raster_cmyk = &buf[(sy * sw + sx) * 5..(sy * sw + sx + n) * 5];
-                let alphas = raster_cmyk.chunks_exact(5).map(|px| px[4]);
-                match meaning {
-                    AlphaMeaning::Shape => shape.iter_mut().zip(alphas).for_each(|(s, a)| *s *= a),
-                    AlphaMeaning::Opacity => {
-                        opacity.iter_mut().zip(alphas).for_each(|(q, a)| *q *= a)
-                    }
-                    AlphaMeaning::Both(own) => {
-                        let own = own.row(y, area.x0, area.x1);
-                        for (((s, q), a), o) in
-                            shape.iter_mut().zip(&mut opacity).zip(alphas).zip(own)
-                        {
-                            *s *= o;
-                            *q *= if *o > 0.0 { (a / o).min(1.0) } else { 0.0 };
-                        }
-                    }
-                }
-            }
-            let row_offset = (y - rect.y0) as usize * width + from;
-            if let Some(acc_shape) = &mut self.shape {
-                for (acc, f) in acc_shape.alpha[row_offset..row_offset + n]
-                    .iter_mut()
-                    .zip(&shape)
-                {
-                    *acc += f - *acc * f;
-                }
-            }
-            let color_at = |i: usize| -> [f64; 4] {
-                match source {
-                    Source::SolidCmyk(c) => c.map(f64::from),
-                    Source::Solid(rgb) => {
-                        srgb_to_cmyk(f64::from(rgb[0]), f64::from(rgb[1]), f64::from(rgb[2]))
-                    }
-                    Source::RasterCmyk(..) => [
-                        f64::from(raster_cmyk[i * 5]),
-                        f64::from(raster_cmyk[i * 5 + 1]),
-                        f64::from(raster_cmyk[i * 5 + 2]),
-                        f64::from(raster_cmyk[i * 5 + 3]),
-                    ],
-                    Source::Raster(..) | Source::Points(_) => srgb_to_cmyk(
-                        f64::from(raster[i * 4]),
-                        f64::from(raster[i * 4 + 1]),
-                        f64::from(raster[i * 4 + 2]),
-                    ),
-                }
-            };
-            let dst_slice = &mut cmyk.data[row_offset * 5..(row_offset + n) * 5];
-            let g_alphas: &mut [f32] = if self.group_alpha.is_empty() {
-                &mut []
-            } else {
-                &mut self.group_alpha[row_offset..row_offset + n]
-            };
-            if self.knockout {
-                let below = cmyk
-                    .backdrop
-                    .as_deref()
-                    .map(|b| &b[row_offset * 5..(row_offset + n) * 5]);
-                for (i, px) in dst_slice.chunks_exact_mut(5).enumerate() {
-                    if shape[i] <= 0.0 {
-                        continue;
-                    }
-                    let initial = below.map_or(([0.0; 4], 0.0), |b| {
-                        let bp = &b[i * 5..i * 5 + 5];
-                        (
-                            [
-                                f64::from(bp[0]),
-                                f64::from(bp[1]),
-                                f64::from(bp[2]),
-                                f64::from(bp[3]),
-                            ],
-                            f64::from(bp[4]),
-                        )
-                    });
-                    let previous = CmykKnockoutState {
-                        cmyk: [
-                            f64::from(px[0]),
-                            f64::from(px[1]),
-                            f64::from(px[2]),
-                            f64::from(px[3]),
-                        ],
-                        total_alpha: f64::from(px[4]),
-                        group_alpha: f64::from(g_alphas.get(i).copied().unwrap_or(px[4])),
-                    };
-                    let next = composite_knockout_step_cmyk(
-                        initial,
-                        previous,
-                        color_at(i),
-                        f64::from(shape[i]),
-                        f64::from(opacity[i]),
-                        with.mode,
-                    );
-                    for (dst, &src) in px[..4].iter_mut().zip(&next.cmyk) {
-                        *dst = src as f32;
-                    }
-                    px[4] = next.total_alpha as f32;
-                    if let Some(g) = g_alphas.get_mut(i) {
-                        *g = next.group_alpha as f32;
-                    }
-                }
-            } else {
-                for (i, px) in dst_slice.chunks_exact_mut(5).enumerate() {
-                    let a = shape[i] * opacity[i];
-                    if a <= 0.0 {
-                        continue;
-                    }
-                    let src = color_at(i);
-                    let (out_cmyk, out_a) = composite_src_over_cmyk(
-                        [
-                            f64::from(px[0]),
-                            f64::from(px[1]),
-                            f64::from(px[2]),
-                            f64::from(px[3]),
-                        ],
-                        f64::from(px[4]),
-                        src,
-                        f64::from(a),
-                        with.mode,
-                    );
-                    for (dst, &src) in px[..4].iter_mut().zip(&out_cmyk) {
-                        *dst = src as f32;
-                    }
-                    px[4] = out_a as f32;
-                    if let Some(g) = g_alphas.get_mut(i) {
-                        *g += a - *g * a;
-                    }
-                }
-            }
+        let mut shapes: &mut [f32] = match &mut self.shape {
+            Some(s) => &mut s.alpha[skip..skip + rows * width],
+            None => &mut [],
+        };
+        let mut bands = Vec::with_capacity(rows.div_ceil(BAND_ROWS));
+        let mut y = area.y0;
+        while y < area.y1 {
+            let n = ((area.y1 - y) as usize).min(BAND_ROWS) * width;
+            let (head, tail) = std::mem::take(&mut colors).split_at_mut(n * 5);
+            let (a_head, a_tail) = split_optional(std::mem::take(&mut alphas), n);
+            let (s_head, s_tail) = split_optional(std::mem::take(&mut shapes), n);
+            bands.push(Band {
+                y,
+                colors: head,
+                group_alpha: a_head,
+                shape: s_head,
+            });
+            (colors, alphas, shapes) = (tail, a_tail, s_tail);
+            y += BAND_ROWS as i32;
         }
+        let solid_cmyk = match source {
+            Source::SolidCmyk(c) => Some(c.map(f64::from)),
+            Source::Solid(rgb) => Some(srgb_to_cmyk(
+                f64::from(rgb[0]),
+                f64::from(rgb[1]),
+                f64::from(rgb[2]),
+            )),
+            _ => None,
+        };
+        let backdrop = cmyk.backdrop.as_deref();
+        let knockout = self.knockout;
+        let threads = threads_for(area.area());
+        // Fast path: opaque unmasked Normal solid fill in a non-knockout CMYK layer.
+        if !knockout
+            && with.mode == BlendMode::Normal
+            && with.alpha >= 1.0
+            && with.coverage.is_none()
+            && with.clip.is_none()
+            && with.soft_mask.is_none()
+            && let Some(c) = solid_cmyk
+        {
+            let fill = [c[0] as f32, c[1] as f32, c[2] as f32, c[3] as f32, 1.0f32];
+            let n = area.width();
+            let from = (area.x0 - rect.x0) as usize;
+            par_chunks_mut(&mut bands, 1, threads, |_, band_slice| {
+                for band in band_slice {
+                    for (r, row_colors) in band.colors.chunks_exact_mut(width * 5).enumerate() {
+                        let dst_slice = &mut row_colors[from * 5..(from + n) * 5];
+                        for px in dst_slice.chunks_exact_mut(5) {
+                            px.copy_from_slice(&fill);
+                        }
+                        let row_in_band = r * width + from;
+                        if !band.shape.is_empty() {
+                            band.shape[row_in_band..row_in_band + n].fill(1.0);
+                        }
+                        if !band.group_alpha.is_empty() {
+                            band.group_alpha[row_in_band..row_in_band + n].fill(1.0);
+                        }
+                    }
+                }
+            });
+            return;
+        }
+        let solid_cmyk_f32 =
+            solid_cmyk.map(|c| [c[0] as f32, c[1] as f32, c[2] as f32, c[3] as f32]);
+        par_chunks_mut(&mut bands, 1, threads, |_, band_slice| {
+            let n = area.width();
+            let from = (area.x0 - rect.x0) as usize;
+            let mut shape = vec![0.0f32; n];
+            let mut opacity = vec![0.0f32; n];
+            let taken = if matches!(source, Source::Points(_)) {
+                n
+            } else {
+                0
+            };
+            let mut points = vec![[0.0f32; 4]; taken];
+            let mut pixels = vec![0.0f32; taken * 4];
+            let mut last_rgb = [f32::NAN; 3];
+            let mut last_cmyk = [0.0f64; 4];
+            for band in band_slice {
+                for (r, row_colors) in band.colors.chunks_exact_mut(width * 5).enumerate() {
+                    let y = band.y + r as i32;
+                    match with.coverage {
+                        Some(c) => shape.copy_from_slice(c.row(y, area.x0, area.x1)),
+                        None => shape.fill(1.0),
+                    }
+                    if let Some(mask) = with.clip {
+                        multiply(&mut shape, mask.row(y, area.x0, area.x1));
+                    }
+                    opacity.fill(1.0);
+                    let constant = if with.alpha_is_shape {
+                        &mut shape
+                    } else {
+                        &mut opacity
+                    };
+                    if with.alpha < 1.0 {
+                        let a = with.alpha as f32;
+                        constant.iter_mut().for_each(|v| *v *= a);
+                    }
+                    if let Some(soft) = with.soft_mask {
+                        multiply_soft(constant, soft, y, area.x0);
+                    }
+                    let mut raster: &[f32] = &[];
+                    let mut raster_cmyk: &[f32] = &[];
+                    if let Source::Points(pt_src) = source {
+                        let found = pt_src.row(y, area.x0, &mut points);
+                        points[..found.start].fill([0.0; 4]);
+                        points[found.end..].fill([0.0; 4]);
+                        for (px, [r, g, b, a]) in pixels.chunks_exact_mut(4).zip(&points) {
+                            let over = if *a > 0.0 { 1.0 / a } else { 0.0 };
+                            px.copy_from_slice(&[r * over, g * over, b * over, *a]);
+                        }
+                        for (s, p) in shape.iter_mut().zip(&points) {
+                            *s *= p[3];
+                        }
+                        raster = &pixels;
+                    }
+                    if let Source::Raster(canvas, meaning) = source {
+                        raster = canvas.row(y, area.x0, area.x1);
+                        let alphas = raster.chunks_exact(4).map(|px| px[3]);
+                        match meaning {
+                            AlphaMeaning::Shape => {
+                                shape.iter_mut().zip(alphas).for_each(|(s, a)| *s *= a)
+                            }
+                            AlphaMeaning::Opacity => {
+                                opacity.iter_mut().zip(alphas).for_each(|(q, a)| *q *= a)
+                            }
+                            AlphaMeaning::Both(own) => {
+                                let own = own.row(y, area.x0, area.x1);
+                                for (((s, q), a), o) in
+                                    shape.iter_mut().zip(&mut opacity).zip(alphas).zip(own)
+                                {
+                                    *s *= o;
+                                    *q *= if *o > 0.0 { (a / o).min(1.0) } else { 0.0 };
+                                }
+                            }
+                        }
+                    }
+                    if let Source::RasterCmyk(buf, src_rect, meaning) = source {
+                        let sw = src_rect.width();
+                        let sy = (y - src_rect.y0) as usize;
+                        let sx = (area.x0 - src_rect.x0) as usize;
+                        raster_cmyk = &buf[(sy * sw + sx) * 5..(sy * sw + sx + n) * 5];
+                        let alphas = raster_cmyk.chunks_exact(5).map(|px| px[4]);
+                        match meaning {
+                            AlphaMeaning::Shape => {
+                                shape.iter_mut().zip(alphas).for_each(|(s, a)| *s *= a)
+                            }
+                            AlphaMeaning::Opacity => {
+                                opacity.iter_mut().zip(alphas).for_each(|(q, a)| *q *= a)
+                            }
+                            AlphaMeaning::Both(own) => {
+                                let own = own.row(y, area.x0, area.x1);
+                                for (((s, q), a), o) in
+                                    shape.iter_mut().zip(&mut opacity).zip(alphas).zip(own)
+                                {
+                                    *s *= o;
+                                    *q *= if *o > 0.0 { (a / o).min(1.0) } else { 0.0 };
+                                }
+                            }
+                        }
+                    }
+                    let row_in_band = r * width + from;
+                    if !band.shape.is_empty() {
+                        for (acc, f) in band.shape[row_in_band..row_in_band + n]
+                            .iter_mut()
+                            .zip(&shape)
+                        {
+                            *acc += f - *acc * f;
+                        }
+                    }
+                    let mut color_at = |i: usize| -> [f64; 4] {
+                        if let Some(c) = solid_cmyk {
+                            return c;
+                        }
+                        if matches!(source, Source::RasterCmyk(..)) {
+                            return [
+                                f64::from(raster_cmyk[i * 5]),
+                                f64::from(raster_cmyk[i * 5 + 1]),
+                                f64::from(raster_cmyk[i * 5 + 2]),
+                                f64::from(raster_cmyk[i * 5 + 3]),
+                            ];
+                        }
+                        let rgb = [raster[i * 4], raster[i * 4 + 1], raster[i * 4 + 2]];
+                        if rgb != last_rgb {
+                            last_rgb = rgb;
+                            last_cmyk = srgb_to_cmyk(
+                                f64::from(rgb[0]),
+                                f64::from(rgb[1]),
+                                f64::from(rgb[2]),
+                            );
+                        }
+                        last_cmyk
+                    };
+                    let dst_slice = &mut row_colors[from * 5..(from + n) * 5];
+                    let g_alphas: &mut [f32] = if band.group_alpha.is_empty() {
+                        &mut []
+                    } else {
+                        &mut band.group_alpha[row_in_band..row_in_band + n]
+                    };
+                    if knockout {
+                        let row_offset = (y - rect.y0) as usize * width + from;
+                        let below = backdrop.map(|b| &b[row_offset * 5..(row_offset + n) * 5]);
+                        for (i, px) in dst_slice.chunks_exact_mut(5).enumerate() {
+                            if shape[i] <= 0.0 {
+                                continue;
+                            }
+                            let initial = below.map_or(([0.0; 4], 0.0), |b| {
+                                let bp = &b[i * 5..i * 5 + 5];
+                                (
+                                    [
+                                        f64::from(bp[0]),
+                                        f64::from(bp[1]),
+                                        f64::from(bp[2]),
+                                        f64::from(bp[3]),
+                                    ],
+                                    f64::from(bp[4]),
+                                )
+                            });
+                            let previous = CmykKnockoutState {
+                                cmyk: [
+                                    f64::from(px[0]),
+                                    f64::from(px[1]),
+                                    f64::from(px[2]),
+                                    f64::from(px[3]),
+                                ],
+                                total_alpha: f64::from(px[4]),
+                                group_alpha: f64::from(g_alphas.get(i).copied().unwrap_or(px[4])),
+                            };
+                            let next = composite_knockout_step_cmyk(
+                                initial,
+                                previous,
+                                color_at(i),
+                                f64::from(shape[i]),
+                                f64::from(opacity[i]),
+                                with.mode,
+                            );
+                            for (dst, &src) in px[..4].iter_mut().zip(&next.cmyk) {
+                                *dst = src as f32;
+                            }
+                            px[4] = next.total_alpha as f32;
+                            if let Some(g) = g_alphas.get_mut(i) {
+                                *g = next.group_alpha as f32;
+                            }
+                        }
+                    } else if with.mode == BlendMode::Normal {
+                        if let Some(src) = solid_cmyk_f32 {
+                            for (i, px) in dst_slice.chunks_exact_mut(5).enumerate() {
+                                let a = shape[i] * opacity[i];
+                                if a <= 0.0 {
+                                    continue;
+                                }
+                                if a >= 1.0 {
+                                    px[..4].copy_from_slice(&src);
+                                    px[4] = 1.0;
+                                } else {
+                                    let kept = px[4] * (1.0 - a);
+                                    let out_a = a + kept;
+                                    let inv = 1.0 / out_a;
+                                    for k in 0..4 {
+                                        px[k] = (px[k] * kept + src[k] * a) * inv;
+                                    }
+                                    px[4] = out_a;
+                                }
+                                if let Some(g) = g_alphas.get_mut(i) {
+                                    *g += a - *g * a;
+                                }
+                            }
+                        } else {
+                            for (i, px) in dst_slice.chunks_exact_mut(5).enumerate() {
+                                let a = shape[i] * opacity[i];
+                                if a <= 0.0 {
+                                    continue;
+                                }
+                                let s = color_at(i);
+                                let src = [s[0] as f32, s[1] as f32, s[2] as f32, s[3] as f32];
+                                if a >= 1.0 {
+                                    px[..4].copy_from_slice(&src);
+                                    px[4] = 1.0;
+                                } else {
+                                    let kept = px[4] * (1.0 - a);
+                                    let out_a = a + kept;
+                                    let inv = 1.0 / out_a;
+                                    for k in 0..4 {
+                                        px[k] = (px[k] * kept + src[k] * a) * inv;
+                                    }
+                                    px[4] = out_a;
+                                }
+                                if let Some(g) = g_alphas.get_mut(i) {
+                                    *g += a - *g * a;
+                                }
+                            }
+                        }
+                    } else {
+                        for (i, px) in dst_slice.chunks_exact_mut(5).enumerate() {
+                            let a = shape[i] * opacity[i];
+                            if a <= 0.0 {
+                                continue;
+                            }
+                            let src = color_at(i);
+                            let (out_cmyk, out_a) = composite_src_over_cmyk(
+                                [
+                                    f64::from(px[0]),
+                                    f64::from(px[1]),
+                                    f64::from(px[2]),
+                                    f64::from(px[3]),
+                                ],
+                                f64::from(px[4]),
+                                src,
+                                f64::from(a),
+                                with.mode,
+                            );
+                            for (dst, &src) in px[..4].iter_mut().zip(&out_cmyk) {
+                                *dst = src as f32;
+                            }
+                            px[4] = out_a as f32;
+                            if let Some(g) = g_alphas.get_mut(i) {
+                                *g += a - *g * a;
+                            }
+                        }
+                    }
+                }
+            }
+        });
     }
 }
 
@@ -1164,31 +1435,44 @@ fn paint_band(
                 *acc += f - *acc * f;
             }
         }
-        let color_at = |i: usize| match source {
-            Source::Solid(rgb) => rgb,
-            Source::SolidCmyk(c) => cmyk_to_srgb(
-                f64::from(c[0]),
-                f64::from(c[1]),
-                f64::from(c[2]),
-                f64::from(c[3]),
-            )
-            .map(|v| v as f32),
-            Source::RasterCmyk(buf, src_rect, _) => {
+        let solid_rgb = match source {
+            Source::Solid(rgb) => Some(rgb),
+            Source::SolidCmyk(c) => Some(
+                cmyk_to_srgb(
+                    f64::from(c[0]),
+                    f64::from(c[1]),
+                    f64::from(c[2]),
+                    f64::from(c[3]),
+                )
+                .map(|v| v as f32),
+            ),
+            _ => None,
+        };
+        let mut last_cmyk = [f32::NAN; 4];
+        let mut last_rgb = [0.0f32; 3];
+        let color_at = |i: usize| {
+            if let Some(rgb) = solid_rgb {
+                return rgb;
+            }
+            if let Source::RasterCmyk(buf, src_rect, _) = source {
                 let sw = src_rect.width();
                 let sy = (y - src_rect.y0) as usize;
                 let sx = (area.x0 - src_rect.x0) as usize + i;
                 let px = &buf[(sy * sw + sx) * 5..(sy * sw + sx) * 5 + 5];
-                cmyk_to_srgb(
-                    f64::from(px[0]),
-                    f64::from(px[1]),
-                    f64::from(px[2]),
-                    f64::from(px[3]),
-                )
-                .map(|v| v as f32)
+                let c = [px[0], px[1], px[2], px[3]];
+                if c != last_cmyk {
+                    last_cmyk = c;
+                    last_rgb = cmyk_to_srgb(
+                        f64::from(c[0]),
+                        f64::from(c[1]),
+                        f64::from(c[2]),
+                        f64::from(c[3]),
+                    )
+                    .map(|v| v as f32);
+                }
+                return last_rgb;
             }
-            Source::Raster(..) | Source::Points(_) => {
-                [raster[i * 4], raster[i * 4 + 1], raster[i * 4 + 2]]
-            }
+            [raster[i * 4], raster[i * 4 + 1], raster[i * 4 + 2]]
         };
         if knockout {
             let below = backdrop.map(|b| b.row(y, area.x0, area.x1));
@@ -1226,7 +1510,7 @@ fn blend_row(
     group_alpha: &mut [f32],
     shape: &[f32],
     opacity: &[f32],
-    color_at: impl Fn(usize) -> [f32; 3],
+    mut color_at: impl FnMut(usize) -> [f32; 3],
     mode: BlendMode,
 ) {
     for (i, px) in colors.chunks_exact_mut(4).enumerate() {
@@ -1562,7 +1846,7 @@ fn knockout_row(
     group_alpha: &mut [f32],
     shape: &[f32],
     opacity: &[f32],
-    color_at: impl Fn(usize) -> [f32; 3],
+    mut color_at: impl FnMut(usize) -> [f32; 3],
     backdrop: Option<&[f32]>,
     mode: BlendMode,
 ) {
