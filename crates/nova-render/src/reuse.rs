@@ -23,8 +23,8 @@ use crate::raster::{Canvas, IRect, Winding, rasterize_mask};
 use crate::resources::SoftMaskDict;
 use crate::state::{Clip, GraphicsState, SoftMask};
 use crate::texture::{
-    Compact, Line, Placement, PointSource, Points, RUN, Resolution, Run, SmoothMask, Texture,
-    average, draw, inside_unit, is_flat, settle, size_on_device, to_unit,
+    Compact, Line, Placement, PointSource, Points, RUN, Resolution, Run, SmoothMask, Strips,
+    Texture, average, draw, inside_unit, is_flat, settle, size_on_device, to_unit,
 };
 use crate::transparency::{GroupKind, Source, blend_multiplied};
 use crate::work::WorkMeter;
@@ -78,6 +78,13 @@ const MAX_RECIPE_TILE_WORK: u64 = MAX_POINT_WORK >> 12;
 /// Points per side of the tiles that a recipe is followed on, about: a few of them fit in the cache
 /// of a processor.
 const RECIPE_TILE: usize = 128;
+/// Limits of the texels of a group that is drawn by following its recipe to be copied at points. Between
+/// them, there is one for this many points to be painted, so that drawing them is a small part of the
+/// work.
+const PLATE_TEXELS: (usize, usize) = (4 << 20, 24 << 20);
+const POINTS_PER_PLATE_TEXEL: usize = 48;
+/// By how much they can be more than those that suit a copy, as a part of each side.
+const MAX_PLATE_EXCESS: usize = 4;
 /// Points blended by following a recipe that take a work unit, and units for each row of them and for
 /// each step, even if there is nothing of it in the tile.
 const POINTS_PER_UNIT: usize = 4;
@@ -162,6 +169,8 @@ struct Notes {
 #[derive(Default)]
 struct Known {
     recipes: Vec<KnownRecipe>,
+    /// Limit of the texels of each group that is drawn apart.
+    plate_texels: usize,
     /// Dictionary, coordinates in the unit square of the group that uses it and values.
     masks: Vec<(Rc<SoftMaskDict>, Matrix, Option<Arc<SmoothMask>>)>,
 }
@@ -185,14 +194,40 @@ pub(crate) struct GroupKey {
     at_points: bool,
 }
 
+impl GroupKey {
+    fn new(form: ObjRef, resolution: &Resolution) -> Self {
+        Self {
+            form,
+            size: (resolution.width, resolution.height),
+            detail: resolution.detail.to_bits(),
+            at_points: resolution.grid == 1,
+        }
+    }
+}
+
 /// Group drawn apart.
 #[derive(Clone)]
 pub(crate) struct GroupTexture {
-    texture: Rc<Texture>,
-    /// The same texels, once a recipe has used them.
-    compact: Rc<OnceCell<Arc<Compact>>>,
+    texels: Texels,
     /// State that its content started with.
     from: Rc<GraphicsState>,
+}
+
+impl GroupTexture {
+    fn byte_size(&self) -> usize {
+        match &self.texels {
+            Texels::Averaged(texture) => texture.byte_size(),
+            Texels::AtPoints(compact) => compact.byte_size(),
+        }
+    }
+}
+
+#[derive(Clone)]
+enum Texels {
+    /// To be averaged.
+    Averaged(Rc<Texture>),
+    /// To be taken at points.
+    AtPoints(Arc<Compact>),
 }
 
 /// What some content does with groups.
@@ -257,13 +292,14 @@ impl Renderer<'_> {
         if let Some(copy) = copy
             && let Some(known) =
                 self.group_texture(ctx, key, form, &copy.place, &copy.resolution)?
+            && let Texels::Averaged(texture) = &known
         {
             let avoided = self
                 .group_uses
                 .get(&key)
                 .map_or(0, |u| u.work / u.runs.max(1));
             self.work_avoided = self.work_avoided.saturating_add(avoided);
-            return self.paint_copy(ctx, &known.texture, &copy);
+            return self.paint_copy(ctx, texture, &copy);
         }
         let before = self.work_without_copies()?;
         let hairlines = self.hairlines;
@@ -337,16 +373,12 @@ impl Renderer<'_> {
         form: &Form,
         place: &Place,
         resolution: &Resolution,
-    ) -> NovaResult<Option<GroupTexture>> {
-        let at_points = resolution.grid == 1;
-        let group = GroupKey {
-            form: key,
-            size: (resolution.width, resolution.height),
-            detail: resolution.detail.to_bits(),
-            at_points,
-        };
+    ) -> NovaResult<Option<Texels>> {
+        let group = GroupKey::new(key, resolution);
+        let at_points = group.at_points;
         if let Some(known) = self.groups.get(&group) {
-            return Ok(known.from.leads_to_same_group(&ctx.gs).then_some(known));
+            let is_same = known.from.leads_to_same_group(&ctx.gs);
+            return Ok(is_same.then_some(known.texels));
         }
         let (surface, bbox) = (resolution.surface(), place.bbox);
         let sx = resolution.width as f64 / bbox.width();
@@ -373,18 +405,85 @@ impl Renderer<'_> {
             // Content that is part of a cycle depends on where the cycle starts.
             return Ok(None);
         }
+        let texels = match at_points {
+            true => Texels::AtPoints(Arc::new(Compact::new(&canvas)?)),
+            false => Texels::Averaged(Rc::new(Texture::new(canvas))),
+        };
         let known = GroupTexture {
-            texture: Rc::new(Texture::new(canvas)),
-            compact: Rc::default(),
+            texels: texels.clone(),
             from: ctx.gs.share(),
         };
-        let weight = match at_points {
-            // With the compact one.
-            true => known.texture.finest_byte_size() / 2 * 3,
-            false => known.texture.byte_size(),
+        let weight = known.byte_size();
+        self.groups.insert(group, known, weight);
+        Ok(Some(texels))
+    }
+
+    /// Texels of a group that is made of others, which are to be taken at points. They are drawn by
+    /// following its recipe, unless there are others that are good enough for its `size` on a device
+    /// that has `detail` pixels for each one of the page. `None` if they would be too many, or if there
+    /// is no recipe.
+    fn plate(
+        &mut self,
+        ctx: &Ctx,
+        key: ObjRef,
+        form: &Form,
+        place: &Place,
+        (size, detail): ((f64, f64), f64),
+        known: &mut Known,
+    ) -> NovaResult<Option<Arc<Compact>>> {
+        let Some(resolution) = Resolution::plate(size, detail, known.plate_texels) else {
+            return Ok(None);
         };
-        self.groups.insert(group, known.clone(), weight);
-        Ok(Some(known))
+        // Copies that are almost as large as each other share them.
+        let fits = |known: usize, wanted: usize| {
+            (wanted..=wanted + wanted / MAX_PLATE_EXCESS).contains(&known)
+        };
+        let group = GroupKey::new(key, &resolution);
+        let serves = |known: &&GroupKey| {
+            let details = f64::from_bits(known.detail) / resolution.detail;
+            known.form == key
+                && known.at_points
+                && fits(known.size.0, resolution.width)
+                && fits(known.size.1, resolution.height)
+                && (0.5..=2.0).contains(&details)
+        };
+        // Whatever the order of the keys is, always the same one.
+        let order = |known: &&GroupKey| (known.size, known.detail);
+        let best = self.groups.keys().filter(serves).min_by_key(order).cloned();
+        if let Some(found) = best.and_then(|best| self.groups.get(&best))
+            && let Texels::AtPoints(texels) = found.texels
+            && found.from.leads_to_same_group(&ctx.gs)
+        {
+            return Ok(Some(texels));
+        }
+        let (width, height) = (resolution.width as f64, resolution.height as f64);
+        let (sx, sy) = (width / place.bbox.width(), height / place.bbox.height());
+        let matrix = Matrix::new(sx, 0.0, 0.0, sy, -place.bbox.x0 * sx, -place.bbox.y0 * sy);
+        let on = (matrix, 1.0, resolution.detail);
+        let Some(recipe) = self.recipe(ctx, key, form, place, on, known)? else {
+            return Ok(None);
+        };
+        let size = (resolution.width, resolution.height);
+        // What has been drawn for what is inside of it is no longer needed, and can take as much: if
+        // there is no room for everything, it goes before drawing and not after.
+        let others = self.groups.keys().count().max(1);
+        let share = Compact::byte_size_for(size).div_ceil(others);
+        self.groups.weigh(|group| group.byte_size() + share);
+        let plate = cook(&recipe, size, &self.work);
+        self.groups.weigh(GroupTexture::byte_size);
+        known.recipes.retain(|k| !Arc::ptr_eq(&k.recipe, &recipe));
+        // Something that overlaps too much may still be drawn in another way, if there is work left.
+        let Ok(plate) = plate else {
+            return Ok(None);
+        };
+        let plate = Arc::new(plate);
+        let made = GroupTexture {
+            texels: Texels::AtPoints(Arc::clone(&plate)),
+            from: ctx.gs.share(),
+        };
+        let weight = made.byte_size();
+        self.groups.insert(group, made, weight);
+        Ok(Some(plate))
     }
 
     /// Composites a copy of a group with the current state.
@@ -634,7 +733,11 @@ impl Renderer<'_> {
         let scale = grid as f64;
         let to_fine = Matrix::new(scale, 0.0, 0.0, scale, 0.0, 0.0);
         let matrix = place.matrix.concat(to_fine);
-        let mut known = Known::default();
+        let points = area.area().saturating_mul(grid * grid);
+        let mut known = Known {
+            plate_texels: (points / POINTS_PER_PLATE_TEXEL).clamp(PLATE_TEXELS.0, PLATE_TEXELS.1),
+            ..Known::default()
+        };
         let recipe = self.recipe(ctx, key, form, place, (matrix, 1.0, scale), &mut known)?;
         let Some(recipe) = recipe else {
             return Ok(None);
@@ -784,16 +887,23 @@ impl Renderer<'_> {
             return Ok(());
         }
         let size = (place.size.0 * notes.scale, place.size.1 * notes.scale);
-        let of = match Resolution::at_points(size, notes.detail, paints) {
-            Some(resolution) => {
-                let texture = self.group_texture(ctx, key, form, &place, &resolution)?;
-                texture.map(|t| {
-                    let all = || t.texture.level(resolution.columns, resolution.rows);
-                    let compact = t.compact.get_or_init(|| Arc::new(Compact::new(&all())));
-                    Ingredient::Texture(Arc::clone(compact))
-                })
+        let plate = match paints {
+            true => None,
+            false => {
+                let on = (size, notes.detail);
+                self.plate(ctx, key, form, &place, on, &mut notes.known)?
             }
-            None => {
+        };
+        let resolution = Resolution::at_points(size, notes.detail, paints);
+        let of = match (plate, resolution) {
+            (Some(plate), _) => Some(Ingredient::Texture(plate)),
+            (None, Some(resolution)) => {
+                match self.group_texture(ctx, key, form, &place, &resolution)? {
+                    Some(Texels::AtPoints(texels)) => Some(Ingredient::Texture(texels)),
+                    _ => None,
+                }
+            }
+            (None, None) => {
                 let on = (place.matrix, notes.scale, notes.detail);
                 let recipe = self.recipe(ctx, key, form, &place, on, &mut notes.known)?;
                 recipe.map(Ingredient::Recipe)
@@ -947,15 +1057,15 @@ impl Renderer<'_> {
         }
         let paints = seen.is_some_and(|s| s.paints);
         let resolution = Resolution::at_points(place.size, self.detail, paints);
-        let (level, canvas);
+        let (texels, canvas);
         let from = match resolution {
             Some(resolution) => {
                 let known = self.group_texture(ctx, key, form, &place, &resolution)?;
-                let Some(known) = known else {
+                let Some(Texels::AtPoints(known)) = known else {
                     return Ok(false);
                 };
-                level = known.texture.level(resolution.columns, resolution.rows);
-                PointSource::Level(&level)
+                texels = known;
+                PointSource::Compact(&texels)
             }
             // It is too large to be drawn whole.
             None => {
@@ -1012,6 +1122,33 @@ impl Renderer<'_> {
 /// From the unit square to `area`.
 fn from_square(area: Rect) -> Matrix {
     Matrix::new(area.width(), 0.0, 0.0, area.height(), area.x0, area.y0)
+}
+
+/// Draws the texels of a group by following its recipe, each one of them at its centre.
+fn cook(recipe: &Recipe, (width, height): (usize, usize), work: &WorkMeter) -> NovaResult<Compact> {
+    let to_device = Matrix::new(width as f64, 0.0, 0.0, height as f64, 0.0, 0.0);
+    let from_device = Matrix::new(1.0 / width as f64, 0.0, 0.0, 1.0 / height as f64, 0.0, 0.0);
+    let draw = |kitchen: &mut Kitchen, x: usize, out: &mut Strips<'_>| {
+        for y in (0..height).step_by(RECIPE_TILE) {
+            let end = ((x + RECIPE_TILE).min(width), (y + RECIPE_TILE).min(height));
+            let tile = IRect::new(x as i32, y as i32, end.0 as i32, end.1 as i32);
+            let mut points = kitchen.surface(tile);
+            let own = WorkMeter::new(MAX_RECIPE_TILE_WORK);
+            let matrices = (from_device, to_device);
+            let any = kitchen.follow(recipe, matrices, tile, &mut points, &own);
+            work.charge(own.used())?;
+            if any? {
+                points.finish(tile, from_device, 1.0, None, &mut kitchen.factor);
+                let runs = points.runs.iter().zip(&points.painted).enumerate();
+                for (i, (run, _)) in runs.filter(|(_, (_, painted))| **painted) {
+                    out.put(i % points.across, y + i / points.across, run);
+                }
+            }
+            kitchen.surfaces.push(points);
+        }
+        Ok(())
+    };
+    Compact::draw((width, height), RECIPE_TILE, Kitchen::default, draw)
 }
 
 /// Points of an area, by runs that start at multiples of their length in device space. That way those
@@ -1099,25 +1236,27 @@ impl Surface {
                 continue;
             }
             let (_, skipped) = self.find(area.x0, y);
-            let points = self.runs[runs.clone()].as_flattened_mut();
+            let inside = skipped + inside.start..skipped + inside.end;
+            let (points, painted) = (&mut self.runs[runs.clone()], &self.painted[runs]);
             if inside.len() < width {
-                points[..skipped + inside.start].fill([0.0; 4]);
-                points[skipped + inside.end..].fill([0.0; 4]);
+                let points = points.as_flattened_mut();
+                points[..inside.start].fill([0.0; 4]);
+                points[inside.end..].fill([0.0; 4]);
             }
+            let count = painted.len() * RUN;
+            let painted = points.iter_mut().zip(painted).enumerate();
+            let painted = painted.filter(|(_, (_, painted))| **painted);
             if let Some((mask, from_device)) = mask {
-                let first = f64::from(area.x0) + inside.start as f64 + 0.5;
                 factor.clear();
-                factor.resize(inside.len(), alpha);
-                mask.multiply(from_device, Point::new(first, f64::from(y) + 0.5), factor);
-                let points = points[skipped + inside.start..].iter_mut();
-                for (point, factor) in points.zip(&*factor) {
-                    *point = point.map(|c| c * *factor);
-                }
+                factor.resize(count, alpha);
+                let first = f64::from(area.x0) + (inside.start as f64 - skipped as f64) + 0.5;
+                let first = Point::new(first, f64::from(y) + 0.5);
+                mask.multiply(from_device, first, &mut factor[inside]);
+                let factor = factor.as_chunks().0;
+                painted.for_each(|(i, (run, _))| dim(run, &factor[i]));
             } else if alpha < 1.0 {
-                let painted = &self.painted[runs.clone()];
-                for (run, _) in self.runs[runs].iter_mut().zip(painted).filter(|r| *r.1) {
-                    run.as_flattened_mut().iter_mut().for_each(|c| *c *= alpha);
-                }
+                let components = painted.flat_map(|(_, (run, _))| run.as_flattened_mut());
+                components.for_each(|c| *c *= alpha);
             }
         }
     }
@@ -1147,8 +1286,7 @@ impl Surface {
                 let runs = self.runs[row.clone()].iter().zip(&self.painted[row]);
                 for (sums, (run, painted)) in sums.iter_mut().zip(runs) {
                     if *painted {
-                        let points = sums.as_flattened_mut().iter_mut().zip(run.as_flattened());
-                        points.for_each(|(s, c)| *s += c);
+                        add(sums, run);
                     }
                 }
             }
@@ -1161,6 +1299,23 @@ impl Surface {
                 px.copy_from_slice(&settle(sum, (grid * grid) as f32));
             }
         }
+    }
+}
+
+/// Adds to each point of `sums` the one of `run`. This function and the next one are apart because
+/// otherwise the compiler does not find out that it can take many components at once.
+#[inline(never)]
+fn add(sums: &mut Run, run: &Run) {
+    for (sum, c) in sums.as_flattened_mut().iter_mut().zip(run.as_flattened()) {
+        *sum += c;
+    }
+}
+
+/// Multiplies each point by its factor.
+#[inline(never)]
+fn dim(run: &mut Run, factor: &[f32; RUN]) {
+    for (point, factor) in run.iter_mut().zip(factor) {
+        *point = point.map(|c| c * factor);
     }
 }
 
@@ -1291,9 +1446,8 @@ impl Kitchen {
                                 if step.alpha == 1.0 {
                                     *own = runs[i];
                                 } else {
-                                    let points = own.as_flattened_mut().iter_mut();
-                                    let points = points.zip(runs[i].as_flattened());
-                                    points.for_each(|(own, c)| *own = c * step.alpha);
+                                    *own = runs[i];
+                                    dim(own, &[step.alpha; RUN]);
                                 }
                                 true
                             }
@@ -1306,9 +1460,7 @@ impl Kitchen {
                                 own[ends.end - i * RUN..].fill([0.0; 4]);
                             }
                             if let Some(factor) = factor {
-                                for (point, factor) in own.iter_mut().zip(&factor[i]) {
-                                    *point = point.map(|c| c * factor);
-                                }
+                                dim(own, &factor[i]);
                             }
                             is_painted = true;
                             if painted[i] {
@@ -1467,8 +1619,7 @@ mod tests {
         let same = Matrix::new(1.0, 0.0, 0.0, 1.0, 0.0, 0.0);
         let mut canvas = Canvas::transparent(IRect::new(0, 0, 8, 8), 1 << 20).unwrap();
         canvas.data.fill(1.0);
-        let level = Texture::new(canvas).level(8, 8);
-        let mut of = Ingredient::Texture(Arc::new(Compact::new(&level)));
+        let mut of = Ingredient::Texture(Arc::new(Compact::new(&canvas).unwrap()));
         // A hundred times the next one, ten times over. Half of them are out of sight.
         for _ in 0..10 {
             let step = |i: usize| Step {
@@ -1506,6 +1657,138 @@ mod tests {
         assert!(result.is_err());
         // It does not go on once there is nothing left.
         assert!(work.used() < 1 << 21);
+    }
+
+    /// A group painted several times: whole, turned with a blend mode, and translucent in a corner.
+    fn sample_recipe() -> Recipe {
+        let mut canvas = Canvas::transparent(IRect::new(0, 0, 61, 47), 1 << 20).unwrap();
+        for (i, px) in canvas.data.chunks_exact_mut(4).enumerate() {
+            let (x, y) = (i % 61, i / 61);
+            let alpha = if (x / 9 + y / 7) % 3 == 0 { 0.0 } else { 0.9 };
+            px.copy_from_slice(&[x as f32 / 61.0, y as f32 / 47.0, 0.4, alpha]);
+        }
+        let texels = Arc::new(Compact::new(&canvas).unwrap());
+        let ramp = (0..256 * 256).map(|i| (i % 256) as f32 / 256.0).collect();
+        let ramp = Arc::new(SmoothMask::new(256, ramp).unwrap());
+        let step = |m: Matrix, alpha, mask, mode| Step {
+            of: Ingredient::Texture(Arc::clone(&texels)),
+            to_inside: m.invert().unwrap(),
+            from_inside: m,
+            alpha,
+            mask,
+            mode,
+        };
+        let steps = vec![
+            step(
+                Matrix::new(1.0, 0.0, 0.0, 1.0, 0.0, 0.0),
+                1.0,
+                None,
+                BlendMode::Normal,
+            ),
+            step(
+                Matrix::new(0.6, 0.2, -0.2, 0.6, 0.3, 0.1),
+                1.0,
+                Some(ramp),
+                BlendMode::Difference,
+            ),
+            step(
+                Matrix::new(0.5, 0.0, 0.0, 0.5, 0.5, 0.5),
+                0.7,
+                None,
+                BlendMode::Screen,
+            ),
+        ];
+        // And all of that twice, which needs a surface apart.
+        let all = Arc::new(Recipe { steps });
+        let twice = [
+            (0.8, 0.0, BlendMode::Multiply),
+            (0.7, 0.3, BlendMode::Luminosity),
+        ];
+        let steps = twice.map(|(by, at, mode)| {
+            let m = Matrix::new(by, 0.05, -0.05, by, at, at);
+            Step {
+                of: Ingredient::Recipe(Arc::clone(&all)),
+                ..step(m, 0.9, None, mode)
+            }
+        });
+        Recipe {
+            steps: steps.into(),
+        }
+    }
+
+    #[test]
+    fn plates_are_the_same_as_following_the_recipe() {
+        let recipe = sample_recipe();
+        // Neither side is a whole number of tiles, strips or squares.
+        let (width, height) = (2 * RECIPE_TILE + 45, RECIPE_TILE + 27);
+        let work = WorkMeter::default();
+        let plate = cook(&recipe, (width, height), &work).unwrap();
+        assert!(work.used() > 0);
+        let size = (width as f64, height as f64);
+        let to_device = Matrix::new(size.0, 0.0, 0.0, size.1, 0.0, 0.0);
+        let from_device = Matrix::new(1.0 / size.0, 0.0, 0.0, 1.0 / size.1, 0.0, 0.0);
+        let area = IRect::new(0, 0, width as i32, height as i32);
+        let mut kitchen = Kitchen::default();
+        let mut whole = kitchen.surface(area);
+        let matrices = (from_device, to_device);
+        kitchen
+            .follow(&recipe, matrices, area, &mut whole, &work)
+            .unwrap();
+        whole.finish(area, from_device, 1.0, None, &mut kitchen.factor);
+        let mut painted = 0;
+        for y in 0..height as i32 {
+            let first = Point::new(0.5, f64::from(y) + 0.5);
+            let line = plate.line(from_device, first, 0);
+            for i in 0..width.div_ceil(RUN) {
+                let mut found = [[0.0; 4]; RUN];
+                let any = line.has_some(i) && line.take(i, 1.0, &mut found);
+                let at = whole.find((i * RUN) as i32, y).0;
+                let expected = match whole.painted[at] {
+                    true => whole.runs[at],
+                    false => [[0.0; 4]; RUN],
+                };
+                let count = RUN.min(width - i * RUN);
+                let pairs = found.iter().zip(&expected).take(count);
+                for (a, b) in pairs.flat_map(|(a, b)| a.iter().zip(b)) {
+                    assert!((a - b).abs() < 2e-5, "{i} {y}: {a} {b}");
+                }
+                painted += usize::from(any);
+            }
+        }
+        assert!(painted > 1000, "{painted}");
+        // It stops if there is no work left.
+        assert!(cook(&recipe, (width, height), &WorkMeter::new(1000)).is_err());
+    }
+
+    #[test]
+    fn surfaces_are_cut_and_dimmed_where_they_are_painted() {
+        let area = IRect::new(-11, 3, 30, 9);
+        // The unit square takes the columns from -6 on, up to 22.
+        let from_device = Matrix::new(1.0 / 28.0, 0.0, 0.0, 0.05, 6.0 / 28.0, 0.0);
+        let ramp = (0..256 * 256).map(|i| (i % 256) as f32 / 256.0 + 1.0 / 512.0);
+        let mask = SmoothMask::new(256, ramp.collect()).unwrap();
+        for (alpha, mask) in [(1.0, None), (0.5, None), (0.5, Some(&mask))] {
+            let mut surface = Surface::default();
+            surface.reset(area);
+            surface.painted.fill(true);
+            surface.runs.fill([[0.8; 4]; RUN]);
+            let masked = mask.map(|mask| (mask, from_device));
+            surface.finish(area, from_device, alpha, masked, &mut Vec::new());
+            for y in area.y0..area.y1 {
+                for x in area.x0..area.x1 {
+                    let (run, place) = surface.find(x, y);
+                    let place_in_box = (f64::from(x) + 6.5) / 28.0;
+                    let expected = match (-6..22).contains(&x) {
+                        true if mask.is_some() => 0.4 * place_in_box as f32,
+                        true => 0.8 * alpha,
+                        false => 0.0,
+                    };
+                    let found = surface.runs[run][place];
+                    let is_right = found.iter().all(|c| (c - expected).abs() < 2e-3);
+                    assert!(is_right, "{alpha} {x} {y}: {found:?} {expected}");
+                }
+            }
+        }
     }
 
     /// Groups that overlap, with several modes and a soft mask, down to some shapes.

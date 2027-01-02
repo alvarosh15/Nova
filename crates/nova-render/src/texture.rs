@@ -3,6 +3,7 @@
 //! A [`Texture`] always has several texels per pixel of the copies, each one with the average of its
 //! area, so the copies are as sharp as drawing the content at their size.
 
+use crate::pool::try_par_jobs;
 use crate::raster::{Canvas, CoverageMask, IRect, threads_for};
 use crate::upright;
 use crate::work::WorkMeter;
@@ -53,7 +54,8 @@ pub(crate) struct Level {
     /// Logarithms in base two of the number of columns and rows.
     columns: u32,
     rows: u32,
-    texels: Vec<[f32; 4]>,
+    /// Four components of each one.
+    texels: Vec<f32>,
 }
 
 pub(crate) struct Texture {
@@ -121,15 +123,26 @@ impl Resolution {
             true => MIN_PAINTED_SIDE,
             false => MIN_POINT_SIDE,
         };
-        // Halving the size has to halve the number of texels, whatever the rounding errors.
-        let side = |size: f64| {
-            let bits = (size.log2() - 1e-3).ceil().max(0.0) as u32;
-            (bits <= MAX_POINT_SIDE.ilog2()).then(|| (1usize << bits).max(least))
-        };
+        let side = |size| side_at_points(size, least);
         let (width, height) = (side(size.0)?, side(size.1)?);
+        Some(Self::points(size, detail, width, height))
+    }
+
+    /// For groups of `size` pixels that are made of others and nothing else, which are copied at points
+    /// too. Those that are larger than any other texture have as many texels as pixels, not more: they
+    /// take less memory, and those of neighbouring points are together there. `None` if they are more
+    /// than `most`.
+    pub(crate) fn plate(size: (f64, f64), detail: f64, most: usize) -> Option<Self> {
+        let side = |size: f64| side_at_points(size, MIN_POINT_SIDE).unwrap_or(size.ceil() as usize);
+        let (width, height) = (side(size.0), side(size.1));
+        width.checked_mul(height).filter(|texels| *texels <= most)?;
+        Some(Self::points(size, detail, width, height))
+    }
+
+    fn points(size: (f64, f64), detail: f64, width: usize, height: usize) -> Self {
         let across = width as f64 * detail / size.0;
         let along = height as f64 * detail / size.1;
-        Some(Self {
+        Self {
             columns: width,
             rows: height,
             width,
@@ -137,7 +150,7 @@ impl Resolution {
             detail: across.min(along).log2().round().exp2().max(2.0),
             grid: 1,
             bilinear: false,
-        })
+        }
     }
 
     fn build(
@@ -223,6 +236,14 @@ impl Resolution {
     }
 }
 
+/// Texels per side of a texture that is copied at points, a power of two, unless they are too many for
+/// its `size` in pixels.
+fn side_at_points(size: f64, least: usize) -> Option<usize> {
+    // Halving the size has to halve the number of texels, whatever the rounding errors.
+    let bits = (size.log2() - 1e-3).ceil().max(0.0) as u32;
+    (bits <= MAX_POINT_SIDE.ilog2()).then(|| (1usize << bits).max(least))
+}
+
 /// Whether contents of `size` pixels are too small to be told apart on the page, when the device
 /// has `detail` pixels for each one of it.
 pub(crate) fn is_flat(size: (f64, f64), detail: f64) -> bool {
@@ -263,38 +284,12 @@ impl Level {
         (1 << self.columns, 1 << self.rows)
     }
 
-    pub(crate) fn row(&self, row: usize) -> &[[f32; 4]] {
-        &self.texels[row << self.columns..][..1 << self.columns]
+    fn texels(&self) -> &[[f32; 4]] {
+        self.texels.as_chunks().0
     }
 
-    /// Puts in `out` the texels under the pixels `inside` of the row whose first one has its centre at
-    /// `first`. All of them have to be inside of the texture.
-    pub(crate) fn take(
-        &self,
-        from_device: Matrix,
-        first: Point,
-        inside: Range<usize>,
-        out: &mut [[f32; 4]],
-    ) {
-        let m = from_device;
-        let first = m.transform_point(first);
-        let (columns, rows) = self.size();
-        let one = (1u64 << UNIT_BITS) as f64;
-        let units = |v: f64| (v.clamp(-FAR, FAR) * one) as i64;
-        let skipped = inside.start as f64;
-        let mut u = units(first.x + skipped * m.a);
-        let mut v = units(first.y + skipped * m.b);
-        let (du, dv) = (units(m.a), units(m.b));
-        let (last_column, last_row) = (columns as i64 - 1, rows as i64 - 1);
-        let (to_column, to_row) = (UNIT_BITS - self.columns, UNIT_BITS - self.rows);
-        for texel in &mut out[inside] {
-            // Rounding may leave the points of the border out by a hair.
-            let column = (u >> to_column).clamp(0, last_column) as usize;
-            let row = (v >> to_row).clamp(0, last_row) as usize;
-            *texel = self.texels[(row << self.columns) | column];
-            u = u.wrapping_add(du);
-            v = v.wrapping_add(dv);
-        }
+    pub(crate) fn row(&self, row: usize) -> &[[f32; 4]] {
+        &self.texels()[row << self.columns..][..1 << self.columns]
     }
 
     /// Averages of the texels in groups, down to the given logarithms of columns and rows.
@@ -302,8 +297,9 @@ impl Level {
         let (columns, rows) = (columns.min(self.columns), rows.min(self.rows));
         let (dx, dy) = (self.columns - columns, self.rows - rows);
         let share = 1.0 / (1u64 << (dx + dy)) as f32;
-        let mut texels = vec![[0.0f32; 4]; 1 << (columns + rows)];
-        for (y, row) in self.texels.chunks_exact(1 << self.columns).enumerate() {
+        let mut reduced = vec![0.0f32; 4 << (columns + rows)];
+        let texels = reduced.as_chunks_mut::<4>().0;
+        for (y, row) in self.texels().chunks_exact(1 << self.columns).enumerate() {
             let out = &mut texels[(y >> dy) << columns..][..1 << columns];
             for (group, out) in row.chunks_exact(1 << dx).zip(out) {
                 for texel in group {
@@ -313,13 +309,11 @@ impl Level {
                 }
             }
         }
-        for texel in &mut texels {
-            texel.iter_mut().for_each(|c| *c *= share);
-        }
+        reduced.iter_mut().for_each(|c| *c *= share);
         Self {
             columns,
             rows,
-            texels,
+            texels: reduced,
         }
     }
 }
@@ -330,78 +324,116 @@ pub(crate) const RUN: usize = 8;
 /// Some points of a row, with their colours multiplied by their alpha.
 pub(crate) type Run = [[f32; 4]; RUN];
 
-/// The texels of a [`Level`] to be taken by the thousand: half as large, and by blocks, so that those
-/// that are close in any direction are so in memory too.
+/// The texels of a group that is copied at points, to be taken by the thousand: half as large as
+/// those of a [`Level`], and by strips, so that those that are close in any direction are so in memory
+/// too. There can be any number of columns and rows.
 pub(crate) struct Compact {
-    columns: u32,
-    rows: u32,
-    /// Each one with [`pack`].
-    texels: Vec<u64>,
+    columns: usize,
+    rows: usize,
+    /// Strips of [`RUN`] columns one after another, each one by rows. The last one may have texels
+    /// that nobody takes.
+    texels: Vec<[u16; 4]>,
     /// For each square of `1 << NEAR` texels per side, whether there is something in it or in those
     /// around it.
     near: Vec<bool>,
 }
 
+/// Some strips of a [`Compact`] that is being drawn.
+pub(crate) struct Strips<'a> {
+    rows: usize,
+    texels: &'a mut [[u16; 4]],
+}
+
+impl Strips<'_> {
+    /// Sets the texels of a row that are in a strip, counted from the first one of these.
+    #[inline(always)]
+    pub(crate) fn put(&mut self, strip: usize, row: usize, colors: &Run) {
+        let at = (strip * self.rows + row) * RUN;
+        for (texel, color) in self.texels[at..][..RUN].iter_mut().zip(colors) {
+            // Casting leaves what is out of range at the nearest end.
+            *texel = color.map(|c| (c * Compact::ONE + 0.5) as u16);
+        }
+    }
+}
+
 impl Compact {
-    /// Logarithm of the side of the blocks.
-    const BLOCK: u32 = 3;
+    /// Logarithm of the side of the squares of `near`.
     const NEAR: u32 = 4;
     const ONE: f32 = 65535.0;
 
-    pub(crate) fn new(level: &Level) -> Self {
-        let columns = level.columns.max(Self::BLOCK);
-        let rows = level.rows.max(Self::BLOCK);
-        let mut texels = vec![0u64; 1 << (columns + rows)];
-        let band = 1 << (columns + Self::BLOCK);
-        par_chunks_mut(
-            &mut texels,
-            band,
-            threads_for(1 << (columns + rows)),
-            |i, out| {
-                for y in 0..1usize << Self::BLOCK {
-                    // The same texel several times where there are not enough.
-                    let row = level.row(((i << Self::BLOCK) | y) >> (rows - level.rows));
-                    for x in 0..1usize << columns {
-                        let texel = row[x >> (columns - level.columns)];
-                        out[Self::at(x as u32, y as u32, columns) as usize] =
-                            pack(texel.map(|c| (c * Self::ONE).round() as u16));
-                    }
-                }
-            },
-        );
-        let near = Self::find_near(&texels, columns, rows);
-        Self {
+    /// Draws them by parts of `width` columns, a multiple of [`RUN`]. `draw` runs in several threads,
+    /// and takes a state of the thread, the first column of each part and its strips.
+    pub(crate) fn draw<S>(
+        (columns, rows): (usize, usize),
+        width: usize,
+        state: impl Fn() -> S + Sync,
+        draw: impl Fn(&mut S, usize, &mut Strips<'_>) -> NovaResult<()> + Sync,
+    ) -> NovaResult<Self> {
+        debug_assert!(width > 0 && width.is_multiple_of(RUN));
+        let mut texels = vec![[0u16; 4]; Self::texels_for((columns, rows))];
+        let parts = texels.chunks_mut((width * rows).max(1));
+        let jobs = (0..columns).step_by(width).zip(parts).collect();
+        let threads = threads_for(columns * rows);
+        try_par_jobs(jobs, threads, state, |state, (column, texels)| {
+            draw(state, column, &mut Strips { rows, texels })
+        })?;
+        let near = Self::find_near(&texels, rows);
+        Ok(Self {
             columns,
             rows,
             texels,
             near,
-        }
+        })
     }
 
-    fn find_near(texels: &[u64], columns: u32, rows: u32) -> Vec<bool> {
-        let side = 1usize << (Self::NEAR - Self::BLOCK);
-        let blocks = 1usize << (columns - Self::BLOCK);
-        let across = blocks.div_ceil(side);
-        let down = (1usize << (rows - Self::BLOCK)).div_ceil(side);
+    pub(crate) fn new(canvas: &Canvas) -> NovaResult<Self> {
+        const WIDTH: usize = 8 * RUN;
+        let (columns, rows) = (canvas.rect.width(), canvas.rect.height());
+        let draw = |_: &mut (), first: usize, out: &mut Strips<'_>| {
+            let end = (first + WIDTH).min(columns);
+            for (y, row) in canvas.data.chunks_exact(columns.max(1) * 4).enumerate() {
+                for (strip, colors) in row[first * 4..end * 4].chunks(RUN * 4).enumerate() {
+                    let mut run = [[0.0; 4]; RUN];
+                    for (to, px) in run.iter_mut().zip(colors.as_chunks().0) {
+                        *to = multiplied(*px);
+                    }
+                    out.put(strip, y, &run);
+                }
+            }
+            Ok(())
+        };
+        Self::draw((columns, rows), WIDTH, || (), draw)
+    }
+
+    fn texels_for((columns, rows): (usize, usize)) -> usize {
+        columns.next_multiple_of(RUN) * rows
+    }
+
+    /// Size of one with that many columns and rows, about.
+    pub(crate) fn byte_size_for(size: (usize, usize)) -> usize {
+        Self::texels_for(size) * size_of::<[u16; 4]>()
+    }
+
+    pub(crate) fn byte_size(&self) -> usize {
+        size_of_val(&self.texels[..]) + size_of_val(&self.near[..])
+    }
+
+    fn find_near(texels: &[[u16; 4]], rows: usize) -> Vec<bool> {
+        const SIDE: usize = 1 << Compact::NEAR;
+        let across = texels.len().div_ceil((rows * SIDE).max(1));
+        let down = rows.div_ceil(SIDE);
         let mut near = vec![false; across * down];
-        for (i, block) in texels.chunks_exact(1 << (2 * Self::BLOCK)).enumerate() {
-            if block.iter().any(|texel| *texel != 0) {
-                let (x, y) = (i % blocks / side, i / blocks / side);
-                for y in y.saturating_sub(1)..(y + 2).min(down) {
-                    near[y * across..][x.saturating_sub(1)..(x + 2).min(across)].fill(true);
+        for (i, strip) in texels.chunks_exact((rows * RUN).max(1)).enumerate() {
+            let x = i * RUN / SIDE;
+            for (y, part) in strip.chunks(SIDE * RUN).enumerate() {
+                if part.iter().any(|texel| texel[3] != 0) {
+                    for y in y.saturating_sub(1)..(y + 2).min(down) {
+                        near[y * across..][x.saturating_sub(1)..(x + 2).min(across)].fill(true);
+                    }
                 }
             }
         }
         near
-    }
-
-    #[inline(always)]
-    fn at(column: u32, row: u32, columns: u32) -> u32 {
-        const INSIDE: u32 = (1 << Compact::BLOCK) - 1;
-        ((row >> Self::BLOCK) << (columns + Self::BLOCK))
-            | ((column >> Self::BLOCK) << (2 * Self::BLOCK))
-            | ((row & INSIDE) << Self::BLOCK)
-            | (column & INSIDE)
     }
 
     /// The texels under the pixels of a row. The one whose centre is `first` has the place `skipped`
@@ -410,8 +442,8 @@ impl Compact {
         let m = from_device;
         let first = m.transform_point(first);
         // Texels, with a fraction. Keep the same precision between and within runs.
-        let units = |v: f64, bits: u32| {
-            let one = f64::from(1u32 << bits) * Line::PRECISE;
+        let units = |v: f64, count: usize| {
+            let one = count as f64 * Line::PRECISE;
             (v.clamp(-FAR, FAR) * one) as i64
         };
         let step = (units(m.a, self.columns), units(m.b, self.rows));
@@ -424,10 +456,14 @@ impl Compact {
         // of a square of `near`.
         let most = (1u64 << (Self::NEAR + Line::FRACTION)) / (RUN / 2) as u64;
         let is_dense = step.0.unsigned_abs().max(step.1.unsigned_abs()) <= most;
+        let last = |count: usize| ((count as i64) << Line::FRACTION) - 1;
         Line {
             of: self,
             start,
             step,
+            last: (last(self.columns), last(self.rows)),
+            strip: self.rows * RUN - RUN,
+            squares: self.columns.div_ceil(1 << Self::NEAR),
             is_dense,
         }
     }
@@ -438,6 +474,12 @@ pub(crate) struct Line<'a> {
     of: &'a Compact,
     start: (i64, i64),
     step: (i64, i64),
+    /// The last place inside of the texture.
+    last: (i64, i64),
+    /// From the texels of a strip to those of the next one, apart from the columns between them.
+    strip: usize,
+    /// Squares of `near` in each row.
+    squares: usize,
     is_dense: bool,
 }
 
@@ -447,65 +489,83 @@ impl Line<'_> {
     const FRACTION: u32 = 36;
     const PRECISE: f64 = (1u64 << Self::FRACTION) as f64;
 
+    /// Where a point is, even if it is out of the texture.
+    #[inline(always)]
+    fn place(&self, point: usize) -> (i64, i64) {
+        let at = |start: i64, step: i64| start.wrapping_add(step.wrapping_mul(point as i64));
+        (at(self.start.0, self.step.0), at(self.start.1, self.step.1))
+    }
+
     /// Whether there may be something in a run.
     #[inline(always)]
     pub(crate) fn has_some(&self, run: usize) -> bool {
         if !self.is_dense {
             return true;
         }
-        let middle = (run * RUN + RUN / 2) as i64;
-        let place = |start: i64, step: i64, bits: u32| {
-            let texel = start.wrapping_add(step.wrapping_mul(middle));
-            (texel >> Self::FRACTION).clamp(0, (1 << bits) - 1) as usize >> Compact::NEAR
-        };
-        let column = place(self.start.0, self.step.0, self.of.columns);
-        let row = place(self.start.1, self.step.1, self.of.rows);
-        let across = (1usize << self.of.columns).div_ceil(1 << Compact::NEAR);
-        self.of.near.get(row * across + column) != Some(&false)
+        let (x, y) = self.place(run * RUN + RUN / 2);
+        let square =
+            |v: i64, last: i64| (v.clamp(0, last) >> Self::FRACTION) as usize >> Compact::NEAR;
+        let (column, row) = (square(x, self.last.0), square(y, self.last.1));
+        self.of.near.get(row * self.squares + column) != Some(&false)
     }
 
-    /// Puts in `out` the texels of a run, times `alpha`. Returns whether there is something in them.
+    /// The texel at a place of the texture.
+    #[inline(always)]
+    fn at(&self, (x, y): (i64, i64)) -> [u16; 4] {
+        let (column, row) = (
+            (x >> Self::FRACTION) as usize,
+            (y >> Self::FRACTION) as usize,
+        );
+        self.of.texels[column / RUN * self.strip + column + row * RUN]
+    }
+
+    /// Texel under a point, or the nearest one if it is out of the texture.
+    #[inline(always)]
+    fn nearest(&self, point: usize) -> [u16; 4] {
+        // Rounding may leave the points of the border out by a hair.
+        let (x, y) = self.place(point);
+        self.at((x.clamp(0, self.last.0), y.clamp(0, self.last.1)))
+    }
+
+    fn texel(&self, point: usize) -> [f32; 4] {
+        self.nearest(point)
+            .map(|c| f32::from(c) * (1.0 / Compact::ONE))
+    }
+
+    /// Puts in `out` the texels of a run, times `alpha`. Returns `false`, and may leave it as it was,
+    /// if there is nothing in them.
     #[inline(always)]
     pub(crate) fn take(&self, run: usize, alpha: f32, out: &mut Run) -> bool {
-        let Compact { columns, rows, .. } = self.of;
-        let points = (run * RUN) as i64;
-        let place = |start: i64, step: i64, bits: u32| {
-            let first = start.wrapping_add(step.wrapping_mul(points));
-            let most = (1i64 << (bits + Self::FRACTION)) - 1;
-            (first, step, most)
-        };
-        let (x, dx, width) = place(self.start.0, self.step.0, *columns);
-        let (y, dy, height) = place(self.start.1, self.step.1, *rows);
-        let by = alpha / Compact::ONE;
-        let mut any = 0;
-        for (i, out) in (0i64..).zip(out) {
-            let at = |first: i64, step: i64, most: i64| {
-                let v = first.wrapping_add(step.wrapping_mul(i));
-                (v.clamp(0, most) >> Self::FRACTION) as u32
-            };
-            let (column, row) = (at(x, dx, width), at(y, dy, height));
-            let texel = self.of.texels[Compact::at(column, row, self.of.columns) as usize];
-            any |= texel;
-            *out = unpack(texel).map(|c| f32::from(c) * by);
+        let mut place = self.place(run * RUN);
+        let mut texels = [[0u16; 4]; RUN];
+        let is_inside =
+            |(x, y): (i64, i64)| (0..=self.last.0).contains(&x) && (0..=self.last.1).contains(&y);
+        // What is between two points of the texture is in it too. Long steps could go around.
+        if self.is_dense && is_inside(place) && is_inside(self.place(run * RUN + RUN - 1)) {
+            for texel in &mut texels {
+                *texel = self.at(place);
+                place = (place.0 + self.step.0, place.1 + self.step.1);
+            }
+        } else {
+            for (i, texel) in texels.iter_mut().enumerate() {
+                *texel = self.nearest(run * RUN + i);
+            }
         }
-        any != 0
+        let any = texels.iter().fold(0, |any, texel| any | texel[3]) != 0;
+        if any {
+            unpack(&texels, alpha / Compact::ONE, out);
+        }
+        any
     }
 }
 
-/// Four components that are read at once.
-#[inline(always)]
-fn pack([a, b, c, d]: [u16; 4]) -> u64 {
-    u64::from(a) | u64::from(b) << 16 | u64::from(c) << 32 | u64::from(d) << 48
-}
-
-#[inline(always)]
-fn unpack(v: u64) -> [u16; 4] {
-    [
-        v as u16,
-        (v >> 16) as u16,
-        (v >> 32) as u16,
-        (v >> 48) as u16,
-    ]
+/// The components of some texels times `by`. It is apart because otherwise the compiler takes each
+/// texel on its own, instead of many components at once.
+#[inline(never)]
+fn unpack(texels: &[[u16; 4]; RUN], by: f32, out: &mut Run) {
+    for (out, c) in out.as_flattened_mut().iter_mut().zip(texels.as_flattened()) {
+        *out = f32::from(*c) * by;
+    }
 }
 
 /// Values of a soft mask on the unit square, interpolated between them.
@@ -522,7 +582,7 @@ impl SmoothMask {
     const MOST_ERROR: f32 = 1.0 / 128.0;
     const MEAN_ERROR: f32 = 1.0 / 4096.0;
     /// Pixels of a row that are done at once if all of them take less than a square.
-    const RUN: usize = 8;
+    const RUNS: [usize; 3] = [32, 16, 8];
 
     /// The `side` by `side` values at the centres of its squares, if what is between them can be told.
     pub(crate) fn new(side: usize, values: Vec<f32>) -> Option<Self> {
@@ -578,30 +638,55 @@ impl SmoothMask {
         let most = (self.side - 1) as f32 - 1e-3;
         let (u, v) = ((first.x * side - 0.5) as f32, (first.y * side - 0.5) as f32);
         let (du, dv) = ((m.a * side) as f32, (m.b * side) as f32);
-        if du.abs().max(dv.abs()) * Self::RUN as f32 > 1.0 {
-            for (i, o) in out.iter_mut().enumerate() {
-                let fi = i as f32;
-                *o *= self.sample(u + fi * du, v + fi * dv, most);
+        let fastest = du.abs().max(dv.abs());
+        match Self::RUNS.map(|run| fastest * run as f32 <= 1.0) {
+            [true, ..] => self.multiply_runs::<32>((u, v), (du, dv), most, out),
+            [_, true, _] => self.multiply_runs::<16>((u, v), (du, dv), most, out),
+            [.., true] => self.multiply_runs::<8>((u, v), (du, dv), most, out),
+            _ => {
+                for (i, o) in out.iter_mut().enumerate() {
+                    let fi = i as f32;
+                    *o *= self.sample(u + fi * du, v + fi * dv, most);
+                }
             }
-            return;
         }
-        // What is closer than the values that are known can be interpolated too.
-        let du_run = du * Self::RUN as f32;
-        let dv_run = dv * Self::RUN as f32;
-        let inv_run = 1.0 / Self::RUN as f32;
-        let mut start = self.sample(u, v, most);
-        let (mut xu, mut yv) = (u, v);
-        for run in out.chunks_mut(Self::RUN) {
-            xu += du_run;
-            yv += dv_run;
-            let end = self.sample(xu, yv, most);
-            let step = (end - start) * inv_run;
-            for (j, o) in run.iter_mut().enumerate() {
-                *o *= start + j as f32 * step;
+    }
+
+    /// What is closer than the values that are known can be interpolated too: only the values at the
+    /// ends of each `COUNT` pixels are looked for.
+    fn multiply_runs<const COUNT: usize>(
+        &self,
+        (u, v): (f32, f32),
+        (du, dv): (f32, f32),
+        most: f32,
+        out: &mut [f32],
+    ) {
+        let share = 1.0 / COUNT as f32;
+        let by_run = |run: usize| {
+            let pixels = (run * COUNT) as f32;
+            self.sample(u + pixels * du, v + pixels * dv, most)
+        };
+        let places: [f32; COUNT] = std::array::from_fn(|i| i as f32);
+        let mut start = by_run(0);
+        let (runs, rest) = out.as_chunks_mut::<COUNT>();
+        for (i, run) in runs.iter_mut().enumerate() {
+            let end = by_run(i + 1);
+            let step = (end - start) * share;
+            for (o, place) in run.iter_mut().zip(&places) {
+                *o *= start + place * step;
             }
             start = end;
         }
+        let step = (by_run(runs.len() + 1) - start) * share;
+        for (o, place) in rest.iter_mut().zip(&places) {
+            *o *= start + place * step;
+        }
     }
+}
+
+/// A colour times its alpha.
+fn multiplied([r, g, b, a]: [f32; 4]) -> [f32; 4] {
+    [r * a, g * a, b * a, a]
 }
 
 /// Colour and alpha of the sum of `count` texels.
@@ -616,25 +701,24 @@ pub(crate) fn settle(sum: [f32; 4], count: f32) -> [f32; 4] {
 
 impl Texture {
     /// The contents of `canvas`, whose sides must be powers of two.
-    pub(crate) fn new(canvas: Canvas) -> Self {
+    pub(crate) fn new(mut canvas: Canvas) -> Self {
         let (width, height) = (canvas.rect.width(), canvas.rect.height());
         debug_assert!(width.is_power_of_two() && height.is_power_of_two());
         let mut sum = [0.0f64; 4];
-        let mut multiplied = |px: &[f32]| {
-            let texel = [px[0] * px[3], px[1] * px[3], px[2] * px[3], px[3]];
-            for (s, c) in sum.iter_mut().zip(texel) {
-                *s += f64::from(c);
+        // In the memory that it already has.
+        for px in canvas.data.as_chunks_mut::<4>().0 {
+            *px = multiplied(*px);
+            for (s, c) in sum.iter_mut().zip(px) {
+                *s += f64::from(*c);
             }
-            texel
-        };
-        let texels = canvas.data.chunks_exact(4).map(&mut multiplied).collect();
+        }
         let count = (width * height) as f64;
         Self {
             average: settle(sum.map(|s| (s / count) as f32), 1.0),
             finest: Arc::new(Level {
                 columns: width.ilog2(),
                 rows: height.ilog2(),
-                texels,
+                texels: canvas.data,
             }),
             coarser: RefCell::default(),
         }
@@ -755,7 +839,7 @@ pub struct Points<'a> {
 #[derive(Clone, Copy)]
 pub(crate) enum PointSource<'a> {
     /// Drawn on the unit square.
-    Level(&'a Level),
+    Compact(&'a Compact),
     /// Drawn in device space, without cutting it to its box.
     Canvas(&'a Canvas),
 }
@@ -769,9 +853,12 @@ impl Points<'_> {
             return 0..0;
         }
         match self.from {
-            PointSource::Level(level) => {
+            PointSource::Compact(compact) => {
                 let first = Point::new(f64::from(x0) + 0.5, f64::from(y) + 0.5);
-                level.take(self.from_device, first, inside.clone(), out);
+                let line = compact.line(self.from_device, first, 0);
+                for i in inside.clone() {
+                    out[i] = line.texel(i);
+                }
             }
             PointSource::Canvas(canvas) => {
                 let rect = canvas.rect;
@@ -840,6 +927,7 @@ fn copy(
     let m = place.from_device;
     let grid = place.resolution.grid.max(1);
     let count = grid * grid;
+    let texels = level.texels();
     let at = |k: usize| (k as f64 + 0.5) / grid as f64;
     // Displacement of each point from the corner of its pixel.
     let points: Vec<(u64, u64)> = (0..count)
@@ -864,7 +952,7 @@ fn copy(
                 let Some(at) = find(u.wrapping_add(*du), v.wrapping_add(*dv)) else {
                     continue;
                 };
-                if let Some(texel) = level.texels.get(at) {
+                if let Some(texel) = texels.get(at) {
                     for (s, c) in sum.iter_mut().zip(texel) {
                         *s += c;
                     }
@@ -903,7 +991,7 @@ fn copy_bilinear_repeat(
             (units(x * m.a + y * m.c), units(x * m.b + y * m.d))
         })
         .collect();
-    let texels = &level.texels;
+    let texels = level.texels();
     let threads = threads_for(area.area().saturating_mul(count) / 4);
     par_chunks_mut(&mut canvas.data, area.width() * 4, threads, |row, out| {
         let y = area.y0 + row as i32;
@@ -1032,13 +1120,17 @@ mod tests {
 
     /// Texture of 4 x 2 texels: a red and transparent chequered board.
     fn board() -> Texture {
+        Texture::new(board_canvas())
+    }
+
+    fn board_canvas() -> Canvas {
         let mut canvas = Canvas::transparent(IRect::new(0, 0, 4, 2), 1 << 20).unwrap();
         for (i, px) in canvas.data.chunks_exact_mut(4).enumerate() {
             if (i / 4 + i % 4) % 2 == 0 {
                 px.copy_from_slice(&[1.0, 0.0, 0.0, 1.0]);
             }
         }
-        Texture::new(canvas)
+        canvas
     }
 
     /// Copies `columns` x `rows` texels of the board, examining `grid` x `grid` points per pixel.
@@ -1076,8 +1168,8 @@ mod tests {
         assert_eq!(texture.average, [1.0, 0.0, 0.0, 0.5]);
         for (columns, rows) in [(4, 1), (2, 2), (2, 1), (1, 1)] {
             let level = texture.level(columns, rows);
-            assert_eq!(level.texels.len(), columns * rows);
-            assert!(level.texels.iter().all(|t| *t == [0.5, 0.0, 0.0, 0.5]));
+            assert_eq!(level.texels().len(), columns * rows);
+            assert!(level.texels().iter().all(|t| *t == [0.5, 0.0, 0.0, 0.5]));
             assert!(Arc::ptr_eq(&level, &texture.level(columns, rows)));
         }
         // More texels than there are.
@@ -1276,6 +1368,22 @@ mod tests {
     }
 
     #[test]
+    fn plates_have_as_many_texels_as_pixels() {
+        let most = 12 << 20;
+        let side = |w, h| Resolution::plate((w, h), 32.0, most).map(|r| (r.width, r.height));
+        assert_eq!(side(2500.2, 4000.0), Some((2501, 4000)));
+        // Few points would not be a good sample of what they stand for.
+        assert_eq!(side(3.0, 1100.0), Some((MIN_POINT_SIDE, MAX_POINT_SIDE)));
+        assert_eq!(side(4001.0, 4000.0), None);
+        assert_eq!(side(f64::INFINITY, 1.0), None);
+        // The ones inside are as sharp on them as on the page, or more.
+        let plate = Resolution::plate((2500.0, 2500.0), 32.0, most).unwrap();
+        assert_eq!((plate.detail, plate.grid), (32.0, 1));
+        let plate = Resolution::plate((500.0, 500.0), 32.0, most).unwrap();
+        assert_eq!(plate.detail, 64.0);
+    }
+
+    #[test]
     fn neighbouring_boxes_share_samples_on_the_edge() {
         let span = |a, e| inside_unit(Matrix::new(a, 0.0, 0.0, 1.0, e, 0.0), 0, 0, 8);
         // Pixel 4 is on the common edge, with independent rounding errors.
@@ -1287,9 +1395,9 @@ mod tests {
 
     #[test]
     fn points_take_what_lies_under_them() {
-        let texture = board();
-        let level = texture.level(usize::MAX, usize::MAX);
-        let (columns, rows) = level.size();
+        let board = board_canvas();
+        let compact = Compact::new(&board).unwrap();
+        let (columns, rows) = (board.rect.width(), board.rect.height());
         let mut canvas = Canvas::transparent(IRect::new(1, 2, 30, 25), 1 << 20).unwrap();
         for (i, px) in canvas.data.chunks_exact_mut(4).enumerate() {
             px.copy_from_slice(&[(i % 7) as f32 / 7.0, 0.5, (i % 3) as f32 / 3.0, 0.25]);
@@ -1306,7 +1414,7 @@ mod tests {
                 from_device.transform_point(center)
             };
             let is_inside = |p: Point| (0.0..1.0).contains(&p.x) && (0.0..1.0).contains(&p.y);
-            for from in [PointSource::Level(&level), PointSource::Canvas(&canvas)] {
+            for from in [PointSource::Compact(&compact), PointSource::Canvas(&canvas)] {
                 let points = Points { from_device, from };
                 for y in -5..40 {
                     let mut out = vec![[0.0; 4]; 50];
@@ -1316,9 +1424,10 @@ mod tests {
                         let p = unit(x, y);
                         let expected = match from {
                             _ if !is_inside(p) => [0.0; 4],
-                            PointSource::Level(level) => {
-                                let column = (p.x * columns as f64) as usize;
-                                level.row((p.y * rows as f64) as usize)[column]
+                            // Its colours are as they were, black or opaque.
+                            PointSource::Compact(_) => {
+                                let column = (p.x * columns as f64) as i32;
+                                board.pixel(column, (p.y * rows as f64) as i32)
                             }
                             PointSource::Canvas(canvas) => {
                                 let [r, g, b, a] = canvas.pixel(x, y);
@@ -1361,28 +1470,44 @@ mod tests {
         assert!(Resolution::at_points((2100.0, 4.0), 16.0, false).is_none());
     }
 
+    /// The texels under some points, straight from the definition.
+    fn texels_under(canvas: &Canvas, m: Matrix, first: Point, count: usize) -> Vec<[f32; 4]> {
+        let (columns, rows) = (canvas.rect.width(), canvas.rect.height());
+        let under = |i: usize| {
+            let p = m.transform_point(Point::new(first.x + i as f64, first.y));
+            let column = (p.x * columns as f64).clamp(0.0, columns as f64 - 1.0);
+            let row = (p.y * rows as f64).clamp(0.0, rows as f64 - 1.0);
+            multiplied(canvas.pixel(column as i32, row as i32))
+        };
+        (0..count).map(under).collect()
+    }
+
     #[test]
     fn compact_texels_are_the_same_ones() {
-        for (width, height) in [(64, 16), (2, 128), (8, 8)] {
+        // Any size will do, whether the strips are whole or not.
+        for (width, height) in [(64, 16), (2, 128), (8, 8), (37, 53), (150, 1), (1, 1)] {
             let mut canvas = Canvas::transparent(IRect::new(0, 0, width, height), 1 << 24).unwrap();
             for (i, v) in canvas.data.iter_mut().enumerate() {
-                *v = (i * 7919 % 1000) as f32 / 999.0;
+                *v = (i * 7919 % 1000 + 1) as f32 / 1000.0;
             }
-            let level = Texture::new(canvas).level(usize::MAX, usize::MAX);
-            let compact = Compact::new(&level);
-            let m = Matrix::new(0.009, 0.004, -0.004, 0.009, 0.2, 0.1);
-            for y in 0..60 {
-                let first = Point::new(3.5, f64::from(y) + 0.5);
-                let (mut a, mut b) = ([[0.0; 4]; 50], [[[0.0; 4]; RUN]; 7]);
-                level.take(m, first, 0..50, &mut a);
-                let line = compact.line(m, first, 3);
-                for (i, run) in b.iter_mut().enumerate() {
-                    assert!(line.has_some(i));
-                    assert!(line.take(i, 0.5, run));
-                }
-                let b = &b.as_flattened()[3..];
-                for (a, b) in a.iter().flatten().zip(b.iter().flatten()) {
-                    assert!((a * 0.5 - b).abs() < 1e-5, "{width}x{height}: {a} {b}");
+            let compact = Compact::new(&canvas).unwrap();
+            // Inside of it, and then out by all of its sides, where the nearest texels are taken.
+            for (e, f) in [(0.20371, 0.10293), (-0.20373, 0.80191), (0.90317, -0.10113)] {
+                let m = Matrix::new(0.009, 0.004, -0.004, 0.009, e, f);
+                for y in 0..60 {
+                    let first = Point::new(3.5, f64::from(y) + 0.5);
+                    let expected = texels_under(&canvas, m, first, 50);
+                    let mut found = [[[0.0; 4]; RUN]; 7];
+                    let line = compact.line(m, first, 3);
+                    for (i, run) in found.iter_mut().enumerate() {
+                        assert!(line.has_some(i));
+                        assert!(line.take(i, 0.5, run));
+                    }
+                    let found = &found.as_flattened()[3..];
+                    for (a, b) in expected.iter().flatten().zip(found.iter().flatten()) {
+                        let error = (a * 0.5 - b).abs();
+                        assert!(error < 1e-5, "{width}x{height}: {a} {b}");
+                    }
                 }
             }
         }
@@ -1392,23 +1517,52 @@ mod tests {
     fn small_fractional_steps_keep_the_last_sample_on_the_right_texel() {
         let mut canvas = Canvas::transparent(IRect::new(0, 0, 8, 8), 1 << 20).unwrap();
         canvas.data[7 * 4..8 * 4].fill(1.0);
-        let level = Texture::new(canvas).level(8, 8);
-        let compact = Compact::new(&level);
+        let compact = Compact::new(&canvas).unwrap();
         // The last sample is just past the boundary at 7. Dropping the
         // fractional step on every advance leaves it in the empty column.
         let step = (1.0 - 1.0 / 131072.0) / 8.0;
         let m = Matrix::new(step, 0.0, 0.0, 1.0, 0.00006 / 8.0, 0.0);
         let first = Point::new(0.0, 0.0);
-        let mut expected = [[0.0; 4]; RUN];
-        level.take(m, first, 0..RUN, &mut expected);
         let mut actual = [[0.0; 4]; RUN];
         assert!(compact.line(m, first, 0).take(0, 1.0, &mut actual));
-        assert_eq!(actual, expected);
+        assert_eq!(actual.to_vec(), texels_under(&canvas, m, first, RUN));
+        assert_eq!(actual[RUN - 1], [1.0; 4]);
+    }
+
+    #[test]
+    fn compact_texels_are_drawn_by_parts() {
+        let (columns, rows) = (53, 29);
+        let value = |x: usize, y: usize| ((x * 31 + y * 17) % 97) as f32 / 97.0;
+        let draw = |_: &mut (), first: usize, out: &mut Strips<'_>| {
+            for x in (first..(first + 2 * RUN).min(columns)).step_by(RUN) {
+                for y in 0..rows {
+                    let run = std::array::from_fn(|i| [value(x + i, y), 0.0, 0.25, 1.0]);
+                    out.put((x - first) / RUN, y, &run);
+                }
+            }
+            Ok(())
+        };
+        let compact = Compact::draw((columns, rows), 2 * RUN, || (), draw).unwrap();
+        let m = Matrix::new(1.0 / columns as f64, 0.0, 0.0, 1.0 / rows as f64, 0.0, 0.0);
+        for y in 0..rows {
+            let line = compact.line(m, Point::new(0.5, y as f64 + 0.5), 0);
+            for x in 0..columns {
+                let [r, g, b, a] = line.texel(x);
+                assert!((r - value(x, y)).abs() < 1e-5, "{x} {y}");
+                assert!(g == 0.0 && (b - 0.25).abs() < 1e-5 && a == 1.0);
+            }
+        }
+        // An error in any part is not lost.
+        let failing = |_: &mut (), first: usize, _: &mut Strips<'_>| match first {
+            0 => Ok(()),
+            _ => WorkMeter::new(0).charge(1),
+        };
+        assert!(Compact::draw((columns, rows), RUN, || (), failing).is_err());
     }
 
     #[test]
     fn extreme_lines_do_not_overflow() {
-        let compact = Compact::new(&board().level(usize::MAX, usize::MAX));
+        let compact = Compact::new(&board_canvas()).unwrap();
         for scale in [
             0.0,
             1e-300,
@@ -1437,7 +1591,7 @@ mod tests {
                 px.fill(1.0);
             }
         }
-        let compact = Compact::new(&Texture::new(canvas).level(usize::MAX, usize::MAX));
+        let compact = Compact::new(&canvas).unwrap();
         let mut skipped = 0;
         for scale in [0.3, 1.0, 3.9, 20.0] {
             let across = scale / 128.0;
@@ -1475,7 +1629,7 @@ mod tests {
         assert!(SmoothMask::new(side, values(&|x, _| f64::from(x > 0.503))).is_none());
         assert!(SmoothMask::new(side, values(&|x, y| (x * 400.0).sin() * y)).is_none());
         // One by one and by runs, up to the edges.
-        for scale in [0.0004, 0.01] {
+        for scale in [0.0001, 0.0002, 0.0004, 0.01] {
             let count = (0.95 / scale) as usize;
             let m = Matrix::new(scale, scale / 50.0, 0.0, scale, 0.0, 0.0);
             for y in [0.0, 0.9 / scale] {

@@ -1302,12 +1302,11 @@ pub(crate) fn blend_multiplied(
                 return;
             }
             BlendMode::Screen => {
-                // b*(1-sa) + s*(1-ba) + (b*sa + s*ba - b*s) = b + s - b*s for RGB; keep alpha exact at 1.
-                for (b, s) in below.iter_mut().zip(points) {
-                    for c in 0..3 {
-                        b[c] = b[c] + s[c] - b[c] * s[c];
-                    }
-                    b[3] = s[3] + b[3] * (1.0 - s[3]);
+                // b*(1-sa) + s*(1-ba) + (b*sa + s*ba - b*s) = s + b*(1-s), which is what alpha needs too:
+                // all the components of several points are done at once.
+                let points = points.as_flattened().iter();
+                for (b, s) in below.as_flattened_mut().iter_mut().zip(points) {
+                    *b = s + *b * (1.0 - s);
                 }
                 return;
             }
@@ -1818,15 +1817,21 @@ mod tests {
         let points: Vec<_> = below.iter().map(|_| multiplied()).collect();
         let factor: Vec<f32> = (0..below.len()).map(|i| (i % 5) as f32 / 4.0).collect();
         for mode in modes {
-            for factor in [None, Some(&factor[..])] {
+            for (factor, alpha) in [(None, 0.8), (None, 1.0), (Some(&factor[..]), 0.8)] {
                 let mut found = below.clone();
-                blend_multiplied(&mut found, &points, factor, 0.8, mode);
+                // Without a factor nor opacity there are other ways for some modes.
+                blend_multiplied(&mut found, &points, factor, alpha, mode);
+                for (found, (below, point)) in found.iter().zip(below.iter().zip(&points)) {
+                    let is_opaque =
+                        below[3] == 1.0 || (point[3] == 1.0 && factor.is_none() && alpha == 1.0);
+                    assert!(!is_opaque || (found[3] - 1.0).abs() < 1e-6, "{mode:?}");
+                }
                 let mut colors = Vec::new();
                 for px in &below {
                     let over = if px[3] > 0.0 { 1.0 / px[3] } else { 0.0 };
                     colors.extend([px[0] * over, px[1] * over, px[2] * over, px[3]]);
                 }
-                blend_points(&mut colors, &points, factor, 0.8, mode);
+                blend_points(&mut colors, &points, factor, alpha, mode);
                 for (a, b) in found.iter().zip(colors.chunks_exact(4)) {
                     let b = [b[0] * b[3], b[1] * b[3], b[2] * b[3], b[3]];
                     let worst = (0..4).fold(0.0f32, |w, i| w.max((a[i] - b[i]).abs()));
