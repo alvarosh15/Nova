@@ -673,10 +673,15 @@ impl Scanner {
             let error;
             (cover, error) = correct(sums[..n].iter().flatten(), area);
             let inv_taken = 1.0 / taken as f64;
-            let left_ok = (sampled_left as f64 * inv_taken - true_left_cov).abs() <= 1e-3;
-            let right_ok = (sampled_right as f64 * inv_taken - true_right_cov).abs() <= 1e-3;
+            let side_tol = (1.5 * inv_taken).max(0.02);
+            let left_ok = (true_left == 0 || sampled_left > 0)
+                && (true_left == n || sampled_left < taken)
+                && (sampled_left as f64 * inv_taken - true_left_cov).abs() <= side_tol;
+            let right_ok = (true_right == 0 || sampled_right > 0)
+                && (true_right == n || sampled_right < taken)
+                && (sampled_right as f64 * inv_taken - true_right_cov).abs() <= side_tol;
             let density_ok = total > 0
-                && (total as f64 * inv_taken - true_density).abs() <= 0.02 * true_density.max(1.0);
+                && (total as f64 * inv_taken - true_density).abs() <= 0.10 * true_density.max(1.0);
             if error <= (TOLERANCE * taken as f64).powi(2) && left_ok && right_ok && density_ok {
                 break;
             }
