@@ -10620,6 +10620,47 @@ mod tests {
     }
 
     #[test]
+    fn mixed_rounds_match_vm_at_modulus_and_batch_boundaries() {
+        use std::fmt::Write;
+        let budget = Budget::default();
+        let points: Vec<_> = (0..137)
+            .map(|i| {
+                let a = [i32::MIN, -32768, -1, 0, 1, 32767, i32::MAX, i * 307][i as usize % 8];
+                [f64::from(a), f64::from(!a)]
+            })
+            .collect();
+        for p in [2, 3, 9, 127, 256, 4093, 4094, 4095, 4096, 4097, 8192] {
+            // Mask signed inputs before the loop to keep all intermediates in i32.
+            let mut code = String::from("{ cvi 32767 and exch cvi 32767 and exch ");
+            for i in 0..97 {
+                let factor = match i % 7 {
+                    0 | 3 | 4 => "dup".to_owned(),
+                    1 => "3".to_owned(),
+                    _ => (1 + (i * 137) % (p - 1)).to_string(),
+                };
+                let k = (i * 239) % p;
+                let op = if (p & (p - 1)) == 0 && i % 5 < 2 {
+                    "xor"
+                } else {
+                    "add"
+                };
+                write!(code, "dup {factor} mul {k} add 3 2 roll {op} {p} mod ").unwrap();
+            }
+            code.push('}');
+            let f = PostScriptFunction::parse(
+                vec![(f64::from(i32::MIN), f64::from(i32::MAX)); 2],
+                vec![(0., f64::from(p)); 2],
+                code.as_bytes(),
+            )
+            .unwrap();
+            assert_eq!(f.compile_stats().num_fast_int_kernels, 1, "p={p}");
+            for len in [7, 8, 63, 65, 72, 137] {
+                assert_batch_bit_identical(&f, &points[..len], &budget);
+            }
+        }
+    }
+
+    #[test]
     fn mixed_linear_and_quadratic_feistel_folds_to_segmented_plan() {
         let budget = Budget {
             max_ps_ops: 20_000_000,
@@ -10692,6 +10733,13 @@ mod tests {
                         }) = &k.plan
                     {
                         seg_count = segments.len();
+                        assert!(matches!(
+                            segments.first(),
+                            Some(crate::fast_int::QuadMixSegment::ConstModAddOnly {
+                                centered: Some(crate::fast_int::CenteredPlan::Folded(_)),
+                                ..
+                            })
+                        ));
                     }
                 }
             }

@@ -156,26 +156,30 @@ pub(crate) struct QuadMixVarRound {
     pub(crate) shift: u32,
 }
 
+/// Centered f32 execution plans for small constant moduli.
+#[derive(Debug, Clone)]
+pub(crate) enum CenteredPlan {
+    Direct(Vec<[f32; 3]>),
+    Folded(Vec<SquareBlock>),
+}
+
 /// Contiguous homogeneous phase of a mixed linear/quadratic Feistel recurrence:
 /// `next = (((b * (is_quad ? b : c)) + k) <add|xor> a) <mod p | and mask>`.
 #[derive(Debug, Clone)]
 pub(crate) enum QuadMixSegment {
     /// Constant non-power-of-two modulus `p`, pure `add`, 8 bytes/round `[c_enc, k]`.
-    /// When `2 <= p <= 4096`, `rounds_f32` holds pre-centered `[sq_f, c_f, k_f]` so
-    /// centered modular arithmetic `r = s - round(s / p) * p` runs exact in `f32`
-    /// with zero branches and zero widening products.
     ConstModAddOnly {
         p: u32,
         magic: u32,
         shift: u32,
         rounds: Vec<[u32; 2]>,
-        rounds_f32: Option<Vec<[f32; 3]>>,
+        centered: Option<CenteredPlan>,
     },
     /// Constant power-of-two modulus (`mask = 2^k - 1`), pure `add`, 8 bytes/round `[c_enc, k]`.
     Pow2MaskAddOnly { mask: u32, rounds: Vec<[u32; 2]> },
     /// Constant power-of-two modulus (`mask = 2^k - 1`), mixed `{add, xor}`, 8 bytes/round `[c_enc, k_enc]`.
     /// When `mask <= u16::MAX`, `rounds_u16` holds precomputed `[sq_mask, coeff, k, xor_mask]`
-    /// to avoid branch unswitching in the hot SIMD loop.
+    /// for the narrow SIMD kernel and pair dispatch in wide batches.
     Pow2MaskAddXor {
         mask: u32,
         rounds: Vec<[u32; 2]>,
@@ -2409,23 +2413,18 @@ pub(crate) fn exec_fast_int_plan_batch<const N: usize>(
                         magic,
                         shift,
                         rounds,
-                        rounds_f32,
-                    } => {
-                        if let Some(rf) = rounds_f32.as_deref()
-                            && take >= 2
-                        {
-                            exec_quad_mix_const_mod_add_f32_n(a, b, *p, &rf[..take]);
-                        } else {
-                            exec_quad_mix_const_mod_add_n(
-                                a,
-                                b,
-                                *p,
-                                *magic,
-                                *shift,
-                                &rounds[..take],
-                            );
+                        centered,
+                    } => match centered {
+                        Some(CenteredPlan::Folded(blocks)) if take == rounds.len() => {
+                            exec_squares(a, b, *p, blocks);
                         }
-                    }
+                        Some(CenteredPlan::Direct(rf)) if take >= 2 => {
+                            exec_quad_mix_const_mod_add_f32_n(a, b, *p, &rf[..take]);
+                        }
+                        _ => {
+                            exec_quad_mix_const_mod_add_n(a, b, *p, *magic, *shift, &rounds[..take])
+                        }
+                    },
                     QuadMixSegment::Pow2MaskAddOnly { mask, rounds } => {
                         exec_quad_mix_pow2_add_n(a, b, *mask, &rounds[..take]);
                     }
@@ -2646,15 +2645,26 @@ fn try_build_segmented_quad_mix(
                         rounds,
                     });
                 } else {
-                    let rounds_f32 = (2..=MAX_CENTERED_F32_MOD)
-                        .contains(&p_eff)
-                        .then(|| build_const_mod_add_f32_table(p_eff, &rounds));
+                    // A final iteration with extra outputs executes separately.
+                    // Keep the prefix-addressable table for that segment.
+                    let full = j < n || lp.final_extras.is_empty();
+                    let centered = (p_eff <= MAX_CENTERED_F32_MOD).then(|| {
+                        // Amortize the coordinate conversions and bound table
+                        // growth for composite moduli with many non-units.
+                        if full
+                            && let Some(blocks) = fold_squares(&rounds, p_eff, rounds.len() / 32)
+                        {
+                            CenteredPlan::Folded(blocks)
+                        } else {
+                            CenteredPlan::Direct(build_const_mod_add_f32_table(p_eff, &rounds))
+                        }
+                    });
                     segments.push(QuadMixSegment::ConstModAddOnly {
                         p: p_eff,
                         magic,
                         shift,
                         rounds,
-                        rounds_f32,
+                        centered,
                     });
                 }
             }
@@ -2693,6 +2703,177 @@ fn center_mod_f32(v: u32, p: u32) -> f32 {
         (r as i32 - p as i32) as f32
     } else {
         r as f32
+    }
+}
+
+/// For odd moduli, absorb linear rounds into adjacent squares by changing
+/// coordinates. Each step becomes (x, y) -> (y, y² + c*x + k) mod p.
+/// A block ends when the next change of coordinates would require division
+/// by a non-unit. The two affine rows recover the actual VM state there.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct SquareBlock {
+    input_shift: i64,
+    steps: Vec<[f32; 2]>,
+    output: [[i64; 3]; 2],
+}
+
+fn inverse_mod(mut a: i64, mut p: i64) -> Option<i64> {
+    let (mut x, mut y) = (1, 0);
+    while p != 0 {
+        let q = a / p;
+        (a, p) = (p, a % p);
+        (x, y) = (y, x - q * y);
+    }
+    (a == 1).then_some(x)
+}
+
+/// Compose the affine prefix of the remaining rounds over Z/pZ.
+fn linear_prefix(rounds: &mut &[[u32; 2]], p: i64) -> [[i64; 3]; 2] {
+    let mut a = [1, 0, 0];
+    let mut b = [0, 1, 0];
+    while let Some((&[c, k], rest)) = rounds.split_first() {
+        if c == u32::MAX {
+            break;
+        }
+        a[2] += i64::from(k);
+        (a, b) = (b, std::array::from_fn(|i| (a[i] + i64::from(c) * b[i]) % p));
+        *rounds = rest;
+    }
+    [a, b]
+}
+
+fn fold_squares(
+    mut rounds: &[[u32; 2]],
+    modulus: u32,
+    max_blocks: usize,
+) -> Option<Vec<SquareBlock>> {
+    if !(3..=MAX_CENTERED_F32_MOD).contains(&modulus)
+        || modulus.is_multiple_of(2)
+        || rounds.len() < 2
+        || max_blocks == 0
+    {
+        return None;
+    }
+    let p = i64::from(modulus);
+    let mut blocks = Vec::new();
+    if rounds[0][0] != u32::MAX {
+        blocks.push(SquareBlock {
+            output: linear_prefix(&mut rounds, p),
+            ..Default::default()
+        });
+    }
+    let mut block = SquareBlock::default();
+    // At entry to a square: a = u*x + v*y + w, b = r*y + t, with r a unit.
+    let (mut u, mut v, mut w, mut r, mut t) = (1, 0, 0, 1, 0);
+    while let Some((&[_, k], rest)) = rounds.split_first() {
+        if blocks.len() >= max_blocks {
+            return None;
+        }
+        rounds = rest;
+        // The square gives (b, z) where z = a + b² + k. The following
+        // linear rounds give M*(b, z, 1). Choose h so the second row
+        // depends only on z + h*b and a constant, if possible.
+        let matrix @ [_, [m, n, _]] = linear_prefix(&mut rounds, p);
+        let n_inv = inverse_mod(n, p);
+        let h = n_inv.map_or(0, |inv| (m * inv).rem_euclid(p));
+        let rr = r * r % p;
+        let inv = inverse_mod(rr, p)?;
+        // Complete the square:
+        // (z + h*b)/r² = (y+d)² + u/r²*x + (w+k+t²+h*t)/r² - d².
+        // Shift the preceding step's constant so its result is already y+d.
+        let d = ((v + (2 * t + h) * r) * inv * ((p + 1) / 2)).rem_euclid(p);
+        if let Some([_, prev_k]) = block.steps.last_mut() {
+            *prev_k = center_mod_f32((*prev_k as i64 + d).rem_euclid(p) as u32, modulus);
+        } else {
+            block.input_shift = d;
+        }
+        let c = (u * inv).rem_euclid(p);
+        let bias = ((w + i64::from(k) + t * (t + h)) * inv - d * d).rem_euclid(p);
+        block.steps.push([
+            center_mod_f32(c as u32, modulus),
+            center_mod_f32(bias as u32, modulus),
+        ]);
+        // Express both rows in the new coordinates (y+d, (z+h*b)/r²).
+        block.output = matrix.map(|[a, b, k]| {
+            let f = (a - b * h).rem_euclid(p);
+            [
+                (f * r) % p,
+                (b * rr) % p,
+                (k + f * (t - r * d)).rem_euclid(p),
+            ]
+        });
+        let [[a, b, c], [g, e, f]] = block.output;
+        if n_inv.is_none() || rounds.is_empty() {
+            blocks.push(std::mem::take(&mut block));
+            (u, v, w, r, t) = (1, 0, 0, 1, 0);
+        } else {
+            debug_assert_eq!(g, 0);
+            (u, v, w, r, t) = (a, b, c, e, f);
+        }
+    }
+    Some(blocks)
+}
+
+// Only use mul_add with hardware FMA. Library calls can prevent vectorization.
+#[inline(always)]
+fn multiply_add(a: f32, b: f32, c: f32) -> f32 {
+    if cfg!(any(
+        target_feature = "fma",
+        all(target_arch = "aarch64", target_feature = "neon")
+    )) {
+        a.mul_add(b, c)
+    } else {
+        a * b + c
+    }
+}
+
+// For p <= 4096, assume |x|, |y| <= p/2 + 2. Then |s| <=
+// (p/2+2)² + (p/2+2)*p/2 + p/2 < 2^24, and |s/p| <= 2052.
+// Reciprocal and product each have relative error <= 2^-24, so their
+// combined absolute quotient error is < 0.00025. Rounding to an integer
+// gives |s - q*p| <= (0.5 + 0.00025)*p <= p/2 + 2, closing the induction.
+// All integer intermediates (including q*p) fit exactly in f32.
+#[inline(always)]
+fn advance_square<const N: usize>(
+    x: &mut [f32; N],
+    y: &[f32; N],
+    neg_p: f32,
+    inv: f32,
+    [c, k]: [f32; 2],
+) {
+    for l in 0..N {
+        let s = multiply_add(y[l], y[l], multiply_add(x[l], c, k));
+        let q = (s * inv).round_ties_even();
+        x[l] = multiply_add(q, neg_p, s);
+    }
+}
+
+#[inline(never)]
+fn exec_squares<const N: usize>(
+    a: &mut [u32; N],
+    b: &mut [u32; N],
+    p: u32,
+    blocks: &[SquareBlock],
+) {
+    let neg_p = -(p as f32);
+    let inv = 1.0 / p as f32;
+    for block in blocks {
+        let mut x = a.map(|v| center_mod_f32(v, p));
+        let mut y = b.map(|v| center_mod_f32(v % p + block.input_shift as u32, p));
+        let (pairs, tail) = block.steps.as_chunks::<2>();
+        for &[first, second] in pairs {
+            advance_square(&mut x, &y, neg_p, inv, first);
+            advance_square(&mut y, &x, neg_p, inv, second);
+        }
+        if let [last] = tail {
+            advance_square(&mut x, &y, neg_p, inv, *last);
+            std::mem::swap(&mut x, &mut y);
+        }
+        for l in 0..N {
+            [a[l], b[l]] = block.output.map(|[u, v, w]| {
+                (u * x[l] as i64 + v * y[l] as i64 + w).rem_euclid(i64::from(p)) as u32
+            });
+        }
     }
 }
 
@@ -2881,13 +3062,14 @@ fn advance_pow2_add_xor_u16<const N: usize>(
 ) {
     let not_xor = !xor_mask;
     for l in 0..N {
-        let rhs = (b[l] & sq_mask) | coeff;
+        // Express a bit select directly so LLVM can emit NEON BSL.
+        let rhs = coeff ^ ((b[l] ^ coeff) & sq_mask);
         let t = b[l].wrapping_mul(rhs).wrapping_add(k);
         a[l] = t.wrapping_add(a[l] & not_xor) ^ (a[l] & xor_mask);
     }
 }
 
-/// Precomputed branchless `u16` execution for `mask <= u16::MAX` and `rounds.len() >= 2`.
+/// Precomputed `u16` execution for `mask <= u16::MAX` and `rounds.len() >= 2`.
 #[inline(never)]
 fn exec_quad_mix_pow2_add_xor_u16_n<const N: usize>(
     a: &mut [u32; N],
@@ -2899,8 +3081,23 @@ fn exec_quad_mix_pow2_add_xor_u16_n<const N: usize>(
     let mut y = b.map(|v| v as u16);
     let (pairs, tail) = rounds.as_chunks::<2>();
     for &[first, second] in pairs {
-        advance_pow2_add_xor_u16(&mut x, &y, first);
-        advance_pow2_add_xor_u16(&mut y, &x, second);
+        // A single dispatch per pair removes both add/xor masks from
+        // each lane. Keep the branchless kernel for narrow batches.
+        if N >= 64 {
+            let pair = |x: &mut [u16; N], y: &mut [u16; N], m1, m2| {
+                advance_pow2_add_xor_u16(x, y, [first[0], first[1], first[2], m1]);
+                advance_pow2_add_xor_u16(y, x, [second[0], second[1], second[2], m2]);
+            };
+            match ((first[3] & 1) << 1) | (second[3] & 1) {
+                0 => pair(&mut x, &mut y, 0, 0),
+                1 => pair(&mut x, &mut y, 0, u16::MAX),
+                2 => pair(&mut x, &mut y, u16::MAX, 0),
+                _ => pair(&mut x, &mut y, u16::MAX, u16::MAX),
+            }
+        } else {
+            advance_pow2_add_xor_u16(&mut x, &y, first);
+            advance_pow2_add_xor_u16(&mut y, &x, second);
+        }
     }
     if let [last] = tail {
         advance_pow2_add_xor_u16(&mut x, &y, *last);
@@ -4129,6 +4326,41 @@ mod tests {
                     }
                 }
                 assert_eq!((a, b), (x, y));
+            }
+        }
+    }
+
+    #[test]
+    fn folded_squares_match_integer_recurrence() {
+        let mut seed = 0x1234_abcd_u32;
+        let mut next = || {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            seed
+        };
+        // Include non-invertible linear coefficients, a pure affine prefix,
+        // consecutive squares, and coefficients much wider than the modulus.
+        for p in (3..=MAX_CENTERED_F32_MOD).step_by(2) {
+            let mut rounds = vec![[0, 0], [u32::MAX, 1], [0, 1], [u32::MAX, 0], [3, 0]];
+            for _ in 0..31 {
+                let v = next();
+                rounds.push([if v >> 31 == 0 { v } else { u32::MAX }, next() >> 1]);
+            }
+            for n in [2, 5, rounds.len() - 1, rounds.len()] {
+                let folded = fold_squares(&rounds[..n], p, n).unwrap();
+                let mut a = [0, 1, p - 1, p, p + 1, i32::MAX as u32, u32::MAX, next()];
+                let mut b = a;
+                b.reverse();
+                let (mut x, mut y) = (a, b);
+                exec_squares(&mut a, &mut b, p, &folded);
+                for &[c, k] in &rounds[..n] {
+                    for l in 0..x.len() {
+                        let rhs = if c == u32::MAX { y[l] } else { c };
+                        let s =
+                            u128::from(y[l]) * u128::from(rhs) + u128::from(x[l]) + u128::from(k);
+                        (x[l], y[l]) = (y[l], (s % u128::from(p)) as u32);
+                    }
+                }
+                assert_eq!((a, b), (x, y), "p={p}, n={n}");
             }
         }
     }
