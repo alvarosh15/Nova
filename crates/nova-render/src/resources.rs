@@ -1185,6 +1185,8 @@ impl<'a> ResourceLoader<'a> {
             }
         }
         let mut pending = vec![Pending::Borrowed(dict)];
+        let mut seen_res = HashSet::new();
+        let mut seen_cats = HashSet::new();
         let mut left = MAX_REACHED;
         while let Some(cur) = pending.pop() {
             let Some(dict) = cur.as_dict() else {
@@ -1196,13 +1198,18 @@ impl<'a> ResourceLoader<'a> {
                 };
                 let shared_entries;
                 let entries = match raw_entries {
-                    PdfObj::Ref(r) => match self.doc.resolve_ref(*r) {
-                        Ok(obj) => {
-                            shared_entries = obj;
-                            shared_entries.as_dict()
+                    PdfObj::Ref(r) => {
+                        if !seen_cats.insert((category, *r)) {
+                            continue;
                         }
-                        Err(_) => return true,
-                    },
+                        match self.doc.resolve_ref(*r) {
+                            Ok(obj) => {
+                                shared_entries = obj;
+                                shared_entries.as_dict()
+                            }
+                            Err(_) => return true,
+                        }
+                    }
                     direct => direct.as_dict(),
                 };
                 let Some(entries) = entries else {
@@ -1242,13 +1249,18 @@ impl<'a> ResourceLoader<'a> {
                         continue;
                     };
                     match own {
-                        PdfObj::Ref(r) => match self.doc.resolve_ref(*r) {
-                            Ok(obj) if obj.as_dict().is_some() => {
-                                pending.push(Pending::Shared(obj))
+                        PdfObj::Ref(r) => {
+                            if !seen_res.insert(*r) {
+                                continue;
                             }
-                            Ok(_) => {}
-                            Err(_) => return true,
-                        },
+                            match self.doc.resolve_ref(*r) {
+                                Ok(obj) if obj.as_dict().is_some() => {
+                                    pending.push(Pending::Shared(obj))
+                                }
+                                Ok(_) => {}
+                                Err(_) => return true,
+                            }
+                        }
                         PdfObj::Dict(d) => pending.push(Pending::Owned(d.clone())),
                         _ => {}
                     }
@@ -1550,5 +1562,77 @@ impl<K: Eq + Hash + Clone, V: Clone> WeightedCache<K, V> {
                 self.weight -= old.weight;
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::CodecStreamDecoder;
+    use nova_core::Budget;
+    use nova_parse::PdfDoc;
+    use std::sync::Arc;
+
+    #[test]
+    fn shared_indirect_xobject_dict_reaches_linearly() {
+        // Build a valid PDF with 300 forms sharing one indirect /XObject dict referencing all 300.
+        let n = 300usize;
+        let mut pdf = Vec::from(&b"%PDF-1.4\n"[..]);
+        let mut offsets = vec![0usize];
+        let push_obj = |pdf: &mut Vec<u8>, offsets: &mut Vec<usize>, id: usize, body: &[u8]| {
+            offsets.push(pdf.len());
+            pdf.extend_from_slice(format!("{id} 0 obj\n").as_bytes());
+            pdf.extend_from_slice(body);
+            pdf.extend_from_slice(b"\nendobj\n");
+        };
+        push_obj(
+            &mut pdf,
+            &mut offsets,
+            1,
+            b"<< /Type /Catalog /Pages 2 0 R >>",
+        );
+        push_obj(
+            &mut pdf,
+            &mut offsets,
+            2,
+            b"<< /Type /Pages /Count 1 /Kids [3 0 R] >>",
+        );
+        push_obj(
+            &mut pdf,
+            &mut offsets,
+            3,
+            b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] /Resources << /XObject 4 0 R >> >>",
+        );
+        let mut xobjs = String::from("<< ");
+        for i in 0..n {
+            xobjs.push_str(&format!("/X{i} {} 0 R ", 5 + i));
+        }
+        xobjs.push_str(">>");
+        push_obj(&mut pdf, &mut offsets, 4, xobjs.as_bytes());
+        for i in 0..n {
+            let body = b"<< /Type /XObject /Subtype /Form /BBox [0 0 10 10] /Resources << /XObject 4 0 R >> /Length 0 >>\nstream\n\nendstream";
+            push_obj(&mut pdf, &mut offsets, 5 + i, body);
+        }
+        let xref = pdf.len();
+        pdf.extend_from_slice(
+            format!("xref\n0 {}\n0000000000 65535 f \n", offsets.len()).as_bytes(),
+        );
+        for off in &offsets[1..] {
+            pdf.extend_from_slice(format!("{off:010} 00000 n \n").as_bytes());
+        }
+        pdf.extend_from_slice(
+            format!(
+                "trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n",
+                offsets.len()
+            )
+            .as_bytes(),
+        );
+        let doc = PdfDoc::from_bytes(pdf, Arc::new(CodecStreamDecoder), Budget::default()).unwrap();
+        let page = doc.page(0).unwrap();
+        let loader = ResourceLoader::new(&doc, Budget::default());
+        let res = Resources::new(page.resources);
+        assert!(!loader.may_blend(&res));
+        assert!(!loader.may_show_through(&res));
+        assert!(!loader.has_tiles(&res));
     }
 }
