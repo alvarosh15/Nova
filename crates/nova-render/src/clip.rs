@@ -12,14 +12,14 @@
 use crate::curve::flatten;
 use crate::pool::{bands, par_jobs, take};
 use crate::raster::{CoverageMask, FLATNESS, IRect, threads_for};
-use crate::scan::{BAND_ROWS, Edge, Points, Run, Scanner, band_of, intersect_runs};
+use crate::scan::{BAND_ROWS, Edge, Points, Run, Scanner, band_of, inside, intersect_runs};
 use crate::shape::Shape;
 use crate::transparency::SoftMaskValues;
 use crate::work::WorkMeter;
 use nova_core::path::PathVerb;
 use nova_core::{Budget, Matrix, NovaError, NovaResult, Point, Rect};
 use std::ops::Range;
-use std::sync::{Arc, Mutex, OnceLock, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 
 /// Result of the clip up to one node: a mask, or nothing if it covers all of its bounds.
 type Covered = Option<Arc<CoverageMask>>;
@@ -167,10 +167,20 @@ enum Cover {
     Soft(Arc<SoftMaskValues>),
 }
 
+/// What a node is made from.
+#[derive(Debug, Default)]
+struct Parent {
+    node: Option<Arc<ClipNode>>,
+    /// Whether there was one that nobody needs any more.
+    is_released: bool,
+}
+
 /// Intersection of a clip with one more path.
 #[derive(Debug)]
 pub(crate) struct ClipNode {
-    parent: Option<Arc<ClipNode>>,
+    /// Released as soon as the coverage of the whole chain is known. Only whoever follows a chain
+    /// looks at it, never those who compute rows.
+    parent: Mutex<Parent>,
     cover: Cover,
     /// Pixels that the whole chain may cover.
     bounds: IRect,
@@ -180,6 +190,8 @@ pub(crate) struct ClipNode {
     is_hard: bool,
     /// Nodes of the whole chain.
     depth: u32,
+    /// Memory of the nodes of the chain that were needed when this one was made, itself included.
+    chain_bytes: usize,
     /// Coverage of the whole chain, once it has been needed at once.
     covered: OnceLock<Covered>,
     /// Points of the pixels that `covered` has in part, by their position there, if they are known.
@@ -192,16 +204,8 @@ impl ClipNode {
             Some(parent) => own.intersect(parent.frame?),
             None => Some(own),
         });
-        Self {
-            frame,
-            is_hard: parent.as_ref().is_none_or(|p| p.is_hard),
-            depth: Self::depth_in(parent.as_ref()),
-            parent,
-            cover: Cover::Shape(shape),
-            bounds,
-            covered: OnceLock::new(),
-            points: OnceLock::new(),
-        }
+        let is_hard = parent.as_ref().is_none_or(|p| p.is_hard);
+        Self::with_cover(parent, Cover::Shape(shape), bounds, frame, is_hard)
     }
 
     /// Node for what is painted through a soft mask.
@@ -210,21 +214,36 @@ impl ClipNode {
         mask: Arc<SoftMaskValues>,
         bounds: IRect,
     ) -> Self {
-        Self {
-            depth: Self::depth_in(parent.as_ref()),
-            parent,
-            cover: Cover::Soft(mask),
-            bounds,
-            frame: None,
-            is_hard: false,
-            covered: OnceLock::new(),
-            points: OnceLock::new(),
-        }
+        Self::with_cover(parent, Cover::Soft(mask), bounds, None, false)
     }
 
-    /// Depth of a node made from `parent`.
-    fn depth_in(parent: Option<&Arc<Self>>) -> u32 {
-        parent.map_or(1, |p| p.depth.saturating_add(1))
+    fn with_cover(
+        parent: Option<Arc<Self>>,
+        cover: Cover,
+        bounds: IRect,
+        frame: Option<Rect>,
+        is_hard: bool,
+    ) -> Self {
+        let above = parent.as_ref().map_or(0, |p| match p.covered.get() {
+            Some(_) => p.byte_size(),
+            None => p.chain_bytes,
+        });
+        let mut node = Self {
+            depth: parent.as_ref().map_or(1, |p| p.depth.saturating_add(1)),
+            chain_bytes: 0,
+            parent: Mutex::new(Parent {
+                node: parent,
+                is_released: false,
+            }),
+            cover,
+            bounds,
+            frame,
+            is_hard,
+            covered: OnceLock::new(),
+            points: OnceLock::new(),
+        };
+        node.chain_bytes = above.saturating_add(node.byte_size());
+        node
     }
 
     /// Nodes that make up the clip, even if its coverage is already known.
@@ -264,11 +283,23 @@ impl ClipNode {
     }
 
     /// The node this one depends on, unless its own coverage is already known.
-    pub(crate) fn parent(&self) -> Option<&Arc<Self>> {
+    pub(crate) fn parent(&self) -> Option<Arc<Self>> {
         match self.covered.get() {
             Some(_) => None,
-            None => self.parent.as_ref(),
+            // If it has just been released, the coverage is known by now.
+            None => self.made_from().node.clone(),
         }
+    }
+
+    fn made_from(&self) -> MutexGuard<'_, Parent> {
+        self.parent.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Memory that waits to be summarized if something is painted through this clip after having
+    /// done it through `last`. If that is not known, those around it may be waiting already.
+    pub(crate) fn bytes_after(&self, last: Option<&Arc<Self>>) -> usize {
+        let new = last.map_or(0, |last| self.chain_bytes.saturating_sub(last.chain_bytes));
+        new.max(self.byte_size())
     }
 
     pub(crate) fn byte_size(&self) -> usize {
@@ -288,9 +319,9 @@ impl ClipNode {
     pub(crate) fn is_same(self: &Arc<Self>, other: &Arc<Self>) -> bool {
         const LINKS: usize = 8;
         const EDGES: usize = 1024;
-        let (mut a, mut b) = (self, other);
+        let (mut a, mut b) = (Arc::clone(self), Arc::clone(other));
         for _ in 0..LINKS {
-            if Arc::ptr_eq(a, b) {
+            if Arc::ptr_eq(&a, &b) {
                 return true;
             }
             let (Cover::Shape(p), Cover::Shape(q)) = (&a.cover, &b.cover) else {
@@ -299,20 +330,34 @@ impl ClipNode {
             if p.edges.len() > EDGES || p.rule != q.rule || p.edges != q.edges {
                 return false;
             }
-            match (&a.parent, &b.parent) {
-                (None, None) => return true,
-                (Some(next_a), Some(next_b)) => (a, b) = (next_a, next_b),
+            // One at a time: another thread may be comparing them the other way round.
+            let above = |node: &Self| {
+                let parent = node.made_from();
+                (!parent.is_released).then(|| parent.node.clone())
+            };
+            match (above(&a), above(&b)) {
+                (Some(None), Some(None)) => return true,
+                (Some(Some(next_a)), Some(Some(next_b))) => (a, b) = (next_a, next_b),
+                // What they were made from is not known any more.
                 _ => return false,
             }
         }
         false
     }
 
-    /// Records the coverage of the whole chain, given for the bounds of the node.
+    /// Records the coverage of the whole chain, given for the bounds of the node. The nodes it was
+    /// made from are released, since nobody will look for them through this one.
     pub(crate) fn set_covered(&self, mask: CoverageMask) {
         let mask = (!mask.is_fully_covered()).then(|| Arc::new(mask));
         // Another value could only be the same one.
         let _ = self.covered.set(mask);
+        let released = {
+            let mut parent = self.made_from();
+            parent.is_released |= parent.node.is_some();
+            parent.node.take()
+        };
+        // It may be a long chain, and the lock is free by now.
+        drop(released);
     }
 
     /// Records the points of the pixels that the coverage given next has in part.
@@ -381,54 +426,7 @@ impl ClipNode {
                 out.points.resize(out.runs.len(), Points::MAX);
             }
             None => match &self.cover {
-                Cover::Shape(shape) => {
-                    let scan_area = match parent {
-                        Some(p) => area.intersect(p.active_bounds()),
-                        None => area,
-                    };
-                    if !scan_area.is_empty() {
-                        match shape.band_constant_inside(scan_area, &mut scanner.work) {
-                            Some(true) => match parent {
-                                Some(parent) => out.copy_from(parent, scan_area),
-                                None => {
-                                    for y in scan_area.y0..scan_area.y1 {
-                                        out.start(y);
-                                        out.runs.push(Run {
-                                            x0: scan_area.x0,
-                                            x1: scan_area.x1,
-                                            cover: 1.0,
-                                        });
-                                    }
-                                    if is_fine {
-                                        out.points.resize(out.runs.len(), Points::MAX);
-                                    }
-                                }
-                            },
-                            Some(false) => {}
-                            None if is_fine => {
-                                shape.scan_points(scanner, scan_area, |y, runs, points| {
-                                    out.start(y);
-                                    match parent {
-                                        Some(parent) => out.meet(parent, y, runs, points),
-                                        None => {
-                                            out.runs.extend_from_slice(runs);
-                                            out.points.extend_from_slice(points);
-                                        }
-                                    }
-                                });
-                            }
-                            None => shape.scan(scanner, scan_area, |y, runs| {
-                                out.start(y);
-                                match parent {
-                                    Some(parent) => {
-                                        intersect_runs(parent.row(y), runs, |r| out.runs.push(r))
-                                    }
-                                    None => out.runs.extend_from_slice(runs),
-                                }
-                            }),
-                        }
-                    }
-                }
+                Cover::Shape(shape) => cut_rows(shape, parent, area, scanner, out),
                 Cover::Soft(mask) => {
                     let all = [Run {
                         x0: area.x0,
@@ -455,10 +453,15 @@ impl ClipNode {
             return Ok(covered.clone());
         }
         // Nodes to compute, this one first.
-        let mut chain = vec![self];
-        while let Some(parent) = chain[chain.len() - 1].parent() {
-            chain.push(parent);
+        let mut above = Vec::new();
+        let mut next = self.parent();
+        while let Some(node) = next {
+            next = node.parent();
+            above.push(node);
         }
+        let chain: Vec<&Self> = std::iter::once(self)
+            .chain(above.iter().map(|node| &**node))
+            .collect();
         let area = self.bounds;
         let mut mask = CoverageMask::filled(area, 0.0, budget.max_memory_bytes)?;
         let edges: usize = chain.iter().map(|n| n.edges()).sum();
@@ -493,11 +496,234 @@ impl ClipNode {
 impl Drop for ClipNode {
     /// Releases the chain in a loop: it may be too long for a recursion.
     fn drop(&mut self) {
-        let mut next = self.parent.take();
+        let take = |node: &mut Self| {
+            let parent = node.parent.get_mut();
+            parent.unwrap_or_else(PoisonError::into_inner).node.take()
+        };
+        let mut next = take(self);
         while let Some(node) = next {
-            next = Arc::into_inner(node).and_then(|mut node| node.parent.take());
+            next = Arc::into_inner(node).and_then(|mut node| take(&mut node));
         }
     }
+}
+
+/// What a shape does to the rows of a band of its parent, if it is known without following its
+/// edges: a bit for each row.
+struct Known {
+    /// Those where it takes all that the parent has.
+    whole: u32,
+    /// Those where it has to be found out.
+    cut: u32,
+}
+
+impl Known {
+    /// `sides` tells where the parent starts and ends in each row, and it is empty where it has
+    /// nothing.
+    fn new(shape: &Shape, sides: &[[f64; 2]], top: i32, work: &mut u64) -> Self {
+        /// Heights inside of a row where the edges to the left of the parent start or end.
+        const MAX_EVENTS: usize = 64;
+        let (top, bottom) = (f64::from(top), f64::from(top) + sides.len() as f64);
+        let mut rest = 0u32;
+        let (mut left, mut right) = (f64::INFINITY, f64::NEG_INFINITY);
+        for (i, [x0, x1]) in sides.iter().enumerate() {
+            if x0 < x1 {
+                rest |= 1 << i;
+                (left, right) = (left.min(*x0), right.max(*x1));
+            }
+        }
+        let wanted = rest;
+        let mut winding = [0i32; BAND_ROWS as usize];
+        // What changes in `winding` from each row to the next one.
+        let mut changes = [0i32; BAND_ROWS as usize + 1];
+        let mut events = [(0usize, 0.0f64, 0i32); MAX_EVENTS];
+        let mut count = 0;
+        let mut visit = |e: &Edge| {
+            let (from, to) = (e.y0.max(top), e.y1.min(bottom));
+            let (min, max) = (e.x0.min(e.x1), e.x0.max(e.x1));
+            if from >= to || min >= right {
+                return;
+            }
+            let (first, last) = ((from - top) as usize, (to - top).ceil() as usize);
+            if max <= left && count + 2 <= MAX_EVENTS {
+                // It is beside all the rows, and crosses the top of all but maybe the first one.
+                let is_late = from > top + first as f64;
+                if is_late {
+                    events[count] = (first, from, e.dir);
+                    count += 1;
+                }
+                if to < top + last as f64 {
+                    events[count] = (last - 1, to, -e.dir);
+                    count += 1;
+                }
+                changes[first + usize::from(is_late)] += e.dir;
+                changes[last] -= e.dir;
+                return;
+            }
+            let slope = (e.x1 - e.x0) / (e.y1 - e.y0);
+            let x_at = |y: f64| (e.x0 + (y - e.y0) * slope).clamp(min, max);
+            let mut above = x_at(from);
+            for (i, &[x0, x1]) in sides.iter().enumerate().take(last).skip(first) {
+                let row = top + i as f64;
+                let (y0, y1) = (from.max(row), to.min(row + 1.0));
+                let below = x_at(y1);
+                let (near, far) = (above.min(below), above.max(below));
+                above = below;
+                if rest & 1 << i == 0 || near >= x1 {
+                    continue;
+                }
+                let needed = usize::from(y0 > row) + usize::from(y1 < row + 1.0);
+                // Not being a number is not being anywhere.
+                let is_beside = far <= x0;
+                if !is_beside || count + needed > MAX_EVENTS {
+                    rest &= !(1 << i);
+                    continue;
+                }
+                if y0 > row {
+                    events[count] = (i, y0, e.dir);
+                    count += 1;
+                } else {
+                    winding[i] += e.dir;
+                }
+                if y1 < row + 1.0 {
+                    events[count] = (i, y1, -e.dir);
+                    count += 1;
+                }
+            }
+        };
+        match &shape.index {
+            Some(index) => {
+                let ids = index.band(band_of(top as i32));
+                *work += ids.len() as u64;
+                ids.iter().for_each(|i| visit(&shape.edges[*i as usize]));
+            }
+            None => {
+                *work += shape.edges.len() as u64;
+                shape.edges.iter().for_each(visit);
+            }
+        }
+        // A contour goes on where one of its edges ends. If it does not, something above or below
+        // that height is not the same as the rest of the row.
+        let events = &events[..count];
+        for &(row, y, _) in events {
+            let same = events.iter().filter(|e| e.0 == row && e.1 == y);
+            if rest & 1 << row != 0 && same.map(|e| e.2).sum::<i32>() != 0 {
+                rest &= !(1 << row);
+            }
+        }
+        let mut all = 0;
+        for (winding, change) in winding.iter_mut().zip(changes) {
+            all += change;
+            *winding += all;
+        }
+        let is_inside = |i: &usize| rest & 1 << i != 0 && inside(shape.rule, winding[*i]);
+        Self {
+            whole: (0..sides.len())
+                .filter(is_inside)
+                .fold(0, |w, i| w | 1 << i),
+            cut: wanted & !rest,
+        }
+    }
+}
+
+/// Computes the rows that a shape leaves of those of `parent`, or of all the pixels of `area`.
+fn cut_rows(
+    shape: &Shape,
+    parent: Option<&ClipRows>,
+    area: IRect,
+    scanner: &mut Scanner,
+    out: &mut ClipRows,
+) {
+    let area = area.intersect(shape.rect);
+    if area.is_empty() || parent.is_some_and(ClipRows::is_empty) {
+        return;
+    }
+    let mut sides = [[0.0f64; 2]; BAND_ROWS as usize];
+    let sides = &mut sides[..area.height()];
+    for (y, sides) in (area.y0..).zip(&mut *sides) {
+        let (x0, x1) = match parent {
+            None => (area.x0, area.x1),
+            Some(parent) => match parent.row(y) {
+                [] => continue,
+                [first, .., last] => (first.x0.max(area.x0), last.x1.min(area.x1)),
+                [only] => (only.x0.max(area.x0), only.x1.min(area.x1)),
+            },
+        };
+        *sides = [f64::from(x0), f64::from(x1)];
+    }
+    let known = match parent {
+        Some(_) => Known::new(shape, sides, area.y0, &mut scanner.work),
+        // There is nothing to gain from some of the rows, which are as wide as the band.
+        None => {
+            let all = u32::MAX >> (u32::BITS - area.height() as u32);
+            let is_inside = shape.band_constant_inside(area, &mut scanner.work);
+            Known {
+                whole: if is_inside == Some(true) { all } else { 0 },
+                cut: if is_inside.is_none() { all } else { 0 },
+            }
+        }
+    };
+    let row = |y: i32| 1u32 << (y - area.y0);
+    // Rows that are as in the parent, until another one.
+    let mut next = area.y0;
+    let mut keep = |out: &mut ClipRows, until: i32| {
+        while next < until {
+            let rest = known.whole >> (next - area.y0);
+            if rest == 0 {
+                break;
+            }
+            let from = next + rest.trailing_zeros() as i32;
+            let count = (rest >> rest.trailing_zeros()).trailing_ones() as i32;
+            let to = until.min(from + count);
+            if from < to {
+                out.keep(parent, from..to, area);
+            }
+            next = to.max(from);
+        }
+        next = next.max(until + 1);
+    };
+    if known.cut != 0 {
+        let (mut x0, mut x1) = (f64::INFINITY, f64::NEG_INFINITY);
+        for (i, side) in sides.iter().enumerate() {
+            if known.cut & 1 << i != 0 {
+                (x0, x1) = (x0.min(side[0]), x1.max(side[1]));
+            }
+        }
+        let scan_area = IRect {
+            x0: x0 as i32,
+            x1: x1 as i32,
+            y0: area.y0 + known.cut.trailing_zeros() as i32,
+            y1: area.y0 + (u32::BITS - known.cut.leading_zeros()) as i32,
+        };
+        if out.is_fine {
+            shape.scan_points(scanner, scan_area, |y, runs, points| {
+                if known.cut & row(y) == 0 {
+                    return;
+                }
+                keep(out, y);
+                out.start(y);
+                match parent {
+                    Some(parent) => out.meet(parent, y, runs, points),
+                    None => {
+                        out.runs.extend_from_slice(runs);
+                        out.points.extend_from_slice(points);
+                    }
+                }
+            });
+        } else {
+            shape.scan(scanner, scan_area, |y, runs| {
+                if known.cut & row(y) == 0 {
+                    return;
+                }
+                keep(out, y);
+                out.start(y);
+                match parent {
+                    Some(parent) => intersect_runs(parent.row(y), runs, |r| out.runs.push(r)),
+                    None => out.runs.extend_from_slice(runs),
+                }
+            });
+        }
+    }
+    keep(out, area.y1);
 }
 
 /// Coverage of a clip in the rows of one band.
@@ -517,6 +743,8 @@ pub(crate) struct ClipRows {
     starts: [u32; BAND_ROWS as usize + 1],
     /// Rows started so far.
     rows: usize,
+    /// A bit for each row that is exactly as in the parent.
+    same: u32,
 }
 
 impl ClipRows {
@@ -525,78 +753,67 @@ impl ClipRows {
         self.runs.clear();
         self.points.clear();
         self.rows = 0;
+        self.same = 0;
     }
 
-    /// Tight bounding box of all non-empty runs in this band.
-    pub(crate) fn active_bounds(&self) -> IRect {
-        if self.runs.is_empty() {
-            return IRect::EMPTY;
-        }
-        let mut x0 = i32::MAX;
-        let mut x1 = i32::MIN;
-        let mut y0 = i32::MAX;
-        let mut y1 = i32::MIN;
-        for row in 0..self.area.height() {
-            let start = self.starts[row] as usize;
-            let end = self.starts[row + 1] as usize;
-            if start < end {
-                let y = self.area.y0 + row as i32;
-                y0 = y0.min(y);
-                y1 = y1.max(y + 1);
-                x0 = x0.min(self.runs[start].x0);
-                x1 = x1.max(self.runs[end - 1].x1);
+    /// Adds all that `parent` has in some rows of `area`, or the whole rows if there is no parent.
+    fn keep(&mut self, parent: Option<&Self>, rows: Range<i32>, area: IRect) {
+        let Some(parent) = parent else {
+            for y in rows {
+                self.start(y);
+                self.runs.push(Run {
+                    x0: area.x0,
+                    x1: area.x1,
+                    cover: 1.0,
+                });
+                if self.is_fine {
+                    self.points.push(Points::MAX);
+                }
             }
-        }
-        if x0 < x1 && y0 < y1 {
-            IRect::new(x0, y0, x1, y1)
-        } else {
-            IRect::EMPTY
-        }
-    }
-
-    /// Copies the runs (and points, if `self.is_fine`) of `other` clipped to `area`.
-    fn copy_from(&mut self, other: &Self, area: IRect) {
-        if self.area == other.area && area == self.area && self.is_fine == other.is_fine {
-            self.runs.extend_from_slice(&other.runs);
+            return;
+        };
+        let is_within = |y: i32| match parent.row(y) {
+            [first, .., last] => first.x0 >= area.x0 && last.x1 <= area.x1,
+            [only] => only.x0 >= area.x0 && only.x1 <= area.x1,
+            [] => false,
+        };
+        if rows.clone().all(is_within) {
+            // All at once: most of the clips of a long chain change nothing in most of the rows.
+            let (from, to) = (
+                parent.range(rows.start).start,
+                parent.range(rows.end - 1).end,
+            );
+            let first = self.runs.len();
+            for y in rows {
+                self.start(y);
+                let row = (y - self.area.y0) as usize;
+                self.starts[row] = (first + parent.range(y).start - from) as u32;
+                self.same |= 1 << (y - self.area.y0);
+            }
+            self.runs.extend_from_slice(&parent.runs[from..to]);
             if self.is_fine {
-                self.points.extend_from_slice(&other.points);
+                self.points.extend_from_slice(&parent.points[from..to]);
             }
-            self.starts = other.starts;
-            self.rows = other.rows;
             return;
         }
-        for y in area.y0..area.y1 {
-            let runs = other.row(y);
-            if runs.is_empty() {
-                continue;
-            }
+        for y in rows {
             self.start(y);
-            if self.is_fine {
-                let pts = other.row_points(y);
-                for (r, &p) in runs.iter().zip(pts) {
-                    let (rx0, rx1) = (r.x0.max(area.x0), r.x1.min(area.x1));
-                    if rx0 < rx1 {
-                        self.runs.push(Run {
-                            x0: rx0,
-                            x1: rx1,
-                            cover: r.cover,
-                        });
-                        self.points.push(p);
-                    }
-                }
-            } else {
-                for r in runs {
-                    let (rx0, rx1) = (r.x0.max(area.x0), r.x1.min(area.x1));
-                    if rx0 < rx1 {
-                        self.runs.push(Run {
-                            x0: rx0,
-                            x1: rx1,
-                            cover: r.cover,
-                        });
+            for (i, run) in parent.row(y).iter().enumerate() {
+                let (x0, x1) = (run.x0.max(area.x0), run.x1.min(area.x1));
+                if x0 < x1 {
+                    self.runs.push(Run { x0, x1, ..*run });
+                    if self.is_fine {
+                        self.points.push(parent.row_points(y)[i]);
                     }
                 }
             }
         }
+    }
+
+    /// Whether row `y` is known to be the one of the parent that it was computed from.
+    #[inline]
+    pub(crate) fn is_as_parent(&self, y: i32) -> bool {
+        y >= self.area.y0 && y < self.area.y1 && self.same & 1 << (y - self.area.y0) != 0
     }
 
     /// Whether the clip leaves some pixels whole.
@@ -728,6 +945,17 @@ impl ClipRows {
     /// Whether nothing is inside.
     pub(crate) fn is_empty(&self) -> bool {
         self.runs.is_empty()
+    }
+
+    /// Whether nothing is inside beyond the sides of `area`, in any of its rows.
+    pub(crate) fn is_within(&self, area: IRect) -> bool {
+        let (x0, x1) = (self.area.x0, self.area.x1);
+        x0 >= area.x0 && x1 <= area.x1
+            || (area.y0..area.y1).all(|y| match self.row(y) {
+                [] => true,
+                [first, .., last] => first.x0 >= area.x0 && last.x1 <= area.x1,
+                [only] => only.x0 >= area.x0 && only.x1 <= area.x1,
+            })
     }
 
     pub(crate) fn row(&self, y: i32) -> &[Run] {
@@ -900,6 +1128,129 @@ mod tests {
         }
         // Later clips start from the known coverage.
         assert!(second.parent().is_none());
+    }
+
+    #[test]
+    fn covered_chains_are_released() {
+        let bounds = IRect::new(0, 0, 40, 40);
+        let mut nodes = Vec::new();
+        let mut last: Option<Arc<ClipNode>> = None;
+        for i in 0..50 {
+            let shape = shape([f64::from(i) * 0.1, 0.5, 30.0, 30.0], bounds);
+            let before = last.clone();
+            let node = Arc::new(ClipNode::new(last, shape, bounds));
+            // A chain waits whole until something is painted through it.
+            assert!(before.is_none_or(|before| node.chain_bytes > before.chain_bytes));
+            assert!(node.parent().is_some() == (i > 0));
+            nodes.push(Arc::downgrade(&node));
+            last = Some(node);
+        }
+        let last = last.unwrap();
+        let alone = Arc::new(ClipNode::new(
+            None,
+            shape([4.9, 0.5, 30.0, 30.0], bounds),
+            bounds,
+        ));
+        assert_eq!(last.bytes_after(None), last.byte_size());
+        assert!(last.bytes_after(Some(&alone)) > 40 * alone.byte_size());
+        assert_eq!(nodes.iter().filter(|n| n.strong_count() > 0).count(), 50);
+        let mask = last.mask(&Budget::default(), &WorkMeter::default());
+        assert!(mask.unwrap().is_some());
+        assert!(last.parent().is_none());
+        assert_eq!(nodes.iter().filter(|n| n.strong_count() > 0).count(), 1);
+        // Nobody can tell any more what it was made from.
+        assert!(last.is_same(&last) && !last.is_same(&alone) && !alone.is_same(&last));
+        // Only what is new counts after it.
+        let next = ClipNode::new(Some(Arc::clone(&last)), shape([5.0; 4], bounds), bounds);
+        assert_eq!(next.chain_bytes, last.byte_size() + next.byte_size());
+    }
+
+    #[test]
+    fn rows_that_are_not_scanned_are_as_if_they_were() {
+        let area = IRect::new(0, 16, 48, 32);
+        let mut seed = 1u64;
+        let mut random = |most: f64| {
+            seed = seed
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            (seed >> 40) as f64 / f64::from(1 << 24) * most
+        };
+        let pixels = |rows: &ClipRows| {
+            let mut all = vec![(0.0f32, 0); area.area()];
+            for y in area.y0..area.y1 {
+                for (run, points) in rows.row(y).iter().zip(rows.row_points(y)) {
+                    for x in run.x0..run.x1 {
+                        let at = (y - area.y0) as usize * area.width() + (x - area.x0) as usize;
+                        all[at] = (run.cover, *points);
+                    }
+                }
+            }
+            all
+        };
+        let (mut same, mut whole) = (0, 0);
+        for case in 0..400 {
+            let rule = [FillRule::NonZero, FillRule::EvenOdd][case % 2];
+            let (mut rows, mut scanner) = (ClipRows::default(), Scanner::default());
+            let mut expected: Option<ClipRows> = None;
+            for link in 0..12 {
+                let mut path = Path::new();
+                // Around the middle, with more or less corners, and some at whole heights.
+                let corners = 3 + random(9.0) as usize;
+                for i in 0..corners {
+                    let angle = i as f64 / corners as f64 * std::f64::consts::TAU;
+                    let radius = 10.0 + random(25.0);
+                    let (x, y) = (24.0 + angle.cos() * radius, 24.0 + angle.sin() * radius);
+                    let y = if random(1.0) < 0.3 { y.round() } else { y };
+                    match i {
+                        0 => path.move_to(x, y),
+                        _ => path.line_to(x, y),
+                    }
+                }
+                path.close();
+                if link % 4 == 3 {
+                    path.push_rect(random(20.0), 10.0 + random(8.0), 9.0, random(20.0));
+                }
+                let origin = [Point::new(0.0, 0.0)];
+                let window = IRect::new(0, 0, 48, 48);
+                let winding = Winding::Fill(rule);
+                let shape = Shape::new(&path, &origin, winding, window, &Budget::default());
+                let shape = shape.unwrap();
+                let mut plain = ClipRows::default();
+                plain.reset(area);
+                plain.is_fine = true;
+                shape.scan_points(
+                    &mut scanner,
+                    area.intersect(shape.rect),
+                    |y, runs, points| {
+                        plain.start(y);
+                        match &expected {
+                            Some(above) => plain.meet(above, y, runs, points),
+                            None => {
+                                plain.runs.extend_from_slice(runs);
+                                plain.points.extend_from_slice(points);
+                            }
+                        }
+                    },
+                );
+                plain.end();
+                let node = ClipNode::new(None, shape, window);
+                let mut next = ClipRows::default();
+                let parent = (link > 0).then_some(&rows);
+                node.rows(parent, true, area, &mut scanner, &mut next);
+                assert_eq!(pixels(&next), pixels(&plain), "{case} {link}");
+                for y in area.y0..area.y1 {
+                    if next.is_as_parent(y) {
+                        assert_eq!(next.row(y), rows.row(y));
+                        assert_eq!(next.row_points(y), rows.row_points(y));
+                        same += 1;
+                    }
+                }
+                whole += usize::from(!next.is_empty());
+                (rows, expected) = (next, Some(plain));
+            }
+        }
+        // Otherwise it would prove nothing.
+        assert!(same > 500 && whole > 500, "{same} {whole}");
     }
 
     /// Rows of a chain of clips, with their points.

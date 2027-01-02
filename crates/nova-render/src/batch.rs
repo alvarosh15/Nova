@@ -81,6 +81,9 @@ const MAX_VERBS: usize = 1 << 18;
 const MAX_ITEMS: usize = 1 << 16;
 const MAX_MASK_BYTES: usize = 64 << 20;
 const MAX_PICTURE_BYTES: usize = 512 << 20;
+/// Memory of the clips that wait. Once a batch is painted, those that lead to the last one are not
+/// needed any more.
+const MAX_WAITING_CLIPS: usize = 6 << 20;
 /// Pixels of the shortest span that is worth keeping instead of writing it, and spans kept in a
 /// row.
 const MIN_SPAN: i32 = 24;
@@ -166,23 +169,24 @@ impl Item {
     }
 }
 
-/// Item with four pixels at most and a plain colour, in normal mode. Crowded pages have millions.
+/// Item with four pixels at most and a plain colour, in normal mode. Crowded pages have millions, so
+/// each one takes a line of the caches at most.
 #[derive(Clone, Copy)]
 struct Dot {
-    /// Position in the chunk.
-    position: u32,
-    clip: u32,
     x: i32,
     y: i32,
+    /// Position in the chunk, which is not longer than `CHUNK_ITEMS`.
+    position: u16,
+    /// Position of its clip in the chunk plus one, or 0.
+    clip: u16,
     width: u8,
     height: u8,
     /// Whether it has the colour that its chunk inherits.
     inherits: bool,
     /// Of its pixels, row by row.
     cover: [f32; 4],
-    /// Its sides, relative to the first pixel, if they are known.
+    /// Its sides, relative to the first pixel, or not a number if they are not known.
     bounds: [f32; 4],
-    is_known: bool,
     /// Whether its clip leaves it whole.
     is_held: bool,
     rgb: [f32; 3],
@@ -200,24 +204,46 @@ impl Dot {
     ) -> Option<Self> {
         let (clip, ink) = ink;
         let rect = speck.rect;
-        (ink >= INHERITED && paint.mode == BlendMode::Normal).then_some(Self {
-            position,
-            clip,
+        if ink < INHERITED || paint.mode != BlendMode::Normal {
+            return None;
+        }
+        Some(Self {
+            position: u16::try_from(position).ok()?,
+            clip: match clip {
+                NONE => 0,
+                clip => u16::try_from(clip + 1).ok()?,
+            },
             x: rect.x0,
             y: rect.y0,
             width: rect.width() as u8,
             height: rect.height() as u8,
             inherits: ink == INHERITED,
             cover: speck.cover,
-            bounds: speck.bounds.map_or([0.0; 4], |b| {
+            bounds: speck.bounds.map_or([f32::NAN; 4], |b| {
                 let (x, y) = (f64::from(rect.x0), f64::from(rect.y0));
                 [b.x0 - x, b.y0 - y, b.x1 - x, b.y1 - y].map(|v| v as f32)
             }),
-            is_known: speck.bounds.is_some(),
             is_held: is_held(node, speck.bounds),
             rgb: paint.rgb,
             alpha: paint.alpha,
         })
+    }
+
+    #[inline(always)]
+    fn position(&self) -> u32 {
+        u32::from(self.position)
+    }
+
+    /// Whether its sides are.
+    #[inline(always)]
+    fn is_known(&self) -> bool {
+        !self.bounds[0].is_nan()
+    }
+
+    /// Its clip among those of the chunk, or `NONE`.
+    #[inline(always)]
+    fn clip(&self) -> u32 {
+        u32::from(self.clip).wrapping_sub(1)
     }
 
     #[inline(always)]
@@ -263,7 +289,7 @@ impl Dot {
     fn extent(&self) -> Option<Rect> {
         let (x, y) = (f64::from(self.x), f64::from(self.y));
         let [left, top, right, bottom] = self.bounds.map(f64::from);
-        self.is_known
+        self.is_known()
             .then(|| Rect::new(x + left, y + top, x + right, y + bottom))
     }
 
@@ -297,6 +323,73 @@ impl Draft {
     fn len(&self) -> usize {
         self.items.len() + self.dots.len()
     }
+}
+
+/// Outline of a solid line with round caps that is hardly longer than a point, and how many vertices
+/// it has. It is the area that a [`small_disc`] goes over.
+fn small_line(
+    verbs: &[PathVerb],
+    style: &StrokeStyle,
+    matrix: Matrix,
+) -> Option<([PathVerb; 10], usize)> {
+    /// The sides of the disc are not exactly as far as half of the width: about a twentieth of it.
+    /// This is the product of its radius and the length from which it could be noticed.
+    const MOST: f64 = 1.0 / 64.0;
+    let [PathVerb::MoveTo(a), PathVerb::LineTo(b)] = *verbs else {
+        return None;
+    };
+    let mut outline = [PathVerb::Close; 10];
+    let disc = small_disc(&[PathVerb::MoveTo(a), PathVerb::LineTo(a)], style, matrix);
+    if a == b {
+        outline[..8].copy_from_slice(&disc?);
+        return Some((outline, 8));
+    }
+    let (from, to) = (matrix.transform_point(a), matrix.transform_point(b));
+    let (x, y) = (to.x - from.x, to.y - from.y);
+    // Nothing that is not a number is less than anything.
+    let is_near = x.abs() + y.abs() < 1.0;
+    if !is_near {
+        return None;
+    }
+    let corners = disc?.map(|verb| match verb {
+        PathVerb::MoveTo(p) | PathVerb::LineTo(p) => p,
+        _ => from,
+    });
+    let radius = (corners[0].x - from.x).hypot(corners[0].y - from.y);
+    let is_hardly_noticed = radius * x.hypot(y) <= MOST;
+    if !is_hardly_noticed {
+        return None;
+    }
+    // The sides that look ahead are at the end of the line, and the rest at the start.
+    let turn = {
+        let [o, p, q] = [corners[0], corners[1], corners[2]];
+        (p.x - o.x) * (q.y - p.y) - (p.y - o.y) * (q.x - p.x)
+    };
+    let is_ahead = |i: usize| {
+        let (p, q) = (corners[i % 8], corners[(i + 1) % 8]);
+        ((q.y - p.y) * x - (q.x - p.x) * y) * turn.signum() > 0.0
+    };
+    let mut count = 0;
+    let mut was_ahead = is_ahead(7);
+    for (i, p) in corners.iter().enumerate() {
+        let now = is_ahead(i);
+        for at_end in [was_ahead, now]
+            .into_iter()
+            .take(1 + usize::from(was_ahead != now))
+        {
+            let p = match at_end {
+                true => Point::new(p.x + x, p.y + y),
+                false => *p,
+            };
+            *outline.get_mut(count)? = match count {
+                0 => PathVerb::MoveTo(p),
+                _ => PathVerb::LineTo(p),
+            };
+            count += 1;
+        }
+        was_ahead = now;
+    }
+    Some((outline, count))
 }
 
 /// Items of a chunk that do not overlap each other, one after another.
@@ -913,6 +1006,17 @@ struct Size {
     items: usize,
     mask_bytes: usize,
     picture_bytes: usize,
+    clip_bytes: usize,
+}
+
+impl Size {
+    fn is_full(&self) -> bool {
+        self.verbs >= MAX_VERBS
+            || self.items >= MAX_ITEMS
+            || self.mask_bytes >= MAX_MASK_BYTES
+            || self.picture_bytes >= MAX_PICTURE_BYTES
+            || self.clip_bytes >= MAX_WAITING_CLIPS
+    }
 }
 
 /// Queue of items.
@@ -932,6 +1036,8 @@ pub(crate) struct Batch {
     /// Segments in the draft, or as many as its curves are worth.
     segments: usize,
     clips: Vec<UsedClip>,
+    /// The last one of the previous chunk.
+    last_clip: Option<Arc<ClipNode>>,
     twins: Vec<(u32, Arc<ClipNode>)>,
     /// Clip with the area of the item being added.
     twin: Option<Arc<ClipNode>>,
@@ -957,7 +1063,11 @@ pub(crate) struct Batch {
 
 /// Clips that were in use in each row when the last batch was painted.
 #[derive(Default)]
-pub(crate) struct Kept(Mutex<Vec<KeptRow>>);
+pub(crate) struct Kept {
+    rows: Mutex<Vec<KeptRow>>,
+    /// Memory of the painters of the last batch, for the ones of the next one.
+    painters: Mutex<Vec<PainterScratch>>,
+}
 
 /// `None` if there was not any, or if something else has been painted since then.
 type KeptRow = Option<Box<KeptClips>>;
@@ -973,7 +1083,7 @@ struct KeptClips {
 impl Kept {
     /// Some rows, from the first one of the surface, have been painted in another way.
     pub(crate) fn forget(&self, rows: Range<usize>) {
-        let mut kept = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut kept = self.rows.lock().unwrap_or_else(PoisonError::into_inner);
         kept.iter_mut()
             .take(rows.end)
             .skip(rows.start)
@@ -1007,11 +1117,7 @@ impl Batch {
 
     /// Whether it is time to paint it.
     pub(crate) fn is_full(&self) -> bool {
-        let size = &self.size;
-        size.verbs >= MAX_VERBS
-            || size.items >= MAX_ITEMS
-            || size.mask_bytes >= MAX_MASK_BYTES
-            || size.picture_bytes >= MAX_PICTURE_BYTES
+        self.size.is_full()
     }
 
     /// Sets where to find the clips that were in use after the previous batch of the same surface, and
@@ -1030,7 +1136,12 @@ impl Batch {
 
     /// Whether it can be painted as part of another one, without a surface of its own.
     pub(crate) fn can_be_group(&self) -> bool {
-        self.depth < MAX_GROUP_DEPTH && !self.is_full()
+        let size = Size {
+            // What is around it will be painted soon, and it is not worth a surface.
+            clip_bytes: 0,
+            ..self.size
+        };
+        self.depth < MAX_GROUP_DEPTH && !size.is_full()
     }
 
     /// Turns what is waiting into a group that covers `rect`, to be painted in `other`. With
@@ -1101,14 +1212,27 @@ impl Batch {
         let clip = match &clip.node {
             None => NONE,
             Some(node) => {
-                let known = self.clips.last_mut();
-                match known.filter(|c| Arc::ptr_eq(&c.node, node)) {
-                    Some(known) => (known.last, known.is_shared) = (at, true),
-                    None => self.clips.push(UsedClip {
-                        node: Arc::clone(node),
-                        last: at,
-                        is_shared: false,
-                    }),
+                match self.clips.last_mut() {
+                    Some(known) if Arc::ptr_eq(&known.node, node) => {
+                        (known.last, known.is_shared) = (at, true);
+                    }
+                    last => {
+                        let is_known = |last: &Arc<_>| Arc::ptr_eq(last, node);
+                        // Painting before only releases the clips of long chains, and things that
+                        // fit together are better painted at once.
+                        if node.depth() > DEEP_CLIP
+                            && !self.last_clip.as_ref().is_some_and(is_known)
+                        {
+                            let last = last.map(|known| &known.node);
+                            let bytes = node.bytes_after(last.or(self.last_clip.as_ref()));
+                            self.size.clip_bytes += bytes;
+                        }
+                        self.clips.push(UsedClip {
+                            node: Arc::clone(node),
+                            last: at,
+                            is_shared: false,
+                        });
+                    }
                 }
                 self.clips.len() as u32 - 1
             }
@@ -1189,6 +1313,7 @@ impl Batch {
                 size.verbs += group.size.verbs;
                 size.items += group.size.items;
                 size.mask_bytes += group.size.mask_bytes;
+                size.clip_bytes += group.size.clip_bytes;
                 size.picture_bytes = size.picture_bytes.saturating_add(group.size.picture_bytes);
                 self.inner += group.size.items;
                 self.depth = self.depth.max(group.depth);
@@ -1294,11 +1419,12 @@ impl Batch {
         if self.ink.is_none()
             && self.twin.is_none()
             && paint.mode == BlendMode::Normal
-            && let Some(disc) = small_disc(&verbs, style, matrix)
-            && let Some(speck) =
-                self.specks
-                    .get_or_insert_with(Box::default)
-                    .fill(&disc, Matrix::IDENTITY, window)
+            && let Some((outline, count)) = small_line(&verbs, style, matrix)
+            && let Some(speck) = self.specks.get_or_insert_with(Box::default).fill(
+                &outline[..count],
+                Matrix::IDENTITY,
+                window,
+            )
         {
             self.size.verbs += verbs.len();
             self.segments += verbs.len();
@@ -1425,6 +1551,9 @@ impl Batch {
         }
         let draft = std::mem::take(&mut self.draft);
         self.segments = 0;
+        if let Some(clip) = self.clips.last() {
+            self.last_clip = Some(Arc::clone(&clip.node));
+        }
         let rope = |item: &Item| match &item.outline {
             Outline::Rope { rope, .. } => rope.byte_size(),
             _ => 0,
@@ -1484,6 +1613,7 @@ impl Batch {
         size.verbs += added.verbs;
         size.items += added.items;
         size.mask_bytes += added.mask_bytes;
+        size.clip_bytes += added.clip_bytes;
         size.picture_bytes = size.picture_bytes.saturating_add(added.picture_bytes);
         self.chunks.append(&mut other.chunks);
     }
@@ -1565,10 +1695,11 @@ impl Batch {
         }
         // Only a surface that will be painted again needs to know them.
         let follows = matches!(target, Target::Canvas { .. });
-        let shared = batch.kept.take().filter(|_| follows);
+        let home = batch.kept.take();
+        let shared = home.as_ref().filter(|_| follows);
         let mut shared = shared
             .as_ref()
-            .map(|kept| kept.0.lock().unwrap_or_else(PoisonError::into_inner));
+            .map(|kept| kept.rows.lock().unwrap_or_else(PoisonError::into_inner));
         let before = shared.as_mut().map(|kept| std::mem::take(&mut **kept));
         let mut after: Vec<KeptRow> = Vec::new();
         if before.is_some() {
@@ -1656,9 +1787,21 @@ impl Batch {
             areas,
             || {
                 let last = deep.map_or(NONE, |node| node.id);
-                Painter::new(&clips, rect, last, before.as_deref().unwrap_or_default())
+                let scratch = home.as_ref().and_then(|home| {
+                    let mut painters = home.painters.lock();
+                    painters.as_mut().map_or(None, |painters| painters.pop())
+                });
+                let kept = before.as_deref().unwrap_or_default();
+                let scratch = scratch.unwrap_or_default();
+                Lent {
+                    painter: Some(Painter::from_scratch(scratch, &clips, rect, last, kept)),
+                    home: home.as_deref(),
+                }
             },
-            |painter, ((area, target, summary, kept), _)| {
+            |lent, ((area, target, summary, kept), _)| {
+                let Some(painter) = &mut lent.painter else {
+                    return;
+                };
                 let result = painter.band(&batch.chunks, area, target, kept, budget, work);
                 let result = result.and_then(|()| {
                     if !summary.is_empty()
@@ -1676,6 +1819,8 @@ impl Batch {
                     painter.report(work)
                 });
                 if let Err(e) = result {
+                    // Who knows how it was left.
+                    lent.home = None;
                     fail(e);
                 }
             },
@@ -1689,6 +1834,7 @@ impl Batch {
                 let points = points.into_inner().unwrap_or_else(PoisonError::into_inner);
                 used.node.set_points(points);
             }
+            clips.forget_outside(&mut after, rect, &mask, node.id);
             used.node.set_covered(mask);
         }
         if let Some(shared) = &mut shared {
@@ -2616,6 +2762,10 @@ struct Used {
     children: u32,
     /// Position of the last item that uses it directly or, if it is held, of the last one inside.
     last: u32,
+    /// The same without what is inside, even if it is held.
+    last_direct: u32,
+    /// Clips that are entered right after this one.
+    entered_inside: u32,
     depth: u32,
     /// Items that use it directly: none, one, or more.
     uses: u32,
@@ -2709,6 +2859,49 @@ impl Clips {
         clips
     }
 
+    /// Stops keeping the clips that `id` is made from in the rows of `rect` where it leaves nothing,
+    /// as its `mask` tells. Nothing else may ever be painted there, and each one of them would hold
+    /// the whole chain that leads to it.
+    fn forget_outside(&self, kept: &mut [KeptRow], rect: IRect, mask: &CoverageMask, id: u32) {
+        let is_around = |node: &Arc<ClipNode>| {
+            let around = self.known.get(&address(node));
+            around.is_some_and(|around| *around != id && self.is_made_from(id, *around))
+        };
+        // Nearly always the clip is the one of the row above.
+        let mut last: Option<(usize, bool)> = None;
+        for (y, row) in (rect.y0..).zip(kept) {
+            let Some(node) = row.as_ref().and_then(|row| row.nodes.last()) else {
+                continue;
+            };
+            let bounds = mask.rect;
+            let is_empty = y < bounds.y0
+                || y >= bounds.y1
+                || mask.row(y, bounds.x0, bounds.x1).iter().all(|a| *a <= 0.0);
+            if !is_empty {
+                continue;
+            }
+            let at = address(node);
+            let is_old = match last {
+                Some((known, is_old)) if known == at => is_old,
+                _ => is_around(node),
+            };
+            last = Some((at, is_old));
+            if is_old {
+                *row = None;
+            }
+        }
+    }
+
+    /// Whether the chain of a clip goes through another one.
+    fn is_made_from(&self, id: u32, other: u32) -> bool {
+        // Those a clip is made from are always before it.
+        let mut at = id;
+        while at != NONE && at > other {
+            at = self.nodes[at as usize].parent;
+        }
+        at == other
+    }
+
     fn with_room(chunks: usize) -> Self {
         Self {
             nodes: Vec::new(),
@@ -2726,15 +2919,15 @@ impl Clips {
     fn add(&mut self, node: &Arc<ClipNode>) -> u32 {
         // Ancestors that are not in the list yet.
         let mut path = Vec::new();
-        let mut at = Some(node);
+        let mut at = Some(Arc::clone(node));
         let mut parent = NONE;
         while let Some(node) = at {
-            if let Some(&id) = self.known.get(&address(node)) {
+            if let Some(&id) = self.known.get(&address(&node)) {
                 parent = id;
                 break;
             }
-            path.push(Arc::clone(node));
             at = node.parent();
+            path.push(node);
         }
         while let Some(node) = path.pop() {
             let id = self.nodes.len() as u32;
@@ -2749,6 +2942,8 @@ impl Clips {
                 parent,
                 children: 0,
                 last: 0,
+                last_direct: 0,
+                entered_inside: 0,
                 depth,
                 uses: 0,
                 is_fine: false,
@@ -2850,6 +3045,11 @@ impl Clips {
             used.outer = outer;
             used.level = level + u32::from(used.is_entered());
             used.is_held = used.is_entered() && used.level <= MAX_HELD;
+            used.last_direct = used.last;
+            let is_entered = used.is_entered();
+            if let Some(outer) = self.nodes.get_mut(outer as usize) {
+                outer.entered_inside += u32::from(is_entered);
+            }
         }
         // Position of the last item inside of each one, which are after it.
         let mut last: Vec<u32> = self.nodes.iter().map(|used| used.last).collect();
@@ -3507,7 +3707,7 @@ impl Fine {
     /// Notes the edges of a dot, which is the current item.
     fn note_dot(&mut self, dot: &Dot, area: IRect) {
         self.notes.iter_mut().for_each(Vec::clear);
-        if !dot.is_known || area.intersect(self.rect).is_empty() {
+        if !dot.is_known() || area.intersect(self.rect).is_empty() {
             return;
         }
         for y in area.y0..area.y1 {
@@ -3650,6 +3850,10 @@ struct OpenRow {
     runs: Vec<Run>,
     /// Pixels that each clip takes less of than the previous one.
     left: Vec<Left>,
+    /// Opaque colour that covers all that is inside of the last clip and has not been painted yet.
+    /// Drawings that go through many clips often paint the same area again right afterwards, and
+    /// then nobody sees it. Everything that uses the pixels of the row paints it before.
+    pending: Option<[f32; 3]>,
 }
 
 /// Clip in use, and where its runs and pixels start.
@@ -3683,6 +3887,7 @@ impl OpenRow {
         self.levels.clear();
         self.runs.clear();
         self.left.clear();
+        self.pending = None;
     }
 
     /// Turns all the clips into the last one if they take more than `most`. What each one left
@@ -3813,6 +4018,34 @@ impl Rows<'_> {
         self.work += (before.len() + runs.len()) as u64;
         open.runs.extend_from_slice(runs);
         open.levels.push(level);
+    }
+
+    /// Paints what covers the inside of the last clip in row `y`, if it has not been done yet.
+    #[inline]
+    fn settle(&mut self, y: i32, open: &mut OpenRow) {
+        if let Some(rgb) = open.pending.take() {
+            self.cover_inside(y, open, rgb);
+        }
+    }
+
+    fn cover_inside(&mut self, y: i32, open: &OpenRow, rgb: [f32; 3]) {
+        let Some(last) = open.levels.last() else {
+            return;
+        };
+        self.mosaics[(y - self.area.y0) as usize].close();
+        let paint = Paint {
+            rgb,
+            alpha: 1.0,
+            mode: BlendMode::Normal,
+        };
+        for part in open.runs[last.runs..].chunk_by(|a, b| a.x1 == b.x0) {
+            let whole = Run {
+                x0: part[0].x0,
+                x1: part[part.len() - 1].x1,
+                cover: 1.0,
+            };
+            self.blend_run(y, whole, &paint);
+        }
     }
 
     /// Notes what some pixels have before a clip takes `run` of them, when what is painted until now
@@ -4014,9 +4247,12 @@ impl Rows<'_> {
     }
 
     /// Puts together what is inside and outside of all the clips of row `y`, so that the surface can
-    /// be used, and returns what another batch needs to go on with them.
-    fn suspend(&mut self, y: i32, open: &mut OpenRow, clips: &Clips) -> KeptRow {
-        open.summarize(MAX_KEPT);
+    /// be used, and returns what another batch needs to go on with them. Those around `deep`, which
+    /// is at the end of a long chain, are not kept apart: they would hold all of it.
+    fn suspend(&mut self, y: i32, open: &mut OpenRow, clips: &Clips, deep: u32) -> KeptRow {
+        self.settle(y, open);
+        let is_deep = deep != NONE && open.id() == deep;
+        open.summarize(if is_deep { 0 } else { MAX_KEPT });
         if open.levels.is_empty() {
             return None;
         }
@@ -4032,11 +4268,14 @@ impl Rows<'_> {
             });
             end = level.left;
         }
-        Some(Box::new(KeptClips {
+        let kept = KeptClips {
             nodes: open.levels.iter().map(node).collect(),
-            open: std::mem::take(open),
+            // It had room for much more, which serves for the next rows.
+            open: open.clone(),
             inside,
-        }))
+        };
+        open.clear();
+        Some(Box::new(kept))
     }
 
     /// Writes opaque pixels.
@@ -4203,11 +4442,26 @@ impl Rows<'_> {
         self.work += area.area() as u64;
         for y in area.y0..area.y1 {
             let row = (y - self.area.y0) as usize;
+            let is_crowd = self.mosaics[row].follows(paint.rgb) && dot.is_known();
+            let is_opaque_crowd = is_crowd && paint.alpha >= 1.0;
+            let column = |x: i32| (x - self.area.x0) as usize;
+            if is_opaque_crowd
+                && !self.fine.is_on
+                && (area.x0..area.x1).all(|x| {
+                    dot.cover(x, y) < 1.0 && self.mosaics[row].is_taken(column(x), paint.rgb)
+                })
+            {
+                // There is nothing left for the rest of the crowd.
+                continue;
+            }
             self.before(y, area.x0, area.x1);
             self.mark(row, area.x0, area.x1);
-            let is_crowd = self.mosaics[row].follows(paint.rgb) && dot.is_known;
             for x in area.x0..area.x1 {
                 let a = dot.cover(x, y) * paint.alpha;
+                let column = (x - self.area.x0) as usize;
+                if is_opaque_crowd && a < 1.0 && self.mosaics[row].is_taken(column, paint.rgb) {
+                    continue;
+                }
                 if a >= 1.0 {
                     self.forget(row, x, x + 1);
                     self.write(row, x, x + 1, paint.rgb);
@@ -4216,7 +4470,6 @@ impl Rows<'_> {
                     let px = &mut self.colors[at * 4..at * 4 + 4];
                     let mut group = self.group_alpha.get_mut(at);
                     let (rgb, alpha) = (paint.rgb, paint.alpha);
-                    let column = (x - self.area.x0) as usize;
                     let mosaic = &mut self.mosaics[row];
                     if !is_crowd {
                         mosaic.forget_one(column);
@@ -4249,7 +4502,7 @@ impl Rows<'_> {
                 continue;
             }
             let row = (y - self.area.y0) as usize;
-            let is_crowd = self.mosaics[row].follows(paint.rgb) && dot.is_known;
+            let is_crowd = self.mosaics[row].follows(paint.rgb) && dot.is_known();
             for x in area.x0..area.x1 {
                 let (x1, cover) = (x + 1, dot.cover(x, y));
                 if cover <= 0.0 {
@@ -4802,6 +5055,24 @@ struct PainterScratch {
     fine: Fine,
 }
 
+/// Painter whose memory is left for the next batch.
+struct Lent<'c, 'k> {
+    painter: Option<Painter<'c>>,
+    /// `None` if it is not to be used again.
+    home: Option<&'k Kept>,
+}
+
+impl Drop for Lent<'_, '_> {
+    fn drop(&mut self) {
+        if let (Some(painter), Some(home), false) =
+            (self.painter.take(), self.home, std::thread::panicking())
+            && let Ok(mut painters) = home.painters.lock()
+        {
+            painters.push(painter.into_scratch());
+        }
+    }
+}
+
 impl Default for PainterScratch {
     fn default() -> Self {
         let rows = BAND_ROWS as usize;
@@ -4879,6 +5150,7 @@ impl PainterScratch {
 }
 
 impl<'c> Painter<'c> {
+    #[cfg(test)]
     fn new(clips: &'c Clips, rect: IRect, last_clip: u32, kept: &'c [KeptRow]) -> Self {
         Self::from_scratch(PainterScratch::default(), clips, rect, last_clip, kept)
     }
@@ -5154,7 +5426,7 @@ impl<'c> Painter<'c> {
         self.resume_clips(&mut rows);
         let result = self.items(chunks, &mut rows, budget, work);
         for ((y, open), next) in (area.y0..).zip(&mut self.open).zip(next_clips) {
-            *next = rows.suspend(y, open, self.clips);
+            *next = rows.suspend(y, open, self.clips, self.last_clip);
         }
         self.enter_clip(NONE, None, NONE, area, &mut rows);
         self.work += std::mem::take(&mut rows.work);
@@ -5200,8 +5472,8 @@ impl<'c> Painter<'c> {
             for &i in ready.ids.band(band) {
                 let part = &ready.parts[i as usize];
                 let before = match dots.first() {
-                    Some(dot) if dot.position < part.item => {
-                        dots.partition_point(|dot| dot.position < part.item)
+                    Some(dot) if dot.position() < part.item => {
+                        dots.partition_point(|dot| dot.position() < part.item)
                     }
                     _ => 0,
                 };
@@ -5244,8 +5516,31 @@ impl<'c> Painter<'c> {
                     paint.rgb = *rgb;
                 }
                 rows.fine.begin((c, i));
-                if clip.is_none_or(|at| !self.live[at].is_empty()) {
+                // Something opaque that covers the whole inside of a clip may wait.
+                let is_cover = (twin.is_some() || matches!(part.area, Area::Full))
+                    && paint.mode == BlendMode::Normal
+                    && paint.alpha >= 1.0
+                    && part.ink >= INHERITED
+                    && !is_rowed
+                    && !rows.fine.is_on;
+                if is_cover
+                    && let Some(at) = clip
+                    && self.live[at].is_apart
+                    && self.live[at].is_within(area)
+                {
+                    if !self.live[at].is_empty() {
+                        self.enter_clip(id, clip, position, area, rows);
+                        let first = (area.y0 - rows.area.y0) as usize;
+                        let open = &mut self.open[first..first + area.height()];
+                        for (y, open) in (area.y0..).zip(open) {
+                            if !self.live[at].row(y).is_empty() {
+                                open.pending = Some(paint.rgb);
+                            }
+                        }
+                    }
+                } else if clip.is_none_or(|at| !self.live[at].is_empty()) {
                     self.enter_clip(id, clip, position, area, rows);
+                    self.settle(area, rows);
                     let mut tints = std::mem::take(&mut self.tints);
                     let ink = chunk.inks.get(part.ink as usize);
                     let colors = ink.map(|ink| {
@@ -5304,14 +5599,14 @@ impl<'c> Painter<'c> {
             let count = dots.iter().take_while(|dot| dot.clip == first.clip).count();
             let (now, rest) = dots.split_at(count);
             dots = rest;
-            let position = clips.first_item[c] + now[count - 1].position;
-            let id = match first.clip {
+            let position = clips.first_item[c] + now[count - 1].position();
+            let id = match first.clip() {
                 NONE => NONE,
                 clip => clips.by_chunk[c][clip as usize],
             };
             let clip = match id {
                 NONE => None,
-                id => Some(self.clip(id, clips.first_item[c] + first.position, rows.area)?),
+                id => Some(self.clip(id, clips.first_item[c] + first.position(), rows.area)?),
             };
             let is_hidden = clip.is_some_and(|at| self.live[at].is_empty());
             for dot in now.iter().filter(|_| !is_hidden) {
@@ -5320,6 +5615,7 @@ impl<'c> Painter<'c> {
                     continue;
                 }
                 self.enter_clip(id, clip, position, area, rows);
+                self.settle(area, rows);
                 let live = clip.map(|at| &self.live[at]);
                 let paint = Paint {
                     rgb: *inherited.filter(|_| dot.inherits).unwrap_or(&dot.rgb),
@@ -5663,6 +5959,16 @@ impl<'c> Painter<'c> {
         }
     }
 
+    /// Paints what waits in the rows of `area`, because something else is about to use them.
+    #[inline]
+    fn settle(&mut self, area: IRect, rows: &mut Rows<'_>) {
+        if self.open_count > 0 {
+            for y in area.y0..area.y1 {
+                rows.settle(y, &mut self.open[(y - rows.area.y0) as usize]);
+            }
+        }
+    }
+
     fn change_clip(
         &mut self,
         id: u32,
@@ -5689,14 +5995,18 @@ impl<'c> Painter<'c> {
             if id != NONE
                 && last != NONE
                 && self.clips.nodes[id as usize].outer == last
-                && self.clips.nodes[last as usize].children == 1
-                && self.clips.nodes[last as usize].last < item
+                && self.clips.nodes[last as usize].entered_inside == 1
+                && self.clips.nodes[last as usize].children <= 1
+                && self.clips.nodes[last as usize].last_direct < item
                 && let Some(top) = open.levels.last_mut()
-                && &open.runs[top.runs..] == after
+                && (self.clips.nodes[id as usize].parent == last
+                    && clip.is_some_and(|clip| clip.is_as_parent(y))
+                    || &open.runs[top.runs..] == after)
             {
                 top.id = id;
                 continue;
             }
+            rows.settle(y, open);
             self.open_count -= usize::from(last != NONE);
             while last != NONE && !self.clips.descends(id, last) {
                 rows.leave(y, open);
@@ -6375,6 +6685,239 @@ mod tests {
                 assert!(is_close, "({x},{y}): {px:?} != {expected:?}, {period}");
             }
         }
+    }
+
+    /// A shape with sides at several angles, so that all its rows have partial pixels.
+    fn slanted(shrink: f64) -> Shape {
+        let mut path = Path::new();
+        path.move_to(10.3 + shrink, 12.1 + shrink);
+        path.line_to(70.8 - shrink, 20.4 + shrink);
+        path.line_to(41.5, 77.7 - shrink);
+        path.close();
+        let rule = Winding::Fill(FillRule::NonZero);
+        let origin = [Point::new(0.0, 0.0)];
+        Shape::new(&path, &origin, rule, RECT, &Budget::default()).unwrap()
+    }
+
+    #[test]
+    fn clips_nested_up_to_any_level_can_be_used_again() {
+        let (budget, work) = (Budget::default(), WorkMeter::default());
+        let everything = Clip::rect(RECT);
+        // All of them have the same area, so they can be entered without leaving the previous one,
+        // but only if nothing else is painted in that one. What is inside is composited apart.
+        for levels in 1..=10usize {
+            for returns in [false, true] {
+                let mut layer = Layer::isolated(RECT, &budget).unwrap();
+                let mut expected = [0.0f32; 4];
+                let mut clips = vec![everything.clone()];
+                let mut random = Random(levels as u64 * 77 + 5);
+                let mut draw = |layer: &mut Layer, clip: &Clip, is_opaque: bool| {
+                    let rgb = [0; 3].map(|_| random.unit() as f32);
+                    let alpha = if is_opaque { 1.0 } else { 0.5 };
+                    let mode = BlendMode::Normal;
+                    let paint = Paint { rgb, alpha, mode };
+                    layer.batch().unwrap().window(clip, clip.bounds, paint);
+                    for (e, c) in expected.iter_mut().zip([rgb[0], rgb[1], rgb[2], 1.0]) {
+                        *e = *e * (1.0 - alpha) + c * alpha;
+                    }
+                };
+                for i in 0..levels {
+                    let next = clips[i].intersect(slanted(0.0));
+                    // Most of the opaque ones are never seen.
+                    draw(&mut layer, &next, i % 3 != 2);
+                    clips.push(next);
+                }
+                if returns {
+                    for clip in clips[1..].iter().rev() {
+                        draw(&mut layer, clip, false);
+                    }
+                }
+                layer.flush(&budget, &work).unwrap();
+                let cover = clips[1].node.as_ref().unwrap();
+                let cover = cover.mask(&budget, &work).unwrap().unwrap();
+                let found = premultiplied(layer);
+                for (i, px) in found.chunks_exact(4).enumerate() {
+                    let (x, y) = ((i % RECT.width()) as i32, (i / RECT.width()) as i32);
+                    let a = cover.get(RECT.x0 + x, RECT.y0 + y);
+                    let is_close = px
+                        .iter()
+                        .zip(expected)
+                        .all(|(p, e)| (p - e * a).abs() < 1e-4);
+                    assert!(
+                        is_close,
+                        "{levels} {returns} ({x},{y}): {px:?} {expected:?} {a}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn hidden_covers_are_as_if_they_had_been_painted() {
+        let (budget, work) = (Budget::default(), WorkMeter::default());
+        // With a batch for each item nothing waits for the next one.
+        let paint = |period: usize| {
+            let mut layer = Layer::isolated(RECT, &budget).unwrap();
+            let mut clip = Clip::rect(RECT);
+            for i in 0..60usize {
+                clip = clip.intersect(slanted(i as f64 * 0.11));
+                let batch = layer.batch().unwrap();
+                batch.window(&clip, clip.bounds, plain([(i % 2) as f32, 0.3, 0.7]));
+                match i % 5 {
+                    // Something that is not the whole of the clip, a dot, and a translucent cover.
+                    0 => {
+                        let path = rect_path(30.2, 25.0, 9.1, 20.4);
+                        fill(batch, &path, Matrix::IDENTITY, &clip, [0.1, 0.9, 0.0]);
+                    }
+                    1 => {
+                        let path = rect_path(40.2, 30.1, 0.5, 0.6);
+                        fill(batch, &path, Matrix::IDENTITY, &clip, [0.0, 0.0, 0.0]);
+                    }
+                    2 => batch.window(
+                        &clip,
+                        clip.bounds,
+                        Paint {
+                            alpha: 0.25,
+                            ..plain([1.0; 3])
+                        },
+                    ),
+                    _ => {}
+                }
+                if i % period == period - 1 {
+                    layer.flush(&budget, &work).unwrap();
+                }
+            }
+            layer.flush(&budget, &work).unwrap();
+            premultiplied(layer)
+        };
+        let together = paint(1000);
+        assert!(together.iter().any(|v| *v > 0.0));
+        for period in [1, 7] {
+            assert_close(&together, &paint(period), &[], 0);
+        }
+    }
+
+    #[test]
+    fn clips_of_finished_batches_are_released() {
+        let (budget, work) = (Budget::default(), WorkMeter::default());
+        let mut layer = Layer::isolated(RECT, &budget).unwrap();
+        let mut clip = Clip::rect(RECT);
+        let mut nodes = Vec::new();
+        for i in 0..500 {
+            // It leaves more and more rows, where nothing else is painted.
+            clip = clip.intersect(slanted(f64::from(i) * 0.03));
+            nodes.push(Arc::downgrade(clip.node.as_ref().unwrap()));
+            layer
+                .batch()
+                .unwrap()
+                .window(&clip, clip.bounds, plain([0.5; 3]));
+            if i % 50 == 49 {
+                layer.flush(&budget, &work).unwrap();
+                let live = nodes.iter().filter(|node| node.strong_count() > 0).count();
+                assert_eq!(live, 1, "after {i}");
+                assert!(clip.node.as_ref().unwrap().parent().is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn batches_with_many_bytes_of_clips_are_full() {
+        let mut batch = Batch::default();
+        let mut clip = Clip::rect(RECT);
+        let mut count = 0usize;
+        while !batch.is_full() {
+            clip = clip.intersect(slanted(0.0));
+            batch.window(&clip, clip.bounds, plain([0.5; 3]));
+            count += 1;
+        }
+        let bytes = clip.node.as_ref().unwrap().byte_size();
+        assert!(batch.size.items < MAX_ITEMS);
+        // Each one is counted once, wherever the chunks are cut.
+        let counted = count - DEEP_CLIP as usize;
+        assert!(counted.abs_diff(MAX_WAITING_CLIPS / bytes) <= 1 + count / 100);
+        // The same clip takes nothing else, nor do those that are not in a long chain.
+        let before = batch.size.clip_bytes;
+        batch.window(&clip, clip.bounds, plain([0.5; 3]));
+        for _ in 0..10 {
+            let clip = Clip::rect(RECT).intersect(slanted(0.0));
+            batch.window(&clip, clip.bounds, plain([0.5; 3]));
+        }
+        assert_eq!(batch.size.clip_bytes, before);
+    }
+
+    #[test]
+    fn short_lines_are_like_their_strokes() {
+        let (budget, origin) = (Budget::default(), [Point::new(0.0, 0.0)]);
+        let style = StrokeStyle {
+            line_width: 0.45,
+            line_cap: LineCap::Round,
+            ..StrokeStyle::default()
+        };
+        let mut random = Random(99);
+        for i in 0..300 {
+            let p = Point::new(10.0 + random.unit() * 9.0, 10.0 + random.unit() * 9.0);
+            let (sin, cos) = (random.unit() * 7.0).sin_cos();
+            let length = random.unit() * 0.03;
+            let mut path = Path::new();
+            path.move_to(p.x, p.y);
+            path.line_to(p.x + cos * length, p.y + sin * length);
+            // Reflections turn the other way round.
+            let scale = if i % 2 == 0 { 0.9 } else { -0.9 };
+            let m = Matrix::new(
+                scale,
+                0.0,
+                0.0,
+                0.9,
+                if i % 2 == 0 { 0.0 } else { 40.0 },
+                0.0,
+            );
+            let (outline, count) = small_line(&path.verbs, &style, m).unwrap();
+            let speck = Specks::default().fill(&outline[..count], Matrix::IDENTITY, RECT);
+            let Some(speck) = speck else {
+                continue; // it touches more pixels
+            };
+            let mut stroked = Path::new();
+            stroke(
+                &path.verbs,
+                &style,
+                m,
+                RECT.to_rect(),
+                &budget,
+                &mut Scratch::default(),
+                &mut stroked,
+                None,
+            )
+            .unwrap();
+            let rule = Winding::Fill(FillRule::NonZero);
+            let mask = rasterize_mask(&stroked, &origin, rule, RECT, &budget).unwrap();
+            for y in speck.rect.y0..speck.rect.y1 {
+                for x in speck.rect.x0..speck.rect.x1 {
+                    let at = (y - speck.rect.y0) as usize * speck.rect.width();
+                    let found = speck.cover[at + (x - speck.rect.x0) as usize];
+                    let error = (found - mask.get(x, y)).abs();
+                    assert!(error < 0.02, "{error} at {x} {y} in {i}");
+                }
+            }
+        }
+        // Nothing is said of longer ones, nor of those with other ends or dashes.
+        let line = |x| {
+            [
+                PathVerb::MoveTo(origin[0]),
+                PathVerb::LineTo(Point::new(x, 0.0)),
+            ]
+        };
+        assert!(small_line(&line(0.5), &style, Matrix::IDENTITY).is_none());
+        assert!(small_line(&line(f64::NAN), &style, Matrix::IDENTITY).is_none());
+        let butt = StrokeStyle {
+            line_cap: LineCap::Butt,
+            ..style.clone()
+        };
+        assert!(small_line(&line(0.01), &butt, Matrix::IDENTITY).is_none());
+    }
+
+    #[test]
+    fn dots_take_a_line_of_the_caches() {
+        assert!(size_of::<Dot>() <= 64);
     }
 
     #[test]

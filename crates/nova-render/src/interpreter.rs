@@ -67,7 +67,7 @@ const LONG_WINDOW: usize = 1 << 19;
 const SHORT_WINDOW: usize = 1 << 13;
 /// Threads that read long content, and pieces of it that can wait to run.
 const TAPE_READERS: usize = 6;
-const TAPES_AHEAD: usize = 12;
+const TAPES_AHEAD: usize = 8;
 /// Operands kept for an operator. None takes more than 33.
 const MAX_OPERANDS: usize = 1024;
 /// Limit of segments of one path, about 2 GB.

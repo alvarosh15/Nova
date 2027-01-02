@@ -287,6 +287,18 @@ impl Mosaic {
         std::mem::replace(&mut self.last, rgb) == rgb
     }
 
+    /// Whether an opaque crowd of some colour has the whole of a pixel, so that more dots of it change
+    /// nothing.
+    #[inline]
+    pub(crate) fn is_taken(&self, column: usize, rgb: [f32; 3]) -> bool {
+        self.blocks.get(column / COLUMNS).is_some_and(|block| {
+            block.valid >> (column % COLUMNS) & 1 != 0 && {
+                let cell = &block.cells[column % COLUMNS];
+                cell.sum >= 1.0 && cell.crowd != Crowd::No && cell.rgb == rgb
+            }
+        })
+    }
+
     /// Blocks with some of the columns `from..to`, which must be some, and the bits of these.
     #[inline]
     fn blocks(&mut self, from: usize, to: usize) -> impl Iterator<Item = (&mut Block, u64)> {
@@ -698,6 +710,31 @@ mod tests {
             assert!(mosaic.paint(column, &mut px, None, second, BLUE, 1.0));
             assert!(near(&px, &after), "{px:?}");
         }
+    }
+
+    #[test]
+    fn only_opaque_crowds_take_the_whole_of_a_pixel() {
+        let mut mosaic = Mosaic::default();
+        let mut px = [0.0; 4];
+        let sides = [[0.0, 0.0, 0.5, 1.0], [0.5, 0.0, 1.0, 1.0]];
+        assert!(!mosaic.is_taken(70, RED));
+        for (i, bounds) in sides.into_iter().enumerate() {
+            assert!(!mosaic.is_taken(70, RED));
+            if !mosaic.paint(70, &mut px, None, dot(bounds), RED, 1.0) {
+                assert_eq!(i, 0);
+                px = [1.0, 0.0, 0.0, 0.5];
+            }
+        }
+        assert!(mosaic.is_taken(70, RED));
+        // More of them change nothing, which is what makes it possible to skip them.
+        let before = px;
+        assert!(mosaic.paint(70, &mut px, None, dot(sides[0]), RED, 1.0));
+        assert_eq!(px, before);
+        // It is only so for that pixel and colour, and until something else is painted.
+        assert!(!mosaic.is_taken(69, RED) && !mosaic.is_taken(6, RED));
+        assert!(!mosaic.is_taken(70, BLUE) && !mosaic.is_taken(7000, RED));
+        mosaic.forget_one(70);
+        assert!(!mosaic.is_taken(70, RED));
     }
 
     #[test]
