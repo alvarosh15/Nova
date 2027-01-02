@@ -517,14 +517,14 @@ impl Renderer<'_> {
                 let plain = GraphicsState::new(Matrix::IDENTITY, Clip::rect(overflow.rect));
                 if layer.is_cmyk() && self.layer.is_cmyk() {
                     self.work.charge(layer.rect().area() as u64 * 3)?;
-                    let (cmyk_buf, src_rect, shape) = layer.finish_cmyk();
-                    if cmyk_buf.is_empty() {
+                    let (cmyk_buf, src_rect, painted, shape) = layer.finish_cmyk();
+                    if cmyk_buf.is_empty() || painted.is_empty() {
                         return Ok(());
                     }
                     let meaning = shape
                         .as_ref()
                         .map_or(AlphaMeaning::Shape, AlphaMeaning::Both);
-                    let source = Source::RasterCmyk(&cmyk_buf, src_rect, meaning);
+                    let source = Source::RasterCmyk(&cmyk_buf, src_rect, painted, meaning);
                     return self.composite(&plain, source, None, 1.0);
                 }
                 let (canvas, shape) = self.finish(layer)?;
