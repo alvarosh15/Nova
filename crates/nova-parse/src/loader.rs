@@ -14,7 +14,11 @@ use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 /// First guess of an object's size; grows geometrically while the lexer runs out of bytes.
 const INITIAL_WINDOW: usize = 1024;
-const MAX_OBJSTM_CACHE: usize = 64 * 1024 * 1024;
+/// Maximum decoded size of any single `/ObjStm` stream (guards against single-stream inflation bombs).
+const MAX_OBJSTM_DECODE: usize = 64 * 1024 * 1024;
+/// Total decoded `/ObjStm` cache capacity (`GenCache` keeps up to half in each generation, so
+/// 1 GiB holds ~512 MiB of active working-set streams without thrashing on million-page trees).
+const MAX_OBJSTM_CACHE: usize = 1024 * 1024 * 1024;
 const MAX_FILTERS: usize = 32;
 
 /// Why an object could not be read.
@@ -428,8 +432,8 @@ impl Loader {
                 .ok_or_else(|| parse_error(format!("object stream {container}: invalid /{key}")))
         };
         let (count, first) = (int("N")?, int("First")?);
-        // A container shares space with its parsed objects and the rest of the cache.
-        let limit = (self.budget.max_memory_bytes / 2).min(MAX_OBJSTM_CACHE);
+        // Cap each individual object stream decode independently of the total cache capacity.
+        let limit = (self.budget.max_memory_bytes / 2).min(MAX_OBJSTM_DECODE);
         let data = match self.object_prefix(stream, count, first, limit) {
             Some(data) => data,
             None => self.decode_bounded(stream, &resolve, 0, limit)?,
