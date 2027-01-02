@@ -32,6 +32,7 @@ use crate::stream::{CONTENT_AHEAD, ContentOutcome, ContentPart, ContentReader, r
 use crate::stroke::{Scratch, stroke};
 use crate::tape::{Step, Tape, Tapes, read_tapes};
 use crate::text::{Font, FontGlyphs, Glyph, Outline, OutlineFont, SharedFont, Type3Font};
+use crate::texture::Compact;
 use crate::transparency::{AlphaMeaning, Compositing, GroupKind, Layer, SoftMaskValues, Source};
 use crate::work::{OPERATOR_COST, WorkMeter};
 use nova_color::{BlendMode, ColorSpace};
@@ -47,7 +48,7 @@ use std::collections::{HashMap, HashSet};
 use std::io::Read;
 use std::ops::Range;
 use std::rc::Rc;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError, Weak};
 use std::thread::Scope;
 
 /// Work units charged for each content stream that starts to run.
@@ -476,6 +477,8 @@ pub(crate) struct Renderer<'a> {
     /// Cells of patterns and groups of this page drawn apart.
     pub(crate) cells: WeightedCache<CellKey, CellTexture>,
     pub(crate) groups: WeightedCache<GroupKey, GroupTexture>,
+    /// Weak references to all live `Compact` plates allocated during this page.
+    pub(crate) live_plates: Vec<Weak<Compact>>,
     pub(crate) group_uses: HashMap<ObjRef, GroupUse>,
     /// Work units that copying groups has avoided.
     pub(crate) work_avoided: u64,
@@ -536,6 +539,7 @@ impl<'a> Renderer<'a> {
             replays: WeightedCache::new(REPLAY_CACHE_BYTES),
             cells: WeightedCache::new(TEXTURE_CACHE_BYTES.min(budget.max_memory_bytes)),
             groups: WeightedCache::new(TEXTURE_CACHE_BYTES.min(budget.max_memory_bytes)),
+            live_plates: Vec::new(),
             group_uses: HashMap::new(),
             work_avoided: 0,
             work_waiting: 0,
@@ -571,8 +575,9 @@ impl<'a> Renderer<'a> {
         self.contents_ahead = 0;
         // Rendering them is part of the work of each page.
         self.masks.clear();
-        self.cells = WeightedCache::new(TEXTURE_CACHE_BYTES);
-        self.groups = WeightedCache::new(TEXTURE_CACHE_BYTES);
+        self.cells = WeightedCache::new(TEXTURE_CACHE_BYTES.min(self.budget.max_memory_bytes));
+        self.groups = WeightedCache::new(TEXTURE_CACHE_BYTES.min(self.budget.max_memory_bytes));
+        self.live_plates.clear();
         self.group_uses.clear();
         self.work_avoided = 0;
         self.work_waiting = 0;
