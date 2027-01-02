@@ -111,6 +111,26 @@ fn sub<const C: usize>(row: &mut [u8]) {
         }
         *pixel = *left;
     };
+    // Parallel prefix sum: four shifts accumulate 16 differences. Only
+    // the carry between groups depends on the preceding group.
+    if C == 1 {
+        let (blocks, rest) = pixels.as_chunks_mut::<16>();
+        for block in blocks {
+            let mut sums = *block;
+            for step in [1, 2, 4, 8] {
+                let mut shifted = [[0u8; C]; 16];
+                shifted[step..].copy_from_slice(&sums[..16 - step]);
+                for (sum, offset) in sums.iter_mut().zip(shifted) {
+                    sum[0] = sum[0].wrapping_add(offset[0]);
+                }
+            }
+            for (dst, sum) in block.iter_mut().zip(sums) {
+                dst[0] = left[0].wrapping_add(sum[0]);
+            }
+            left = block[15];
+        }
+        pixels = rest;
+    }
     // A flat span in an RGB scan has all-zero differences. Solid
     // grey, including white margins, needs just one byte to fill it.
     if C == 3 {
@@ -291,11 +311,19 @@ fn paeth(left: u8, above: u8, corner: u8) -> u8 {
     let lo = left.min(above);
     let hi = left.max(above);
     let cut = 3 * i16::from(corner) - i16::from(above) - i16::from(left);
-    if cut <= i16::from(lo) {
-        hi
-    } else if cut >= i16::from(hi) {
-        lo
-    } else {
-        corner
+    let candidate = if cut >= i16::from(hi) { lo } else { corner };
+    if cut <= i16::from(lo) { hi } else { candidate }
+}
+
+#[test]
+fn grayscale_prefix_carries_wrap_into_the_next_group_and_tail() {
+    for len in 15..=65 {
+        let mut row: Vec<_> = (0..len).map(|i| (i * 37 + 251) as u8).collect();
+        let mut expected = row.clone();
+        for i in 1..len {
+            expected[i] = expected[i].wrapping_add(expected[i - 1]);
+        }
+        unfilter_png_row(1, &mut row, &[], 1).unwrap();
+        assert_eq!(row, expected);
     }
 }

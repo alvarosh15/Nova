@@ -858,3 +858,29 @@ fn long_stored_prefix_resumes_parallel_dynamic_decoding() {
     reader2.read_to_end(&mut out2).unwrap();
     assert!(out2 == stored_expected);
 }
+
+#[test]
+fn fixed_predictor_walks_complete_tokens_and_requires_another_fixed_header() {
+    // Start at a token inside a block. Vary the bit phase of its EOB by
+    // including nine-bit literals, then a match with distance extra bits.
+    for phase in 0..8 {
+        let mut w = Writer::default();
+        for _ in 0..200 {
+            w.huffman(48 + 11, 8);
+        }
+        for _ in 0..phase {
+            w.huffman(400, 9);
+        }
+        w.huffman(9, 7);
+        w.field(1, 1);
+        w.huffman(5, 5);
+        w.field(1, 1);
+        w.huffman(0, 7);
+        let at = 200 * 8 + phase * 9 + 14 + 7;
+        w.field(2, 3);
+        w.bytes.extend([0; 8]);
+        assert_eq!(crate::flate::predict_fixed(&w.bytes), Some(at));
+        w.bytes[at / 8] |= 1 << (at % 8);
+        assert_eq!(crate::flate::predict_fixed(&w.bytes), None);
+    }
+}

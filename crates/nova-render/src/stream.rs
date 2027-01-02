@@ -17,7 +17,7 @@ use std::collections::BTreeMap;
 use std::io::{self, Read};
 use std::ops::Range;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{Receiver, Sender, channel, sync_channel};
+use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Mutex, PoisonError};
 use std::thread::Scope;
 
@@ -55,6 +55,9 @@ pub(crate) fn read_ahead<'s>(
             chunk.resize(chunk_bytes, 0);
             let mut filled = 0;
             let result = loop {
+                if filled == chunk_bytes {
+                    break Ok(());
+                }
                 match source.read(&mut chunk[filled..]) {
                     Ok(0) => break Ok(()),
                     Ok(n) => filled += n,
@@ -87,6 +90,9 @@ pub(crate) fn read_ahead<'s>(
 
 impl Read for ReadAhead {
     fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+        if out.is_empty() {
+            return Ok(0);
+        }
         if self.at == self.current.len() {
             let Ok(next) = self.chunks.recv() else {
                 return Ok(0);
@@ -730,8 +736,10 @@ impl RowReader {
             unfilter_png_row(filter, row, previous, self.pixel_bytes)?;
             previous = row;
         }
-        let last = previous.to_vec();
-        out.above = std::mem::replace(&mut self.previous, last);
+        // The block carries the old row to its worker. Refill the spare
+        // returned by a previous worker instead of allocating every block.
+        out.above.extend_from_slice(previous);
+        std::mem::swap(&mut self.previous, &mut out.above);
         Ok(())
     }
 
@@ -825,8 +833,7 @@ pub(crate) fn in_order<B: Default + Send, T: Send>(
     }
     let count = blocks_at_once(threads);
     let (give_back, unused) = channel::<Option<B>>();
-    let (jobs, queue) = sync_channel::<(usize, B)>(count);
-    let queue = Mutex::new(queue);
+
     let has_stopped = AtomicBool::new(false);
     let results = Mutex::new(Results {
         next: 0,
@@ -838,18 +845,19 @@ pub(crate) fn in_order<B: Default + Send, T: Send>(
         let _ = give_back.send(Some(B::default()));
     }
     let produced = std::thread::scope(|scope| {
+        // Each worker sleeps on its own receiver. The pool of reusable
+        // blocks bounds all queues together, even if a worker falls behind.
+        let mut jobs = Vec::with_capacity(workers);
         for _ in 0..workers {
+            let (send, queue) = channel::<(usize, B)>();
+            jobs.push(send);
             let alarm = Alarm {
                 has_stopped: &has_stopped,
                 give_back: give_back.clone(),
             };
-            let (queue, results, process) = (&queue, &results, &process);
+            let (results, process) = (&results, &process);
             scope.spawn(move || {
-                loop {
-                    let job = queue.lock().unwrap_or_else(PoisonError::into_inner).recv();
-                    let Ok((position, mut block)) = job else {
-                        return;
-                    };
+                while let Ok((position, mut block)) = queue.recv() {
                     if alarm.has_stopped.load(Ordering::Acquire) {
                         continue; // nobody wants what is left in the queue
                     }
@@ -882,7 +890,7 @@ pub(crate) fn in_order<B: Default + Send, T: Send>(
         while let Ok(Some(mut block)) = unused.recv() {
             if has_stopped.load(Ordering::Acquire)
                 || !produce(&mut block)?
-                || jobs.send((position, block)).is_err()
+                || jobs[position % workers].send((position, block)).is_err()
             {
                 break;
             }
@@ -1130,6 +1138,28 @@ mod tests {
                 assert_eq!(reader.finish().is_ok(), tail.first() == Some(&128));
             });
         }
+    }
+
+    #[test]
+    fn reused_row_buffers_keep_the_right_history_while_workers_lag() {
+        let mut rows = reader(&[2; 8], Prediction::Png);
+        let mut blocks = [RowBlock::default(), RowBlock::default()];
+        for start in [0, 4] {
+            for block in &mut blocks {
+                rows.read(2, block).unwrap();
+            }
+            for (index, block) in blocks.iter_mut().enumerate().rev() {
+                block.complete();
+                for (i, &sample) in block.samples().iter().enumerate() {
+                    let y = start + index * 2 + i / 6;
+                    let expected = (0..=y).fold(0u8, |sum, r| {
+                        sum.wrapping_add((r * 37 + i % 6 * 11 + 5) as u8)
+                    });
+                    assert_eq!(sample, expected);
+                }
+            }
+        }
+        rows.finish().unwrap();
     }
 
     #[test]

@@ -332,10 +332,11 @@ impl Tree {
         self.literals = Some(words);
     }
 
-    // Pack one optional literal and one short length into a single
+    // Pack two literals or an optional literal and a short length into a single
     // lookup. Both complete codes (including folded length extra bits)
     // must fit in the primary index. Zero falls back to the full decoder.
-    // Bytes from low to high: bit count, literal count, literal, length.
+    // Low byte: bit count. Next byte: six bits of match length above
+    // two bits of literal count. High half: up to two literal bytes.
     fn prepare_pairs(&mut self) {
         // For shallow trees repeat the root in the unused high bits.
         // Those bits can still be part of the second symbol.
@@ -350,9 +351,14 @@ impl Tree {
                 prefix = (u32::from(e.base()) << 16) | 256;
                 *pair = prefix | u32::from(width);
                 e = self.table[(i >> width) & mask];
+                if e.base() < 256 && e.width() + width <= ROOT_BITS {
+                    *pair =
+                        (u32::from(e.base()) << 24) | (prefix + 256) | u32::from(e.width() + width);
+                    continue;
+                }
             }
             if (259..=288).contains(&e.base()) && e.extra() == 0 && e.width() + width <= ROOT_BITS {
-                *pair = prefix | ((u32::from(e.base()) - 256) << 24) | u32::from(e.width() + width);
+                *pair = prefix | ((u32::from(e.base()) - 256) << 10) | u32::from(e.width() + width);
             }
         }
         self.pairs = Some(pairs);
@@ -408,6 +414,18 @@ struct Trees {
 }
 
 impl Trees {
+    fn prepare_matches(&mut self) {
+        self.literal.prepare_pairs();
+        self.distance.distances = self
+            .distance
+            .table
+            .iter()
+            .take(1 << self.distance.root)
+            .copied()
+            .map(Distance::new)
+            .collect();
+    }
+
     // Decode complete tokens using only buffered input. One word supplies
     // >=57 bits: enough for a maximum match (15+5+15+13) or four literals.
     // Leave EOB, invalid codes, unverified history and short tails untouched
@@ -473,7 +491,7 @@ impl Trees {
             if !LITERALS && let Some(pairs) = &self.literal.pairs {
                 let pair = pairs[bits as usize & ((1 << ROOT_BITS) - 1)];
                 let next = bits >> (pair as u8);
-                let len = (pair >> 24) as usize;
+                let len = ((pair >> 10) & 63) as usize;
                 if len != 0 {
                     let Some(&d) = self.distance.distances.get(next as usize & dmask) else {
                         break;
@@ -500,7 +518,8 @@ impl Trees {
                     continue;
                 } else if pair != 0 {
                     buf[pos] = T::from((pair >> 16) as u8);
-                    pos += 1;
+                    buf[pos + 1] = T::from((pair >> 24) as u8);
+                    pos += ((pair >> 8) & 3) as usize;
                     bits = next;
                     count -= pair as u8;
                     continue;
@@ -644,12 +663,48 @@ fn fixed() -> &'static Trees {
         let mut lengths = [8; 288];
         lengths[144..256].fill(9);
         lengths[256..280].fill(7);
-        Trees {
+        let mut trees = Trees {
             literal: Tree::build(&lengths, Alphabet::Literal).expect("complete fixed literal tree"),
             distance: Tree::build(&[5; 32], Alphabet::Distance)
                 .expect("complete fixed distance tree"),
-        }
+        };
+        trees.prepare_matches();
+        trees
     })
+}
+
+// A fixed block has no distinctive header. Starting inside one, a run
+// of valid fixed tokens may converge on the true code alignment. Walk
+// just the widths, without expanding matches or trusting the guess.
+// As for dynamic blocks, the previous segment must confirm the bit.
+pub(crate) fn predict_fixed(input: &[u8]) -> Option<usize> {
+    let table = &fixed().literal.table;
+    let mut bit = 0;
+    let mut start = 0;
+    while let Some(bytes) = input.get(bit / 8..).and_then(|b| b.first_chunk::<4>()) {
+        let bits = u32::from_le_bytes(*bytes) >> (bit % 8);
+        let entry = table[bits as usize & 511];
+        let width = entry.width();
+        bit += usize::from(width);
+        match entry.base() {
+            0..=255 => {}
+            256 => {
+                if bit - start >= 1024 && (bits >> width) & 7 == 2 {
+                    return Some(bit);
+                }
+                start = bit;
+            }
+            Entry::RESERVED => start = bit,
+            _ => {
+                let d = ((bits >> width) as u8).reverse_bits() >> 3;
+                bit += 5 + usize::from((d / 2).saturating_sub(1));
+                if d >= 30 {
+                    start = bit;
+                }
+            }
+        }
+    }
+    None
 }
 
 enum Block {
@@ -779,17 +834,7 @@ impl<R: Read> Deflate<R> {
                 if trees.distance.root <= 1 {
                     trees.literal.prepare_literals();
                 } else {
-                    trees.literal.prepare_pairs();
-                }
-                if trees.literal.pairs.is_some() {
-                    trees.distance.distances = trees
-                        .distance
-                        .table
-                        .iter()
-                        .take(1 << trees.distance.root)
-                        .copied()
-                        .map(Distance::new)
-                        .collect();
+                    trees.prepare_matches();
                 }
                 Block::Dynamic(trees)
             }
@@ -1268,10 +1313,11 @@ mod pair_tests {
         let pairs = tree.pairs.unwrap();
         for (i, &pair) in pairs.iter().enumerate() {
             let expected = match i & 7 {
-                0 | 4 | 2 => (65 << 16) | 256 | 1,
+                0 | 4 => (65 << 24) | (65 << 16) | 512 | 2,
+                2 => (65 << 16) | 256 | 1,
                 1 | 5 => 0,
-                3 | 7 => (3 << 24) | 2,
-                6 => (3 << 24) | (65 << 16) | 256 | 3,
+                3 | 7 => (3 << 10) | 2,
+                6 => (3 << 10) | (65 << 16) | 256 | 3,
                 _ => unreachable!(),
             };
             assert_eq!(pair, expected);
