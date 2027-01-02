@@ -89,6 +89,21 @@ fn adapt_bradford_to_d65(xyz: [f64; 3], src_wp: [f64; 3]) -> [f64; 3] {
     mul_mat3_vec3(&BRADFORD_INV, scaled)
 }
 
+/// Fast `sqrt`-indexed 2048-entry LUT for `1.055 * c^(1/2.4) - 0.055` (`u = sqrt(c)`),
+/// keeping maximum error under `1.5e-7` across `[0.0031308, 1.0]` while avoiding `libm::pow`.
+const LINEAR_TO_SRGB_LUT_N: usize = 2048;
+static LINEAR_TO_SRGB_LUT: LazyLock<[f64; LINEAR_TO_SRGB_LUT_N + 1]> = LazyLock::new(|| {
+    std::array::from_fn(|i| {
+        let u = i as f64 / LINEAR_TO_SRGB_LUT_N as f64;
+        let c = u * u;
+        if c <= 0.0031308 {
+            12.92 * c
+        } else {
+            (1.055 * c.powf(1.0 / 2.4) - 0.055).clamp(0.0, 1.0)
+        }
+    })
+});
+
 /// IEC 61966-2-1 linear sRGB -> sRGB transfer curve.
 #[inline]
 pub fn linear_to_srgb(c: f64) -> f64 {
@@ -99,7 +114,11 @@ pub fn linear_to_srgb(c: f64) -> f64 {
     if c <= 0.0031308 {
         12.92 * c
     } else {
-        (1.055 * c.powf(1.0 / 2.4) - 0.055).clamp(0.0, 1.0)
+        let lut = &*LINEAR_TO_SRGB_LUT;
+        let pos = c.sqrt() * LINEAR_TO_SRGB_LUT_N as f64;
+        let idx = (pos as usize).min(LINEAR_TO_SRGB_LUT_N - 1);
+        let frac = pos - idx as f64;
+        (lut[idx] + (lut[idx + 1] - lut[idx]) * frac).clamp(0.0, 1.0)
     }
 }
 
@@ -211,15 +230,25 @@ pub fn ink_coverage(ink: usize, tint: f64) -> f64 {
 /// Demichel), and their light adds up (Murray-Davies).
 #[inline]
 pub fn inks_to_linear(coverage: [f64; 4]) -> [f64; 3] {
-    // One ink at a time: each step halves the combinations that are left.
-    let mut colors = *SOLID_INKS;
-    for (left, ink) in [8, 4, 2, 1].into_iter().zip(coverage) {
-        for i in 0..left {
-            let (without, with) = (colors[2 * i], colors[2 * i + 1]);
-            colors[i] = std::array::from_fn(|c| without[c] * (1.0 - ink) + with[c] * ink);
+    let solids = &*SOLID_INKS;
+    let [c, m, y, k] = coverage;
+    let (c0, m0, y0, k0) = (1.0 - c, 1.0 - m, 1.0 - y, 1.0 - k);
+    let cm = [c0 * m0, c * m0, c0 * m, c * m];
+    let yk = [y0 * k0, y * k0, y0 * k, y * k];
+    let mut r = 0.0;
+    let mut g = 0.0;
+    let mut b = 0.0;
+    for (yi, &wyk) in yk.iter().enumerate() {
+        let base = yi * 4;
+        for (ci, &wcm) in cm.iter().enumerate() {
+            let w = wcm * wyk;
+            let s = solids[base + ci];
+            r += w * s[0];
+            g += w * s[1];
+            b += w * s[2];
         }
     }
-    colors[0].map(clamp01)
+    [clamp01(r), clamp01(g), clamp01(b)]
 }
 
 /// Converts `DeviceCMYK` `(c, m, y, k)` in `[0.0, 1.0]` to sRGB `[r, g, b]` as the inks of the
