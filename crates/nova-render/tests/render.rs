@@ -2857,3 +2857,81 @@ fn overflowing_translucent_text_object_preserves_knockout() {
     let page = doc.render(content);
     page.check((50, 50), [128, 128, 128], 2);
 }
+
+#[test]
+fn direct_cmyk_page_counts_toward_cumulative_layer_memory_budget() {
+    let pdf = Doc::new()
+        .page("/Group << /S /Transparency /CS /DeviceCMYK >>")
+        .resources("/XObject << /F 10 0 R >> /ExtGState << /M << /BM /Multiply >> >>")
+        .stream(
+            10,
+            "/Type /XObject /Subtype /Form /BBox [0 0 100 100] \
+             /Group << /S /Transparency /I true /CS /DeviceCMYK >> \
+             /Resources << /ExtGState << /M << /BM /Multiply >> >> >>",
+            "/M gs 1 0 0 0 k 0 0 100 100 re f",
+        )
+        .bytes("0 1 0 0 k 0 0 100 100 re f /F Do");
+    let err = render_within(
+        pdf,
+        Budget {
+            max_memory_bytes: 370_000,
+            ..Default::default()
+        },
+    )
+    .unwrap_err();
+    assert!(matches!(err, NovaError::LimitExceeded(_)), "{err:?}");
+}
+
+#[test]
+fn dense_band_alternating_thin_stripes_are_not_erased() {
+    for op in ["f", "f*"] {
+        let mut content = String::new();
+        for i in 0..4100 {
+            let x = 2.0 + f64::from(i) / 100.0;
+            content.push_str(&format!(
+                "{x:.4} 80 m {:.4} 100 l {:.4} 100 l {:.4} 80 l h ",
+                x + 0.001,
+                x + 0.006,
+                x + 0.005,
+            ));
+        }
+        for j in 0..512 {
+            let y = 100.0 - f64::from(j) / 32.0;
+            let (l, w) = if j % 2 == 0 { (0, 1) } else { (1, -1) };
+            content.push_str(&format!("{l} {y} {w} -0.015625 re "));
+        }
+        content.push_str(op);
+        let page = Doc::new().render(content);
+        page.check((0, 95), [128, 128, 128], 4);
+    }
+}
+
+#[test]
+fn composite_group_plate_respects_memory_budget() {
+    let pdf = Doc::new()
+        .resources("/XObject << /F 10 0 R >>")
+        .stream(
+            10,
+            "/Type /XObject /Subtype /Form /BBox [0 0 100 100] \
+             /Group << /S /Transparency /I true >> \
+             /Resources << /ExtGState << /M << /BM /Multiply >> >> /XObject << /A 11 0 R >> >>",
+            "q .4 0 0 .4 0 0 cm /A Do Q ".repeat(64),
+        )
+        .stream(
+            11,
+            "/Type /XObject /Subtype /Form /BBox [0 0 100 100] \
+             /Group << /S /Transparency /I true >> /Resources << /XObject << >> >>",
+            "q Q",
+        )
+        .bytes("/F Do");
+    // Must stay within the 1 MiB budget without allocating an oversized plate.
+    let (page, _) = render_within(
+        pdf,
+        Budget {
+            max_memory_bytes: 1_048_576,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    Picture(page).check((5, 5), [255, 255, 255], 0);
+}

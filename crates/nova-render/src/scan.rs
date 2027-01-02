@@ -598,13 +598,25 @@ impl Scanner {
         // What changes in the fronts from one line to the next.
         let mut changes = [0i32; MAX_BAND_LINES + 1];
         let mut max_delta = 0i32;
+        let mut total_span_lines = 0usize;
         for span in spans {
             let dir = i32::from(span.dir);
             max_delta += dir.abs();
             changes[usize::from(span.start)] += dir;
             changes[usize::from(span.last) + 1] -= dir;
+            total_span_lines += usize::from(span.last - span.start) + 1;
         }
         self.work += spans.len() as u64;
+        if spans.is_empty() {
+            let inside = fronts
+                .iter()
+                .filter(|&&f| match rule {
+                    FillRule::NonZero => f != 0,
+                    FillRule::EvenOdd => (f & 1) != 0,
+                })
+                .count();
+            return inside as f64 / n as f64;
+        }
         if max_front.saturating_add(max_delta) >= i32::from(i16::MAX) {
             self.wide_band.resize(n, [0; BAND_BINS + 1]);
             self.wide_band[..n].fill([0; BAND_BINS + 1]);
@@ -614,6 +626,25 @@ impl Scanner {
             self.work += total as u64 / 8;
             return sum_wide(&self.wide_band, rule, fronts) / n as f64;
         }
+        // Exact left/right side inside fractions and crossing density across all `n` lines,
+        // preventing early stop when periodic thin features fall between sampled lines.
+        let is_inside = |w: i32| match rule {
+            FillRule::NonZero => w != 0,
+            FillRule::EvenOdd => (w & 1) != 0,
+        };
+        let mut right_fronts = [0i32; MAX_BAND_LINES];
+        let mut change = 0i32;
+        let (mut true_left, mut true_right) = (0usize, 0usize);
+        for (k, &left) in fronts.iter().enumerate() {
+            change += changes[k];
+            let right = left + change;
+            right_fronts[k] = right;
+            true_left += usize::from(is_inside(left));
+            true_right += usize::from(is_inside(right));
+        }
+        let true_left_cov = true_left as f64 / n as f64;
+        let true_right_cov = true_right as f64 / n as f64;
+        let true_density = total_span_lines as f64 / n as f64;
         // The winding of a line stays below the sum, so this many samples add up without overflow.
         let group = (i32::from(i16::MAX) / (max_front + max_delta).max(1)) as usize;
         let mut sums: [Option<LineSum>; MAX_BAND_LINES] = [None; MAX_BAND_LINES];
@@ -622,6 +653,7 @@ impl Scanner {
             .get_or_insert_with(|| Box::new([[0; LANES]; TILE]));
         let stride = (n / LANES).max(1);
         let mut total = 0;
+        let (mut sampled_left, mut sampled_right) = (0usize, 0usize);
         let mut cover = 0.0;
         for i in 0..stride {
             // In the order of the bits of `i` read backwards, each power of two of them leaves
@@ -629,6 +661,10 @@ impl Scanner {
             let order = i.reverse_bits() >> 1 >> (usize::BITS - 1 - stride.ilog2());
             let first = order ^ (stride / 2);
             total += Span::scatter_tile(spans, tile, first, stride.ilog2());
+            for k in (first..n).step_by(stride) {
+                sampled_left += usize::from(is_inside(fronts[k]));
+                sampled_right += usize::from(is_inside(right_fronts[k]));
+            }
             let fronts = fronts[first..].iter().step_by(stride);
             let found = sums[first..].iter_mut().step_by(stride);
             sum_tile(tile, group, rule, fronts, found);
@@ -636,15 +672,16 @@ impl Scanner {
             let taken = (i + 1) * LANES;
             let error;
             (cover, error) = correct(sums[..n].iter().flatten(), area);
-            if error <= (TOLERANCE * taken as f64).powi(2) {
+            let inv_taken = 1.0 / taken as f64;
+            let left_ok = (sampled_left as f64 * inv_taken - true_left_cov).abs() <= 1e-3;
+            let right_ok = (sampled_right as f64 * inv_taken - true_right_cov).abs() <= 1e-3;
+            let density_ok = total > 0
+                && (total as f64 * inv_taken - true_density).abs() <= 0.02 * true_density.max(1.0);
+            if error <= (TOLERANCE * taken as f64).powi(2) && left_ok && right_ok && density_ok {
                 break;
             }
         }
-        let mut change = 0;
-        for (front, step) in fronts.iter_mut().zip(changes) {
-            change += step;
-            *front += change;
-        }
+        fronts.copy_from_slice(&right_fronts[..n]);
         // A crossing takes about half as long as in the other integrators.
         self.work += total as u64 / 16;
         cover

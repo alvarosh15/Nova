@@ -451,7 +451,7 @@ pub(crate) struct Renderer<'a> {
     /// Lines without width painted so far, or things that have some of them.
     pub(crate) hairlines: u64,
     optional_content: OptionalContent,
-    layer_bytes: usize,
+    pub(crate) layer_bytes: usize,
     /// Layers that enclose the current one, from the outermost one.
     below: Vec<Layer>,
     /// Streams being run, from the outermost one, to detect recursion. Those outside of the soft
@@ -534,8 +534,8 @@ impl<'a> Renderer<'a> {
             gallery: None,
             masks: Vec::new(),
             replays: WeightedCache::new(REPLAY_CACHE_BYTES),
-            cells: WeightedCache::new(TEXTURE_CACHE_BYTES),
-            groups: WeightedCache::new(TEXTURE_CACHE_BYTES),
+            cells: WeightedCache::new(TEXTURE_CACHE_BYTES.min(budget.max_memory_bytes)),
+            groups: WeightedCache::new(TEXTURE_CACHE_BYTES.min(budget.max_memory_bytes)),
             group_uses: HashMap::new(),
             work_avoided: 0,
             work_waiting: 0,
@@ -640,7 +640,17 @@ impl<'a> Renderer<'a> {
             .unwrap_or(false);
         if page_cmyk && knockout != Some(true) && !has_annots {
             self.layer.enable_cmyk(&self.budget)?;
-            self.run_page(&mut ctx, content)?;
+            let bytes = self.layer.byte_size();
+            self.work.charge(self.device.area() as u64)?;
+            if self.layer_bytes.saturating_add(bytes) > self.budget.max_memory_bytes {
+                return Err(NovaError::LimitExceeded(
+                    "nested transparency groups need too much memory".into(),
+                ));
+            }
+            self.layer_bytes += bytes;
+            let result = self.run_page(&mut ctx, content);
+            self.layer_bytes -= bytes;
+            result?;
         } else if knockout == Some(true) || page_cmyk {
             let kind = GroupKind {
                 isolated: true,

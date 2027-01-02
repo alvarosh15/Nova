@@ -90,17 +90,14 @@ fn adapt_bradford_to_d65(xyz: [f64; 3], src_wp: [f64; 3]) -> [f64; 3] {
 }
 
 /// Fast `sqrt`-indexed 2048-entry LUT for `1.055 * c^(1/2.4) - 0.055` (`u = sqrt(c)`),
-/// keeping maximum error under `1.5e-7` across `[0.0031308, 1.0]` while avoiding `libm::pow`.
+/// keeping maximum error under `1.5e-7` across `(0.0031308, 1.0]` while avoiding `libm::pow`.
+/// Stores the smooth power curve at every entry so interpolation never crosses the linear breakpoint.
 const LINEAR_TO_SRGB_LUT_N: usize = 2048;
 static LINEAR_TO_SRGB_LUT: LazyLock<[f64; LINEAR_TO_SRGB_LUT_N + 1]> = LazyLock::new(|| {
     std::array::from_fn(|i| {
         let u = i as f64 / LINEAR_TO_SRGB_LUT_N as f64;
         let c = u * u;
-        if c <= 0.0031308 {
-            12.92 * c
-        } else {
-            (1.055 * c.powf(1.0 / 2.4) - 0.055).clamp(0.0, 1.0)
-        }
+        (1.055 * c.powf(1.0 / 2.4) - 0.055).clamp(0.0, 1.0)
     })
 });
 
@@ -862,5 +859,37 @@ mod tests {
                 assert!((got - expected).abs() < 1e-13);
             }
         }
+    }
+
+    #[test]
+    fn linear_to_srgb_lut_matches_exact_across_breakpoint() {
+        let exact = |c: f64| {
+            let c = c.clamp(0.0, 1.0);
+            if c <= 0.0031308 {
+                12.92 * c
+            } else {
+                1.055 * c.powf(1.0 / 2.4) - 0.055
+            }
+        };
+        let mut max_err = 0.0f64;
+        for &c in &[
+            0.0,
+            0.003130799999,
+            0.0031308,
+            0.003130800001,
+            0.0031309,
+            0.0032,
+            0.01,
+            0.1,
+            0.5,
+            1.0,
+        ] {
+            max_err = max_err.max((linear_to_srgb(c) - exact(c)).abs());
+        }
+        for i in 0..=10_000 {
+            let c = i as f64 / 10_000.0;
+            max_err = max_err.max((linear_to_srgb(c) - exact(c)).abs());
+        }
+        assert!(max_err < 1.5e-7, "max_err = {max_err:e}");
     }
 }

@@ -8,7 +8,7 @@ use crate::raster::{Canvas, CoverageMask, IRect, threads_for};
 use crate::upright;
 use crate::work::WorkMeter;
 use nova_core::pool::par_chunks_mut;
-use nova_core::{Matrix, NovaResult, Point, Rect};
+use nova_core::{Matrix, NovaError, NovaResult, Point, Rect};
 use std::cell::RefCell;
 use std::ops::Range;
 use std::sync::Arc;
@@ -366,10 +366,18 @@ impl Compact {
     pub(crate) fn draw<S>(
         (columns, rows): (usize, usize),
         width: usize,
+        max_memory: usize,
         state: impl Fn() -> S + Sync,
         draw: impl Fn(&mut S, usize, &mut Strips<'_>) -> NovaResult<()> + Sync,
     ) -> NovaResult<Self> {
         debug_assert!(width > 0 && width.is_multiple_of(RUN));
+        let bytes = Self::checked_byte_size_for((columns, rows))
+            .ok_or_else(|| NovaError::LimitExceeded("group texture exceeds memory limit".into()))?;
+        if bytes > max_memory {
+            return Err(NovaError::LimitExceeded(
+                "group texture exceeds memory limit".into(),
+            ));
+        }
         let mut texels = vec![[0u16; 4]; Self::texels_for((columns, rows))];
         let parts = texels.chunks_mut((width * rows).max(1));
         let jobs = (0..columns).step_by(width).zip(parts).collect();
@@ -386,7 +394,7 @@ impl Compact {
         })
     }
 
-    pub(crate) fn new(canvas: &Canvas) -> NovaResult<Self> {
+    pub(crate) fn new(canvas: &Canvas, max_memory: usize) -> NovaResult<Self> {
         const WIDTH: usize = 8 * RUN;
         let (columns, rows) = (canvas.rect.width(), canvas.rect.height());
         let draw = |_: &mut (), first: usize, out: &mut Strips<'_>| {
@@ -402,16 +410,23 @@ impl Compact {
             }
             Ok(())
         };
-        Self::draw((columns, rows), WIDTH, || (), draw)
+        Self::draw((columns, rows), WIDTH, max_memory, || (), draw)
     }
 
     fn texels_for((columns, rows): (usize, usize)) -> usize {
         columns.next_multiple_of(RUN) * rows
     }
 
-    /// Size of one with that many columns and rows, about.
-    pub(crate) fn byte_size_for(size: (usize, usize)) -> usize {
-        Self::texels_for(size) * size_of::<[u16; 4]>()
+    /// Checked total byte size (texels plus `near` index) for a plate of `size`.
+    pub(crate) fn checked_byte_size_for((columns, rows): (usize, usize)) -> Option<usize> {
+        const SIDE: usize = 1 << Compact::NEAR;
+        let padded = columns.checked_next_multiple_of(RUN)?;
+        let texel_count = padded.checked_mul(rows)?;
+        let texel_bytes = texel_count.checked_mul(size_of::<[u16; 4]>())?;
+        let across = texel_count.div_ceil(rows.checked_mul(SIDE)?.max(1));
+        let down = rows.div_ceil(SIDE);
+        let near_bytes = across.checked_mul(down)?;
+        texel_bytes.checked_add(near_bytes)
     }
 
     pub(crate) fn byte_size(&self) -> usize {
@@ -1396,7 +1411,7 @@ mod tests {
     #[test]
     fn points_take_what_lies_under_them() {
         let board = board_canvas();
-        let compact = Compact::new(&board).unwrap();
+        let compact = Compact::new(&board, usize::MAX).unwrap();
         let (columns, rows) = (board.rect.width(), board.rect.height());
         let mut canvas = Canvas::transparent(IRect::new(1, 2, 30, 25), 1 << 20).unwrap();
         for (i, px) in canvas.data.chunks_exact_mut(4).enumerate() {
@@ -1490,7 +1505,7 @@ mod tests {
             for (i, v) in canvas.data.iter_mut().enumerate() {
                 *v = (i * 7919 % 1000 + 1) as f32 / 1000.0;
             }
-            let compact = Compact::new(&canvas).unwrap();
+            let compact = Compact::new(&canvas, usize::MAX).unwrap();
             // Inside of it, and then out by all of its sides, where the nearest texels are taken.
             for (e, f) in [(0.20371, 0.10293), (-0.20373, 0.80191), (0.90317, -0.10113)] {
                 let m = Matrix::new(0.009, 0.004, -0.004, 0.009, e, f);
@@ -1517,7 +1532,7 @@ mod tests {
     fn small_fractional_steps_keep_the_last_sample_on_the_right_texel() {
         let mut canvas = Canvas::transparent(IRect::new(0, 0, 8, 8), 1 << 20).unwrap();
         canvas.data[7 * 4..8 * 4].fill(1.0);
-        let compact = Compact::new(&canvas).unwrap();
+        let compact = Compact::new(&canvas, usize::MAX).unwrap();
         // The last sample is just past the boundary at 7. Dropping the
         // fractional step on every advance leaves it in the empty column.
         let step = (1.0 - 1.0 / 131072.0) / 8.0;
@@ -1542,7 +1557,7 @@ mod tests {
             }
             Ok(())
         };
-        let compact = Compact::draw((columns, rows), 2 * RUN, || (), draw).unwrap();
+        let compact = Compact::draw((columns, rows), 2 * RUN, usize::MAX, || (), draw).unwrap();
         let m = Matrix::new(1.0 / columns as f64, 0.0, 0.0, 1.0 / rows as f64, 0.0, 0.0);
         for y in 0..rows {
             let line = compact.line(m, Point::new(0.5, y as f64 + 0.5), 0);
@@ -1557,12 +1572,13 @@ mod tests {
             0 => Ok(()),
             _ => WorkMeter::new(0).charge(1),
         };
-        assert!(Compact::draw((columns, rows), RUN, || (), failing).is_err());
+        assert!(Compact::draw((columns, rows), RUN, usize::MAX, || (), failing).is_err());
+        assert!(Compact::draw((columns, rows), RUN, 64, || (), draw).is_err());
     }
 
     #[test]
     fn extreme_lines_do_not_overflow() {
-        let compact = Compact::new(&board_canvas()).unwrap();
+        let compact = Compact::new(&board_canvas(), usize::MAX).unwrap();
         for scale in [
             0.0,
             1e-300,
@@ -1591,7 +1607,7 @@ mod tests {
                 px.fill(1.0);
             }
         }
-        let compact = Compact::new(&canvas).unwrap();
+        let compact = Compact::new(&canvas, usize::MAX).unwrap();
         let mut skipped = 0;
         for scale in [0.3, 1.0, 3.9, 20.0] {
             let across = scale / 128.0;

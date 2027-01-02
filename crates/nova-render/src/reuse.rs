@@ -406,7 +406,10 @@ impl Renderer<'_> {
             return Ok(None);
         }
         let texels = match at_points {
-            true => Texels::AtPoints(Arc::new(Compact::new(&canvas)?)),
+            true => Texels::AtPoints(Arc::new(Compact::new(
+                &canvas,
+                self.budget.max_memory_bytes,
+            )?)),
             false => Texels::Averaged(Rc::new(Texture::new(canvas))),
         };
         let known = GroupTexture {
@@ -464,12 +467,29 @@ impl Renderer<'_> {
             return Ok(None);
         };
         let size = (resolution.width, resolution.height);
+        let Some(needed) = Compact::checked_byte_size_for(size) else {
+            return Ok(None);
+        };
+        let retained = retained_plate_bytes(
+            &recipe,
+            known,
+            self.group_uses.get(&NOTES).and_then(|u| u.notes.as_deref()),
+        );
+        let available = self
+            .budget
+            .max_memory_bytes
+            .saturating_sub(self.layer_bytes)
+            .saturating_sub(retained);
+        if needed > available {
+            return Ok(None);
+        }
         // What has been drawn for what is inside of it is no longer needed, and can take as much: if
         // there is no room for everything, it goes before drawing and not after.
         let others = self.groups.keys().count().max(1);
-        let share = Compact::byte_size_for(size).div_ceil(others);
-        self.groups.weigh(|group| group.byte_size() + share);
-        let plate = cook(&recipe, size, &self.work);
+        let share = needed.div_ceil(others);
+        self.groups
+            .weigh(|group| group.byte_size().saturating_add(share));
+        let plate = cook(&recipe, size, available, &self.work);
         self.groups.weigh(GroupTexture::byte_size);
         known.recipes.retain(|k| !Arc::ptr_eq(&k.recipe, &recipe));
         // Something that overlaps too much may still be drawn in another way, if there is work left.
@@ -1124,8 +1144,70 @@ fn from_square(area: Rect) -> Matrix {
     Matrix::new(area.width(), 0.0, 0.0, area.height(), area.x0, area.y0)
 }
 
+/// Total bytes of distinct `Compact` plates currently kept alive by `recipe`, `known`, and any
+/// enclosing recipe notes being recorded (even if already evicted from `self.groups`).
+fn retained_plate_bytes(recipe: &Recipe, known: &Known, notes: Option<&Notes>) -> usize {
+    use std::collections::HashSet;
+
+    fn visit_steps(
+        steps: &[Step],
+        seen_recipes: &mut HashSet<usize>,
+        seen_plates: &mut HashSet<usize>,
+        total: &mut usize,
+    ) {
+        for step in steps {
+            match &step.of {
+                Ingredient::Texture(plate) => {
+                    if seen_plates.insert(Arc::as_ptr(plate) as usize) {
+                        *total = total.saturating_add(plate.byte_size());
+                    }
+                }
+                Ingredient::Recipe(sub) => {
+                    if seen_recipes.insert(Arc::as_ptr(sub) as usize) {
+                        visit_steps(&sub.steps, seen_recipes, seen_plates, total);
+                    }
+                }
+            }
+        }
+    }
+
+    let mut seen_recipes = HashSet::new();
+    let mut seen_plates = HashSet::new();
+    let mut total = 0usize;
+    visit_steps(
+        &recipe.steps,
+        &mut seen_recipes,
+        &mut seen_plates,
+        &mut total,
+    );
+    for entry in &known.recipes {
+        if seen_recipes.insert(Arc::as_ptr(&entry.recipe) as usize) {
+            visit_steps(
+                &entry.recipe.steps,
+                &mut seen_recipes,
+                &mut seen_plates,
+                &mut total,
+            );
+        }
+    }
+    if let Some(notes) = notes {
+        visit_steps(
+            &notes.steps,
+            &mut seen_recipes,
+            &mut seen_plates,
+            &mut total,
+        );
+    }
+    total
+}
+
 /// Draws the texels of a group by following its recipe, each one of them at its centre.
-fn cook(recipe: &Recipe, (width, height): (usize, usize), work: &WorkMeter) -> NovaResult<Compact> {
+fn cook(
+    recipe: &Recipe,
+    (width, height): (usize, usize),
+    max_memory: usize,
+    work: &WorkMeter,
+) -> NovaResult<Compact> {
     let to_device = Matrix::new(width as f64, 0.0, 0.0, height as f64, 0.0, 0.0);
     let from_device = Matrix::new(1.0 / width as f64, 0.0, 0.0, 1.0 / height as f64, 0.0, 0.0);
     let draw = |kitchen: &mut Kitchen, x: usize, out: &mut Strips<'_>| {
@@ -1148,7 +1230,13 @@ fn cook(recipe: &Recipe, (width, height): (usize, usize), work: &WorkMeter) -> N
         }
         Ok(())
     };
-    Compact::draw((width, height), RECIPE_TILE, Kitchen::default, draw)
+    Compact::draw(
+        (width, height),
+        RECIPE_TILE,
+        max_memory,
+        Kitchen::default,
+        draw,
+    )
 }
 
 /// Points of an area, by runs that start at multiples of their length in device space. That way those
@@ -1619,7 +1707,7 @@ mod tests {
         let same = Matrix::new(1.0, 0.0, 0.0, 1.0, 0.0, 0.0);
         let mut canvas = Canvas::transparent(IRect::new(0, 0, 8, 8), 1 << 20).unwrap();
         canvas.data.fill(1.0);
-        let mut of = Ingredient::Texture(Arc::new(Compact::new(&canvas).unwrap()));
+        let mut of = Ingredient::Texture(Arc::new(Compact::new(&canvas, usize::MAX).unwrap()));
         // A hundred times the next one, ten times over. Half of them are out of sight.
         for _ in 0..10 {
             let step = |i: usize| Step {
@@ -1667,7 +1755,7 @@ mod tests {
             let alpha = if (x / 9 + y / 7) % 3 == 0 { 0.0 } else { 0.9 };
             px.copy_from_slice(&[x as f32 / 61.0, y as f32 / 47.0, 0.4, alpha]);
         }
-        let texels = Arc::new(Compact::new(&canvas).unwrap());
+        let texels = Arc::new(Compact::new(&canvas, usize::MAX).unwrap());
         let ramp = (0..256 * 256).map(|i| (i % 256) as f32 / 256.0).collect();
         let ramp = Arc::new(SmoothMask::new(256, ramp).unwrap());
         let step = |m: Matrix, alpha, mask, mode| Step {
@@ -1722,7 +1810,7 @@ mod tests {
         // Neither side is a whole number of tiles, strips or squares.
         let (width, height) = (2 * RECIPE_TILE + 45, RECIPE_TILE + 27);
         let work = WorkMeter::default();
-        let plate = cook(&recipe, (width, height), &work).unwrap();
+        let plate = cook(&recipe, (width, height), usize::MAX, &work).unwrap();
         assert!(work.used() > 0);
         let size = (width as f64, height as f64);
         let to_device = Matrix::new(size.0, 0.0, 0.0, size.1, 0.0, 0.0);
@@ -1757,7 +1845,8 @@ mod tests {
         }
         assert!(painted > 1000, "{painted}");
         // It stops if there is no work left.
-        assert!(cook(&recipe, (width, height), &WorkMeter::new(1000)).is_err());
+        assert!(cook(&recipe, (width, height), usize::MAX, &WorkMeter::new(1000)).is_err());
+        assert!(cook(&recipe, (width, height), 64, &WorkMeter::new(1 << 20)).is_err());
     }
 
     #[test]
