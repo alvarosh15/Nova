@@ -1541,6 +1541,28 @@ impl<K: Eq + Hash + Clone, V: Clone> WeightedCache<K, V> {
         self.trim();
     }
 
+    /// Evicts oldest entries until total cached weight is at most `target`.
+    pub(crate) fn trim_to(&mut self, target: usize) {
+        if self.weight <= target {
+            return;
+        }
+        let mut by_age: Vec<(u64, K)> = Vec::with_capacity(self.entries.len());
+        by_age.extend(
+            self.entries
+                .iter()
+                .map(|(k, v)| (v.last_use.get(), k.clone())),
+        );
+        by_age.sort_unstable_by_key(|(last_use, _)| *last_use);
+        for (_, key) in by_age {
+            if self.weight <= target {
+                break;
+            }
+            if let Some(old) = self.entries.remove(&key) {
+                self.weight -= old.weight;
+            }
+        }
+    }
+
     fn trim(&mut self) {
         if self.weight <= self.limit {
             return;

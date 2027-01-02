@@ -8,12 +8,11 @@
 //! (non-zero or even-odd, self-intersections and overlaps included) in each pixel, whatever the
 //! number of edges elsewhere in the row.
 //!
-//! A pixel with dozens of edges that start and end at many different heights is integrated along
-//! horizontal lines instead. For dense rows we accumulate winding changes on a
+//! A pixel with dozens of edges that start and end at many different heights is integrated along a
+//! fixed number of horizontal lines instead. For dense rows we accumulate winding changes on a
 //! staggered grid. Isolated crowded pixels use sorted crossings. Grid overflows retry with wider counters.
 //! Where a whole band is dense, the exact integral of the winding number tells how far off the
-//! samples are, and corrects them (see [`correct`]). Each pixel stops taking lines there as soon as
-//! they agree.
+//! samples are, and corrects them (see [`correct`]).
 //!
 //! All that is only needed in the rows that [`sweep`] does not solve.
 
@@ -461,42 +460,71 @@ impl Scanner {
         let mut heights = [[0.0; MAX_EXACT_CUTS + 1]; BAND_ROWS as usize];
         let mut counts = [0; BAND_ROWS as usize];
         let mut full = 0;
+        // Measure the fraction of shallow edges: thin shapes that are nearly horizontal can fall
+        // between two lines, so their bands need more of them (as in `dense_row`).
         let (first_f, last_f) = (f64::from(first), f64::from(last));
+        let (mut height_sum, mut dx10, mut dx25, mut dx50) = (0.0, 0.0, 0.0, 0.0);
         for &id in ids {
             let e = edges[id as usize];
             if e.x0.min(e.x1) < left || e.x0.max(e.x1) > right {
                 return false;
             }
+            let edy = e.y1 - e.y0;
+            let edx = (e.x1 - e.x0).abs();
+            let band_dy = (e.y1.min(last_f) - e.y0.max(first_f)).max(0.0);
+            height_sum += band_dy;
+            if edx > 10.0 * edy {
+                let slope = edx / edy;
+                if !slope.is_finite() {
+                    return false;
+                }
+                let band_dx = slope * band_dy;
+                dx10 += band_dx;
+                if edx > 25.0 * edy {
+                    dx25 += band_dx;
+                    if edx > 50.0 * edy {
+                        dx50 += band_dx;
+                    }
+                }
+            }
         }
-        let density = ids.len().div_ceil(area.width());
-        let n = (BAND_BUDGET / density).clamp(LINES.0, MAX_BAND_LINES);
-        // Halving the distance between lines must be possible until all of them are taken.
-        let n = 1 << n.ilog2();
+        let desired = if dx50 > 0.06 * height_sum {
+            256
+        } else if dx25 > 0.06 * height_sum {
+            192
+        } else if dx10 > 0.06 * height_sum {
+            160
+        } else {
+            128
+        };
         let mut fronts = [0i32; MAX_BAND_LINES];
+        let density = ids.len().div_ceil(area.width());
+        let n = desired.min((BAND_BUDGET / density).max(LINES.0));
         let fronts = &mut fronts[..n];
-        // Most edges cross the whole band, and take less room and time than the rest.
-        let mut whole: Vec<Crossing> = Vec::with_capacity(ids.len());
-        let mut parts: Vec<(Crossing, f64, f64)> = Vec::new();
+        let scale = n as f64;
+        let mut lines: Vec<SampleLine> = Vec::with_capacity(ids.len());
         let size = ids.len().next_power_of_two().min(1 << 20);
         let mut slots = vec![u32::MAX; size];
+        let sample = |y: f64| {
+            sample_index(
+                y.clamp(f64::from(first), f64::from(last)) - f64::from(first),
+                scale,
+            ) as u16
+        };
         for &id in ids {
             let e = edges[id as usize];
             let slope = (e.x1 - e.x0) / (e.y1 - e.y0);
-            if !slope.is_finite() {
+            if e.x0.min(e.x1) < left || e.x0.max(e.x1) > right || !slope.is_finite() {
                 return false;
             }
+            let start = sample(e.y0);
+            let end = sample(e.y1);
             let (top, bottom) = (e.y0.max(first_f) - first_f, e.y1.min(last_f) - first_f);
             let x = e.x0 + (top + first_f - e.y0) * slope - left;
             if !x.is_finite() {
                 return false;
             }
-            let line = Crossing {
-                x,
-                slope,
-                dir: e.dir,
-            };
-            let is_whole = e.y0 <= first_f && e.y1 >= last_f;
-            if is_whole && e.x0.max(e.x1) < right {
+            if e.y0 <= f64::from(first) && e.y1 >= f64::from(last) && e.x0.max(e.x1) < right {
                 full += 1;
             } else {
                 for y in [e.y0, e.y1] {
@@ -511,61 +539,146 @@ impl Scanner {
                     }
                 }
             }
-            if !is_whole {
-                parts.push((line, top, bottom));
-                continue;
-            }
             let hash = x.to_bits() ^ slope.to_bits().rotate_left(17);
             let slot = (hash.wrapping_mul(0x9e3779b97f4a7c15) >> 32) as usize & (size - 1);
-            if let Some(other) = whole.get_mut(slots[slot] as usize)
+            if let Some(other) = lines.get_mut(slots[slot] as usize)
                 && x == other.x
                 && slope == other.slope
+                && top == other.top
+                && bottom == other.bottom
                 && (other.dir + e.dir).abs() <= 64
             {
                 other.dir += e.dir;
                 continue;
             }
-            slots[slot] = whole.len() as u32;
-            whole.push(line);
+            slots[slot] = lines.len() as u32;
+            lines.push(SampleLine {
+                x,
+                slope,
+                inv_slope: if slope != 0.0 { 1.0 / slope } else { 0.0 },
+                top,
+                bottom,
+                start,
+                end,
+                dir: e.dir,
+            });
         }
         if full <= DENSE_ROW * area.width() || counts.iter().any(|&n| n <= MAX_EXACT_CUTS) {
             return false;
         }
         drop(slots);
-        whole.retain(|e| e.dir != 0);
+        lines.retain(|e| e.dir != 0);
         let width = area.width();
-        let mut row = BandRow {
-            columns: std::mem::take(&mut self.columns),
-            areas: std::mem::take(&mut self.areas),
-            width,
-            lines: n as f64,
-            spans: 0,
-            steps: 0,
-        };
-        if row.columns.len() < width {
-            row.columns.resize_with(width, Vec::new);
+        let mut columns = std::mem::take(&mut self.columns);
+        if columns.len() < width {
+            columns.resize_with(width, Vec::new);
         }
-        let mut done = true;
+        const MAX_ROW_SPANS: usize = 4_000_000;
+        let width_f = width as f64;
+        let mut areas = std::mem::take(&mut self.areas);
         for y in area.y0..area.y1 {
-            row.clear();
-            let at = f64::from(y - first);
-            done = whole.iter().all(|e| row.add_whole(e, e.x + at * e.slope));
-            done &= parts.iter().all(|(e, top, bottom)| {
-                let (from, to) = (top.max(at), bottom.min(at + 1.0));
-                from >= to || row.add(e, e.x + (from - top) * e.slope, from - at, to - at)
-            });
-            if !done {
-                break;
+            let offset = (y - first) as usize * n;
+            for column in &mut columns[..width] {
+                column.clear();
             }
-            self.work += ids.len() as u64 + row.steps;
+            areas.clear();
+            areas.resize(width + 2, 0.0);
+            let mut area_steps = 0u64;
+            let mut row_spans = 0usize;
+            for e in &lines {
+                area_steps += e.add_area(f64::from(y - first), &mut areas);
+                let mut start = usize::from(e.start).saturating_sub(offset);
+                let end = usize::from(e.end).saturating_sub(offset).min(n);
+                if start >= end {
+                    continue;
+                }
+                let step = e.slope / scale;
+                let x = e.x + (((offset + start) as f64 + 0.5) / scale - e.top) * e.slope;
+                let step_fp = (step * Span::SCALE) as i32;
+                let dir = e.dir as i8;
+                // Fast path: entire row segment stays inside a single pixel column.
+                let col0 = x.floor().max(0.0);
+                let x_last = x + (end - 1 - start) as f64 * step;
+                if x_last.floor().max(0.0) == col0 {
+                    if let Some(bucket) = columns[..width].get_mut(col0 as usize) {
+                        row_spans += 1;
+                        if row_spans > MAX_ROW_SPANS {
+                            for column in &mut columns {
+                                column.clear();
+                                column.shrink_to_fit();
+                            }
+                            self.columns = columns;
+                            self.areas = areas;
+                            return false;
+                        }
+                        if bucket.len() == bucket.capacity() {
+                            bucket.reserve_exact((bucket.len() / 2).max(32));
+                        }
+                        bucket.push(Span {
+                            at: ((x - col0) * Span::SCALE) as i32,
+                            step: step_fp,
+                            start: start as u8,
+                            last: (end - 1) as u8,
+                            dir,
+                        });
+                    }
+                    continue;
+                }
+                let origin = start;
+                let mut at = x;
+                let inv_step = e.inv_slope * scale;
+                while start < end {
+                    let col = at.floor().max(0.0);
+                    let stop = if step > 0.0 {
+                        if col >= width_f {
+                            break;
+                        }
+                        ((col + 1.0 - at) * inv_step).ceil() as usize
+                    } else if step < 0.0 {
+                        if col == 0.0 {
+                            end
+                        } else {
+                            (((col - at) * inv_step).floor() as usize).saturating_add(1)
+                        }
+                    } else {
+                        end
+                    };
+                    let next = start + stop.clamp(1, end - start);
+                    if let Some(bucket) = columns[..width].get_mut(col as usize) {
+                        row_spans += 1;
+                        if row_spans > MAX_ROW_SPANS {
+                            for column in &mut columns {
+                                column.clear();
+                                column.shrink_to_fit();
+                            }
+                            self.columns = columns;
+                            self.areas = areas;
+                            return false;
+                        }
+                        if bucket.len() == bucket.capacity() {
+                            bucket.reserve_exact((bucket.len() / 2).max(32));
+                        }
+                        bucket.push(Span {
+                            at: ((at - col) * Span::SCALE) as i32,
+                            step: step_fp,
+                            start: start as u8,
+                            last: (next - 1) as u8,
+                            dir,
+                        });
+                    }
+                    start = next;
+                    at = x + (start - origin) as f64 * step;
+                }
+            }
+            self.work += ids.len() as u64 + area_steps;
             fronts.fill(0);
             self.runs.clear();
             let mut winding = 0.0;
-            for (i, spans) in row.columns[..width].iter().enumerate() {
-                winding += row.areas[i];
+            for (i, spans) in columns[..width].iter().enumerate() {
+                winding += areas[i];
                 let x = area.x0 + i as i32;
                 let cover = if spans.is_empty() {
-                    fronts.iter().filter(|&&w| inside(rule, w)).count() as f64 / n as f64
+                    fronts.iter().filter(|&&w| inside(rule, w)).count() as f64 / scale
                 } else {
                     self.span_grid(spans, rule, fronts, winding)
                 };
@@ -575,47 +688,31 @@ impl Scanner {
                 emit(y, &self.runs, &[]);
             }
         }
-        let retained_spans: usize = row.columns.iter().map(Vec::capacity).sum();
+        let retained_spans: usize = columns.iter().map(Vec::capacity).sum();
         if retained_spans > 262_144 {
-            for column in &mut row.columns {
+            for column in &mut columns {
                 if column.capacity() > 256 {
                     column.clear();
                     column.shrink_to(256);
                 }
             }
         }
-        self.columns = row.columns;
-        self.areas = row.areas;
-        done
+        self.columns = columns;
+        self.areas = areas;
+        true
     }
 
     /// Coverage of one pixel of `sample_band`, given the exact integral of its winding number.
-    /// Moves the fronts to its right side. It only takes as many lines as it needs, always at the
-    /// same distance: each time that they are not enough, those in the middle are added.
+    /// Moves the fronts to its right side.
     fn span_grid(&mut self, spans: &[Span], rule: FillRule, fronts: &mut [i32], area: f64) -> f64 {
         let n = fronts.len();
         let max_front = fronts.iter().fold(0i32, |m, &f| m.max(f.abs()));
-        // What changes in the fronts from one line to the next.
-        let mut changes = [0i32; MAX_BAND_LINES + 1];
-        let mut max_delta = 0i32;
-        let mut total_span_lines = 0usize;
+        // Count crossings while bounding the winding, before the tile sweeps
+        // displace the spans from cache.
+        let (mut max_delta, mut total) = (0i32, 0usize);
         for span in spans {
-            let dir = i32::from(span.dir);
-            max_delta += dir.abs();
-            changes[usize::from(span.start)] += dir;
-            changes[usize::from(span.last) + 1] -= dir;
-            total_span_lines += usize::from(span.last - span.start) + 1;
-        }
-        self.work += spans.len() as u64;
-        if spans.is_empty() {
-            let inside = fronts
-                .iter()
-                .filter(|&&f| match rule {
-                    FillRule::NonZero => f != 0,
-                    FillRule::EvenOdd => (f & 1) != 0,
-                })
-                .count();
-            return inside as f64 / n as f64;
+            max_delta += i32::from(span.dir.unsigned_abs());
+            total += span.lines().len();
         }
         if max_front.saturating_add(max_delta) >= i32::from(i16::MAX) {
             self.wide_band.resize(n, [0; BAND_BINS + 1]);
@@ -623,73 +720,33 @@ impl Scanner {
             let total = Span::scatter(spans, &mut self.wide_band[..n], |row, bin, dir| {
                 row[bin] += dir
             });
-            self.work += total as u64 / 8;
+            self.work += spans.len() as u64 + total as u64 / 8;
             return sum_wide(&self.wide_band, rule, fronts) / n as f64;
         }
-        // Exact left/right side inside fractions and crossing density across all `n` lines,
-        // preventing early stop when periodic thin features fall between sampled lines.
-        let is_inside = |w: i32| match rule {
-            FillRule::NonZero => w != 0,
-            FillRule::EvenOdd => (w & 1) != 0,
-        };
-        let mut right_fronts = [0i32; MAX_BAND_LINES];
-        let mut change = 0i32;
-        let (mut true_left, mut true_right) = (0usize, 0usize);
-        for (k, &left) in fronts.iter().enumerate() {
-            change += changes[k];
-            let right = left + change;
-            right_fronts[k] = right;
-            true_left += usize::from(is_inside(left));
-            true_right += usize::from(is_inside(right));
-        }
-        let true_left_cov = true_left as f64 / n as f64;
-        let true_right_cov = true_right as f64 / n as f64;
-        let true_density = total_span_lines as f64 / n as f64;
+        // Changes at the right side of the pixel.
+        let mut carry = [0i32; MAX_BAND_LINES];
         // The winding of a line stays below the sum, so this many samples add up without overflow.
         let group = (i32::from(i16::MAX) / (max_front + max_delta).max(1)) as usize;
-        let mut sums: [Option<LineSum>; MAX_BAND_LINES] = [None; MAX_BAND_LINES];
+        let mut sums = [LineSum::default(); MAX_BAND_LINES];
+        let sums = &mut sums[..n];
         let tile = self
             .tile
-            .get_or_insert_with(|| Box::new([[0; LANES]; TILE]));
-        let stride = (n / LANES).max(1);
-        let mut total = 0;
-        let (mut sampled_left, mut sampled_right) = (0usize, 0usize);
-        let mut cover = 0.0;
-        for i in 0..stride {
-            // In the order of the bits of `i` read backwards, each power of two of them leaves
-            // the same distance between any two lines.
-            let order = i.reverse_bits() >> 1 >> (usize::BITS - 1 - stride.ilog2());
-            let first = order ^ (stride / 2);
-            total += Span::scatter_tile(spans, tile, first, stride.ilog2());
-            for k in (first..n).step_by(stride) {
-                sampled_left += usize::from(is_inside(fronts[k]));
-                sampled_right += usize::from(is_inside(right_fronts[k]));
+            .get_or_insert_with(|| Box::new([0; BAND_BINS * LANES]));
+        // One tile at a time, so that it stays in the first level of the cache.
+        let lines = fronts.chunks_mut(LANES).zip(sums.chunks_mut(LANES));
+        for (i, (fronts, sums)) in lines.enumerate() {
+            let first = i * LANES;
+            for span in spans {
+                span.scatter_tile(first, tile, &mut carry);
             }
-            let fronts = fronts[first..].iter().step_by(stride);
-            let found = sums[first..].iter_mut().step_by(stride);
-            sum_tile(tile, group, rule, fronts, found);
-            // Going on is worth less the more lines there are already.
-            let taken = (i + 1) * LANES;
-            let error;
-            (cover, error) = correct(sums[..n].iter().flatten(), area);
-            let inv_taken = 1.0 / taken as f64;
-            let side_tol = (1.5 * inv_taken).max(0.02);
-            let left_ok = (true_left == 0 || sampled_left > 0)
-                && (true_left == n || sampled_left < taken)
-                && (sampled_left as f64 * inv_taken - true_left_cov).abs() <= side_tol;
-            let right_ok = (true_right == 0 || sampled_right > 0)
-                && (true_right == n || sampled_right < taken)
-                && (sampled_right as f64 * inv_taken - true_right_cov).abs() <= side_tol;
-            let density_ok = total > 0
-                && (total as f64 * inv_taken - true_density).abs() <= 0.10 * true_density.max(1.0);
-            if error <= (TOLERANCE * taken as f64).powi(2) && left_ok && right_ok && density_ok {
-                break;
-            }
+            sum_tile(tile, group, rule, fronts, sums);
         }
-        fronts.copy_from_slice(&right_fronts[..n]);
+        for (front, change) in fronts.iter_mut().zip(carry) {
+            *front += change;
+        }
         // A crossing takes about half as long as in the other integrators.
-        self.work += total as u64 / 16;
-        cover
+        self.work += spans.len() as u64 + total as u64 / 16;
+        correct(sums, area)
     }
 
     /// Does what is left of `scan` when the sides have been found.
@@ -1731,159 +1788,56 @@ fn sum_wide<const N: usize>(rows: &[[i32; N]], rule: FillRule, fronts: &mut [i32
     f64::from(covered) / (N - 1) as f64
 }
 
-/// Part of an edge in a band, relative to its top left corner.
-struct Crossing {
-    /// Abscissa where it starts.
+/// Part of an edge in a band, relative to its top left corner. There are at most
+/// `MAX_BAND_LINES` lines in each of its 16 rows, so their indices fit in a `u16`.
+struct SampleLine {
+    /// Abscissa at `top`.
     x: f64,
     slope: f64,
+    inv_slope: f64,
+    top: f64,
+    bottom: f64,
+    /// Lines that it crosses.
+    start: u16,
+    end: u16,
     dir: i32,
 }
 
-/// Spans and areas of a row of `sample_band`.
-struct BandRow {
-    columns: Vec<Vec<Span>>,
-    /// What the edges change in the integral of the winding number over each pixel, with respect
-    /// to the one on its left. The last two entries are what goes out of the area on the right.
-    areas: Vec<f64>,
-    width: usize,
-    /// Lines in the row.
-    lines: f64,
-    spans: usize,
-    /// Pixels that the edges cross.
-    steps: u64,
-}
-
-impl BandRow {
-    const MAX_SPANS: usize = 4_000_000;
-
-    fn clear(&mut self) {
-        for column in &mut self.columns[..self.width] {
-            column.clear();
-        }
-        self.areas.clear();
-        self.areas.resize(self.width + 2, 0.0);
-        (self.spans, self.steps) = (0, 0);
-    }
-
-    /// First line at or below some height.
+impl SampleLine {
+    /// Adds what the edge changes in the integral of the winding number over the pixels of the
+    /// row at `row`, from one to the next. It is exact: the edge is cut at the row and at the
+    /// columns, wherever the lines are.
     #[inline(always)]
-    fn line(&self, y: f64) -> i32 {
-        (y * self.lines + 0.5) as i32
-    }
-
-    /// Adds an edge that crosses the whole row, from `x` at its top.
-    #[inline(always)]
-    fn add_whole(&mut self, e: &Crossing, x: f64) -> bool {
-        self.add(e, x, 0.0, 1.0)
-    }
-
-    /// Adds the part of an edge between two heights of the row, given its abscissa at the first
-    /// one. The area is exact: the edge is cut at the columns, wherever the lines are. Returns
-    /// whether there is still room.
-    #[inline(always)]
-    fn add(&mut self, e: &Crossing, x: f64, top: f64, bottom: f64) -> bool {
-        let last = self.width as f64;
-        let a = x.clamp(0.0, last);
-        let b = (x + (bottom - top) * e.slope).clamp(0.0, last);
-        let dir = f64::from(e.dir);
-        let (from, to) = (self.line(top), self.line(bottom));
-        let step = e.slope / self.lines;
-        // Abscissa of the line zero.
-        let origin = x + (0.5 / self.lines - top) * e.slope;
-        let (mut col, end) = (a as usize, b as usize);
-        if col == end {
-            self.piece(
-                col,
-                (bottom - top) * dir,
-                0.5 * (a + b),
-                (from, to),
-                (origin, step),
-                e.dir,
-            );
-            self.steps += 1;
-            return self.spans <= Self::MAX_SPANS;
+    fn add_area(&self, row: f64, areas: &mut [f64]) -> u64 {
+        let (y0, y1) = (self.top.max(row), self.bottom.min(row + 1.0));
+        if y0 >= y1 {
+            return 0;
         }
-        let inverse = 1.0 / e.slope;
-        let (mut y, mut at, mut line) = (top, a, from);
-        self.steps += 1;
-        while col != end {
-            // The side by which it leaves the column.
-            let (side, next) = if end > col {
-                (col + 1, col + 1)
-            } else {
-                (col, col - 1)
-            };
-            let side = side as f64;
-            let down = (top + (side - x) * inverse).clamp(y, bottom);
-            let until = self.line(down);
-            self.piece(
-                col,
-                (down - y) * dir,
-                0.5 * (at + side),
-                (line, until),
-                (origin, step),
-                e.dir,
-            );
-            (y, at, line, col) = (down, side, until, next);
-            self.steps += 1;
-        }
-        self.piece(
-            col,
-            (bottom - y) * dir,
-            0.5 * (at + b),
-            (line, to),
-            (origin, step),
-            e.dir,
-        );
-        self.spans <= Self::MAX_SPANS
-    }
-
-    /// Part of an edge in a column.
-    #[inline(always)]
-    fn piece(
-        &mut self,
-        col: usize,
-        height: f64,
-        mean: f64,
-        (from, to): (i32, i32),
-        (origin, step): (f64, f64),
-        dir: i32,
-    ) {
-        let left = height * (mean - col as f64);
-        if let Some([own, next]) = self.areas.get_mut(col..col + 2) {
-            *own += height - left;
-            *next += left;
-        }
-        if from >= to || col >= self.width {
-            return;
-        }
-        let Some(column) = self.columns.get_mut(col) else {
-            return;
+        // The last two entries are what goes out of the area on the right.
+        let last = (areas.len() - 2) as f64;
+        let x_at = |y: f64| (self.x + (y - self.top) * self.slope).clamp(0.0, last);
+        let (a, b) = (x_at(y0), x_at(y1));
+        let (mut a, b) = (a.min(b), a.max(b));
+        let dir = f64::from(self.dir);
+        let mut rest = (y1 - y0) * dir;
+        let start_col = a as usize;
+        let mut col = start_col;
+        // Along an edge between `a` and `b` in a column, only what is on its right changes.
+        let mut add = |col: usize, a: f64, b: f64, height: f64| {
+            let left = height * (0.5 * (a + b) - col as f64);
+            areas[col] += height - left;
+            areas[col + 1] += left;
         };
-        self.spans += 1;
-        if column.len() == column.capacity() {
-            column.reserve_exact((column.len() / 2).max(32));
+        while b > (col + 1) as f64 {
+            let next = (col + 1) as f64;
+            let height = (next - a) * self.inv_slope.abs() * dir;
+            add(col, a, next, height);
+            rest -= height;
+            a = next;
+            col += 1;
         }
-        // What is added before rounding down goes from zero to one bin along the row, so that an
-        // upright edge does not round the same way in every line.
-        let turn = (1i32 << FRACTION) as f64 / self.lines;
-        let at = (origin - col as f64 + f64::from(from) * step) * Span::SCALE
-            + (f64::from(from) + 0.5) * turn;
-        let step = step * Span::SCALE + turn;
-        let end = at + f64::from(to - 1 - from) * step;
-        let (mut at, mut step) = (at as i32, step as i32);
-        if at < 0 || !(1.0..Span::END).contains(&end) {
-            // Only rounding takes it out of the pixel.
-            let middle = 0.5 * (f64::from(at) + end);
-            (at, step) = (middle.clamp(0.0, Span::END - 1.0) as i32, 0);
-        }
-        column.push(Span {
-            at,
-            step,
-            start: from as u8,
-            last: (to - 1) as u8,
-            dir: dir as i8,
-        });
+        add(col, a, b, rest);
+        (col - start_col + 1) as u64
     }
 }
 
@@ -1891,20 +1845,11 @@ impl BandRow {
 const LANES: usize = 32;
 /// Samples along each of them in a pixel. They cost little next to the crossings.
 const BAND_BINS: usize = 1024;
-/// Fractional bits of the position of a crossing, in bins.
-const FRACTION: u32 = 30 - BAND_BINS.ilog2();
 /// Limit of lines per row of pixels in a band.
 const MAX_BAND_LINES: usize = 256;
-/// Standard error of a pixel that is enough, for each line that it has taken. No image tells a
-/// quarter of a level of gray, which is what it allows with all of them.
-const TOLERANCE: f64 = 5.5e-4 / 128.0;
 /// Winding changes of a pixel at each bin along some of its lines. With the lines side by side,
 /// a step to the next bin is one addition for all of them.
-type Tile = [[i16; LANES]; TILE];
-/// The bin after the last one takes what lies at the right side of the pixel, and is not added up.
-/// The rest are never used, but with them no index needs to be checked.
-const TILE: usize = (1 << (32 - FRACTION)) + 1;
-const PLACES: usize = (TILE - 1) * LANES;
+type Tile = [i16; BAND_BINS * LANES];
 
 /// Sums over the samples of a line in a pixel.
 #[derive(Clone, Copy, Default)]
@@ -1918,34 +1863,34 @@ struct LineSum {
 /// One value for each line of a tile. In small arrays, the compiler keeps each in a register.
 type Lanes = [[i16; 8]; LANES / 8];
 
-/// Adds up the lines of a tile, given the winding number at the left side of each. Leaves it clear.
+/// Adds up the lines of a tile. Leaves it clear, and `fronts` with the winding numbers to its
+/// right. There may be fewer fronts than lines at the end of a row; the rest do not count.
 /// No line may overflow after `group` samples.
-fn sum_tile<'a>(
+fn sum_tile(
     tile: &mut Tile,
     group: usize,
     rule: FillRule,
-    fronts: impl Iterator<Item = &'a i32>,
-    sums: impl Iterator<Item = &'a mut Option<LineSum>>,
+    fronts: &mut [i32],
+    sums: &mut [LineSum],
 ) {
     let mut windings: Lanes = Default::default();
-    for (w, front) in windings.as_flattened_mut().iter_mut().zip(fronts) {
+    for (w, front) in windings.as_flattened_mut().iter_mut().zip(&*fronts) {
         *w = *front as i16;
     }
-    let (bins, right) = tile.split_at_mut(BAND_BINS);
-    right[0] = [0; LANES];
-    let mut found = [LineSum::default(); LANES];
-    for rows in bins.chunks_mut(group) {
+    for rows in tile.as_chunks_mut::<LANES>().0.chunks_mut(group) {
         let (hits, totals) = match rule {
             FillRule::NonZero => sum_rows(rows, &mut windings, |w| i16::from(w != 0)),
             FillRule::EvenOdd => sum_rows(rows, &mut windings, |w| w & 1),
         };
         let added = hits.as_flattened().iter().zip(totals.as_flattened());
-        for (sum, (hits, winding)) in found.iter_mut().zip(added) {
+        for (sum, (hits, winding)) in sums.iter_mut().zip(added) {
             sum.hits += i32::from(*hits);
             sum.winding += i32::from(*winding);
         }
     }
-    sums.zip(found).for_each(|(sum, found)| *sum = Some(found));
+    for (front, w) in fronts.iter_mut().zip(windings.as_flattened()) {
+        *front = i32::from(*w);
+    }
 }
 
 /// Moves `windings` through some rows of a tile, and clears them. Returns, for each line, how
@@ -1986,39 +1931,26 @@ fn sum_rows(
 /// so do their errors, in a proportion that shows in how both change from one line to the next.
 /// Taking that part out leaves the result exact (up to the fixed point) where nothing overlaps,
 /// and touches nothing where the edges do not show.
-///
-/// Also returns an estimate of the variance of the result.
-fn correct<'a>(lines: impl Iterator<Item = &'a LineSum>, area: f64) -> (f64, f64) {
-    let (mut hits, mut winding, mut count) = (0i64, 0i64, 0i32);
-    let (mut both, mut square, mut own) = (0.0, 0.0, 0.0);
-    let mut previous: Option<&LineSum> = None;
+fn correct(lines: &[LineSum], area: f64) -> f64 {
+    let (mut hits, mut winding) = (0i64, 0i64);
     for line in lines {
         hits += i64::from(line.hits);
         winding += i64::from(line.winding);
-        count += 1;
-        if let Some(previous) = previous {
-            let hits = f64::from(line.hits - previous.hits);
-            let winding = f64::from(line.winding - previous.winding);
-            both += hits * winding;
-            square += winding * winding;
-            own += hits * hits;
-        }
-        previous = Some(line);
     }
-    let samples = f64::from(count) * BAND_BINS as f64;
+    let samples = (lines.len() * BAND_BINS) as f64;
     let cover = hits as f64 / samples;
-    let missing = area - winding as f64 / samples;
-    // From the squares of the changes to the variance of the mean of all the lines, as if they had
-    // nothing to do with each other.
-    let scale = 0.5 / (f64::from(count - 1) * f64::from(count) * (BAND_BINS * BAND_BINS) as f64);
+    let (mut both, mut square) = (0.0, 0.0);
+    for pair in lines.windows(2) {
+        let hits = f64::from(pair[1].hits - pair[0].hits);
+        let winding = f64::from(pair[1].winding - pair[0].winding);
+        both += hits * winding;
+        square += winding * winding;
+    }
     if both == 0.0 || square == 0.0 {
-        return (cover, own * scale + missing * missing);
+        return cover;
     }
     let beta = (both / square).clamp(-1.0, 1.0);
-    let rest = (own - beta * (2.0 * both - beta * square)).max(0.0);
-    // The proportion is not exact either.
-    let error = rest * (scale + missing * missing / square);
-    ((cover + beta * missing).clamp(0.0, 1.0), error)
+    (cover + beta * (area - winding as f64 / samples)).clamp(0.0, 1.0)
 }
 
 /// A run of crossings in one pixel, in fixed point with 20 fractional bits per bin.
@@ -2032,48 +1964,67 @@ struct Span {
 }
 
 impl Span {
-    const SCALE: f64 = (1u32 << 30) as f64;
-    /// Past the last place, at the right side of the pixel.
-    const END: f64 = Self::SCALE + (1u32 << FRACTION) as f64;
+    const SCALE: f64 = (BAND_BINS << 20) as f64;
 
     /// Lines that it crosses.
     fn lines(&self) -> std::ops::Range<usize> {
         usize::from(self.start)..usize::from(self.last) + 1
     }
 
-    /// Adds the crossings with the lines of a tile: one of each `1 << shift` from line `first`.
-    /// Returns how many there are.
-    fn scatter_tile(spans: &[Self], tile: &mut Tile, first: usize, shift: u32) -> usize {
-        let first = first as i32;
-        let round = (1 << shift) - 1;
-        let mut total = 0;
-        for span in spans {
-            let (start, last) = (i32::from(span.start), i32::from(span.last));
-            let from = (start + round - first) >> shift;
-            let to = (last + round + 1 - first) >> shift;
-            if from >= to {
-                continue;
-            }
-            total += (to - from) as usize;
-            let skipped = (from << shift) + first - start;
-            let mut at = span.at.wrapping_add(span.step.wrapping_mul(skipped));
-            let step = span.step.wrapping_mul(1 << shift);
-            let dir = i16::from(span.dir);
-            let (mut lane, end) = (from as usize, to as usize);
-            while lane + 8 <= end {
-                add_lanes::<8>(tile, lane, &mut at, step, dir);
+    /// Adds the crossings with the lines of the tile that starts at line `first`. Those at the
+    /// right side of the pixel go to `carry`.
+    #[inline(always)]
+    fn scatter_tile(&self, first: usize, tile: &mut Tile, carry: &mut [i32; MAX_BAND_LINES]) {
+        /// From here on, the phase could take a crossing out of the pixel.
+        const SAFE: u32 = ((BAND_BINS - 1) as u32) << 20;
+        let lines = self.lines();
+        let start = lines.start.max(first);
+        let end = lines.end.min(first + LANES);
+        if start >= end {
+            return;
+        }
+        let dir = i16::from(self.dir);
+        let at_line = |line: usize| {
+            let steps = (line - lines.start) as i32;
+            self.at.wrapping_add(self.step.wrapping_mul(steps))
+        };
+        let mut at = at_line(start);
+        let mut phase = (start as u32).wrapping_mul(PHASE) | (1 << 23);
+        if (at as u32) < SAFE && (at_line(end - 1) as u32) < SAFE {
+            let mut visit = |lane: usize| {
+                let bin = (at.wrapping_add((phase >> 12) as i32) as u32 >> 20) as usize;
+                // The mask changes nothing, but saves the bounds check.
+                let change = &mut tile[(bin * LANES + lane) & (BAND_BINS * LANES - 1)];
+                *change = change.wrapping_add(dir);
+                phase = phase.wrapping_add(PHASE);
+                at = at.wrapping_add(self.step);
+            };
+            let mut lane = start % LANES;
+            for _ in 0..(end - start) / 8 {
+                visit(lane);
+                visit(lane + 1);
+                visit(lane + 2);
+                visit(lane + 3);
+                visit(lane + 4);
+                visit(lane + 5);
+                visit(lane + 6);
+                visit(lane + 7);
                 lane += 8;
             }
-            if lane + 4 <= end {
-                add_lanes::<4>(tile, lane, &mut at, step, dir);
-                lane += 4;
+            for i in 0..(end - start) % 8 {
+                visit(lane + i);
             }
-            while lane < end {
-                add_lanes::<1>(tile, lane, &mut at, step, dir);
-                lane += 1;
-            }
+            return;
         }
-        total
+        for (line, carry) in (start..end).zip(&mut carry[start..end]) {
+            let bin = (at.wrapping_add((phase >> 12) as i32) >> 20).max(0) as usize;
+            match tile.get_mut(bin * LANES + line % LANES) {
+                Some(change) => *change += dir,
+                None => *carry += i32::from(dir),
+            }
+            phase = phase.wrapping_add(PHASE);
+            at = at.wrapping_add(self.step);
+        }
     }
 
     #[inline(always)]
@@ -2085,12 +2036,14 @@ impl Span {
         let mut total = 0;
         for span in spans {
             let mut at = span.at;
+            let mut phase = (u32::from(span.start).wrapping_mul(PHASE)) | (1 << 23);
             let dir = i32::from(span.dir);
             let slice = &mut rows[span.lines()];
             total += slice.len();
             let mut visit = |row: &mut T| {
-                let bin = (at >> FRACTION).clamp(0, BAND_BINS as i32);
+                let bin = (at.wrapping_add((phase >> 12) as i32) >> 20).clamp(0, BAND_BINS as i32);
                 add(row, bin as usize, dir);
+                phase = phase.wrapping_add(PHASE);
                 at = at.wrapping_add(span.step);
             };
             let (groups, tail) = slice.as_chunks_mut::<4>();
@@ -2105,25 +2058,6 @@ impl Span {
             }
         }
         total
-    }
-}
-
-/// Adds `dir` at the places where an edge crosses `N` lines of a tile, and moves `at` to the next one.
-#[inline(always)]
-fn add_lanes<const N: usize>(tile: &mut Tile, lane: usize, at: &mut i32, step: i32, dir: i16) {
-    // Counting from the first lane, all the places are known to be in the tile.
-    let Some(places) = tile
-        .as_flattened_mut()
-        .get_mut(lane..)
-        .and_then(|t| t.first_chunk_mut::<PLACES>())
-    else {
-        return;
-    };
-    for i in 0..N {
-        let bin = (*at as u32 >> FRACTION) as usize;
-        let change = &mut places[(bin * LANES + i) & (PLACES - 1)];
-        *change = change.wrapping_add(dir);
-        *at = at.wrapping_add(step);
     }
 }
 
@@ -2683,7 +2617,7 @@ mod tests {
                 let bin = (noise(&mut seed) * BAND_BINS as f64) as i32;
                 let start = (noise(&mut seed) * 40.0) as u8;
                 Span {
-                    at: bin << FRACTION,
+                    at: bin << 20,
                     step: 0,
                     start,
                     last: start + 23,
@@ -2750,237 +2684,6 @@ mod tests {
         // Less than a quarter of a level of gray, and never as much as a whole one.
         let rms = (sum / 12.0).sqrt();
         assert!(rms < 1e-3 && worst < 1.0 / 255.0, "{rms} {worst}");
-    }
-
-    /// Coverage of a row by the exact lengths inside along many lines, without bins nor tiles.
-    fn line_covers(edges: &[Edge], rule: FillRule, width: i32, y: i32) -> Vec<f64> {
-        const LINES: usize = 400;
-        let mut covers = vec![0.0; width as usize];
-        for line in 0..LINES {
-            let at = f64::from(y) + (line as f64 + 0.5) / LINES as f64;
-            let mut crossings = edges
-                .iter()
-                .filter(|e| e.y0 <= at && at < e.y1)
-                .map(|e| {
-                    let t = (at - e.y0) / (e.y1 - e.y0);
-                    (e.x0 + (e.x1 - e.x0) * t, e.dir)
-                })
-                .collect::<Vec<_>>();
-            crossings.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
-            let mut winding = 0;
-            let ends = crossings.iter().skip(1).map(|c| c.0);
-            for (&(from, dir), to) in crossings.iter().zip(ends.chain([f64::from(width)])) {
-                winding += dir;
-                if inside(rule, winding) {
-                    for x in from as usize..(to.ceil() as usize).min(covers.len()) {
-                        let left = x as f64;
-                        covers[x] += (to.min(left + 1.0) - from.max(left)).max(0.0) / LINES as f64;
-                    }
-                }
-            }
-        }
-        covers
-    }
-
-    #[test]
-    fn dense_bands_match_line_integration_with_both_rules() {
-        // Slivers that lean less than a pixel in the band, a few, and several in each row.
-        for (width, lean, sliver) in [(3, 0.9, 5e-4), (6, 4.0, 1e-3), (12, 10.0, 2e-3)] {
-            let mut seed = 1234;
-            let random = (0..12000).map(|_| noise(&mut seed)).collect::<Vec<_>>();
-            let room = f64::from(width) - lean - 0.1;
-            let edges = slivers(
-                (500 * width as usize).max(3000),
-                sliver,
-                |i| {
-                    // Half of them go the other way.
-                    let x = room * random[(2 * i) % 12000];
-                    if i % 2 == 0 { x } else { x + lean }
-                },
-                |i| {
-                    let lean = lean * random[(2 * i + 1) % 12000];
-                    if i % 2 == 0 { lean } else { -lean }
-                },
-            );
-            for rule in [FillRule::NonZero, FillRule::EvenOdd] {
-                let covers = dense_covers(&edges, rule, width);
-                let (mut sum, mut worst, mut partial) = (0.0f64, 0.0f64, 0);
-                for y in [0, 15] {
-                    let expected = line_covers(&edges, rule, width, y);
-                    for (found, expected) in covers[y as usize].iter().zip(expected) {
-                        partial += usize::from(expected > 0.05 && expected < 0.95);
-                        sum += (found - expected).powi(2);
-                        worst = worst.max((found - expected).abs());
-                    }
-                }
-                let rms = (sum / f64::from(2 * width)).sqrt();
-                assert!(partial > 5, "{width} {rule:?}: {partial}");
-                assert!(
-                    rms < 1.5e-3 && worst < 1.5 / 255.0,
-                    "{width} {rule:?}: {rms} {worst}"
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn dense_bands_do_not_depend_on_where_they_are() {
-        let mut seed = 9;
-        let random = (0..6000).map(|_| noise(&mut seed)).collect::<Vec<_>>();
-        let edges = slivers(
-            3000,
-            5e-4,
-            |i| 0.1 + 1.7 * random[2 * i],
-            |i| random[2 * i + 1],
-        );
-        let ids = (0..edges.len() as u32).collect::<Vec<_>>();
-        for rule in [FillRule::NonZero, FillRule::EvenOdd] {
-            let whole = dense_covers(&edges, rule, 3);
-            // Only some of the rows, in the same band and in another one on the negative side.
-            // There the coordinates round in another way, which may move a few samples.
-            for (dx, dy, margin) in [(0, 0, 0.0), (-64, -32, 1e-3)] {
-                let moved = edges
-                    .iter()
-                    .map(|e| Edge {
-                        x0: e.x0 + f64::from(dx),
-                        y0: e.y0 + f64::from(dy),
-                        x1: e.x1 + f64::from(dx),
-                        y1: e.y1 + f64::from(dy),
-                        dir: e.dir,
-                    })
-                    .collect::<Vec<_>>();
-                for (from, to) in [(0, 16), (0, 1), (5, 9), (15, 16)] {
-                    let area = IRect::new(dx, from + dy, dx + 3, to + dy);
-                    let mut rows = vec![[0.0; 3]; 16];
-                    let mut emit = |y: i32, runs: &[Run], _: &[Points]| {
-                        for run in runs {
-                            let columns = (run.x0 - dx) as usize..(run.x1 - dx) as usize;
-                            rows[(y - dy) as usize][columns].fill(f64::from(run.cover));
-                        }
-                    };
-                    assert!(Scanner::default().sample_band(&moved, &ids, rule, area, &mut emit));
-                    for (y, row) in rows.iter().enumerate() {
-                        let inside = (from..to).contains(&(y as i32));
-                        for (x, found) in row.iter().enumerate() {
-                            let expected = if inside { whole[y][x] } else { 0.0 };
-                            assert!(
-                                (found - expected).abs() <= margin,
-                                "{rule:?} {dx} ({x},{y}): {found} {expected}"
-                            );
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn dense_bands_end_at_the_sides_of_the_area() {
-        // Upright slivers, with the first and the last on the sides themselves.
-        let (count, width) = (3000, 1.0 / 4096.0);
-        let step = (2.0 - width) / (count - 1) as f64;
-        let edges = slivers(count, width, |i| i as f64 * step, |_| 0.0);
-        for rule in [FillRule::NonZero, FillRule::EvenOdd] {
-            let covers = dense_covers(&edges, rule, 2);
-            for (y, row) in covers.iter().enumerate() {
-                let mut expected = [0.0; 2];
-                for pair in edges.chunks_exact(2) {
-                    let height = (pair[0].y1 - y as f64).clamp(0.0, 1.0);
-                    for (x, sum) in expected.iter_mut().enumerate() {
-                        let (from, to) = (pair[0].x0.max(x as f64), pair[1].x0);
-                        *sum += height * (to.min(x as f64 + 1.0) - from).max(0.0);
-                    }
-                }
-                for (found, expected) in row.iter().zip(expected) {
-                    assert!((found - expected).abs() < 1e-6, "{y}: {found} {expected}");
-                }
-            }
-            // Beyond them the band goes to the general path, and nothing of it may be emitted.
-            let ids = (0..edges.len() as u32).collect::<Vec<_>>();
-            let area = IRect::new(0, 0, 1, 16);
-            let mut emit = |_: i32, _: &[Run], _: &[Points]| panic!();
-            assert!(!Scanner::default().sample_band(&edges, &ids, rule, area, &mut emit));
-        }
-    }
-
-    #[test]
-    fn dense_bands_keep_any_winding() {
-        // Pairs that cancel out, to cut all the rows at many heights.
-        let mut cuts = Vec::new();
-        for y in 0..16 {
-            for j in 1..=20 {
-                let top = f64::from(y) + f64::from(j) / 32.0;
-                cuts.push(edge(0.5, top, 0.75, top + 0.125));
-                cuts.push(edge(0.75, top + 0.125, 0.5, top));
-            }
-        }
-        // Around the limits of the counters of a tile, and far beyond.
-        for count in [127, 128, 16_383, 32_766, 32_767, 32_768, 70_001] {
-            for down in [true, false] {
-                let mut edges = cuts.clone();
-                for _ in 0..count {
-                    let (a, b) = if down { (-1.0, 17.0) } else { (17.0, -1.0) };
-                    edges.push(edge(0.25, a, 0.25, b));
-                    edges.push(edge(1.5, b, 1.5, a));
-                }
-                for rule in [FillRule::NonZero, FillRule::EvenOdd] {
-                    let expected = if inside(rule, count) {
-                        [0.75, 0.5, 0.0]
-                    } else {
-                        [0.0; 3]
-                    };
-                    for row in dense_covers(&edges, rule, 3) {
-                        for (found, expected) in row.iter().zip(expected) {
-                            assert!(
-                                (found - expected).abs() < 1e-6,
-                                "{count} {rule:?}: {found} {expected}"
-                            );
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn lines_that_are_not_sampled_still_move_their_fronts() {
-        let mut seed = 21;
-        for n in [16usize, 32, 64, 128, 256] {
-            let spans = (0..200)
-                .map(|i| {
-                    let a = (noise(&mut seed) * n as f64) as u8;
-                    let b = (noise(&mut seed) * n as f64) as u8;
-                    Span {
-                        at: (noise(&mut seed) * Span::SCALE) as i32,
-                        step: 0,
-                        start: a.min(b),
-                        last: a.max(b),
-                        dir: [1, -1, 3, -64][i % 4],
-                    }
-                })
-                .collect::<Vec<_>>();
-            let area = spans
-                .iter()
-                .map(|s| {
-                    let height = s.lines().len() as f64 / n as f64;
-                    f64::from(s.dir) * height * (1.0 - f64::from(s.at) / Span::SCALE)
-                })
-                .sum::<f64>();
-            // The last ones leave a single sample in each group, and need the wide counters.
-            for front in [0, -5, 20_000, 40_000] {
-                for rule in [FillRule::NonZero, FillRule::EvenOdd] {
-                    let mut fronts = vec![front; n];
-                    let area = area + f64::from(front);
-                    let cover = Scanner::default().span_grid(&spans, rule, &mut fronts, area);
-                    assert!((0.0..=1.0).contains(&cover));
-                    for (line, found) in fronts.iter().enumerate() {
-                        let crossing = spans.iter().filter(|s| s.lines().contains(&line));
-                        let change = crossing.map(|s| i32::from(s.dir)).sum::<i32>();
-                        assert_eq!(*found, front + change, "{n} {line}");
-                    }
-                }
-            }
-        }
     }
 
     #[test]

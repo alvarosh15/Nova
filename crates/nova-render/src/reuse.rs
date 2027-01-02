@@ -37,7 +37,7 @@ use std::cell::{OnceCell, RefCell};
 use std::collections::HashMap;
 use std::ops::Range;
 use std::rc::Rc;
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 
 /// Work units that a group has to take in a page before it is worth drawing it apart.
 const MIN_WORK: u64 = 1 << 21;
@@ -173,6 +173,8 @@ struct Known {
     plate_texels: usize,
     /// Dictionary, coordinates in the unit square of the group that uses it and values.
     masks: Vec<(Rc<SoftMaskDict>, Matrix, Option<Arc<SmoothMask>>)>,
+    /// Weak references to plates currently retained by active enclosing recipe frames.
+    retained: Vec<Weak<Compact>>,
 }
 
 struct KnownRecipe {
@@ -470,11 +472,7 @@ impl Renderer<'_> {
         let Some(needed) = Compact::checked_byte_size_for(size) else {
             return Ok(None);
         };
-        let retained = retained_plate_bytes(
-            &recipe,
-            known,
-            self.group_uses.get(&NOTES).and_then(|u| u.notes.as_deref()),
-        );
+        let retained = retained_plate_bytes(Some(&recipe), known);
         let available = self
             .budget
             .max_memory_bytes
@@ -483,14 +481,9 @@ impl Renderer<'_> {
         if needed > available {
             return Ok(None);
         }
-        // What has been drawn for what is inside of it is no longer needed, and can take as much: if
-        // there is no room for everything, it goes before drawing and not after.
-        let others = self.groups.keys().count().max(1);
-        let share = needed.div_ceil(others);
-        self.groups
-            .weigh(|group| group.byte_size().saturating_add(share));
+        // Evict cached textures so live retained plates + remaining cache + new plate stay in budget.
+        self.groups.trim_to(available.saturating_sub(needed));
         let plate = cook(&recipe, size, available, &self.work);
-        self.groups.weigh(GroupTexture::byte_size);
         known.recipes.retain(|k| !Arc::ptr_eq(&k.recipe, &recipe));
         // Something that overlaps too much may still be drawn in another way, if there is work left.
         let Ok(plate) = plate else {
@@ -918,9 +911,25 @@ impl Renderer<'_> {
         let of = match (plate, resolution) {
             (Some(plate), _) => Some(Ingredient::Texture(plate)),
             (None, Some(resolution)) => {
-                match self.group_texture(ctx, key, form, &place, &resolution)? {
-                    Some(Texels::AtPoints(texels)) => Some(Ingredient::Texture(texels)),
-                    _ => None,
+                let needed = Compact::checked_byte_size_for((resolution.width, resolution.height));
+                let retained = retained_plate_bytes(None, &mut notes.known);
+                let available = self
+                    .budget
+                    .max_memory_bytes
+                    .saturating_sub(self.layer_bytes)
+                    .saturating_sub(retained);
+                let group = GroupKey::new(key, &resolution);
+                let cached = self.groups.contains_key(&group);
+                if !cached && needed.is_none_or(|b| b > available) {
+                    None
+                } else {
+                    if !cached && let Some(b) = needed {
+                        self.groups.trim_to(available.saturating_sub(b));
+                    }
+                    match self.group_texture(ctx, key, form, &place, &resolution)? {
+                        Some(Texels::AtPoints(texels)) => Some(Ingredient::Texture(texels)),
+                        _ => None,
+                    }
                 }
             }
             (None, None) => {
@@ -932,6 +941,9 @@ impl Renderer<'_> {
         let Some(of) = of else {
             return Ok(());
         };
+        if let Ingredient::Texture(ref texels) = of {
+            notes.known.retained.push(Arc::downgrade(texels));
+        }
         let mask = match &gs.soft_mask {
             Some(mask) => match self.smooth_mask(gs, mask, notes)? {
                 Some(mask) => Some(mask),
@@ -1144,9 +1156,9 @@ fn from_square(area: Rect) -> Matrix {
     Matrix::new(area.width(), 0.0, 0.0, area.height(), area.x0, area.y0)
 }
 
-/// Total bytes of distinct `Compact` plates currently kept alive by `recipe`, `known`, and any
-/// enclosing recipe notes being recorded (even if already evicted from `self.groups`).
-fn retained_plate_bytes(recipe: &Recipe, known: &Known, notes: Option<&Notes>) -> usize {
+/// Total bytes of distinct live `Compact` plates currently kept alive by `recipe`, `known.recipes`,
+/// and any enclosing active recipe frames tracked via `known.retained` (even after cache eviction).
+fn retained_plate_bytes(recipe: Option<&Recipe>, known: &mut Known) -> usize {
     use std::collections::HashSet;
 
     fn visit_steps(
@@ -1174,12 +1186,14 @@ fn retained_plate_bytes(recipe: &Recipe, known: &Known, notes: Option<&Notes>) -
     let mut seen_recipes = HashSet::new();
     let mut seen_plates = HashSet::new();
     let mut total = 0usize;
-    visit_steps(
-        &recipe.steps,
-        &mut seen_recipes,
-        &mut seen_plates,
-        &mut total,
-    );
+    if let Some(recipe) = recipe {
+        visit_steps(
+            &recipe.steps,
+            &mut seen_recipes,
+            &mut seen_plates,
+            &mut total,
+        );
+    }
     for entry in &known.recipes {
         if seen_recipes.insert(Arc::as_ptr(&entry.recipe) as usize) {
             visit_steps(
@@ -1190,14 +1204,16 @@ fn retained_plate_bytes(recipe: &Recipe, known: &Known, notes: Option<&Notes>) -
             );
         }
     }
-    if let Some(notes) = notes {
-        visit_steps(
-            &notes.steps,
-            &mut seen_recipes,
-            &mut seen_plates,
-            &mut total,
-        );
-    }
+    known.retained.retain(|weak| {
+        if let Some(plate) = weak.upgrade() {
+            if seen_plates.insert(Arc::as_ptr(&plate) as usize) {
+                total = total.saturating_add(plate.byte_size());
+            }
+            true
+        } else {
+            false
+        }
+    });
     total
 }
 
@@ -1926,5 +1942,23 @@ mod tests {
                 _ => {}
             }
         }
+    }
+
+    #[test]
+    fn retained_plate_bytes_tracks_enclosing_frames_after_eviction() {
+        let mut canvas = Canvas::transparent(IRect::new(0, 0, 64, 64), 1 << 20).unwrap();
+        canvas.data.fill(1.0);
+        let p1 = Arc::new(Compact::new(&canvas, usize::MAX).unwrap());
+        let p2 = Arc::new(Compact::new(&canvas, usize::MAX).unwrap());
+        let sz = p1.byte_size();
+        assert!(sz > 0);
+        let mut known = Known::default();
+        known.retained.push(Arc::downgrade(&p1));
+        known.retained.push(Arc::downgrade(&p1)); // duplicate pointer counted once
+        known.retained.push(Arc::downgrade(&p2));
+        assert_eq!(retained_plate_bytes(None, &mut known), sz * 2);
+        drop(p2);
+        assert_eq!(retained_plate_bytes(None, &mut known), sz);
+        assert_eq!(known.retained.len(), 2); // dead weak pruned
     }
 }

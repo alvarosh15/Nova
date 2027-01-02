@@ -2907,6 +2907,41 @@ fn dense_band_alternating_thin_stripes_are_not_erased() {
 }
 
 #[test]
+fn dense_band_interior_varying_width_stripes_do_not_alias() {
+    // Alternating interior stripes with identical crossing counts per line but different widths
+    // (0.01 on sampled stride lines, 0.75 on intermediate lines) must not alias to near-white.
+    for op in ["f", "f*"] {
+        let mut content = String::new();
+        for i in 0..4100 {
+            let x = 2.0 + f64::from(i) / 100.0;
+            content.push_str(&format!(
+                "{x:.4} 80 m {:.4} 100 l {:.4} 100 l {:.4} 80 l h ",
+                x + 0.001,
+                x + 0.006,
+                x + 0.005,
+            ));
+        }
+        for j in 0..256 {
+            let y = 100.0 - f64::from(j) / 16.0;
+            let (x0, w) = if j % 2 == 0 {
+                (0.495, 0.01)
+            } else {
+                (0.125, 0.75)
+            };
+            let (start, width) = if (j / 2) % 2 == 0 {
+                (x0, w)
+            } else {
+                (x0 + w, -w)
+            };
+            content.push_str(&format!("{start} {y} {width} -0.0625 re "));
+        }
+        content.push_str(op);
+        let page = Doc::new().render(content);
+        page.check((0, 95), [158, 158, 158], 6);
+    }
+}
+
+#[test]
 fn composite_group_plate_respects_memory_budget() {
     let pdf = Doc::new()
         .resources("/XObject << /F 10 0 R >>")
