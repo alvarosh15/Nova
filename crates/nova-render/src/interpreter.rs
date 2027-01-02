@@ -1714,7 +1714,18 @@ impl<'a> Renderer<'a> {
         }
         self.clip_to_box(&mut ctx, form.bbox)?;
         // Marks outside the group have no shape, so its area is enough.
-        let layer = Layer::isolated(ctx.gs.clip.bounds, &self.budget)?;
+        let mask_cmyk = form.group_cmyk == Some(true) && self.loader.may_blend(&ctx.resources);
+        let mask_knockout = form.group.is_some_and(|g| g.knockout);
+        let layer = if mask_cmyk || mask_knockout {
+            let root = Layer::isolated(ctx.gs.clip.bounds, &self.budget)?;
+            let kind = GroupKind {
+                isolated: true,
+                knockout: mask_knockout,
+            };
+            root.nested_with_cs(ctx.gs.clip.bounds, kind, mask_cmyk, &self.budget)?
+        } else {
+            Layer::isolated(ctx.gs.clip.bounds, &self.budget)?
+        };
         let rect = layer.rect();
         let layer = self.on_layer(layer, |r| {
             r.run_content(dict.group_ref, &mut ctx, &form.content)

@@ -459,9 +459,14 @@ impl Layer {
         let mut layer = Self::isolated(rect, budget)?;
         layer.knockout = kind.knockout;
         if cmyk {
+            // Preflight worst-case peak allocation: CMYK data (5), optional backdrop (5) +
+            // group_alpha (1), optional shape (1), and RGB finish canvas (4) = up to 16 f32/px.
+            let floats_per_px: usize = if !kind.isolated { 11 } else { 5 }
+                + usize::from(self.knockout || self.shape.is_some())
+                + 4;
             let bytes = rect
                 .area()
-                .checked_mul(5 * size_of::<f32>())
+                .checked_mul(floats_per_px * size_of::<f32>())
                 .ok_or_else(|| {
                     NovaError::LimitExceeded("CMYK group exceeds memory limit".into())
                 })?;
@@ -748,7 +753,7 @@ impl Layer {
             area = area.intersect(canvas.rect);
         }
         if let Source::RasterCmyk(buf, src_rect, _) = source {
-            if buf.is_empty() {
+            if buf.is_empty() || buf.len() < src_rect.area().saturating_mul(5) {
                 return;
             }
             area = area.intersect(src_rect);
@@ -810,7 +815,7 @@ impl Layer {
             area = area.intersect(canvas.rect);
         }
         if let Source::RasterCmyk(buf, src_rect, _) = source {
-            if buf.is_empty() {
+            if buf.is_empty() || buf.len() < src_rect.area().saturating_mul(5) {
                 return;
             }
             area = area.intersect(src_rect);
@@ -1114,6 +1119,25 @@ fn paint_band(
         if let Source::Raster(canvas, meaning) = source {
             raster = canvas.row(y, area.x0, area.x1);
             let alphas = raster.chunks_exact(4).map(|px| px[3]);
+            match meaning {
+                AlphaMeaning::Shape => shape.iter_mut().zip(alphas).for_each(|(s, a)| *s *= a),
+                AlphaMeaning::Opacity => opacity.iter_mut().zip(alphas).for_each(|(q, a)| *q *= a),
+                AlphaMeaning::Both(own) => {
+                    let own = own.row(y, area.x0, area.x1);
+                    for (((s, q), a), o) in shape.iter_mut().zip(&mut opacity).zip(alphas).zip(own)
+                    {
+                        *s *= o;
+                        *q *= if *o > 0.0 { (a / o).min(1.0) } else { 0.0 };
+                    }
+                }
+            }
+        }
+        if let Source::RasterCmyk(buf, src_rect, meaning) = source {
+            let sw = src_rect.width();
+            let sy = (y - src_rect.y0) as usize;
+            let sx = (area.x0 - src_rect.x0) as usize;
+            let row_slice = &buf[(sy * sw + sx) * 5..(sy * sw + sx + n) * 5];
+            let alphas = row_slice.chunks_exact(5).map(|px| px[4]);
             match meaning {
                 AlphaMeaning::Shape => shape.iter_mut().zip(alphas).for_each(|(s, a)| *s *= a),
                 AlphaMeaning::Opacity => opacity.iter_mut().zip(alphas).for_each(|(q, a)| *q *= a),

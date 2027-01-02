@@ -447,19 +447,22 @@ pub fn blend_cmyk(cb: [f64; 4], cs: [f64; 4], mode: BlendMode) -> [f64; 4] {
             1.0 - blend_channel(1.0 - cb[3], 1.0 - cs[3], mode),
         ];
     }
-    let to_rgb = |c: [f64; 4]| {
-        [
-            1.0 - (c[0] + c[3]).min(1.0),
-            1.0 - (c[1] + c[3]).min(1.0),
-            1.0 - (c[2] + c[3]).min(1.0),
-        ]
+    // ISO 32000-1 §11.3.5.3 Table 137: non-separable modes on subtractive CMYK
+    // operate on the CMY complements independently and preserve backdrop K for
+    // Hue, Saturation, and Color, or source K for Luminosity.
+    let cb_cmy = [1.0 - cb[0], 1.0 - cb[1], 1.0 - cb[2]];
+    let cs_cmy = [1.0 - cs[0], 1.0 - cs[1], 1.0 - cs[2]];
+    let blended = blend_rgb(cb_cmy, cs_cmy, mode);
+    let k = match mode {
+        BlendMode::Luminosity => cs[3],
+        _ => cb[3],
     };
-    let blended = blend_rgb(to_rgb(cb), to_rgb(cs), mode);
-    let c = 1.0 - blended[0];
-    let m = 1.0 - blended[1];
-    let y = 1.0 - blended[2];
-    let k = c.min(m).min(y);
-    [clamp01(c - k), clamp01(m - k), clamp01(y - k), clamp01(k)]
+    [
+        clamp01(1.0 - blended[0]),
+        clamp01(1.0 - blended[1]),
+        clamp01(1.0 - blended[2]),
+        clamp01(k),
+    ]
 }
 
 /// Basic PDF source-over compositing in subtractive CMYK (ISO 32000-1 §11.3.3 & §11.3.5.1).

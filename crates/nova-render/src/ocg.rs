@@ -3,6 +3,7 @@
 use nova_core::NovaResult;
 use nova_parse::{ObjRef, PdfDict, PdfDoc, PdfObj};
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 
 /// Limit of operands visited while evaluating one membership dictionary.
 const MAX_EXPRESSION_NODES: usize = 10_000;
@@ -148,48 +149,90 @@ enum ExprOp {
     Or,
 }
 
-struct ExprFrame {
+enum Anchor<'a> {
+    Root(&'a PdfObj),
+    Shared(Arc<PdfObj>),
+}
+
+impl Anchor<'_> {
+    fn get(&self, path: &[usize]) -> Option<&PdfObj> {
+        let mut cur = match self {
+            Self::Root(obj) => *obj,
+            Self::Shared(arc) => arc.as_ref(),
+        };
+        for &idx in path {
+            cur = cur.as_array()?.get(idx)?;
+        }
+        Some(cur)
+    }
+}
+
+struct ExprFrame<'a> {
     key: Option<ObjRef>,
+    /// Outer anchor and path (already pointing at the parent array) if this frame entered via `Ref`.
+    prev_anchor: Option<(Anchor<'a>, Vec<usize>)>,
     op: ExprOp,
-    operands: Vec<PdfObj>,
-    next: usize,
+    next_idx: usize,
+    len: usize,
     acc: bool,
 }
 
 impl Expression<'_> {
     fn value(&mut self, root: &PdfObj) -> Option<bool> {
-        let mut stack: Vec<ExprFrame> = Vec::new();
+        let mut stack: Vec<ExprFrame<'_>> = Vec::new();
         let mut visiting: HashSet<ObjRef> = HashSet::new();
-        let mut pending: Option<PdfObj> = Some(root.clone());
+        let mut anchor = Anchor::Root(root);
+        let mut path: Vec<usize> = Vec::new();
+        let mut entering = true;
         let mut result: Option<bool> = None;
 
         loop {
-            if let Some(node) = pending.take() {
+            if entering {
+                entering = false;
                 self.nodes += 1;
                 if self.nodes > MAX_EXPRESSION_NODES {
                     return None;
                 }
-                let shared;
-                let (object, key) = match &node {
-                    PdfObj::Ref(r) => {
-                        if let Some(&known) = self.memo.get(r) {
-                            result = Some(known);
-                            continue;
-                        }
-                        if !visiting.insert(*r) {
+                let at_root = stack.is_empty();
+                let mut key = None;
+                let mut prev_anchor = None;
+
+                if let Some(PdfObj::Ref(r)) = anchor.get(&path) {
+                    let r = *r;
+                    if let Some(&known) = self.memo.get(&r) {
+                        if at_root {
+                            // Root must be an array expression, never a bare OCG.
                             return None;
                         }
-                        shared = self.doc.resolve_ref(*r).ok()?;
-                        (&*shared, Some(*r))
+                        path.pop();
+                        result = Some(known);
+                        continue;
                     }
-                    direct => (direct, None),
-                };
-                match object {
-                    PdfObj::Dict(_) => {
+                    if !visiting.insert(r) {
+                        return None;
+                    }
+                    let shared = self.doc.resolve_ref(r).ok()?;
+                    let mut saved_path = std::mem::take(&mut path);
+                    if !at_root {
+                        saved_path.pop();
+                    }
+                    let saved_anchor = std::mem::replace(&mut anchor, Anchor::Shared(shared));
+                    prev_anchor = Some((saved_anchor, saved_path));
+                    key = Some(r);
+                }
+
+                match anchor.get(&path)? {
+                    PdfObj::Dict(_) if !at_root => {
                         let val = !key.is_some_and(|r| self.content.hidden.contains(&r));
                         if let Some(r) = key {
                             visiting.remove(&r);
                             self.memo.insert(r, val);
+                        }
+                        if let Some((saved_anchor, saved_path)) = prev_anchor {
+                            anchor = saved_anchor;
+                            path = saved_path;
+                        } else {
+                            path.pop();
                         }
                         result = Some(val);
                     }
@@ -203,15 +246,17 @@ impl Expression<'_> {
                             b"Or" if !operands.is_empty() => (ExprOp::Or, false),
                             _ => return None,
                         };
-                        let first = operands[0].clone();
+                        let len = items.len();
                         stack.push(ExprFrame {
                             key,
+                            prev_anchor,
                             op,
-                            operands: operands.to_vec(),
-                            next: 1,
+                            next_idx: 2,
+                            len,
                             acc: init,
                         });
-                        pending = Some(first);
+                        path.push(1);
+                        entering = true;
                     }
                     _ => return None,
                 }
@@ -224,15 +269,22 @@ impl Expression<'_> {
                     ExprOp::And => frame.acc &= val,
                     ExprOp::Or => frame.acc |= val,
                 }
-                if frame.next < frame.operands.len() {
-                    let next_operand = frame.operands[frame.next].clone();
-                    frame.next += 1;
-                    pending = Some(next_operand);
+                if frame.next_idx < frame.len {
+                    let idx = frame.next_idx;
+                    frame.next_idx += 1;
+                    path.push(idx);
+                    entering = true;
                 } else {
                     let finished = stack.pop().unwrap();
                     if let Some(r) = finished.key {
                         visiting.remove(&r);
                         self.memo.insert(r, finished.acc);
+                    }
+                    if let Some((saved_anchor, saved_path)) = finished.prev_anchor {
+                        anchor = saved_anchor;
+                        path = saved_path;
+                    } else if !stack.is_empty() {
+                        path.pop();
                     }
                     result = Some(finished.acc);
                 }

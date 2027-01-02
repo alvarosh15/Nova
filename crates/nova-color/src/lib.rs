@@ -851,6 +851,17 @@ mod tests {
             approx(*got, expected, 1e-12);
         }
 
+        // Non-separable CMYK modes (§11.3.5.3 Table 137): K is preserved from backdrop
+        // (Hue/Saturation/Color) or source (Luminosity).
+        let c_color = blend_cmyk([0.2, 0.4, 0.6, 0.3], [0.8, 0.1, 0.2, 0.7], BlendMode::Color);
+        approx(c_color[3], 0.3, 1e-12);
+        let c_lum = blend_cmyk(
+            [0.2, 0.4, 0.6, 0.3],
+            [0.8, 0.1, 0.2, 0.7],
+            BlendMode::Luminosity,
+        );
+        approx(c_lum[3], 0.7, 1e-12);
+
         // Source-over in CMYK with Screen.
         let (out, alpha) = composite_src_over_cmyk(
             [0.0, 0.0, 0.0, 1.0],

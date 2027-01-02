@@ -959,7 +959,8 @@ fn type3_extent(loader: &ResourceLoader<'_>, dict: &PdfDict, font: &Font) -> (f6
 /// CMap given by name or as a stream, with the one it is based on. `None` if it cannot be used.
 fn read_cmap(loader: &ResourceLoader<'_>, object: &PdfObj, depth: usize) -> Option<CMap> {
     let mut visited = Vec::new();
-    read_cmap_inner(loader, object, depth, &mut visited)
+    let mut total_decoded = 0usize;
+    read_cmap_inner(loader, object, depth, &mut visited, &mut total_decoded)
 }
 
 fn read_cmap_inner(
@@ -967,6 +968,7 @@ fn read_cmap_inner(
     object: &PdfObj,
     depth: usize,
     visited: &mut Vec<ObjRef>,
+    total_decoded: &mut usize,
 ) -> Option<CMap> {
     if depth > MAX_CMAP_DEPTH {
         return None;
@@ -981,13 +983,25 @@ fn read_cmap_inner(
     let result = match loader.doc.resolve(object).ok()? {
         PdfObj::Name(name) => CMap::from_predefined(&String::from_utf8_lossy(&name)),
         PdfObj::Stream(stream) => {
-            let data = loader.decode(&stream).ok()?;
-            let mut cmap = CMap::parse(&data, &loader.budget).ok()?;
+            let mut cmap = {
+                let data = loader.decode(&stream).ok()?;
+                *total_decoded = total_decoded.saturating_add(data.len());
+                if *total_decoded > loader.budget.max_stream_output_bytes {
+                    return None;
+                }
+                CMap::parse(&data, &loader.budget).ok()?
+            };
             if let Some(mode) = loader.integer(&stream.dict, "WMode") {
                 cmap.wmode = u8::from(mode == 1);
             }
             if let Some(base) = stream.dict.get("UseCMap") {
-                cmap.set_base(read_cmap_inner(loader, base, depth + 1, visited)?);
+                cmap.set_base(read_cmap_inner(
+                    loader,
+                    base,
+                    depth + 1,
+                    visited,
+                    total_decoded,
+                )?);
             }
             Some(cmap)
         }

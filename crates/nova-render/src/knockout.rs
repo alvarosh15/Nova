@@ -434,7 +434,10 @@ impl Renderer<'_> {
         }
         let current = ctx.gs.share();
         let hidden = std::mem::take(&mut ctx.hidden);
-        if ctx.text.overflow.is_none() && !ctx.text.is_undecided {
+        if ctx.text.overflow.is_none()
+            && !ctx.text.is_undecided
+            && !self.loader.may_show_through(&ctx.resources)
+        {
             let is_opaque = shows.iter().all(|show| {
                 ctx.gs.replace(Rc::clone(&show.gs));
                 !self.shows_through(ctx)
@@ -511,8 +514,20 @@ impl Renderer<'_> {
                 self.on_layer(overflow.layer, |r| r.paint_overflow_chunk(ctx, &shows))
             };
             layer_res.and_then(|layer| {
-                let (canvas, shape) = self.finish(layer)?;
                 let plain = GraphicsState::new(Matrix::IDENTITY, Clip::rect(overflow.rect));
+                if layer.is_cmyk() && self.layer.is_cmyk() {
+                    self.work.charge(layer.rect().area() as u64 * 3)?;
+                    let (cmyk_buf, src_rect, shape) = layer.finish_cmyk();
+                    if cmyk_buf.is_empty() {
+                        return Ok(());
+                    }
+                    let meaning = shape
+                        .as_ref()
+                        .map_or(AlphaMeaning::Shape, AlphaMeaning::Both);
+                    let source = Source::RasterCmyk(&cmyk_buf, src_rect, meaning);
+                    return self.composite(&plain, source, None, 1.0);
+                }
+                let (canvas, shape) = self.finish(layer)?;
                 match &shape {
                     None => self.paint_canvas(&plain, canvas, None, 1.0),
                     Some(shape) => {
@@ -645,11 +660,17 @@ impl Renderer<'_> {
                     (Shape::Outline(outline), Some((bounds, bounds)))
                 }
                 Font::Type3(font) => {
-                    let Some(procedure) = font.procedure(&r.loader, glyph)? else {
-                        return Ok(());
+                    let analyzed = match font.cached_bounds(glyph) {
+                        Some(cached) => cached,
+                        None => {
+                            let Some(procedure) = font.procedure(&r.loader, glyph)? else {
+                                return Ok(());
+                            };
+                            r.work.charge(procedure.content.len() as u64)?;
+                            font.glyph_bounds(glyph, &procedure)
+                        }
                     };
                     let to_device = font.matrix.concat(to_device);
-                    let analyzed = font.glyph_bounds(glyph, &procedure);
                     single_paint = analyzed.single_paint;
                     if analyzed.exact && analyzed.rect.is_none() {
                         // Procedure produces no marks.

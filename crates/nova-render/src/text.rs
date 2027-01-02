@@ -240,9 +240,15 @@ fn some_box(corners: &[f64]) -> Option<Rect> {
 /// Scans a Type 3 glyph procedure to derive a tight painted bounding box and paint count for
 /// simple fill-only procedures. Falls back to `d1` or `font_bbox` for complex procedures.
 fn analyze_type3_procedure(content: &[u8], font_bbox: Option<Rect>) -> Type3GlyphBounds {
-    let include = |acc: &mut Option<Rect>, p: Point| {
+    const MAX_ANALYZED_TOKENS: usize = 4_096;
+    #[derive(Clone, Copy)]
+    enum Arg {
+        Num(f64),
+        Other,
+    }
+    let include = |acc: &mut Option<Rect>, p: Point| -> bool {
         if !p.x.is_finite() || !p.y.is_finite() {
-            return;
+            return false;
         }
         *acc = Some(match *acc {
             None => Rect {
@@ -258,11 +264,13 @@ fn analyze_type3_procedure(content: &[u8], font_bbox: Option<Rect>) -> Type3Glyp
                 y1: r.y1.max(p.y),
             },
         });
+        true
     };
-    let union = |acc: &mut Option<Rect>, other: Option<Rect>| {
+    let union = |acc: &mut Option<Rect>, other: Option<Rect>| -> bool {
         if let Some(o) = other {
-            include(acc, Point::new(o.x0, o.y0));
-            include(acc, Point::new(o.x1, o.y1));
+            include(acc, Point::new(o.x0, o.y0)) && include(acc, Point::new(o.x1, o.y1))
+        } else {
+            true
         }
     };
 
@@ -273,11 +281,24 @@ fn analyze_type3_procedure(content: &[u8], font_bbox: Option<Rect>) -> Type3Glyp
     let mut cur_path: Option<Rect> = None;
     let mut ctm = Matrix::IDENTITY;
     let mut stack: Vec<Matrix> = Vec::new();
-    let mut nums: Vec<f64> = Vec::with_capacity(8);
+    let mut args: Vec<Arg> = Vec::with_capacity(8);
     let mut bracket_depth = 0usize;
+    let mut tokens = 0usize;
     let mut lexer = Lexer::new(content);
 
+    let push_arg = |args: &mut Vec<Arg>, arg: Arg| {
+        if args.len() >= 16 {
+            args.drain(..8);
+        }
+        args.push(arg);
+    };
+
     loop {
+        tokens += 1;
+        if tokens > MAX_ANALYZED_TOKENS {
+            exact = false;
+            break;
+        }
         let token = match lexer.next_token() {
             Ok(Token::Eof) => break,
             Ok(tok) => tok,
@@ -287,20 +308,15 @@ fn analyze_type3_procedure(content: &[u8], font_bbox: Option<Rect>) -> Type3Glyp
             }
         };
         match token {
-            Token::Int(v) if bracket_depth == 0 => {
-                if nums.len() >= 16 {
-                    nums.drain(..8);
-                }
-                nums.push(v as f64);
-            }
-            Token::Real(v) if bracket_depth == 0 => {
-                if nums.len() >= 16 {
-                    nums.drain(..8);
-                }
-                nums.push(v);
-            }
+            Token::Int(v) if bracket_depth == 0 => push_arg(&mut args, Arg::Num(v as f64)),
+            Token::Real(v) if bracket_depth == 0 => push_arg(&mut args, Arg::Num(v)),
             Token::Int(_) | Token::Real(_) => {}
-            Token::ArrayStart => bracket_depth += 1,
+            Token::ArrayStart => {
+                if bracket_depth == 0 {
+                    push_arg(&mut args, Arg::Other);
+                }
+                bracket_depth += 1;
+            }
             Token::ArrayEnd => match bracket_depth.checked_sub(1) {
                 Some(d) => bracket_depth = d,
                 None => {
@@ -308,7 +324,11 @@ fn analyze_type3_procedure(content: &[u8], font_bbox: Option<Rect>) -> Type3Glyp
                     break;
                 }
             },
-            Token::Name(_) | Token::String(_) => {}
+            Token::Name(_) | Token::String(_) => {
+                if bracket_depth == 0 {
+                    push_arg(&mut args, Arg::Other);
+                }
+            }
             Token::DictStart | Token::DictEnd => {
                 exact = false;
                 break;
@@ -318,12 +338,22 @@ fn analyze_type3_procedure(content: &[u8], font_bbox: Option<Rect>) -> Type3Glyp
                     exact = false;
                     break;
                 }
-                let tail = |k: usize| nums.len().checked_sub(k).map(|i| &nums[i..]);
+                let tail_nums = |args: &[Arg], k: usize| -> Option<[f64; 6]> {
+                    let start = args.len().checked_sub(k)?;
+                    let mut out = [0.0; 6];
+                    for (i, arg) in args[start..].iter().enumerate() {
+                        match *arg {
+                            Arg::Num(v) if v.is_finite() => out[i] = v,
+                            _ => return None,
+                        }
+                    }
+                    Some(out)
+                };
                 match op {
                     b"d0" => {}
                     b"d1" => {
                         if d1_box.is_none()
-                            && let Some(vals) = tail(6)
+                            && let Some(vals) = tail_nums(&args, 6)
                         {
                             d1_box = some_box(&vals[2..6]);
                         }
@@ -343,46 +373,61 @@ fn analyze_type3_procedure(content: &[u8], font_bbox: Option<Rect>) -> Type3Glyp
                         }
                     },
                     b"cm" => {
-                        if let Some(&[a, b, c, d, e, f]) = tail(6) {
-                            ctm = Matrix::new(a, b, c, d, e, f).concat(ctm);
+                        if let Some([a, b, c, d, e, f]) = tail_nums(&args, 6) {
+                            let next = Matrix::new(a, b, c, d, e, f).concat(ctm);
+                            if [next.a, next.b, next.c, next.d, next.e, next.f]
+                                .iter()
+                                .all(|v| v.is_finite())
+                            {
+                                ctm = next;
+                            } else {
+                                exact = false;
+                                break;
+                            }
                         } else {
                             exact = false;
                             break;
                         }
                     }
                     b"m" | b"l" => {
-                        if let Some(&[x, y]) = tail(2) {
-                            include(&mut cur_path, ctm.transform_point(Point::new(x, y)));
+                        if let Some([x, y, ..]) = tail_nums(&args, 2)
+                            && include(&mut cur_path, ctm.transform_point(Point::new(x, y)))
+                        {
                         } else {
                             exact = false;
                             break;
                         }
                     }
                     b"c" => {
-                        if let Some(&[x1, y1, x2, y2, x3, y3]) = tail(6) {
-                            for (x, y) in [(x1, y1), (x2, y2), (x3, y3)] {
-                                include(&mut cur_path, ctm.transform_point(Point::new(x, y)));
-                            }
+                        if let Some([x1, y1, x2, y2, x3, y3]) = tail_nums(&args, 6)
+                            && [(x1, y1), (x2, y2), (x3, y3)].into_iter().all(|(x, y)| {
+                                include(&mut cur_path, ctm.transform_point(Point::new(x, y)))
+                            })
+                        {
                         } else {
                             exact = false;
                             break;
                         }
                     }
                     b"v" | b"y" => {
-                        if let Some(&[x1, y1, x2, y2]) = tail(4) {
-                            for (x, y) in [(x1, y1), (x2, y2)] {
-                                include(&mut cur_path, ctm.transform_point(Point::new(x, y)));
-                            }
+                        if let Some([x1, y1, x2, y2, ..]) = tail_nums(&args, 4)
+                            && [(x1, y1), (x2, y2)].into_iter().all(|(x, y)| {
+                                include(&mut cur_path, ctm.transform_point(Point::new(x, y)))
+                            })
+                        {
                         } else {
                             exact = false;
                             break;
                         }
                     }
                     b"re" => {
-                        if let Some(&[x, y, w, h]) = tail(4) {
-                            for (px, py) in [(x, y), (x + w, y), (x, y + h), (x + w, y + h)] {
-                                include(&mut cur_path, ctm.transform_point(Point::new(px, py)));
-                            }
+                        if let Some([x, y, w, h, ..]) = tail_nums(&args, 4)
+                            && [(x, y), (x + w, y), (x, y + h), (x + w, y + h)]
+                                .into_iter()
+                                .all(|(px, py)| {
+                                    include(&mut cur_path, ctm.transform_point(Point::new(px, py)))
+                                })
+                        {
                         } else {
                             exact = false;
                             break;
@@ -391,7 +436,10 @@ fn analyze_type3_procedure(content: &[u8], font_bbox: Option<Rect>) -> Type3Glyp
                     b"h" | b"W" | b"W*" => {}
                     b"n" => cur_path = None,
                     b"f" | b"F" | b"f*" => {
-                        union(&mut painted, cur_path.take());
+                        if !union(&mut painted, cur_path.take()) {
+                            exact = false;
+                            break;
+                        }
                         paint_count += 1;
                     }
                     // Pure graphics state / color operators that do not paint or stroke.
@@ -405,7 +453,7 @@ fn analyze_type3_procedure(content: &[u8], font_bbox: Option<Rect>) -> Type3Glyp
                         break;
                     }
                 }
-                nums.clear();
+                args.clear();
             }
             Token::Eof => break,
         }
@@ -468,6 +516,12 @@ impl Type3Font {
             decoded: RefCell::new(WeightedCache::new(PROCEDURE_CACHE_BYTES)),
             bounds_cache: RefCell::new(HashMap::new()),
         })
+    }
+
+    /// Returns cached bounds for `glyph` without decoding its procedure again.
+    pub(crate) fn cached_bounds(&self, glyph: Glyph) -> Option<Type3GlyphBounds> {
+        let code = glyph.id as u8;
+        self.bounds_cache.borrow().get(&code).copied()
     }
 
     /// Cached bounds and single-paint analysis of `glyph` in glyph space.
@@ -1244,7 +1298,8 @@ fn sfnt_table<'d>(data: &'d [u8], tag: &[u8; 4]) -> Option<&'d [u8]> {
 /// CMap given by name or as a stream, with the one it is based on.
 fn read_cmap(loader: &ResourceLoader<'_>, obj: &PdfObj, depth: usize) -> NovaResult<CMap> {
     let mut visited = Vec::new();
-    read_cmap_inner(loader, obj, depth, &mut visited)
+    let mut total_decoded = 0usize;
+    read_cmap_inner(loader, obj, depth, &mut visited, &mut total_decoded)
 }
 
 fn read_cmap_inner(
@@ -1252,6 +1307,7 @@ fn read_cmap_inner(
     obj: &PdfObj,
     depth: usize,
     visited: &mut Vec<ObjRef>,
+    total_decoded: &mut usize,
 ) -> NovaResult<CMap> {
     if depth > MAX_CMAP_DEPTH {
         return Err(bad("CMaps nested too deep"));
@@ -1269,13 +1325,27 @@ fn read_cmap_inner(
             NovaError::Unsupported(format!("predefined CMap /{name}"))
         }),
         PdfObj::Stream(stream) => {
-            let data = loader.decode(&stream)?;
-            let mut cmap = CMap::parse(&data, &loader.budget)?;
+            let mut cmap = {
+                let data = loader.decode(&stream)?;
+                *total_decoded = total_decoded.saturating_add(data.len());
+                if *total_decoded > loader.budget.max_stream_output_bytes {
+                    return Err(NovaError::LimitExceeded(
+                        "chained CMap streams exceed memory limit".into(),
+                    ));
+                }
+                CMap::parse(&data, &loader.budget)?
+            };
             if let Some(mode) = loader.integer(&stream.dict, "WMode") {
                 cmap.wmode = u8::from(mode == 1);
             }
             if let Some(base) = stream.dict.get("UseCMap") {
-                cmap.set_base(read_cmap_inner(loader, base, depth + 1, visited)?);
+                cmap.set_base(read_cmap_inner(
+                    loader,
+                    base,
+                    depth + 1,
+                    visited,
+                    total_decoded,
+                )?);
             }
             Ok(cmap)
         }

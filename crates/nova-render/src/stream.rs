@@ -263,6 +263,41 @@ impl<R: Read> Read for Ascii85<R> {
     }
 }
 
+/// Reader wrapper that enforces a hard byte output limit on any filter stage (including ASCII85)
+/// and surfaces overflow as a typed [`io::ErrorKind::FileTooLarge`] error.
+struct BoundedReader<R> {
+    inner: R,
+    remaining: usize,
+}
+
+impl<R> BoundedReader<R> {
+    fn new(inner: R, max: usize) -> Self {
+        Self {
+            inner,
+            remaining: max,
+        }
+    }
+}
+
+impl<R: Read> Read for BoundedReader<R> {
+    fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+        if out.is_empty() {
+            return Ok(0);
+        }
+        let ask = out.len().min(self.remaining.saturating_add(1));
+        let n = self.inner.read(&mut out[..ask])?;
+        if n > self.remaining {
+            self.remaining = 0;
+            return Err(io::Error::new(
+                io::ErrorKind::FileTooLarge,
+                "stream decodes to more than allowed bytes",
+            ));
+        }
+        self.remaining -= n;
+        Ok(n)
+    }
+}
+
 /// Streaming filter stage supported without materializing the full stream in memory.
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum Stage {
@@ -323,7 +358,7 @@ impl Coding {
         const LONG: u64 = 2 << 20;
         let (stored, length) = (doc.stream_raw_reader(stream), stream.data_len);
         let is_long = in_parallel && length >= LONG;
-        match self.stages.as_slice() {
+        let reader: Box<dyn Read + Send + 'a> = match self.stages.as_slice() {
             [] => Box::new(stored),
             [Stage::Ascii85] => Box::new(Ascii85::new(stored)),
             [Stage::Flate(_)] if is_long => Box::new(ParallelFlateReader::new(stored, length, max)),
@@ -343,12 +378,19 @@ impl Coding {
                 let mut reader: Box<dyn Read + Send + 'a> = Box::new(stored);
                 for stage in stages {
                     reader = match stage {
-                        Stage::Ascii85 => Box::new(Ascii85::new(reader)),
-                        Stage::Flate(_) => Box::new(FlateDecoder::new(reader, max)),
+                        Stage::Ascii85 => Box::new(BoundedReader::new(Ascii85::new(reader), max)),
+                        Stage::Flate(_) => {
+                            Box::new(BoundedReader::new(FlateDecoder::new(reader, max), max))
+                        }
                     };
                 }
                 reader
             }
+        };
+        if max < usize::MAX {
+            Box::new(BoundedReader::new(reader, max))
+        } else {
+            reader
         }
     }
 }
@@ -453,7 +495,13 @@ impl Read for ContentReader<'_> {
                 match result {
                     Ok(0) => {}
                     Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-                    Err(e) => self.note(|o| o.errors.push(damaged(e))),
+                    Err(e) => {
+                        let err = damaged(e);
+                        if is_fatal(&err) {
+                            self.parts = Vec::new().into_iter();
+                        }
+                        self.note(|o| o.errors.push(err));
+                    }
                     Ok(n) => return Ok(n),
                 }
                 self.current = None;
@@ -639,6 +687,7 @@ pub(crate) struct RowReader {
 
 fn damaged(e: io::Error) -> NovaError {
     match e.kind() {
+        io::ErrorKind::FileTooLarge => NovaError::LimitExceeded(e.to_string()),
         io::ErrorKind::InvalidData | io::ErrorKind::UnexpectedEof => {
             NovaError::Codec(e.to_string())
         }

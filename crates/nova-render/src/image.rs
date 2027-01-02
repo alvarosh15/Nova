@@ -585,8 +585,8 @@ impl Image {
             _ => device_space_of(components).ok_or_else(|| bad("unknown number of components"))?,
         };
         // ISO 32000-1 §7.4.9: For JPXDecode, `/Decode` shall be ignored except when the
-        // image is treated as a mask (stencil / explicit / soft mask).
-        let decode = if last == Some(ImageFilter::Jpx) && role == Role::Image && !stencil {
+        // image is treated as a stencil mask (`/ImageMask true` or explicit mask).
+        let decode = if last == Some(ImageFilter::Jpx) && !stencil {
             None
         } else {
             loader
