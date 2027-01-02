@@ -994,7 +994,7 @@ impl Layer {
         let width = rect.width();
         let cmyk = self.cmyk.as_mut().unwrap();
         if cmyk.data.is_empty() {
-            cmyk.data.resize(rect.area() * 5, 0.0);
+            cmyk.data = vec![0.0; rect.area() * 5];
         }
         cmyk.painted = cmyk.painted.union(area);
         let skip = (area.y0 - rect.y0) as usize * width;
